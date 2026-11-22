@@ -11,8 +11,13 @@
 //! - Interpolated ECS render extraction (`API-006`, `PHY-003`).
 //! - Mermaid graph visualization export (`RG-008`).
 
+pub mod high_end;
 pub mod modern;
 
+pub use high_end::{
+    AccelStructureManager, BlasId, BlasRecord, GpuDagNode, GpuLightCandidate, LodCutSelection,
+    MeshletDagNode, MeshletLodDag, RestirReservoir, RestirSample, TlasInstance, WorldRadianceCache,
+};
 pub use modern::{
     compute_uv_motion_vector, halton_taa_jitter_ndc, DiagnosticOverlay, HiZMipLevel, HiZPyramid,
     OverlayTelemetry, VisibilityId64,
@@ -1013,5 +1018,84 @@ mod tests {
         );
         assert_eq!(overlay.quad_count, 2);
         assert!(overlay.ui_tree.export_accessibility_tree().len() >= 5);
+    }
+
+    #[test]
+    fn high_end_meshlet_dag_blas_compaction_restir_and_radiance_cache_work_cleanly() {
+        use monorok_core::{DeterministicRng, Vec3};
+
+        // 1. Crack-free MeshletLodDag monotonic parent/child cut + <2px SW raster split (`REN-H01`).
+        let leaves = [
+            (Vec3::new(-1.0, 0.0, 0.0), 0.5),
+            (Vec3::new(1.0, 0.0, 0.0), 0.5),
+            (Vec3::new(-1.0, 2.0, 0.0), 0.5),
+            (Vec3::new(1.0, 2.0, 0.0), 0.5),
+        ];
+        let dag = MeshletLodDag::build_from_leaf_bounds(&leaves);
+        assert_eq!(dag.nodes().len(), 7); // 4 leaves + 2 LOD1 + 1 LOD2 root
+
+        let near_cut = dag.select_lod_cut(
+            Vec3::new(0.0, 1.0, 4.0),
+            0.05,
+            1080.0,
+            std::f32::consts::FRAC_PI_3,
+        );
+        assert_ne!(near_cut.hw_mesh_shader_nodes.len(), 0);
+
+        let extreme_far_cut = dag.select_lod_cut(
+            Vec3::new(0.0, 1.0, 50_000.0),
+            0.05,
+            1080.0,
+            std::f32::consts::FRAC_PI_3,
+        );
+        assert_eq!(extreme_far_cut.sw_compute_raster_nodes.len(), 1);
+
+        // 2. Ray-tracing BLAS compaction + skinned refit + TLAS epoch (`REN-H05`).
+        let mut accel = AccelStructureManager::new();
+        let static_blas = accel.register_static_blas(1_000);
+        let skin_blas = accel.register_skinned_blas(500);
+        assert!(accel.total_vram_saved_by_compaction() > 30_000);
+        assert!(accel.queue_skinned_refit(skin_blas));
+        let (epoch, refitted) = accel.build_frame_tlas(&[
+            TlasInstance {
+                blas: static_blas,
+                world_from_local: Mat4::IDENTITY,
+                instance_custom_index: 0,
+                mask: 0xFF,
+            },
+            TlasInstance {
+                blas: skin_blas,
+                world_from_local: Mat4::IDENTITY,
+                instance_custom_index: 1,
+                mask: 0xFF,
+            },
+        ]);
+        assert_eq!((epoch, refitted), (1, 1));
+
+        // 3. Unbiased Spatiotemporal `RestirReservoir` + `M <= 20` cap + `WorldRadianceCache` (`REN-H02`..`REN-H04`).
+        let mut rng = DeterministicRng::new(0x1234_5678);
+        let mut res_a = RestirReservoir::new();
+        for i in 0..30 {
+            let sample = RestirSample {
+                emitter_position: Vec3::new(i as f32, 3.0, 0.0),
+                radiance: Vec3::new(10.0, 8.0, 6.0),
+                target_pdf: 2.5,
+            };
+            let _ = res_a.update(sample, 2.5 / 0.1, &mut rng);
+        }
+        res_a.clamp_confidence(20);
+        assert_eq!(res_a.confidence_m, 20);
+        let lit_a = res_a.finalize_weight();
+        assert!(lit_a.x > 1.0);
+
+        let mut res_b = RestirReservoir::new();
+        res_b.merge_reservoir(&res_a, 2.5, &mut rng);
+        res_b.clamp_confidence(20);
+        let lit_b = res_b.finalize_weight();
+        assert!(lit_b.x > 1.0);
+
+        let mut gi_cache = WorldRadianceCache::new(2.0);
+        gi_cache.inject_radiance(Vec3::new(1.2, 0.5, -3.1), Vec3::new(0.8, 0.6, 0.4));
+        assert!((gi_cache.query_irradiance(Vec3::new(1.5, 0.9, -3.5)).x - 0.8).abs() < 1e-4);
     }
 }

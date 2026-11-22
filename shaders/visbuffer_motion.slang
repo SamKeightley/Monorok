@@ -38,3 +38,4 @@ void csResolveMotionVectors(uint3 tid : SV_DispatchThreadID)
     float2 ndcPrev = clipPrev.xy / max(abs(clipPrev.w), 1e-5);
     gMotionVectors[tid.xy] = (ndcCurr - ndcPrev) * 0.5;
 }
+
