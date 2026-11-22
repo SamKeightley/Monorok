@@ -1,0 +1,466 @@
+#![forbid(unsafe_code)]
+//! `monorok-studio`: Visual editor, reflection-driven inspector, asset browser, instant
+//! Play-in-Editor (`PIE`), and live profiler / `FrameGraph` dock (`TOOL-003`..`TOOL-005`).
+//!
+//! Built 100% atop public `monorok-*` crates (`monorok-ecs`, `monorok-scene`, `monorok-ui`,
+//! `monorok-render`, `monorok-assets`) with zero privileged backdoors (`TOOL-003`).
+
+pub mod commands;
+pub mod viewport;
+
+pub use commands::{EditorCommand, EditorCommandStack};
+pub use viewport::{EditorViewportCamera, GizmoMode, Ray3D};
+
+use std::path::Path;
+
+use monorok_assets::{map_mrk_slice, AssetKind};
+use monorok_core::{Profiler, StableId, Vec2};
+use monorok_ecs::{Entity, ReflectedFieldKind, World, WorldSnapshot};
+use monorok_render::FrameGraphReport;
+use monorok_scene::Scene;
+use monorok_ui::{AccessRole, FlexDirection, UiNodeId, UiStyle, UiTree};
+
+/// Single reflected property row surfaced in the Studio Inspector panel (`ENT-005`, `TOOL-003`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedField {
+    pub component: &'static str,
+    pub field: &'static str,
+    pub kind: ReflectedFieldKind,
+    pub value_text: String,
+}
+
+/// Cooked `.mrk` entry discovered by the Studio Asset Browser (`TOOL-003`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetBrowserEntry {
+    pub file_name: String,
+    pub stable_id: StableId,
+    pub kind: AssetKind,
+    pub payload_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PieCheckpoint {
+    scene: Scene,
+    world: WorldSnapshot,
+}
+
+/// Complete Monorok Studio session managing viewport picking, hierarchy undo/redo, reflection
+/// inspection, asset browsing, Play-in-Editor (`PIE`), and diagnostic docks (`TOOL-003`..`TOOL-005`).
+#[derive(Clone, Debug, Default)]
+pub struct StudioEditor {
+    pub camera: EditorViewportCamera,
+    pub gizmo_mode: GizmoMode,
+    pub selected_node: Option<u32>,
+    pub commands: EditorCommandStack,
+    pub assets: Vec<AssetBrowserEntry>,
+    playing_in_editor: bool,
+    pie_checkpoint: Option<PieCheckpoint>,
+}
+
+impl StudioEditor {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub const fn is_playing_in_editor(&self) -> bool {
+        self.playing_in_editor
+    }
+
+    /// Ray-picks a node from `scene` at normalized viewport `uv` and selects it (`TOOL-003`).
+    pub fn select_by_viewport_ray(
+        &mut self,
+        scene: &Scene,
+        uv: Vec2,
+        aspect_ratio: f32,
+    ) -> Option<u32> {
+        self.selected_node = self.camera.pick_scene_node(scene, uv, aspect_ratio, 0.75);
+        self.selected_node
+    }
+
+    fn format_builtin_field(
+        world: &World,
+        entity: Entity,
+        comp: &str,
+        field: &str,
+    ) -> Option<String> {
+        match (comp, field) {
+            ("Transform", "position") => world.transforms.get(entity).map(|t| {
+                format!(
+                    "({:.2}, {:.2}, {:.2})",
+                    t.position.x, t.position.y, t.position.z
+                )
+            }),
+            ("Transform", "rotation") => world.transforms.get(entity).map(|t| {
+                format!(
+                    "({:.3}, {:.3}, {:.3}, {:.3})",
+                    t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w
+                )
+            }),
+            ("Transform", "scale") => world
+                .transforms
+                .get(entity)
+                .map(|t| format!("({:.2}, {:.2}, {:.2})", t.scale.x, t.scale.y, t.scale.z)),
+            ("Velocity", "linear") => world
+                .velocities
+                .get(entity)
+                .map(|v| format!("({:.2}, {:.2}, {:.2})", v.linear.x, v.linear.y, v.linear.z)),
+            ("Velocity", "angular_y") => world
+                .velocities
+                .get(entity)
+                .map(|v| format!("{:.2}", v.angular_y)),
+            ("Renderable", "meshlet_asset_id") => world
+                .renderables
+                .get(entity)
+                .map(|r| r.meshlet_asset_id.to_string()),
+            ("Renderable", "material_slot") => world
+                .renderables
+                .get(entity)
+                .map(|r| r.material_slot.to_string()),
+            ("Renderable", "cast_shadows") => world
+                .renderables
+                .get(entity)
+                .map(|r| r.cast_shadows.to_string()),
+            ("Renderable", "visible") => {
+                world.renderables.get(entity).map(|r| r.visible.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// Builds reflection-driven Inspector property rows for `self.selected_node` (`ENT-005`, `TOOL-003`).
+    #[must_use]
+    pub fn inspect_selected(&self, scene: &Scene, world: &World) -> Vec<InspectedField> {
+        let Some(node_id) = self.selected_node else {
+            return Vec::new();
+        };
+        let Some(node) = scene.nodes().get(node_id as usize) else {
+            return Vec::new();
+        };
+        let Some(entity) = node.entity else {
+            return Vec::new();
+        };
+
+        let mut rows = Vec::new();
+        for (_id, meta) in world.reflection.iter() {
+            for f in &meta.fields {
+                if let Some(value_text) =
+                    Self::format_builtin_field(world, entity, meta.type_name, f.name)
+                {
+                    rows.push(InspectedField {
+                        component: meta.type_name,
+                        field: f.name,
+                        kind: f.kind,
+                        value_text,
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    /// Scans a cooked asset directory for `.mrk` containers to populate the Asset Browser (`TOOL-003`).
+    pub fn refresh_asset_browser(&mut self, cooked_dir: &Path) -> usize {
+        self.assets.clear();
+        let Ok(entries) = std::fs::read_dir(cooked_dir) else {
+            return 0;
+        };
+        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+
+        for path in paths {
+            if path.extension().and_then(|s| s.to_str()) != Some("mrk") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(view) = map_mrk_slice(&bytes, false) else {
+                continue;
+            };
+            let file_name = path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            self.assets.push(AssetBrowserEntry {
+                file_name,
+                stable_id: view.header.stable_id,
+                kind: view.header.kind,
+                payload_bytes: view.header.payload_len,
+            });
+        }
+        self.assets.len()
+    }
+
+    /// Enters instant Play-in-Editor (`PIE`), snapshotting `scene` and `world` in memory without
+    /// reloading GPU or `.mrk` assets (`TOOL-004`).
+    pub fn enter_play_in_editor(&mut self, scene: &Scene, world: &World) -> bool {
+        if self.playing_in_editor {
+            return false;
+        }
+        self.pie_checkpoint = Some(PieCheckpoint {
+            scene: scene.clone(),
+            world: world.capture_snapshot(),
+        });
+        self.playing_in_editor = true;
+        true
+    }
+
+    /// Stops Play-in-Editor (`PIE`) and restores the exact pre-play `Scene` and `World` state (`TOOL-004`).
+    pub fn stop_play_in_editor(&mut self, scene: &mut Scene, world: &mut World) -> bool {
+        if !self.playing_in_editor {
+            return false;
+        }
+        let Some(cp) = self.pie_checkpoint.take() else {
+            return false;
+        };
+        *scene = cp.scene;
+        world.restore_snapshot(cp.world);
+        self.playing_in_editor = false;
+        true
+    }
+
+    fn add_outliner_panel(ui: &mut UiTree, main_row: UiNodeId, scene: &Scene) {
+        let outliner = ui.add_child(
+            main_row,
+            AccessRole::Panel,
+            format!("HierarchyOutliner ({} nodes)", scene.nodes().len()),
+            UiStyle {
+                fixed_width: Some(260.0),
+                ..UiStyle::default()
+            },
+            false,
+        );
+        for node in scene.nodes() {
+            let _ = ui.add_child(
+                outliner,
+                AccessRole::Button,
+                format!("#{} {}", node.id, node.name),
+                UiStyle {
+                    fixed_height: Some(24.0),
+                    ..UiStyle::default()
+                },
+                true,
+            );
+        }
+    }
+
+    /// Builds the docked Studio retained Flexbox [`UiTree`] with `AccessKit` semantics (`TOOL-003`, `TOOL-005`).
+    #[must_use]
+    pub fn build_dock_ui(
+        &self,
+        scene: &Scene,
+        profiler: &Profiler,
+        fg_report: Option<&FrameGraphReport>,
+        viewport_w: f32,
+        viewport_h: f32,
+        ui_scale: f32,
+    ) -> UiTree {
+        let mut ui = UiTree::new(ui_scale);
+        ui.set_root_style(UiStyle {
+            direction: FlexDirection::Column,
+            padding: 6.0,
+            gap: 6.0,
+            ..UiStyle::default()
+        });
+
+        let toolbar = ui.add_child(
+            UiNodeId(0),
+            AccessRole::Panel,
+            "StudioToolbar",
+            UiStyle {
+                direction: FlexDirection::Row,
+                fixed_height: Some(36.0),
+                gap: 8.0,
+                ..UiStyle::default()
+            },
+            false,
+        );
+        let pie_label = if self.playing_in_editor {
+            "Stop Play-in-Editor"
+        } else {
+            "Play in Editor (PIE)"
+        };
+        let _ = ui.add_child(
+            toolbar,
+            AccessRole::Button,
+            pie_label,
+            UiStyle {
+                fixed_width: Some(180.0),
+                ..UiStyle::default()
+            },
+            true,
+        );
+
+        let main_row = ui.add_child(
+            UiNodeId(0),
+            AccessRole::Panel,
+            "StudioMainWorkspace",
+            UiStyle {
+                direction: FlexDirection::Row,
+                flex_grow: 1.0,
+                gap: 6.0,
+                ..UiStyle::default()
+            },
+            false,
+        );
+        Self::add_outliner_panel(&mut ui, main_row, scene);
+
+        let _viewport = ui.add_child(
+            main_row,
+            AccessRole::Panel,
+            format!("Viewport3D ({:?})", self.gizmo_mode),
+            UiStyle {
+                flex_grow: 1.0,
+                ..UiStyle::default()
+            },
+            true,
+        );
+
+        let _inspector = ui.add_child(
+            main_row,
+            AccessRole::Panel,
+            "ReflectionInspector",
+            UiStyle {
+                fixed_width: Some(300.0),
+                ..UiStyle::default()
+            },
+            false,
+        );
+
+        let prof_summary = profiler.summary();
+        let vram_saved_mib = fg_report.map_or(0, |r| {
+            r.unaliased_transient_bytes
+                .saturating_sub(r.aliased_transient_bytes)
+                / (1024 * 1024)
+        });
+        let _bottom_dock = ui.add_child(
+            UiNodeId(0),
+            AccessRole::Panel,
+            format!(
+                "DiagnosticsDock (Assets: {}, Avg {:.2} ms, VRAM Aliased {} MiB)",
+                self.assets.len(),
+                prof_summary.avg_frame_ms,
+                vram_saved_mib
+            ),
+            UiStyle {
+                fixed_height: Some(140.0),
+                ..UiStyle::default()
+            },
+            false,
+        );
+
+        ui.compute_layout(viewport_w, viewport_h);
+        ui
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monorok_assets::pack_mrk_container;
+    use monorok_core::Vec3;
+    use monorok_ecs::{Renderable, Transform, Velocity};
+    use monorok_scene::SceneId;
+
+    #[test]
+    fn studio_ray_picks_undo_redoes_inspects_reflection_and_restores_pie_bit_identically() {
+        let mut world = World::new();
+        let ent = world.spawn();
+        world
+            .transforms
+            .insert_tracked(ent, Transform::from_xyz(0.0, 3.0, 0.0), 0);
+        world
+            .velocities
+            .insert_tracked(ent, Velocity::from_linear(Vec3::new(1.0, 0.0, 0.0)), 0);
+        world.renderables.insert_tracked(
+            ent,
+            Renderable {
+                meshlet_asset_id: 7,
+                material_slot: 2,
+                cast_shadows: true,
+                visible: true,
+                culled: false,
+            },
+            0,
+        );
+
+        let mut scene = Scene::new(SceneId(1), "StudioLevel", "scenes/studio.mrk");
+        let shrine = scene
+            .add_child_node(
+                0,
+                "ObsidianShrine",
+                Transform::from_xyz(0.0, 3.0, 0.0),
+                Some(ent),
+            )
+            .unwrap();
+
+        let mut studio = StudioEditor::new();
+        studio.camera.eye = Vec3::new(0.0, 3.0, 10.0);
+        studio.camera.pitch_rad = 0.0;
+
+        // 1. Center viewport ray picks `ObsidianShrine` (`TOOL-003`).
+        let picked = studio.select_by_viewport_ray(&scene, Vec2::new(0.5, 0.5), 16.0 / 9.0);
+        assert_eq!(picked, Some(shrine));
+
+        // 2. Reflection inspector surfaces Transform + Velocity + Renderable fields (`ENT-005`).
+        let fields = studio.inspect_selected(&scene, &world);
+        assert!(fields.len() >= 7);
+        assert!(fields
+            .iter()
+            .any(|f| f.component == "Renderable" && f.value_text == "7"));
+
+        // 3. Undo/Redo stack translates node and reverts cleanly (`TOOL-003`).
+        let before = scene.nodes()[shrine as usize].local_transform;
+        let after = Transform::from_xyz(4.0, 3.0, 0.0);
+        studio
+            .commands
+            .execute(
+                EditorCommand::SetLocalPosition {
+                    node_id: shrine,
+                    before,
+                    after,
+                },
+                &mut scene,
+                Some(&mut world),
+            )
+            .unwrap();
+        assert!((world.entity(ent).unwrap().position().x - 4.0).abs() < 1e-4);
+
+        studio.commands.undo(&mut scene, Some(&mut world)).unwrap();
+        assert!(world.entity(ent).unwrap().position().x.abs() < 1e-4);
+        studio.commands.redo(&mut scene, Some(&mut world)).unwrap();
+        assert!((world.entity(ent).unwrap().position().x - 4.0).abs() < 1e-4);
+
+        // 4. Instant Play-in-Editor (`PIE`) snapshots & restores bit-exact World hash (`TOOL-004`).
+        let pre_pie_hash = world.state_hash();
+        assert!(studio.enter_play_in_editor(&scene, &world));
+        world.tick = 120;
+        let spawned_temp = world.spawn();
+        world
+            .transforms
+            .insert_tracked(spawned_temp, Transform::from_xyz(99.0, 0.0, 0.0), 120);
+        assert_ne!(world.state_hash(), pre_pie_hash);
+
+        assert!(studio.stop_play_in_editor(&mut scene, &mut world));
+        assert_eq!(world.state_hash(), pre_pie_hash);
+        assert_eq!(world.entity_count(), 1);
+
+        // 5. Asset browser & Docked Flexbox UI (`TOOL-003`, `TOOL-005`).
+        let temp_dir = std::env::temp_dir().join("monorok_studio_assets_test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let mrk = pack_mrk_container(
+            AssetKind::MeshletClusterSet,
+            StableId::from_path("meshes/shrine.glb"),
+            &[1, 2, 3, 4],
+        );
+        std::fs::write(temp_dir.join("shrine.mrk"), mrk).unwrap();
+        assert_eq!(studio.refresh_asset_browser(&temp_dir), 1);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let prof = Profiler::new(true, 8);
+        let ui = studio.build_dock_ui(&scene, &prof, None, 1920.0, 1080.0, 1.0);
+        assert!(ui.export_accessibility_tree().len() >= 7);
+    }
+}

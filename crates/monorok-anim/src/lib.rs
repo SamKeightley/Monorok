@@ -267,6 +267,110 @@ pub fn blend_local_poses(
     }
 }
 
+/// 1D parametric locomotion blend space (`speed` / `strafe` -> weighted [`AnimationClip`] pair, `ANIM-002`).
+#[derive(Clone, Debug, Default)]
+pub struct BlendSpace1D {
+    entries: Vec<(f32, AnimationClip)>,
+}
+
+impl BlendSpace1D {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn add_sample(&mut self, parameter: f32, clip: AnimationClip) {
+        self.entries.push((parameter, clip));
+        self.entries
+            .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    /// Evaluates the 1D blend space at `parameter` and `time_sec` into `out_pose` (`ANIM-002`).
+    pub fn sample(
+        &self,
+        skeleton: &Skeleton,
+        parameter: f32,
+        time_sec: f32,
+        out_pose: &mut Vec<Transform>,
+    ) {
+        if self.entries.is_empty() {
+            *out_pose = skeleton.rest_pose();
+            return;
+        }
+        if parameter <= self.entries[0].0 || self.entries.len() == 1 {
+            self.entries[0].1.sample(skeleton, time_sec, true, out_pose);
+            return;
+        }
+        let last = self.entries.len() - 1;
+        if parameter >= self.entries[last].0 {
+            self.entries[last]
+                .1
+                .sample(skeleton, time_sec, true, out_pose);
+            return;
+        }
+        for pair in self.entries.windows(2) {
+            if parameter >= pair[0].0 && parameter <= pair[1].0 {
+                let span = (pair[1].0 - pair[0].0).max(1e-6);
+                let w = ((parameter - pair[0].0) / span).clamp(0.0, 1.0);
+                let mut pose_a = Vec::new();
+                let mut pose_b = Vec::new();
+                pair[0].1.sample(skeleton, time_sec, true, &mut pose_a);
+                pair[1].1.sample(skeleton, time_sec, true, &mut pose_b);
+                blend_local_poses(&pose_a, &pose_b, w, out_pose);
+                return;
+            }
+        }
+    }
+}
+
+/// Frame-rate-independent exponential inertialization step smoothing state transitions (`ANIM-002`).
+pub fn inertialize_pose_step(
+    current: &mut [Transform],
+    target: &[Transform],
+    half_life_sec: f32,
+    dt_sec: f32,
+) {
+    let hl = half_life_sec.max(1e-4);
+    let alpha = 1.0 - (-std::f32::consts::LN_2 * dt_sec.max(0.0) / hl).exp();
+    for (cur, tgt) in current.iter_mut().zip(target.iter()) {
+        *cur = cur.interpolate(tgt, alpha);
+    }
+}
+
+/// Solves a cone-clamped, exponentially damped right-handed `-Z`-forward Look-At rotation (`ANIM-004`).
+#[must_use]
+pub fn solve_damped_look_at_quat(
+    current_rot: Quat,
+    joint_pos: Vec3,
+    target_pos: Vec3,
+    max_cone_rad: f32,
+    damping_lambda: f32,
+    dt_sec: f32,
+) -> Quat {
+    let dir = (target_pos - joint_pos).normalize_or_zero();
+    if dir == Vec3::ZERO {
+        return current_rot;
+    }
+    let forward = Vec3::NEG_Z;
+    let cos_angle = forward.dot(dir).clamp(-1.0, 1.0);
+    let raw_angle = cos_angle.acos();
+    let clamped_angle = raw_angle.min(max_cone_rad.max(0.0));
+    let axis = forward.cross(dir);
+    let desired = if axis.length_sq() < 1e-8 {
+        if cos_angle > 0.0 {
+            Quat::IDENTITY
+        } else {
+            Quat::from_rotation_y(clamped_angle)
+        }
+    } else {
+        Quat::from_axis_angle(axis, clamped_angle)
+    };
+    let alpha = 1.0 - (-damping_lambda.max(0.0) * dt_sec.max(0.0)).exp();
+    current_rot.slerp(desired, alpha)
+}
+
 // ============================================================================
 // Analytical Two-Bone Inverse Kinematics (`ANIM-004`)
 // ============================================================================
@@ -444,5 +548,38 @@ mod tests {
         assert!((mid.distance(Vec3::ZERO) - 1.0).abs() < 1e-3);
         assert!((end.distance(mid) - 1.0).abs() < 1e-3);
         assert!(mid.z > 0.2);
+
+        // Verify 1D blend space, inertialization, and damped Look-At (`ANIM-002`, `ANIM-004`).
+        let mut idle_clip = AnimationClip::new("Idle", 1.0);
+        idle_clip.tracks.push(BoneTrack {
+            bone: knee,
+            translations: vec![Keyframe {
+                time_sec: 0.0,
+                value: Vec3::new(0.0, 1.0, 0.0),
+            }],
+            rotations: Vec::new(),
+        });
+        let mut bs = BlendSpace1D::new();
+        bs.add_sample(0.0, idle_clip);
+        bs.add_sample(4.0, clip);
+
+        let mut blended = Vec::new();
+        bs.sample(&skel, 2.0, 0.5, &mut blended);
+        assert!((blended[knee.0 as usize].position.x - 0.5).abs() < 1e-4);
+
+        let mut cur_pose = skel.rest_pose();
+        inertialize_pose_step(&mut cur_pose, &blended, 0.05, 0.05);
+        assert!((cur_pose[knee.0 as usize].position.x - 0.25).abs() < 0.02);
+
+        let look_q = solve_damped_look_at_quat(
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Vec3::new(5.0, 0.0, -5.0),
+            1.2,
+            20.0,
+            0.1,
+        );
+        let gazed = look_q * Vec3::NEG_Z;
+        assert!(gazed.x > 0.3 && gazed.z < -0.3);
     }
 }

@@ -1,0 +1,19 @@
+[package]
+name = "monorok-studio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Monorok Visual Editor & Diagnostic Studio built on public engine APIs (TOOL-003..TOOL-005)"
+
+[lints]
+workspace = true
+
+[dependencies]
+monorok-core.workspace = true
+monorok-ecs.workspace = true
+monorok-scene.workspace = true
+monorok-assets.workspace = true
+monorok-render.workspace = true
+monorok-ui.workspace = true
