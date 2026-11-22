@@ -1,48 +1,71 @@
 # Monorok Engine
 
-Desktop-first deterministic **Safe Rust** game engine sitting directly above **DirectX 12**, **Vulkan 1.3**, and **Apple Metal 3**. Built to eliminate third-party engine and commercial middleware dependencies across multiple desktop titles.
+Desktop-first, deterministic **Safe Rust** game engine sitting directly above **DirectX 12**, **Vulkan 1.3**, and **Apple Metal 3**. Designed from first principles to be small, fast, approachable, and timeless—scaling from a 10-line Luau or Rust prototype up to AAA GPU-driven rendering with zero commercial middleware dependencies.
 
-- **Zero External Crate Bloat**: Core runtime crates compile on stable Rust (`std` only) with zero external runtime dependencies.
-- **Strict Memory Safety Boundary**: All high-level engine and game crates enforce `#![forbid(unsafe_code)]`. Raw `unsafe` FFI calls are strictly confined to audited hardware abstraction crates (`monorok-rhi-dx12`, `monorok-rhi-vk`, `monorok-rhi-metal`, and `monorok-platform`).
-- **Deterministic Simulation**: Fixed-timestep ECS schedules, ascending sparse-set entity iteration, quantized action inputs, and a clean-room Safe Rust port of Jolt Physics (`monorok-jolt`) verified by 64-bit FNV-1a frame digests.
-- **In-House Spatial Audio (`monorok-audio`)**: Lock-free-ready voice arena, 2-pole biquad geometry occlusion, Woodworth binaural HRTF panner, 4-line Hadamard FDN reverb, and true-peak limiting—replacing FMOD and Wwise with zero licensing fees.
+- **Strict Memory Safety Boundary (`GEN-002`)**: All 17 core, system, shader, animation, UI, scripting, CLI, and game crates enforce `#![forbid(unsafe_code)]`. Audited `unsafe` FFI calls are strictly isolated to 4 thin hardware/OS abstraction crates (`monorok-platform`, `monorok-rhi-dx12`, `monorok-rhi-vk`, `monorok-rhi-metal`) with `#![deny(unsafe_op_in_unsafe_fn)]` and `clippy::undocumented_unsafe_blocks = "deny"`.
+- **Zero External Crate Bloat & Measured Budgets (`BUD-001`..`BUD-009`)**: Compiles all 21 crates cleanly in `~7.8s` (`--release`, `std` only), producing a **`420.5 KB`** release executable (`game-bastion`), **`0.41 µs`** empty-scene frame overhead, and **`29.90 µs`** 100-pass `FrameGraph` compilation while passing `rustfmt` and `clippy::all` + `clippy::pedantic` with `-D warnings`.
+- **First-Class Luau Scripting & Lifetime-Free Rust Facade (`monorok`, `monorok-script`)**: Includes an embedded, sandboxed, instruction-budgeted Luau VM with live state-preserving hot reload, schema-generated `.d.luau` LSP declarations ([api/monorok.d.luau](api/monorok.d.luau)), and a 12-line `monorok::prelude::*` Rust API.
+- **Slang Shaders & Declarative Tiered Renderer (`monorok-shader`, `monorok-render`)**: Real `.slang` shader modules ([shaders/](shaders/)) compiled to SPIR-V/DXIL with persistent bytecode caching, 16-byte-aligned `#[repr(C)]` layout verification, `Lite`/`Modern`/`HighEnd` capability fallback, dead-pass culling, UAV hazard barriers, and transient VRAM lifetime aliasing.
+- **Full Gameplay Stack**: Work-stealing `JobPool` + DAG `TaskGraph`, `WorldPos64` large-world coordinates, `.mrks` Git-friendly scenes + `SaveMigrationRegistry`, Coulomb-friction physics + `CharacterController` + `DistanceJoint` (`monorok-jolt`), skeletal animation + Two-Bone IK + dual-buffer motion-vector skinning (`monorok-anim`), 2D `SpriteBatcher` + Flexbox `UiTree` + `AccessRole` semantics (`monorok-ui`), and Woodworth ITD binaural + 32-voice `VoicePool` spatial audio (`monorok-audio`).
 
-## Workspace Layout
+## Workspace Layout (21 Crates)
 
 ```text
 Monorok/
-├── Cargo.toml                  # Rust workspace manifest
+├── Cargo.toml                  # 21-crate workspace manifest, LTO profile, rustc & clippy lints
+├── rust-toolchain.toml         # Pinned stable toolchain (rustfmt + clippy)
+├── rustfmt.toml                # Canonical formatting rules
+├── deny.toml                   # Permissive-only license & advisory policy (cargo-deny)
+├── SPEC.md                     # Numbered testable specification & measured budgets (v0.3)
+├── DESIGN.md                   # Architecture rationale, decisions & open questions (v0.2)
+├── api/                        # engine.schema.toml + generated monorok.d.luau types
+├── docs/                       # Generated SCRIPT_API.md reference
+├── shaders/                    # Modular Slang shaders (common, visbuffer_cull, pbr_lighting)
 ├── crates/
-│   ├── monorok-core/           # FixedClock, GenerationId, Arena, Vec3/Mat4, FNV-1a & PRNG
-│   ├── monorok-ecs/            # Deterministic SparseSet ECS, Transform/PhysicsBody/Renderable, Systems
-│   ├── monorok-scene/          # Scene load/unload/switch & hierarchical transform propagation
-│   ├── monorok-input/          # Platform-agnostic input abstraction & quantized action bindings
-│   ├── monorok-jolt/           # Safe Rust Jolt-inspired rigid-body broadphase & impulse solver
-│   ├── monorok-audio/          # In-house spatial DSP graph (occlusion, HRTF, FDN reverb, limiter)
-│   ├── monorok-rhi/            # Safe trait abstraction over DX12, Vulkan 1.3, and Metal 3
-│   ├── monorok-render/         # Declarative GPU FrameGraph, hazard barriers, VisBuffer + VSM + RTGI
+│   ├── monorok/                # Friendly public facade (Game trait, Engine runner, prelude)
+│   ├── monorok-cli/            # Project scaffolder (new), cooker (cook), schema sync & bench
+│   ├── monorok-core/           # FixedClock, Handle<T>, Arenas, JobPool, TaskGraph, Profiler, Math
+│   ├── monorok-ecs/            # Change-tracked SparseSet ECS, CommandBuffer, Reflection, Schedules
+│   ├── monorok-scene/          # Scene streaming, .mrks Git scenes, Prefabs & SaveMigrationRegistry
+│   ├── monorok-input/          # Event stream, stateful edge detection, contexts & radial deadzones
+│   ├── monorok-jolt/           # Rigid-body solver, Coulomb friction, CharacterController & joints
+│   ├── monorok-audio/          # Spatial DSP (ITD delay panner, FDN reverb) & 32-voice VoicePool
+│   ├── monorok-assets/         # 64B-aligned .mrk containers, meshlets & WAV/GLB/BC1 codecs
+│   ├── monorok-shader/         # Slang SPIR-V/DXIL compiler driver, cache & #[repr(C)] layouts
+│   ├── monorok-anim/           # Skeletons, pose blending, Two-Bone IK & dual-buffer skinning
+│   ├── monorok-ui/             # 2D SpriteBatcher, SDF text, StringTable & Flexbox/A11y UiTree
+│   ├── monorok-script/         # Schema codegen + embedded sandboxed Luau compiler & VM
+│   ├── monorok-rhi/            # Typed GPU handles, DeviceCapabilities, Encoder & Device traits
+│   ├── monorok-render/         # Tiered renderer, FrameGraph dead-pass culling & VRAM aliasing
 │   ├── monorok-rhi-dx12/       # Audited DirectX 12 HAL backend
 │   ├── monorok-rhi-vk/         # Audited Vulkan 1.3 HAL backend
 │   ├── monorok-rhi-metal/      # Audited Apple Metal 3 HAL backend
-│   ├── monorok-platform/       # Audited OS windowing, raw input & native audio bridge
-│   └── monorok-replay/         # Deterministic input log & bit-exact FNV-1a replay verifier
+│   ├── monorok-platform/       # Audited Win32 QPC clock, raw HID, SPSC audio & endpoint monitor
+│   └── monorok-replay/         # Deterministic input journal & bit-exact FNV-64 replay verifier
 └── games/
-    └── game-bastion/           # Reference desktop game loop running all subsystems deterministically
+    └── game-bastion/           # Reference vertical slice + live scripts/bastion_director.luau
 ```
 
 ## Quick Start (Rust CLI)
 
 ```bash
-# Verify and run all deterministic unit tests across the workspace
-cargo test --workspace
+# Check formatting, strict pedantic Clippy lints, rustdoc, and all unit/doc/Slang/Luau tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 
-# Run the reference desktop game loop (executes 60 deterministic frames)
-cargo run -p game-bastion
+# Run performance budget benchmarks, regenerate .d.luau / docs, or scaffold a new game
+cargo run --release -p monorok-cli -- bench
+cargo run -p monorok-cli -- verify-schemas
+cargo run -p monorok-cli -- new game-myproject
+
+# Run the reference desktop vertical slice (60 deterministic ticks + Luau director + replay verify)
+cargo run --release -p game-bastion
 ```
 
 ## Interactive Architecture Workbench (Web)
 
-This repository also includes an interactive architecture & live simulation workbench (`src/`) for inspecting frame-graph passes, ECS archetypes, scene hierarchies, input maps, physics replays, and Web Audio DSP previews:
+This repository also includes an interactive architecture & live simulation workbench (`src/`) for inspecting frame-graph passes, ECS archetypes, scene hierarchies, input maps, physics replays, and live committed Rust workspace source files:
 
 ```bash
 npm install

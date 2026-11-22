@@ -2,15 +2,23 @@
 name = "game-bastion"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
+monorok = { workspace = true }
 monorok-core = { workspace = true }
 monorok-ecs = { workspace = true }
 monorok-scene = { workspace = true }
 monorok-input = { workspace = true }
 monorok-jolt = { workspace = true }
 monorok-audio = { workspace = true }
+monorok-assets = { workspace = true }
+monorok-shader = { workspace = true }
+monorok-anim = { workspace = true }
+monorok-ui = { workspace = true }
+monorok-script = { workspace = true }
 monorok-rhi = { workspace = true }
 monorok-render = { workspace = true }
 monorok-rhi-vk = { workspace = true }

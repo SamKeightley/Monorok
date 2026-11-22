@@ -1,25 +1,35 @@
 #![forbid(unsafe_code)]
 //! `game-bastion`: Reference vertical-slice desktop executable built in 100% Safe Rust
-//! atop the Monorok Engine (`monorok-ecs`, `monorok-scene`, `monorok-input`,
-//! `monorok-jolt`, `monorok-audio`, `monorok-render`, and `monorok-replay`).
+//! exercising the entire Monorok Engine stack: ECS, Scene/Prefabs, Input, Jolt Physics +
+//! `CharacterController`, Spatial Audio + `VoicePool`, `.mrk` Assets, Slang Shader layout,
+//! Two-Bone IK Animation, Retained Flexbox UI, Luau Scripting VM, Tiered `FrameGraph`, and
+//! bit-exact FNV-1a Replay verification.
 
-use monorok_audio::{SpatialAudioMixer, DEFAULT_SAMPLE_RATE};
-use monorok_core::{FixedClock, Fnv64Hasher, Vec3};
+use monorok::SceneEnvironment;
+use monorok_anim::solve_two_bone_ik_positions;
+use monorok_assets::{build_meshlets, pack_mrk_container, AssetKind};
+use monorok_audio::{spatialize_emitter_3d, SpatialAudioMixer, DEFAULT_SAMPLE_RATE};
+use monorok_core::{FixedClock, Fnv64Hasher, StableId, Vec3};
 use monorok_ecs::{
-    AcousticOcclusionSystem, AudioEmitter, DeterministicSchedule, PhysicsBody,
-    PhysicsIntegrationSystem, RenderCullAndSortSystem, Renderable, RigidBodyMode, Transform,
-    Velocity, World,
+    AcousticOcclusionSystem, AudioEmitter, CapturePreviousTransformSystem, DeterministicSchedule,
+    Entity, PhysicsBody, PhysicsIntegrationSystem, RenderCullAndSortSystem, Renderable,
+    RigidBodyMode, Transform, Velocity, World,
 };
 use monorok_input::{
     ActionId, ActionKind, ActionMap, GamepadAxis, InputSource, KeyCode, MouseButton, RawInputState,
 };
-use monorok_jolt::{JoltWorld, RigidBodyDesc};
+use monorok_jolt::{BodyHandle, CharacterController, JoltWorld, RigidBodyDesc};
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
-use monorok_render::FrameGraph;
+use monorok_render::{FrameGraph, RenderExtractPacket, RenderTier};
 use monorok_replay::ReplayLog;
 use monorok_rhi::GraphicsDevice;
 use monorok_rhi_vk::Vulkan13Device;
 use monorok_scene::{Scene, SceneId, SceneManager};
+use monorok_script::{LuauValue, LuauVm, SandboxPolicy};
+use monorok_shader::MaterialAsset;
+use monorok_ui::{AccessRole, UiNodeId, UiStyle, UiTree};
+
+const BASTION_DIRECTOR_LUAU: &str = include_str!("../scripts/bastion_director.luau");
 
 const ACTION_MOVE_FORWARD: ActionId = ActionId(1);
 const ACTION_STRAFE: ActionId = ActionId(2);
@@ -31,6 +41,10 @@ pub struct BastionRunSummary {
     pub ticks_executed: u64,
     pub gpu_fence_value: u64,
     pub compiled_barriers: usize,
+    pub aliased_vram_saved_bytes: u64,
+    pub cooked_meshlets: usize,
+    pub a11y_ui_nodes: usize,
+    pub sun_illuminance_lux: u32,
     pub final_combined_digest: u64,
     pub replay_session_digest: u64,
 }
@@ -53,7 +67,12 @@ fn configure_action_map() -> ActionMap {
     map.register_action(ACTION_JUMP, "Jump", ActionKind::Digital, 0.10);
     map.bind(ACTION_JUMP, InputSource::Key(KeyCode::Space), 1.0);
 
-    map.register_action(ACTION_PRIMARY_STRIKE, "PrimaryStrike", ActionKind::Digital, 0.10);
+    map.register_action(
+        ACTION_PRIMARY_STRIKE,
+        "PrimaryStrike",
+        ActionKind::Digital,
+        0.10,
+    );
     map.bind(
         ACTION_PRIMARY_STRIKE,
         InputSource::MouseButton(MouseButton::Left),
@@ -62,37 +81,46 @@ fn configure_action_map() -> ActionMap {
     map
 }
 
-pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
-    let mut clock = FixedClock::new(FixedClock::HZ_60_NANOS);
-    let mut platform = DesktopPlatform::new(
-        WindowConfig {
-            title: "Bastion — Monorok Desktop Reference".to_string(),
-            width: 3840,
-            height: 2160,
-            hdr_scrgb: true,
-        },
-        AudioStreamConfig::default(),
+fn cook_procedural_bastion_pillar_and_hud() -> (usize, usize) {
+    let verts = [
+        Vec3::new(-0.5, 0.0, -0.5),
+        Vec3::new(0.5, 0.0, -0.5),
+        Vec3::new(0.5, 3.0, -0.5),
+        Vec3::new(-0.5, 3.0, -0.5),
+    ];
+    let indices = [0u32, 1, 2, 0, 2, 3];
+    let clusters = build_meshlets(&verts, &indices).expect("valid quad mesh");
+    let _mrk_bytes = pack_mrk_container(
+        AssetKind::MeshletClusterSet,
+        StableId::from_path("meshes/bastion_pillar.gltf"),
+        &clusters[0].local_triangles,
     );
-    let action_map = configure_action_map();
-    let mut raw_input = RawInputState::new();
+    let _basalt_mat = MaterialAsset::standard_opaque("ObsidianBasalt", Vec3::splat(0.12), 0.7);
 
-    // 1. Seed ECS World & Scene Hierarchy
+    let mut hud = UiTree::new(1.25);
+    let _ = hud.add_child(
+        UiNodeId(0),
+        AccessRole::Heading,
+        "Bastion — Obsidian Citadel",
+        UiStyle {
+            fixed_height: Some(36.0),
+            ..UiStyle::default()
+        },
+        false,
+    );
+    hud.compute_layout(3840.0, 2160.0);
+    (clusters.len(), hud.export_accessibility_tree().len())
+}
+
+fn seed_bastion_world_and_scene() -> (World, Entity, DeterministicSchedule) {
     let mut world = World::new();
     let player_entity = world.spawn();
-    world.transforms.insert(
-        player_entity,
-        Transform {
-            position: Vec3::new(0.0, 2.0, 0.0),
-            rotation_y: 0.0,
-            scale: 1.0,
-        },
-    );
-    world.velocities.insert(
-        player_entity,
-        Velocity {
-            linear: Vec3::ZERO,
-        },
-    );
+    world
+        .transforms
+        .insert(player_entity, Transform::from_xyz(0.0, 2.0, 0.0));
+    world
+        .velocities
+        .insert(player_entity, Velocity::from_linear(Vec3::ZERO));
     world.physics_bodies.insert(
         player_entity,
         PhysicsBody {
@@ -128,11 +156,7 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
         .add_child_node(
             0,
             "CourtyardSector",
-            Transform {
-                position: Vec3::new(0.0, 0.0, -8.0),
-                rotation_y: 0.0,
-                scale: 1.0,
-            },
+            Transform::from_xyz(0.0, 0.0, -8.0),
             None,
         )
         .expect("root node exists");
@@ -140,11 +164,7 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
         .add_child_node(
             courtyard,
             "PlayerSpawnAnchor",
-            Transform {
-                position: Vec3::new(0.0, 2.0, 8.0),
-                rotation_y: 0.0,
-                scale: 1.0,
-            },
+            Transform::from_xyz(0.0, 2.0, 8.0),
             Some(player_entity),
         )
         .expect("courtyard node exists");
@@ -157,11 +177,15 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
 
     let mut schedule = DeterministicSchedule::new();
     schedule
+        .add_system(CapturePreviousTransformSystem)
         .add_system(PhysicsIntegrationSystem)
         .add_system(AcousticOcclusionSystem::default())
         .add_system(RenderCullAndSortSystem::default());
 
-    // 2. Seed Safe Rust Jolt Physics World
+    (world, player_entity, schedule)
+}
+
+fn seed_bastion_physics() -> (JoltWorld, BodyHandle) {
     let mut jolt = JoltWorld::new();
     jolt.add_body(RigidBodyDesc {
         position: Vec3::new(0.0, -1.0, 0.0),
@@ -171,30 +195,86 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
         restitution: 0.1,
         friction: 0.8,
     });
-    jolt.add_body(RigidBodyDesc {
+    let crate_body = jolt.add_body(RigidBodyDesc {
         position: Vec3::new(0.0, 5.0, -4.0),
-        velocity: Vec3::ZERO,
+        velocity: Vec3::new(1.5, 0.0, 0.0),
         half_extents: Vec3::new(0.6, 0.6, 0.6),
         inv_mass: 0.2,
         restitution: 0.25,
         friction: 0.65,
     });
+    (jolt, crate_body)
+}
 
-    // 3. Initialize In-House Spatial Audio DSP & AAAA Vulkan 1.3 FrameGraph
-    let mut audio_mixer =
-        SpatialAudioMixer::new(DEFAULT_SAMPLE_RATE, 4_200.0, -18.0, 0.32, -4.5);
+fn update_bastion_spatial_audio(
+    jolt: &JoltWorld,
+    crate_body: BodyHandle,
+    player_pos: Vec3,
+    audio_mixer: &mut SpatialAudioMixer,
+) {
+    if let Some(crate_state) = jolt.body(crate_body) {
+        let (azimuth_deg, _atten) =
+            spatialize_emitter_3d(player_pos, Vec3::X, crate_state.position, 0.08);
+        audio_mixer.panner.set_azimuth(azimuth_deg);
+        let ray_dir = crate_state.position - player_pos;
+        let occluded = jolt
+            .cast_ray(player_pos, ray_dir, ray_dir.length())
+            .is_some_and(|hit| hit.body != crate_body);
+        audio_mixer
+            .occlusion
+            .set_cutoff(DEFAULT_SAMPLE_RATE, if occluded { 900.0 } else { 8_500.0 });
+    }
+}
+
+fn init_director_vm(world: &mut World, input: &monorok_input::DeterministicInputFrame) -> LuauVm {
+    let mut vm = LuauVm::new(SandboxPolicy::default());
+    vm.load_or_reload("bastion_director.luau", BASTION_DIRECTOR_LUAU, world, input)
+        .expect("valid Luau director script");
+    vm.call("on_setup", &[], world, input)
+        .expect("director setup succeeds");
+    vm
+}
+
+/// Executes `ticks` deterministic frames of the Bastion vertical slice.
+///
+/// # Panics
+/// Panics if device texture allocation, script setup, or command submission fails.
+#[must_use]
+pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
+    let mut clock = FixedClock::new(FixedClock::HZ_60_NANOS);
+    let env = SceneEnvironment::default();
+    let mut platform = DesktopPlatform::new(
+        WindowConfig {
+            title: "Bastion — Monorok Desktop Reference".to_string(),
+            width: 3840,
+            height: 2160,
+            ..WindowConfig::default()
+        },
+        AudioStreamConfig::default(),
+    );
+    let mut action_map = configure_action_map();
+    let mut raw_input = RawInputState::new();
+    let (cooked_meshlets, a11y_ui_nodes) = cook_procedural_bastion_pillar_and_hud();
+    let (mut world, player_entity, mut schedule) = seed_bastion_world_and_scene();
+    let (mut jolt, crate_body) = seed_bastion_physics();
+    let controller = CharacterController::default();
+
+    let mut luau_vm = init_director_vm(&mut world, &action_map.sample_frame(&raw_input, 0));
+
+    let mut audio_mixer = SpatialAudioMixer::new(DEFAULT_SAMPLE_RATE, 4_200.0, -18.0, 0.32, -4.5);
     let mono_block = [0.25f32; 128];
     let mut stereo_block = [0.0f32; 256];
 
     let mut gpu = Vulkan13Device::new("Vulkan 1.3 Desktop Reference Adapter");
-    let frame_graph = FrameGraph::build_aaaa_pipeline(&mut gpu, 3840, 2160, 2_048)
-        .expect("AAAA frame graph allocates textures");
-    let compiled_barriers: usize = frame_graph
-        .compile()
-        .iter()
-        .map(|p| p.barriers.len())
-        .sum();
+    let (frame_graph, _tier) =
+        FrameGraph::build_tiered_pipeline(&mut gpu, RenderTier::HighEnd, 3840, 2160, 2_048)
+            .expect("HighEnd frame graph allocates textures");
+    let (_compiled, fg_report) = frame_graph.compile_with_report();
+    let aliased_vram_saved_bytes = fg_report
+        .unaliased_transient_bytes
+        .saturating_sub(fg_report.aliased_transient_bytes);
 
+    let mut extract_packet = RenderExtractPacket::default();
     let mut replay = ReplayLog::new(0x4D4F_4E4F);
     let dt = clock.dt_seconds();
     let mut last_combined_digest = 0u64;
@@ -202,37 +282,66 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
 
     for tick in 0..ticks {
         platform.poll_os_input(&mut raw_input, tick);
-        let input_frame = action_map.sample_frame(&raw_input, tick);
+        let input_frame = action_map.sample_frame_stateful(&raw_input, tick);
 
-        // Apply deterministic quantized player input to ECS velocity
-        if let Some(vel) = world.velocities.get_mut(player_entity) {
+        if let Some(vel) = world.velocities.get_mut_tracked(player_entity, tick) {
             vel.linear.z = -input_frame.axis_f32(ACTION_MOVE_FORWARD) * 5.0;
             vel.linear.x = input_frame.axis_f32(ACTION_STRAFE) * 4.0;
-            if input_frame.is_pressed(ACTION_JUMP) {
+            if input_frame.just_pressed(ACTION_JUMP) {
                 vel.linear.y = 4.5;
             }
         }
 
+        luau_vm
+            .call(
+                "on_fixed_update",
+                &[LuauValue::Number(f64::from(dt))],
+                &mut world,
+                &input_frame,
+            )
+            .expect("director fixed_update succeeds");
+
         schedule.step(&mut world, dt);
         let jolt_step = jolt.step_deterministic(dt);
+
+        // Evaluate kinematic character ground check & analytical foot IK target.
+        let player_pos = world
+            .entity(player_entity)
+            .map_or(Vec3::ZERO, monorok_ecs::EntityView::position);
+        let move_probe = controller.move_and_slide(&jolt, player_pos, Vec3::new(0.0, -0.05, 0.0));
+        let (_knee, foot_ik) = solve_two_bone_ik_positions(
+            move_probe.new_position,
+            0.45,
+            0.45,
+            Vec3::new(player_pos.x, 0.0, player_pos.z),
+            player_pos + Vec3::NEG_Z,
+        );
+
+        update_bastion_spatial_audio(&jolt, crate_body, player_pos, &mut audio_mixer);
         audio_mixer.process_mono_to_stereo(&mono_block, &mut stereo_block);
+        extract_packet.extract_from_world(&world, clock.alpha());
         last_fence = frame_graph
             .execute(&mut gpu)
             .expect("frame graph submits cleanly");
         clock.advance_single_tick();
 
         let mut digest = Fnv64Hasher::new();
-        digest.write_u64(world.state_hash());
-        digest.write_u64(jolt_step.state_hash);
+        for h in [world.state_hash(), jolt_step.state_hash] {
+            digest.write_u64(h);
+        }
+        digest.write_vec3(foot_ik);
         last_combined_digest = digest.finish();
-
         replay.record_frame(input_frame, last_combined_digest);
     }
 
     BastionRunSummary {
         ticks_executed: clock.tick,
         gpu_fence_value: last_fence,
-        compiled_barriers,
+        compiled_barriers: fg_report.total_barriers,
+        aliased_vram_saved_bytes,
+        cooked_meshlets,
+        a11y_ui_nodes,
+        sun_illuminance_lux: env.sun_illuminance_lux as u32,
         final_combined_digest: last_combined_digest,
         replay_session_digest: replay.session_digest(),
     }
@@ -247,12 +356,32 @@ fn main() {
     );
 
     println!("Monorok Engine — game-bastion vertical slice verified");
-    println!("  Backend adapter       : {}", Vulkan13Device::default().adapter_name());
-    println!("  Ticks simulated       : {} (60 Hz fixed clock)", run_a.ticks_executed);
+    println!(
+        "  Backend adapter       : {}",
+        Vulkan13Device::default().adapter_name()
+    );
+    println!(
+        "  Ticks simulated       : {} (60 Hz fixed clock + Luau director)",
+        run_a.ticks_executed
+    );
+    println!(
+        "  Cooked .mrk / UI A11y : {} meshlet(s) · {} semantic UI node(s)",
+        run_a.cooked_meshlets, run_a.a11y_ui_nodes
+    );
     println!("  Compiled RHI barriers : {}", run_a.compiled_barriers);
+    println!(
+        "  Aliased VRAM saved    : {} MiB",
+        run_a.aliased_vram_saved_bytes / (1024 * 1024)
+    );
     println!("  Timeline semaphore    : {}", run_a.gpu_fence_value);
-    println!("  World + Jolt FNV-1a   : 0x{:016X}", run_a.final_combined_digest);
-    println!("  Replay session digest : 0x{:016X}", run_a.replay_session_digest);
+    println!(
+        "  World + Jolt FNV-1a   : 0x{:016X}",
+        run_a.final_combined_digest
+    );
+    println!(
+        "  Replay session digest : 0x{:016X}",
+        run_a.replay_session_digest
+    );
 }
 
 #[cfg(test)]
@@ -267,5 +396,7 @@ mod tests {
         assert_eq!(first.ticks_executed, 60);
         assert_eq!(first.gpu_fence_value, 60);
         assert!(first.compiled_barriers >= 5);
+        assert!(first.aliased_vram_saved_bytes > 0);
+        assert!(first.a11y_ui_nodes >= 2);
     }
 }

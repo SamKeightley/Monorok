@@ -7,6 +7,11 @@ members = [
   "crates/monorok-input",
   "crates/monorok-jolt",
   "crates/monorok-audio",
+  "crates/monorok-assets",
+  "crates/monorok-shader",
+  "crates/monorok-anim",
+  "crates/monorok-ui",
+  "crates/monorok-script",
   "crates/monorok-rhi",
   "crates/monorok-render",
   "crates/monorok-rhi-dx12",
@@ -14,19 +19,38 @@ members = [
   "crates/monorok-rhi-metal",
   "crates/monorok-platform",
   "crates/monorok-replay",
+  "crates/monorok",
+  "crates/monorok-cli",
   "games/game-bastion",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/OctoKeights/Monorok"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+should_implement_trait = "deny"
+dbg_macro = "warn"
+todo = "warn"
+cloned_instead_of_copied = "warn"
+module_name_repetitions = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
 
 [workspace.dependencies]
 monorok-core = { path = "crates/monorok-core" }
@@ -35,6 +59,11 @@ monorok-scene = { path = "crates/monorok-scene" }
 monorok-input = { path = "crates/monorok-input" }
 monorok-jolt = { path = "crates/monorok-jolt" }
 monorok-audio = { path = "crates/monorok-audio" }
+monorok-assets = { path = "crates/monorok-assets" }
+monorok-shader = { path = "crates/monorok-shader" }
+monorok-anim = { path = "crates/monorok-anim" }
+monorok-ui = { path = "crates/monorok-ui" }
+monorok-script = { path = "crates/monorok-script" }
 monorok-rhi = { path = "crates/monorok-rhi" }
 monorok-render = { path = "crates/monorok-render" }
 monorok-rhi-dx12 = { path = "crates/monorok-rhi-dx12" }
@@ -42,6 +71,7 @@ monorok-rhi-vk = { path = "crates/monorok-rhi-vk" }
 monorok-rhi-metal = { path = "crates/monorok-rhi-metal" }
 monorok-platform = { path = "crates/monorok-platform" }
 monorok-replay = { path = "crates/monorok-replay" }
+monorok = { path = "crates/monorok" }
 
 [profile.release]
 lto = "thin"
