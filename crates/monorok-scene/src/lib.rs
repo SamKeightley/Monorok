@@ -1,8 +1,19 @@
 #![forbid(unsafe_code)]
-//! `monorok-scene`: Level streaming lifecycle (load, unload, switch) and
-//! hierarchical game-object scene graphs with deterministic world-transform propagation.
+//! `monorok-scene`: Level streaming lifecycle (load, unload, switch), prefab instantiation,
+//! persistent [`StableId`] object references (`HND-004`), and hierarchical scene graphs with
+//! full 3D TRS (`position + rotation + scale`) breadth-first world-transform propagation.
 
-use monorok_core::Vec3;
+pub mod serialization;
+
+pub use serialization::{
+    deserialize_scene_from_mrks, instantiate_prefab_with_overrides, serialize_scene_to_mrks,
+    PrefabPropertyOverride, SaveGameData, SaveMigrationRegistry,
+};
+
+use std::error::Error;
+use std::fmt;
+
+use monorok_core::{StableId, Vec3};
 use monorok_ecs::{Entity, Transform, World};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -15,18 +26,52 @@ pub enum SceneStatus {
     Active,
 }
 
+/// Actionable scene & hierarchy error (`GEN-010`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneError {
-    SceneNotFound,
-    CannotUnloadActiveScene,
-    NodeNotFound,
+    SceneNotFound(SceneId),
+    CannotUnloadActiveScene(SceneId),
+    NodeNotFound(u32),
     CannotModifyRootHierarchy,
-    CyclicHierarchyDetected,
+    CyclicHierarchyDetected { node_id: u32, target_parent_id: u32 },
 }
+
+impl fmt::Display for SceneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SceneNotFound(id) => write!(
+                f,
+                "scene {id:?} is not registered in SceneManager; call register_scene() first"
+            ),
+            Self::CannotUnloadActiveScene(id) => write!(
+                f,
+                "cannot unload active scene {id:?}; switch to another scene before unloading"
+            ),
+            Self::NodeNotFound(node_id) => write!(
+                f,
+                "scene node {node_id} does not exist or has been removed from this scene"
+            ),
+            Self::CannotModifyRootHierarchy => write!(
+                f,
+                "cannot reparent or delete WorldRoot (node 0); modify child nodes instead"
+            ),
+            Self::CyclicHierarchyDetected {
+                node_id,
+                target_parent_id,
+            } => write!(
+                f,
+                "cannot reparent node {node_id} under {target_parent_id}: would create a transform cycle"
+            ),
+        }
+    }
+}
+
+impl Error for SceneError {}
 
 #[derive(Clone, Debug)]
 pub struct SceneNode {
     pub id: u32,
+    pub stable_id: StableId,
     pub name: String,
     pub entity: Option<Entity>,
     pub parent: Option<u32>,
@@ -36,40 +81,101 @@ pub struct SceneNode {
     pub active: bool,
 }
 
+/// Reusable hierarchical template that can be stamped into any [`Scene`] (`SER-*` prefab model).
+#[derive(Clone, Debug)]
+pub struct PrefabNodeDesc {
+    pub name: String,
+    pub parent_index: Option<usize>,
+    pub local_transform: Transform,
+}
+
+#[derive(Clone, Debug)]
+pub struct Prefab {
+    pub stable_id: StableId,
+    pub name: String,
+    pub nodes: Vec<PrefabNodeDesc>,
+}
+
+impl Prefab {
+    #[must_use]
+    pub fn new(name: impl Into<String>, root_local: Transform) -> Self {
+        let prefab_name = name.into();
+        let stable_id = StableId::from_path(&format!("prefab:{prefab_name}"));
+        Self {
+            stable_id,
+            nodes: vec![PrefabNodeDesc {
+                name: prefab_name.clone(),
+                parent_index: None,
+                local_transform: root_local,
+            }],
+            name: prefab_name,
+        }
+    }
+
+    pub fn add_child(
+        &mut self,
+        parent_index: usize,
+        name: impl Into<String>,
+        local_transform: Transform,
+    ) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(PrefabNodeDesc {
+            name: name.into(),
+            parent_index: Some(parent_index),
+            local_transform,
+        });
+        idx
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Scene {
     pub id: SceneId,
+    pub stable_id: StableId,
     pub name: String,
     pub asset_pack: String,
     pub status: SceneStatus,
     nodes: Vec<SceneNode>,
+    bfs_scratch: Vec<u32>,
 }
 
 impl Scene {
+    #[must_use]
     pub fn new(id: SceneId, name: impl Into<String>, asset_pack: impl Into<String>) -> Self {
+        let scene_name = name.into();
+        let pack = asset_pack.into();
+        let stable_id = StableId::from_path(&pack);
         let root = SceneNode {
             id: 0,
+            stable_id: StableId::from_path(&format!("{pack}#WorldRoot")),
             name: "WorldRoot".to_string(),
             entity: None,
             parent: None,
             children: Vec::new(),
-            local_transform: Transform::default(),
-            world_transform: Transform::default(),
+            local_transform: Transform::IDENTITY,
+            world_transform: Transform::IDENTITY,
             active: true,
         };
         Self {
             id,
-            name: name.into(),
-            asset_pack: asset_pack.into(),
+            stable_id,
+            name: scene_name,
+            asset_pack: pack,
             status: SceneStatus::Unloaded,
             nodes: vec![root],
+            bfs_scratch: Vec::with_capacity(32),
         }
     }
 
+    #[must_use]
     pub fn nodes(&self) -> &[SceneNode] {
         &self.nodes
     }
 
+    /// Adds a child node under `parent_id` and cascades full 3D world transforms.
+    ///
+    /// # Errors
+    /// Returns [`SceneError::NodeNotFound`] if `parent_id` is out of bounds.
     pub fn add_child_node(
         &mut self,
         parent_id: u32,
@@ -78,12 +184,16 @@ impl Scene {
         entity: Option<Entity>,
     ) -> Result<u32, SceneError> {
         if parent_id as usize >= self.nodes.len() {
-            return Err(SceneError::NodeNotFound);
+            return Err(SceneError::NodeNotFound(parent_id));
         }
         let child_id = self.nodes.len() as u32;
+        let child_name = name.into();
+        let stable_id =
+            StableId::from_path(&format!("{}#node:{child_id}:{child_name}", self.asset_pack));
         self.nodes.push(SceneNode {
             id: child_id,
-            name: name.into(),
+            stable_id,
+            name: child_name,
             entity,
             parent: Some(parent_id),
             children: Vec::new(),
@@ -96,6 +206,42 @@ impl Scene {
         Ok(child_id)
     }
 
+    /// Instantiates a [`Prefab`] subtree under `parent_id` with an instance root offset.
+    ///
+    /// # Errors
+    /// Returns [`SceneError::NodeNotFound`] if `parent_id` does not exist.
+    pub fn instantiate_prefab(
+        &mut self,
+        parent_id: u32,
+        prefab: &Prefab,
+        instance_offset: Transform,
+        mut world: Option<&mut World>,
+    ) -> Result<Vec<u32>, SceneError> {
+        if parent_id as usize >= self.nodes.len() {
+            return Err(SceneError::NodeNotFound(parent_id));
+        }
+        let mut created_ids = Vec::with_capacity(prefab.nodes.len());
+        for (idx, desc) in prefab.nodes.iter().enumerate() {
+            let attach_parent = match desc.parent_index {
+                None => parent_id,
+                Some(p_idx) => created_ids[p_idx],
+            };
+            let local = if idx == 0 {
+                instance_offset.mul_transform(&desc.local_transform)
+            } else {
+                desc.local_transform
+            };
+            let entity = world.as_deref_mut().map(World::spawn);
+            let node_id = self.add_child_node(attach_parent, desc.name.clone(), local, entity)?;
+            created_ids.push(node_id);
+        }
+        if let Some(ecs) = world {
+            self.propagate_transforms(Some(ecs));
+        }
+        Ok(created_ids)
+    }
+
+    #[must_use]
     pub fn is_descendant_of(&self, candidate_id: u32, ancestor_id: u32) -> bool {
         let mut cursor = self.nodes.get(candidate_id as usize).and_then(|n| n.parent);
         while let Some(pid) = cursor {
@@ -107,15 +253,25 @@ impl Scene {
         false
     }
 
+    /// Moves `node_id` under `new_parent_id`, rejecting root mutations and hierarchy cycles.
+    ///
+    /// # Errors
+    /// Returns [`SceneError`] if `node_id == 0`, either node does not exist, or a cycle would form.
     pub fn reparent_node(&mut self, node_id: u32, new_parent_id: u32) -> Result<(), SceneError> {
         if node_id == 0 {
             return Err(SceneError::CannotModifyRootHierarchy);
         }
-        if node_id as usize >= self.nodes.len() || new_parent_id as usize >= self.nodes.len() {
-            return Err(SceneError::NodeNotFound);
+        if node_id as usize >= self.nodes.len() {
+            return Err(SceneError::NodeNotFound(node_id));
+        }
+        if new_parent_id as usize >= self.nodes.len() {
+            return Err(SceneError::NodeNotFound(new_parent_id));
         }
         if node_id == new_parent_id || self.is_descendant_of(new_parent_id, node_id) {
-            return Err(SceneError::CyclicHierarchyDetected);
+            return Err(SceneError::CyclicHierarchyDetected {
+                node_id,
+                target_parent_id: new_parent_id,
+            });
         }
 
         if let Some(old_parent) = self.nodes[node_id as usize].parent {
@@ -129,41 +285,63 @@ impl Scene {
         Ok(())
     }
 
-    pub fn translate_local(&mut self, node_id: u32, delta: Vec3) -> Result<(), SceneError> {
+    /// Toggles `node_id`'s active state and updates propagated world transforms.
+    ///
+    /// # Errors
+    /// Returns [`SceneError::NodeNotFound`] if `node_id` is invalid.
+    pub fn set_node_active(&mut self, node_id: u32, active: bool) -> Result<(), SceneError> {
         let node = self
             .nodes
             .get_mut(node_id as usize)
-            .ok_or(SceneError::NodeNotFound)?;
-        node.local_transform.position = node.local_transform.position.add(delta);
+            .ok_or(SceneError::NodeNotFound(node_id))?;
+        node.active = active;
         self.propagate_transforms(None);
         Ok(())
     }
 
-    /// Deterministic breadth-first transform cascade from `WorldRoot` to all descendants,
+    /// Translates `node_id`'s local transform by `delta` and cascades to all descendants.
+    ///
+    /// # Errors
+    /// Returns [`SceneError::NodeNotFound`] if `node_id` is invalid.
+    pub fn translate_local(&mut self, node_id: u32, delta: Vec3) -> Result<(), SceneError> {
+        let node = self
+            .nodes
+            .get_mut(node_id as usize)
+            .ok_or(SceneError::NodeNotFound(node_id))?;
+        node.local_transform.position += delta;
+        self.propagate_transforms(None);
+        Ok(())
+    }
+
+    /// Deterministic zero-allocation breadth-first TRS transform cascade from `WorldRoot`,
     /// optionally writing resolved world transforms into `monorok-ecs::World`.
     pub fn propagate_transforms(&mut self, mut ecs_world: Option<&mut World>) {
-        let mut queue = vec![0u32];
+        self.bfs_scratch.clear();
+        self.bfs_scratch.push(0);
         self.nodes[0].world_transform = self.nodes[0].local_transform;
 
         let mut head = 0;
-        while head < queue.len() {
-            let current_id = queue[head];
+        while head < self.bfs_scratch.len() {
+            let current_id = self.bfs_scratch[head] as usize;
             head += 1;
 
-            let parent_world = self.nodes[current_id as usize].world_transform;
-            let children = self.nodes[current_id as usize].children.clone();
+            let parent_world = self.nodes[current_id].world_transform;
+            let parent_active = self.nodes[current_id].active;
+            let child_count = self.nodes[current_id].children.len();
 
-            for child_id in children {
+            for c_idx in 0..child_count {
+                let child_id = self.nodes[current_id].children[c_idx];
                 let child = &mut self.nodes[child_id as usize];
-                child.world_transform = Transform {
-                    position: parent_world.position.add(child.local_transform.position),
-                    rotation_y: parent_world.rotation_y + child.local_transform.rotation_y,
-                    scale: parent_world.scale * child.local_transform.scale,
-                };
-                if let (Some(world), Some(entity)) = (ecs_world.as_deref_mut(), child.entity) {
-                    world.transforms.insert(entity, child.world_transform);
+                let resolved = parent_world.mul_transform(&child.local_transform);
+                child.world_transform = resolved;
+                if parent_active && child.active {
+                    if let (Some(world), Some(entity)) = (ecs_world.as_deref_mut(), child.entity) {
+                        world
+                            .transforms
+                            .insert_tracked(entity, resolved, world.tick);
+                    }
                 }
-                queue.push(child_id);
+                self.bfs_scratch.push(child_id);
             }
         }
     }
@@ -177,6 +355,7 @@ pub struct SceneManager {
 }
 
 impl SceneManager {
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             scenes: Vec::new(),
@@ -188,38 +367,57 @@ impl SceneManager {
         self.scenes.push(scene);
     }
 
-    pub fn active_scene_id(&self) -> Option<SceneId> {
+    #[must_use]
+    pub const fn active_scene_id(&self) -> Option<SceneId> {
         self.active_scene
     }
 
+    #[must_use]
     pub fn get_scene(&self, id: SceneId) -> Option<&Scene> {
         self.scenes.iter().find(|s| s.id == id)
     }
 
+    #[must_use]
     pub fn get_scene_mut(&mut self, id: SceneId) -> Option<&mut Scene> {
         self.scenes.iter_mut().find(|s| s.id == id)
     }
 
+    /// Marks an unloaded scene as resident in memory.
+    ///
+    /// # Errors
+    /// Returns [`SceneError::SceneNotFound`] if `id` is unregistered.
     pub fn load_scene(&mut self, id: SceneId) -> Result<(), SceneError> {
-        let scene = self.get_scene_mut(id).ok_or(SceneError::SceneNotFound)?;
+        let scene = self
+            .get_scene_mut(id)
+            .ok_or(SceneError::SceneNotFound(id))?;
         if scene.status == SceneStatus::Unloaded {
             scene.status = SceneStatus::Loaded;
         }
         Ok(())
     }
 
+    /// Unloads a non-active scene.
+    ///
+    /// # Errors
+    /// Returns [`SceneError::CannotUnloadActiveScene`] if `id` is currently active.
     pub fn unload_scene(&mut self, id: SceneId) -> Result<(), SceneError> {
         if self.active_scene == Some(id) {
-            return Err(SceneError::CannotUnloadActiveScene);
+            return Err(SceneError::CannotUnloadActiveScene(id));
         }
-        let scene = self.get_scene_mut(id).ok_or(SceneError::SceneNotFound)?;
+        let scene = self
+            .get_scene_mut(id)
+            .ok_or(SceneError::SceneNotFound(id))?;
         scene.status = SceneStatus::Unloaded;
         Ok(())
     }
 
+    /// Switches the active scene and flushes its resolved world transforms into `world`.
+    ///
+    /// # Errors
+    /// Returns [`SceneError::SceneNotFound`] if `id` is unregistered.
     pub fn switch_scene(&mut self, id: SceneId, world: &mut World) -> Result<(), SceneError> {
         if !self.scenes.iter().any(|s| s.id == id) {
-            return Err(SceneError::SceneNotFound);
+            return Err(SceneError::SceneNotFound(id));
         }
         for scene in &mut self.scenes {
             if scene.id == id {
@@ -237,51 +435,103 @@ impl SceneManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::FRAC_PI_2;
 
     #[test]
-    fn hierarchy_propagates_world_transforms_and_blocks_cycles() {
+    fn hierarchy_propagates_rotated_and_scaled_world_transforms_and_blocks_cycles() {
         let mut scene = Scene::new(SceneId(1), "Fjord Ruins", "levels/fjord.mrk");
         let group = scene
             .add_child_node(
                 0,
                 "RuinsGroup",
-                Transform {
-                    position: Vec3::new(10.0, 0.0, -20.0),
-                    rotation_y: 0.0,
-                    scale: 1.0,
-                },
+                Transform::from_xyz(10.0, 0.0, 0.0)
+                    .with_rotation_y(FRAC_PI_2)
+                    .with_uniform_scale(2.0),
                 None,
             )
             .unwrap();
+        // Local offset (0, 0, -5) rotated +90 deg around Y becomes (-5, 0, 0), scaled by 2 => (-10, 0, 0)
+        // Plus parent world (10, 0, 0) => (0, 0, 0)!
         let obelisk = scene
-            .add_child_node(
-                group,
-                "Obelisk",
-                Transform {
-                    position: Vec3::new(-3.0, 5.0, 2.0),
-                    rotation_y: 0.0,
-                    scale: 1.0,
-                },
-                None,
-            )
+            .add_child_node(group, "Obelisk", Transform::from_xyz(0.0, 0.0, -5.0), None)
             .unwrap();
 
-        assert_eq!(
-            scene.nodes()[obelisk as usize].world_transform.position,
-            Vec3::new(7.0, 5.0, -18.0)
-        );
+        let pos = scene.nodes()[obelisk as usize].world_transform.position;
+        assert!(pos.x.abs() < 1e-4 && pos.y.abs() < 1e-4 && pos.z.abs() < 1e-4);
 
         scene
             .translate_local(group, Vec3::new(5.0, 0.0, 0.0))
             .unwrap();
-        assert_eq!(
-            scene.nodes()[obelisk as usize].world_transform.position,
-            Vec3::new(12.0, 5.0, -18.0)
-        );
+        let moved = scene.nodes()[obelisk as usize].world_transform.position;
+        assert!((moved.x - 5.0).abs() < 1e-4);
 
         assert_eq!(
             scene.reparent_node(group, obelisk),
-            Err(SceneError::CyclicHierarchyDetected)
+            Err(SceneError::CyclicHierarchyDetected {
+                node_id: group,
+                target_parent_id: obelisk,
+            })
+        );
+    }
+
+    #[test]
+    fn prefab_instantiates_entities_and_hierarchy_into_scene() {
+        let mut world = World::new();
+        let mut scene = Scene::new(SceneId(2), "Citadel", "levels/citadel.mrk");
+
+        let mut torch_prefab = Prefab::new("BrazierTorch", Transform::IDENTITY);
+        torch_prefab.add_child(0, "FlameEmitter", Transform::from_xyz(0.0, 1.5, 0.0));
+
+        let ids = scene
+            .instantiate_prefab(
+                0,
+                &torch_prefab,
+                Transform::from_xyz(4.0, 0.0, -6.0),
+                Some(&mut world),
+            )
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(world.entity_count(), 2);
+
+        let flame_world = scene.nodes()[ids[1] as usize].world_transform.position;
+        assert_eq!(flame_world, Vec3::new(4.0, 1.5, -6.0));
+    }
+
+    #[test]
+    fn mrks_text_roundtrip_and_save_schema_migration_preserve_scene_and_player_data() {
+        let mut scene = Scene::new(SceneId(7), "Sanctuary", "scenes/sanctuary.mrk");
+        scene
+            .add_child_node(0, "Altar", Transform::from_xyz(3.0, 1.0, -9.0), None)
+            .unwrap();
+        let mrks = serialize_scene_to_mrks(&scene);
+        let restored = deserialize_scene_from_mrks(&mrks).unwrap();
+        assert_eq!(restored.name, "Sanctuary");
+        assert_eq!(restored.nodes().len(), 2);
+        assert!((restored.nodes()[1].local_transform.position.x - 3.0).abs() < 1e-3);
+
+        let mut reg = SaveMigrationRegistry::new(3);
+        reg.register_step(1, |map| {
+            if let Some(gold) = map.remove("coins") {
+                map.insert("crowns".to_string(), gold);
+            }
+        });
+        reg.register_step(2, |map| {
+            map.entry("stamina_max".to_string())
+                .or_insert_with(|| "100".to_string());
+        });
+
+        let mut save = SaveGameData {
+            schema_version: 1,
+            entries: [("coins".to_string(), "250".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        assert!(reg.upgrade_to_current(&mut save));
+        assert_eq!(save.schema_version, 3);
+        assert_eq!(save.entries.get("crowns").map(String::as_str), Some("250"));
+        assert_eq!(
+            save.entries.get("stamina_max").map(String::as_str),
+            Some("100")
         );
     }
 }
