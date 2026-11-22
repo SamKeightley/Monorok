@@ -161,6 +161,84 @@ pub struct BufferDesc {
     pub cpu_visible: bool,
 }
 
+/// Platform window surface descriptor passed to RHI swapchain creation (`PLAT-001`, `GPU-001`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceDesc {
+    pub hinstance: usize,
+    pub hwnd: usize,
+    pub width: u32,
+    pub height: u32,
+    pub vsync: bool,
+    pub hdr_scrgb: bool,
+}
+
+/// Recorded GPU pass breadcrumb used for structured `RhiError::DeviceLost` crash reports (`RES-001`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BreadcrumbEntry {
+    pub timeline_value: u64,
+    pub pass_label: &'static str,
+    pub queue: HardwareQueue,
+}
+
+/// Bounded ring of recent GPU pass breadcrumbs for `RES-001` device-lost diagnostics.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceBreadcrumbLog {
+    entries: Vec<BreadcrumbEntry>,
+    max_entries: usize,
+}
+
+impl DeviceBreadcrumbLog {
+    #[must_use]
+    pub fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(8);
+        Self {
+            entries: Vec::with_capacity(cap),
+            max_entries: cap,
+        }
+    }
+
+    pub fn record(&mut self, timeline_value: u64, pass_label: &'static str, queue: HardwareQueue) {
+        if self.max_entries == 0 {
+            self.max_entries = 32;
+        }
+        if self.entries.len() >= self.max_entries {
+            self.entries.remove(0);
+        }
+        self.entries.push(BreadcrumbEntry {
+            timeline_value,
+            pass_label,
+            queue,
+        });
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[BreadcrumbEntry] {
+        &self.entries
+    }
+
+    /// Formats a human-readable structured GPU crash report (`RES-001`, `GEN-010`).
+    #[must_use]
+    pub fn format_crash_report(&self, adapter_name: &str, error: RhiError) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "=== Monorok GPU Device Diagnostic Report (RES-001) ==="
+        );
+        let _ = writeln!(out, "Adapter : {adapter_name}");
+        let _ = writeln!(out, "Reason  : {error}");
+        let _ = writeln!(out, "Recent Pass Breadcrumbs ({}):", self.entries.len());
+        for entry in &self.entries {
+            let _ = writeln!(
+                out,
+                "  [fence={}] {:?} :: {}",
+                entry.timeline_value, entry.queue, entry.pass_label
+            );
+        }
+        out
+    }
+}
+
 /// Actionable GPU layer error (`GEN-010`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RhiError {

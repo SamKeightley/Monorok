@@ -125,6 +125,49 @@ impl RawInputState {
         self.events.push(InputEvent::TextInput(ch));
     }
 
+    pub fn press_mouse_button(&mut self, button: MouseButton) {
+        if self.mouse_buttons_down.insert(button) {
+            self.events.push(InputEvent::MouseButtonPressed(button));
+        }
+    }
+
+    pub fn release_mouse_button(&mut self, button: MouseButton) {
+        if self.mouse_buttons_down.remove(&button) {
+            self.events.push(InputEvent::MouseButtonReleased(button));
+        }
+    }
+
+    pub fn add_mouse_delta(&mut self, dx: f32, dy: f32) {
+        if dx.abs() > 0.0 || dy.abs() > 0.0 {
+            self.mouse_delta.0 += dx;
+            self.mouse_delta.1 += dy;
+            self.events.push(InputEvent::MouseMoved {
+                delta_x: dx,
+                delta_y: dy,
+            });
+        }
+    }
+
+    pub fn add_mouse_wheel(&mut self, wheel_y: f32) {
+        if wheel_y.abs() > 0.0 {
+            self.mouse_wheel_y += wheel_y;
+            self.events
+                .push(InputEvent::MouseScrolled { delta_y: wheel_y });
+        }
+    }
+
+    pub fn press_gamepad_button(&mut self, button: GamepadButton) {
+        if self.gamepad_buttons_down.insert(button) {
+            self.events.push(InputEvent::GamepadButtonPressed(button));
+        }
+    }
+
+    pub fn release_gamepad_button(&mut self, button: GamepadButton) {
+        if self.gamepad_buttons_down.remove(&button) {
+            self.events.push(InputEvent::GamepadButtonReleased(button));
+        }
+    }
+
     pub fn set_gamepad_axis(&mut self, axis: GamepadAxis, value: f32) {
         self.gamepad_axes.insert(axis, value.clamp(-1.0, 1.0));
     }

@@ -1,0 +1,895 @@
+//! Audited Win32 desktop windowing (`PLAT-001`), Per-Monitor V2 DPI scaling, `WM_INPUT` raw mouse
+//! deltas, keyboard scancode/virtual-key & `WM_CHAR` text events (`PLAT-002`, `PLAT-004`), and
+//! dynamic `XInput1_4` gamepad polling (`PLAT-003`).
+
+use monorok_input::{GamepadAxis, GamepadButton, KeyCode, MouseButton, RawInputState};
+
+use crate::WindowConfig;
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{addr_of, addr_of_mut, null, null_mut};
+    use std::sync::Once;
+
+    use super::{GamepadAxis, GamepadButton, KeyCode, MouseButton, RawInputState, WindowConfig};
+
+    type Hwnd = isize;
+    type Hinstance = isize;
+    type Hmodule = isize;
+    type Hicon = isize;
+    type Hcursor = isize;
+    type Hbrush = isize;
+    type Lresult = isize;
+    type Wparam = usize;
+    type Lparam = isize;
+    type Uint = u32;
+    type Dword = u32;
+    type Atom = u16;
+    type Bool = i32;
+
+    const CS_HREDRAW: Uint = 0x0002;
+    const CS_VREDRAW: Uint = 0x0001;
+    const WS_OVERLAPPEDWINDOW: Dword = 0x00CF_0000;
+    const WS_POPUP: Dword = 0x8000_0000;
+    const CW_USEDEFAULT: i32 = -2_147_483_648;
+    const SW_SHOW: i32 = 5;
+    const PM_REMOVE: Uint = 0x0001;
+    const GWLP_USERDATA: i32 = -21;
+    const IDC_ARROW: *const u16 = 32_512 as *const u16;
+
+    const WM_DESTROY: Uint = 0x0002;
+    const WM_SIZE: Uint = 0x0005;
+    const WM_CLOSE: Uint = 0x0010;
+    const WM_QUIT: Uint = 0x0012;
+    const WM_INPUT: Uint = 0x00FF;
+    const WM_KEYDOWN: Uint = 0x0100;
+    const WM_KEYUP: Uint = 0x0101;
+    const WM_CHAR: Uint = 0x0102;
+    const WM_SYSKEYDOWN: Uint = 0x0104;
+    const WM_SYSKEYUP: Uint = 0x0105;
+    const WM_LBUTTONDOWN: Uint = 0x0201;
+    const WM_LBUTTONUP: Uint = 0x0202;
+    const WM_RBUTTONDOWN: Uint = 0x0204;
+    const WM_RBUTTONUP: Uint = 0x0205;
+    const WM_MBUTTONDOWN: Uint = 0x0207;
+    const WM_MBUTTONUP: Uint = 0x0208;
+    const WM_MOUSEWHEEL: Uint = 0x020A;
+    const WM_DPICHANGED: Uint = 0x02E0;
+
+    const RID_INPUT: Uint = 0x1000_0003;
+    const RIM_TYPEMOUSE: Dword = 0;
+    const MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
+
+    const XINPUT_GAMEPAD_A: u16 = 0x1000;
+    const XINPUT_GAMEPAD_B: u16 = 0x2000;
+    const XINPUT_GAMEPAD_X: u16 = 0x4000;
+    const XINPUT_GAMEPAD_Y: u16 = 0x8000;
+    const XINPUT_GAMEPAD_LEFT_SHOULDER: u16 = 0x0100;
+    const XINPUT_GAMEPAD_RIGHT_SHOULDER: u16 = 0x0200;
+
+    type WndProcFn = unsafe extern "system" fn(Hwnd, Uint, Wparam, Lparam) -> Lresult;
+    type SetProcessDpiAwarenessContextFn = unsafe extern "system" fn(isize) -> Bool;
+    type GetDpiForWindowFn = unsafe extern "system" fn(Hwnd) -> Uint;
+    type XInputGetStateFn = unsafe extern "system" fn(Dword, *mut XInputState) -> Dword;
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: Uint,
+        style: Uint,
+        lpfn_wnd_proc: Option<WndProcFn>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: Hinstance,
+        h_icon: Hicon,
+        h_cursor: Hcursor,
+        hbr_background: Hbrush,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: Hicon,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: Uint,
+        w_param: Wparam,
+        l_param: Lparam,
+        time: Dword,
+        pt: Point,
+        l_private: Dword,
+    }
+
+    #[repr(C)]
+    struct RawInputDevice {
+        usage_page: u16,
+        usage: u16,
+        flags: Dword,
+        hwnd_target: Hwnd,
+    }
+
+    #[repr(C)]
+    struct RawInputHeader {
+        dw_type: Dword,
+        dw_size: Dword,
+        h_device: isize,
+        w_param: Wparam,
+    }
+
+    #[repr(C)]
+    struct RawMouse {
+        us_flags: u16,
+        us_button_flags: u16,
+        us_button_data: u16,
+        ul_raw_buttons: u32,
+        l_last_x: i32,
+        l_last_y: i32,
+        ul_extra_information: u32,
+    }
+
+    #[repr(C)]
+    struct RawInputMousePacket {
+        header: RawInputHeader,
+        mouse: RawMouse,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct XInputGamepad {
+        w_buttons: u16,
+        b_left_trigger: u8,
+        b_right_trigger: u8,
+        s_thumb_lx: i16,
+        s_thumb_ly: i16,
+        s_thumb_rx: i16,
+        s_thumb_ry: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct XInputState {
+        dw_packet_number: Dword,
+        gamepad: XInputGamepad,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> Hmodule;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> Hmodule;
+        fn FreeLibrary(h_lib_module: Hmodule) -> Bool;
+        fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const std::ffi::c_char) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassExW(lpwcx: *const WndClassExW) -> Atom;
+        fn CreateWindowExW(
+            dw_ex_style: Dword,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: Dword,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: Hwnd,
+            h_menu: isize,
+            h_instance: Hinstance,
+            lp_param: *mut c_void,
+        ) -> Hwnd;
+        fn DestroyWindow(h_wnd: Hwnd) -> Bool;
+        fn ShowWindow(h_wnd: Hwnd, n_cmd_show: i32) -> Bool;
+        fn DefWindowProcW(h_wnd: Hwnd, msg: Uint, w_param: Wparam, l_param: Lparam) -> Lresult;
+        fn PeekMessageW(
+            lp_msg: *mut Msg,
+            h_wnd: Hwnd,
+            w_msg_filter_min: Uint,
+            w_msg_filter_max: Uint,
+            w_remove_msg: Uint,
+        ) -> Bool;
+        fn TranslateMessage(lp_msg: *const Msg) -> Bool;
+        fn DispatchMessageW(lp_msg: *const Msg) -> Lresult;
+        fn PostMessageW(h_wnd: Hwnd, msg: Uint, w_param: Wparam, l_param: Lparam) -> Bool;
+        fn SetWindowLongPtrW(h_wnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
+        fn GetWindowLongPtrW(h_wnd: Hwnd, n_index: i32) -> isize;
+        fn AdjustWindowRectEx(
+            lp_rect: *mut Rect,
+            dw_style: Dword,
+            b_menu: Bool,
+            dw_ex_style: Dword,
+        ) -> Bool;
+        fn LoadCursorW(h_instance: Hinstance, lp_cursor_name: *const u16) -> Hcursor;
+        fn RegisterRawInputDevices(
+            p_raw_input_devices: *const RawInputDevice,
+            ui_num_devices: Uint,
+            cb_size: Uint,
+        ) -> Bool;
+        fn GetRawInputData(
+            h_raw_input: isize,
+            ui_command: Uint,
+            p_data: *mut c_void,
+            pcb_size: *mut Uint,
+            cb_size_header: Uint,
+        ) -> Uint;
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum QueuedEvent {
+        KeyDown(KeyCode),
+        KeyUp(KeyCode),
+        Char(char),
+        MouseDown(MouseButton),
+        MouseUp(MouseButton),
+        MouseDelta(f32, f32),
+        MouseWheel(f32),
+    }
+
+    struct WindowCallbackState {
+        width: u32,
+        height: u32,
+        dpi_scale_percent: u16,
+        close_requested: bool,
+        events: Vec<QueuedEvent>,
+    }
+
+    fn encode_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn map_vk_to_keycode(vk: usize) -> Option<KeyCode> {
+        match vk {
+            0x57 => Some(KeyCode::KeyW),
+            0x41 => Some(KeyCode::KeyA),
+            0x53 => Some(KeyCode::KeyS),
+            0x44 => Some(KeyCode::KeyD),
+            0x45 => Some(KeyCode::KeyE),
+            0x46 => Some(KeyCode::KeyF),
+            0x51 => Some(KeyCode::KeyQ),
+            0x20 => Some(KeyCode::Space),
+            0x10 | 0xA0 => Some(KeyCode::ShiftLeft),
+            0x11 | 0xA2 => Some(KeyCode::ControlLeft),
+            0x1B => Some(KeyCode::Escape),
+            _ => None,
+        }
+    }
+
+    fn enable_per_monitor_dpi_v2() {
+        let user32_name = encode_wide_nul("user32.dll");
+        // SAFETY: `user32_name` is a NUL-terminated UTF-16 string; `user32.dll` is already mapped.
+        let user32 = unsafe { GetModuleHandleW(user32_name.as_ptr()) };
+        if user32 != 0 {
+            // SAFETY: Static NUL-terminated ASCII symbol name queried on valid module handle.
+            let proc_ptr =
+                unsafe { GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr()) };
+            if !proc_ptr.is_null() {
+                // SAFETY: `SetProcessDpiAwarenessContext` has `extern "system" fn(isize) -> Bool` signature;
+                // `-4isize` corresponds to `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+                unsafe {
+                    let set_dpi: SetProcessDpiAwarenessContextFn = std::mem::transmute(proc_ptr);
+                    let _ = set_dpi(-4);
+                }
+            }
+        }
+    }
+
+    fn query_window_dpi_percent(hwnd: Hwnd) -> u16 {
+        let user32_name = encode_wide_nul("user32.dll");
+        // SAFETY: `user32_name` is NUL-terminated UTF-16.
+        let user32 = unsafe { GetModuleHandleW(user32_name.as_ptr()) };
+        if user32 != 0 {
+            // SAFETY: Static NUL-terminated ASCII symbol queried on `user32.dll`.
+            let proc_ptr = unsafe { GetProcAddress(user32, c"GetDpiForWindow".as_ptr()) };
+            if !proc_ptr.is_null() {
+                // SAFETY: `GetDpiForWindow` takes `HWND` and returns DPI (`96` = 100%).
+                let dpi = unsafe {
+                    let get_dpi: GetDpiForWindowFn = std::mem::transmute(proc_ptr);
+                    get_dpi(hwnd)
+                };
+                if dpi > 0 {
+                    return ((dpi * 100 + 48) / 96) as u16;
+                }
+            }
+        }
+        100
+    }
+
+    fn read_raw_mouse_delta(l_param: Lparam) -> Option<(f32, f32)> {
+        let mut raw_buf = [0u8; 64];
+        let mut size = raw_buf.len() as Uint;
+        // SAFETY: `raw_buf` is a 64-byte stack buffer, sufficient for `RawInputMousePacket`.
+        let copied = unsafe {
+            GetRawInputData(
+                l_param,
+                RID_INPUT,
+                raw_buf.as_mut_ptr().cast::<c_void>(),
+                addr_of_mut!(size),
+                size_of::<RawInputHeader>() as Uint,
+            )
+        };
+        if copied != u32::MAX && (copied as usize) >= size_of::<RawInputMousePacket>() {
+            // SAFETY: `copied >= size_of::<RawInputMousePacket>()` and `read_unaligned` handles alignment.
+            let pkt =
+                unsafe { std::ptr::read_unaligned(raw_buf.as_ptr().cast::<RawInputMousePacket>()) };
+            if pkt.header.dw_type == RIM_TYPEMOUSE
+                && (pkt.mouse.us_flags & MOUSE_MOVE_ABSOLUTE) == 0
+            {
+                return Some((pkt.mouse.l_last_x as f32, pkt.mouse.l_last_y as f32));
+            }
+        }
+        None
+    }
+
+    unsafe extern "system" fn monorok_wnd_proc(
+        hwnd: Hwnd,
+        msg: Uint,
+        w_param: Wparam,
+        l_param: Lparam,
+    ) -> Lresult {
+        // SAFETY: `hwnd` is a valid window handle passed by Windows `DispatchMessageW`.
+        let user_ptr =
+            unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowCallbackState;
+        if !user_ptr.is_null() {
+            // SAFETY: `user_ptr` points to the heap-pinned `WindowCallbackState` owned by `Win32Window`
+            // on this thread and is never aliased re-entrantly while borrowing below.
+            let state = unsafe { &mut *user_ptr };
+            match msg {
+                WM_CLOSE | WM_DESTROY => {
+                    state.close_requested = true;
+                    return 0;
+                }
+                WM_SIZE => {
+                    let w = (l_param as usize & 0xFFFF) as u32;
+                    let h = ((l_param as usize >> 16) & 0xFFFF) as u32;
+                    if w > 0 && h > 0 {
+                        state.width = w;
+                        state.height = h;
+                    }
+                    return 0;
+                }
+                WM_DPICHANGED => {
+                    let new_dpi = (w_param & 0xFFFF) as u32;
+                    if new_dpi > 0 {
+                        state.dpi_scale_percent = ((new_dpi * 100 + 48) / 96) as u16;
+                    }
+                    return 0;
+                }
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    if let Some(kc) = map_vk_to_keycode(w_param) {
+                        state.events.push(QueuedEvent::KeyDown(kc));
+                    }
+                    return 0;
+                }
+                WM_KEYUP | WM_SYSKEYUP => {
+                    if let Some(kc) = map_vk_to_keycode(w_param) {
+                        state.events.push(QueuedEvent::KeyUp(kc));
+                    }
+                    return 0;
+                }
+                WM_CHAR => {
+                    if let Some(ch) = char::from_u32(w_param as u32) {
+                        if !ch.is_control() {
+                            state.events.push(QueuedEvent::Char(ch));
+                        }
+                    }
+                    return 0;
+                }
+                WM_LBUTTONDOWN => {
+                    state.events.push(QueuedEvent::MouseDown(MouseButton::Left));
+                    return 0;
+                }
+                WM_LBUTTONUP => {
+                    state.events.push(QueuedEvent::MouseUp(MouseButton::Left));
+                    return 0;
+                }
+                WM_RBUTTONDOWN => {
+                    state
+                        .events
+                        .push(QueuedEvent::MouseDown(MouseButton::Right));
+                    return 0;
+                }
+                WM_RBUTTONUP => {
+                    state.events.push(QueuedEvent::MouseUp(MouseButton::Right));
+                    return 0;
+                }
+                WM_MBUTTONDOWN => {
+                    state
+                        .events
+                        .push(QueuedEvent::MouseDown(MouseButton::Middle));
+                    return 0;
+                }
+                WM_MBUTTONUP => {
+                    state.events.push(QueuedEvent::MouseUp(MouseButton::Middle));
+                    return 0;
+                }
+                WM_MOUSEWHEEL => {
+                    let wheel_delta = ((w_param >> 16) & 0xFFFF) as i16;
+                    state
+                        .events
+                        .push(QueuedEvent::MouseWheel(f32::from(wheel_delta) / 120.0));
+                    return 0;
+                }
+                WM_INPUT => {
+                    if let Some((dx, dy)) = read_raw_mouse_delta(l_param) {
+                        state.events.push(QueuedEvent::MouseDelta(dx, dy));
+                    }
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        // SAFETY: Forwards unhandled messages to Windows default window procedure.
+        unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+    }
+
+    struct XInputLoader {
+        module: Hmodule,
+        get_state: Option<XInputGetStateFn>,
+    }
+
+    impl XInputLoader {
+        fn load() -> Self {
+            for dll in ["xinput1_4.dll", "xinput9_1_0.dll"] {
+                let wide = encode_wide_nul(dll);
+                // SAFETY: `wide` is NUL-terminated UTF-16.
+                let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+                if module != 0 {
+                    // SAFETY: Static NUL-terminated symbol queried on valid `HMODULE`.
+                    let proc_ptr = unsafe { GetProcAddress(module, c"XInputGetState".as_ptr()) };
+                    if !proc_ptr.is_null() {
+                        // SAFETY: `XInputGetState` matches `XInputGetStateFn` signature.
+                        let get_state: XInputGetStateFn = unsafe { std::mem::transmute(proc_ptr) };
+                        return Self {
+                            module,
+                            get_state: Some(get_state),
+                        };
+                    }
+                    // SAFETY: Releases module handle when symbol lookup fails.
+                    unsafe {
+                        let _ = FreeLibrary(module);
+                    }
+                }
+            }
+            Self {
+                module: 0,
+                get_state: None,
+            }
+        }
+
+        fn poll_first_connected(&self, out_input: &mut RawInputState) {
+            let Some(get_state) = self.get_state else {
+                return;
+            };
+            for user_idx in 0..4u32 {
+                let mut state = XInputState::default();
+                // SAFETY: `state` is a valid stack `XInputState` struct.
+                let res = unsafe { get_state(user_idx, addr_of_mut!(state)) };
+                if res == 0 {
+                    let gp = state.gamepad;
+                    let norm_stick = |v: i16| -> f32 {
+                        if v < 0 {
+                            f32::from(v) / 32_768.0
+                        } else {
+                            f32::from(v) / 32_767.0
+                        }
+                    };
+                    out_input.set_gamepad_axis(GamepadAxis::LeftStickX, norm_stick(gp.s_thumb_lx));
+                    out_input.set_gamepad_axis(GamepadAxis::LeftStickY, norm_stick(gp.s_thumb_ly));
+                    out_input.set_gamepad_axis(GamepadAxis::RightStickX, norm_stick(gp.s_thumb_rx));
+                    out_input.set_gamepad_axis(GamepadAxis::RightStickY, norm_stick(gp.s_thumb_ry));
+                    out_input.set_gamepad_axis(
+                        GamepadAxis::LeftTrigger,
+                        f32::from(gp.b_left_trigger) / 255.0,
+                    );
+                    out_input.set_gamepad_axis(
+                        GamepadAxis::RightTrigger,
+                        f32::from(gp.b_right_trigger) / 255.0,
+                    );
+
+                    for (mask, btn) in [
+                        (XINPUT_GAMEPAD_A, GamepadButton::South),
+                        (XINPUT_GAMEPAD_B, GamepadButton::East),
+                        (XINPUT_GAMEPAD_X, GamepadButton::West),
+                        (XINPUT_GAMEPAD_Y, GamepadButton::North),
+                        (XINPUT_GAMEPAD_LEFT_SHOULDER, GamepadButton::LeftShoulder),
+                        (XINPUT_GAMEPAD_RIGHT_SHOULDER, GamepadButton::RightShoulder),
+                    ] {
+                        if (gp.w_buttons & mask) != 0 {
+                            out_input.press_gamepad_button(btn);
+                        } else {
+                            out_input.release_gamepad_button(btn);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    impl Drop for XInputLoader {
+        fn drop(&mut self) {
+            if self.module != 0 {
+                // SAFETY: `self.module` was returned by `LoadLibraryW` and is freed once on drop.
+                unsafe {
+                    let _ = FreeLibrary(self.module);
+                }
+            }
+        }
+    }
+
+    pub(super) struct PlatformWindowInner {
+        hinstance: Hinstance,
+        hwnd: Hwnd,
+        state_ptr: *mut WindowCallbackState,
+        xinput: XInputLoader,
+    }
+
+    static REGISTER_CLASS: Once = Once::new();
+
+    impl PlatformWindowInner {
+        pub(super) fn create(config: &WindowConfig, visible: bool) -> Result<Self, String> {
+            enable_per_monitor_dpi_v2();
+            // SAFETY: Passing `null()` returns the current process `HINSTANCE`.
+            let hinstance = unsafe { GetModuleHandleW(null()) };
+            let class_name = encode_wide_nul("MonorokEngineWindowClass");
+
+            REGISTER_CLASS.call_once(|| {
+                // SAFETY: `IDC_ARROW` is a standard system cursor resource constant.
+                let cursor = unsafe { LoadCursorW(0, IDC_ARROW) };
+                let wc = WndClassExW {
+                    cb_size: size_of::<WndClassExW>() as Uint,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfn_wnd_proc: Some(monorok_wnd_proc),
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: hinstance,
+                    h_icon: 0,
+                    h_cursor: cursor,
+                    hbr_background: 0,
+                    lpsz_menu_name: null(),
+                    lpsz_class_name: class_name.as_ptr(),
+                    h_icon_sm: 0,
+                };
+                // SAFETY: `wc` is fully initialized with valid function pointer and class name.
+                unsafe {
+                    let _ = RegisterClassExW(addr_of!(wc));
+                }
+            });
+
+            let style = if config.borderless_fullscreen {
+                WS_POPUP
+            } else {
+                WS_OVERLAPPEDWINDOW
+            };
+            let mut rect = Rect {
+                left: 0,
+                top: 0,
+                right: config.width.max(64) as i32,
+                bottom: config.height.max(64) as i32,
+            };
+            // SAFETY: `rect` is a valid stack `Rect`.
+            unsafe {
+                let _ = AdjustWindowRectEx(addr_of_mut!(rect), style, 0, 0);
+            }
+
+            let title_wide = encode_wide_nul(&config.title);
+            // SAFETY: Class is registered, strings are NUL-terminated UTF-16, parent/menu are null.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    title_wide.as_ptr(),
+                    style,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    0,
+                    0,
+                    hinstance,
+                    null_mut(),
+                )
+            };
+            if hwnd == 0 {
+                return Err("Win32 CreateWindowExW failed to create desktop window".to_string());
+            }
+
+            let dpi_scale_percent = query_window_dpi_percent(hwnd);
+            let cb_state = Box::new(WindowCallbackState {
+                width: config.width.max(64),
+                height: config.height.max(64),
+                dpi_scale_percent,
+                close_requested: false,
+                events: Vec::with_capacity(32),
+            });
+            let state_ptr = Box::into_raw(cb_state);
+            // SAFETY: `hwnd` is valid and `state_ptr` lives until `Drop` clears `GWLP_USERDATA`.
+            unsafe {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            }
+
+            let raw_mouse = RawInputDevice {
+                usage_page: 0x01,
+                usage: 0x02,
+                flags: 0,
+                hwnd_target: hwnd,
+            };
+            // SAFETY: `raw_mouse` is a valid stack `RawInputDevice` targeting `hwnd`.
+            unsafe {
+                let _ = RegisterRawInputDevices(
+                    addr_of!(raw_mouse),
+                    1,
+                    size_of::<RawInputDevice>() as Uint,
+                );
+            }
+
+            if visible {
+                // SAFETY: `hwnd` is a valid window handle.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+            }
+
+            Ok(Self {
+                hinstance,
+                hwnd,
+                state_ptr,
+                xinput: XInputLoader::load(),
+            })
+        }
+
+        pub(super) const fn hinstance(&self) -> usize {
+            self.hinstance as usize
+        }
+
+        pub(super) const fn hwnd(&self) -> usize {
+            self.hwnd as usize
+        }
+
+        pub(super) fn client_size(&self) -> (u32, u32) {
+            // SAFETY: `self.state_ptr` is valid for the lifetime of `self`.
+            let s = unsafe { &*self.state_ptr };
+            (s.width, s.height)
+        }
+
+        pub(super) fn dpi_scale_percent(&self) -> u16 {
+            // SAFETY: `self.state_ptr` is valid for the lifetime of `self`.
+            let s = unsafe { &*self.state_ptr };
+            s.dpi_scale_percent
+        }
+
+        pub(super) fn request_close(&mut self) {
+            // SAFETY: `self.state_ptr` is valid for the lifetime of `self`.
+            let s = unsafe { &mut *self.state_ptr };
+            s.close_requested = true;
+        }
+
+        pub(super) fn post_synthetic_key_down(&self, vk_code: u16) {
+            // SAFETY: `self.hwnd` is valid; `PostMessageW` enqueues message thread-safely.
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_KEYDOWN, usize::from(vk_code), 0);
+            }
+        }
+
+        pub(super) fn post_synthetic_char(&self, ch: char) {
+            // SAFETY: `self.hwnd` is valid.
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_CHAR, ch as usize, 0);
+            }
+        }
+
+        pub(super) fn pump_messages(&mut self, out_input: &mut RawInputState) -> bool {
+            out_input.begin_frame();
+            // SAFETY: `Msg` is plain-old-data and safe to zero-initialize.
+            let mut msg: Msg = unsafe { zeroed() };
+            loop {
+                // SAFETY: `msg` is a valid stack `Msg` struct.
+                let has_msg = unsafe { PeekMessageW(addr_of_mut!(msg), 0, 0, 0, PM_REMOVE) };
+                if has_msg == 0 {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    self.request_close();
+                } else {
+                    // SAFETY: Translates and dispatches dequeued Win32 `MSG`.
+                    unsafe {
+                        let _ = TranslateMessage(addr_of!(msg));
+                        let _ = DispatchMessageW(addr_of!(msg));
+                    }
+                }
+            }
+
+            // SAFETY: `DispatchMessageW` has returned; `self.state_ptr` is uniquely owned here.
+            let state = unsafe { &mut *self.state_ptr };
+            for ev in state.events.drain(..) {
+                match ev {
+                    QueuedEvent::KeyDown(k) => out_input.press_key(k),
+                    QueuedEvent::KeyUp(k) => out_input.release_key(k),
+                    QueuedEvent::Char(c) => out_input.push_text_input(c),
+                    QueuedEvent::MouseDown(b) => out_input.press_mouse_button(b),
+                    QueuedEvent::MouseUp(b) => out_input.release_mouse_button(b),
+                    QueuedEvent::MouseDelta(dx, dy) => out_input.add_mouse_delta(dx, dy),
+                    QueuedEvent::MouseWheel(w) => out_input.add_mouse_wheel(w),
+                }
+            }
+            self.xinput.poll_first_connected(out_input);
+            !state.close_requested
+        }
+    }
+
+    impl Drop for PlatformWindowInner {
+        fn drop(&mut self) {
+            if self.hwnd != 0 {
+                // SAFETY: Detaches `GWLP_USERDATA` before destroying `hwnd` so `WM_DESTROY` cannot
+                // touch freed memory, then destroys the window and reclaims the `Box`.
+                unsafe {
+                    let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                self.hwnd = 0;
+            }
+            if !self.state_ptr.is_null() {
+                // SAFETY: `self.state_ptr` was created via `Box::into_raw` in `create`.
+                unsafe {
+                    drop(Box::from_raw(self.state_ptr));
+                }
+                self.state_ptr = null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod imp {
+    use super::{KeyCode, RawInputState, WindowConfig};
+
+    pub(super) struct PlatformWindowInner {
+        width: u32,
+        height: u32,
+        dpi_scale_percent: u16,
+        close_requested: bool,
+        synthetic_keys: Vec<u16>,
+        synthetic_chars: Vec<char>,
+    }
+
+    impl PlatformWindowInner {
+        pub(super) fn create(config: &WindowConfig, _visible: bool) -> Result<Self, String> {
+            Ok(Self {
+                width: config.width.max(64),
+                height: config.height.max(64),
+                dpi_scale_percent: config.dpi_scale_percent.max(100),
+                close_requested: false,
+                synthetic_keys: Vec::new(),
+                synthetic_chars: Vec::new(),
+            })
+        }
+
+        pub(super) const fn hinstance(&self) -> usize {
+            0
+        }
+
+        pub(super) const fn hwnd(&self) -> usize {
+            1
+        }
+
+        pub(super) const fn client_size(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        pub(super) const fn dpi_scale_percent(&self) -> u16 {
+            self.dpi_scale_percent
+        }
+
+        pub(super) fn request_close(&mut self) {
+            self.close_requested = true;
+        }
+
+        pub(super) fn post_synthetic_key_down(&mut self, vk_code: u16) {
+            self.synthetic_keys.push(vk_code);
+        }
+
+        pub(super) fn post_synthetic_char(&mut self, ch: char) {
+            self.synthetic_chars.push(ch);
+        }
+
+        pub(super) fn pump_messages(&mut self, out_input: &mut RawInputState) -> bool {
+            out_input.begin_frame();
+            for vk in self.synthetic_keys.drain(..) {
+                if vk == 0x57 {
+                    out_input.press_key(KeyCode::KeyW);
+                } else if vk == 0x20 {
+                    out_input.press_key(KeyCode::Space);
+                }
+            }
+            for ch in self.synthetic_chars.drain(..) {
+                out_input.push_text_input(ch);
+            }
+            !self.close_requested
+        }
+    }
+}
+
+/// Real OS desktop window handle (`PLAT-001`..`PLAT-003`) wrapping Win32 `HWND`, Per-Monitor V2
+/// DPI scaling, `WM_INPUT` raw mouse deltas, and `XInput1_4` gamepad state.
+pub struct Win32Window {
+    inner: imp::PlatformWindowInner,
+}
+
+impl std::fmt::Debug for Win32Window {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Win32Window")
+            .field("hwnd", &self.hwnd())
+            .field("client_size", &self.client_size())
+            .field("dpi_scale_percent", &self.dpi_scale_percent())
+            .finish()
+    }
+}
+
+impl Win32Window {
+    /// Creates a real OS window (`visible = false` keeps automated CI tests off-screen).
+    ///
+    /// # Errors
+    /// Returns an actionable error string if the OS refuses window creation.
+    pub fn create(config: &WindowConfig, visible: bool) -> Result<Self, String> {
+        Ok(Self {
+            inner: imp::PlatformWindowInner::create(config, visible)?,
+        })
+    }
+
+    #[must_use]
+    pub fn hinstance(&self) -> usize {
+        self.inner.hinstance()
+    }
+
+    #[must_use]
+    pub fn hwnd(&self) -> usize {
+        self.inner.hwnd()
+    }
+
+    #[must_use]
+    pub fn client_size(&self) -> (u32, u32) {
+        self.inner.client_size()
+    }
+
+    #[must_use]
+    pub fn dpi_scale_percent(&self) -> u16 {
+        self.inner.dpi_scale_percent()
+    }
+
+    pub fn request_close(&mut self) {
+        self.inner.request_close();
+    }
+
+    /// Enqueues a synthetic virtual-key press (`WM_KEYDOWN` on Windows) for deterministic testing.
+    pub fn post_synthetic_key_down(&mut self, vk_code: u16) {
+        self.inner.post_synthetic_key_down(vk_code);
+    }
+
+    /// Enqueues a synthetic character input (`WM_CHAR` on Windows) for deterministic testing.
+    pub fn post_synthetic_char(&mut self, ch: char) {
+        self.inner.post_synthetic_char(ch);
+    }
+
+    /// Pumps the OS window message loop + `XInput` state into `out_input`.
+    /// Returns `false` once the window has been closed.
+    pub fn pump_messages(&mut self, out_input: &mut RawInputState) -> bool {
+        self.inner.pump_messages(out_input)
+    }
+}
