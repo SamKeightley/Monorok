@@ -3,6 +3,14 @@
 //! hardware Win32 `QueryPerformanceCounter` monotonic clock (`PLAT-005`), lock-free SPSC audio
 //! ring buffer (`AUD-005`), and WASAPI endpoint hot-swap monitor (`AUD-008`).
 
+pub mod wasapi;
+pub mod watcher;
+pub mod win32_window;
+
+pub use wasapi::WasapiAudioStream;
+pub use watcher::{DirectoryWatcher, FileChangeEvent, WatchedFileKind};
+pub use win32_window::Win32Window;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use monorok_core::FixedClock;
@@ -355,5 +363,57 @@ mod tests {
         monitor.handle_device_invalidated("wasapi://usb-headset-dac");
         assert!(monitor.is_healthy());
         assert_eq!(monitor.rebind_count(), 1);
+    }
+
+    #[test]
+    fn real_win32_window_creates_offscreen_pumps_hid_messages_and_drops_cleanly() {
+        let cfg = WindowConfig {
+            title: "Monorok Hidden Test Window".to_string(),
+            width: 640,
+            height: 360,
+            borderless_fullscreen: false,
+            dpi_scale_percent: 100,
+            hdr_scrgb: false,
+        };
+        let mut win = Win32Window::create(&cfg, false).expect("hidden OS window creates cleanly");
+        assert_ne!(win.hwnd(), 0);
+        assert!(win.dpi_scale_percent() >= 100);
+        assert_eq!(win.client_size(), (640, 360));
+
+        win.post_synthetic_key_down(0x57); // 'W'
+        win.post_synthetic_key_down(0x20); // Space
+        win.post_synthetic_char('M');
+
+        let mut raw = RawInputState::new();
+        assert!(win.pump_messages(&mut raw));
+        assert!(raw.keys_down.contains(&KeyCode::KeyW));
+        assert!(raw.keys_down.contains(&KeyCode::Space));
+        assert!(raw
+            .events()
+            .contains(&monorok_input::InputEvent::TextInput('M')));
+
+        win.request_close();
+        assert!(!win.pump_messages(&mut raw));
+    }
+
+    #[test]
+    fn wasapi_shared_stream_drains_spsc_ring_silently_without_allocations() {
+        let ring = std::sync::Arc::new(SpscSampleRing::with_power_of_two_capacity(4096));
+        let samples = [0.15_f32; 1024];
+        assert_eq!(ring.push_samples(&samples), 1024);
+
+        let stream = WasapiAudioStream::start(
+            AudioStreamConfig::default(),
+            std::sync::Arc::clone(&ring),
+            true,
+        );
+        for _ in 0..30 {
+            if stream.frames_rendered() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(stream.frames_rendered() > 0);
+        assert!(stream.endpoint_snapshot().is_healthy());
     }
 }

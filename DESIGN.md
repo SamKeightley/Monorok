@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft v0.2 |
+| Status | Draft v0.3 |
 | Owner | Sam |
 | Created | 2026-11-11 |
 | Updated | 2026-11-22 |
@@ -180,7 +180,7 @@ Performance and friendliness only fight each other when an engine forces one lev
 | Q-01 | First flagship game genre & scope (`game-bastion` 3D action vertical slice vs 2D/stylized)? | Open — `game-bastion` currently serves as the 3D deterministic reference testbed |
 | Q-02 | Primary early audience (indie/modders vs Unity C# migrants)? | Open — decides whether C# (`SCR-013`) is pulled into M3 or kept post-v1 via WASM/WIT |
 | Q-03 | Minimum supported GPU for v1 games? | **Mitigated by `D-010`/`D-013`**: `HighEnd` targets DX12U/VK1.3 RT, while `Modern`/`Lite` support older GPUs automatically |
-| Q-04 | Which native FFI backend wires real OS swapchain first in M0: DX12 or Vulkan 1.3? | Open — Recommend **Vulkan 1.3** (`ash`) or **DX12** (`windows`) on Windows 11; DX12 has best PIX + DX12U tooling on Windows |
+| Q-04 | Which native FFI backend wires real OS swapchain first in M0: DX12 or Vulkan 1.3? | **Resolved (`v0.3`)**: **Vulkan 1.3** dynamically loaded via `vulkan-1.dll` (`monorok-rhi-vk`) + `VK_KHR_win32_surface` + `slangc` SPIR-V 1.5; DX12 follows as co-primary Windows backend |
 | Q-05 | Final engine distribution licence? | Currently `MIT OR Apache-2.0` in `Cargo.toml`; `deny.toml` preserves full flexibility |
 | Q-06 | Team size & weekly engineering budget? | Open — calibrates calendar dates for M1–M4 |
 | Q-07 | Engine name? | **Resolved (`D-013`)**: **Monorok** (`monorok-*`) |

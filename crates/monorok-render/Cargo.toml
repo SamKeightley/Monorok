@@ -16,6 +16,7 @@ tier-high-end = ["tier-modern"]
 monorok-core = { workspace = true }
 monorok-ecs = { workspace = true }
 monorok-rhi = { workspace = true }
+monorok-ui = { workspace = true }
 
 [lints]
 workspace = true
