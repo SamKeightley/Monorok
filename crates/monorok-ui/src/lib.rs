@@ -1,0 +1,584 @@
+#![forbid(unsafe_code)]
+//! `monorok-ui`: Lite-tier 2D instanced `SpriteBatcher` (`REN-L01`), SDF glyph layout
+//! (`TXT-002`), hot-reloadable localization `StringTable` (`A11Y-001`), and resolution-independent
+//! retained Flexbox UI layout + `AccessRole` semantic accessibility tree (`UI-001`, `A11Y-002`).
+
+use std::collections::BTreeMap;
+
+use monorok_core::{Vec2, Vec4};
+
+// ============================================================================
+// Lite-Tier 2D Instanced Sprite Batcher (`REN-L01`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sprite {
+    pub position: Vec2,
+    pub size: Vec2,
+    pub uv_min: Vec2,
+    pub uv_max: Vec2,
+    pub tint: Vec4,
+    pub layer: i16,
+    pub z_order: i32,
+    pub atlas_texture_id: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpriteDrawBatch {
+    pub layer: i16,
+    pub atlas_texture_id: u32,
+    pub instance_offset: u32,
+    pub instance_count: u32,
+}
+
+/// Deterministic 2D sprite sorter and instanced batch builder (`REN-L01`).
+#[derive(Clone, Debug, Default)]
+pub struct SpriteBatcher {
+    sprites: Vec<Sprite>,
+    batches: Vec<SpriteDrawBatch>,
+}
+
+impl SpriteBatcher {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            sprites: Vec::new(),
+            batches: Vec::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.sprites.clear();
+        self.batches.clear();
+    }
+
+    pub fn push(&mut self, sprite: Sprite) {
+        self.sprites.push(sprite);
+    }
+
+    /// Sorts sprites by `(layer, atlas_texture_id, z_order)` and coalesces contiguous runs into
+    /// minimal GPU instanced draw calls (`REN-L01`).
+    pub fn build_batches(&mut self) -> &[SpriteDrawBatch] {
+        self.batches.clear();
+        if self.sprites.is_empty() {
+            return &self.batches;
+        }
+        self.sprites
+            .sort_by_key(|s| (s.layer, s.atlas_texture_id, s.z_order));
+
+        let mut start = 0usize;
+        while start < self.sprites.len() {
+            let first = &self.sprites[start];
+            let mut end = start + 1;
+            while end < self.sprites.len()
+                && self.sprites[end].layer == first.layer
+                && self.sprites[end].atlas_texture_id == first.atlas_texture_id
+            {
+                end += 1;
+            }
+            self.batches.push(SpriteDrawBatch {
+                layer: first.layer,
+                atlas_texture_id: first.atlas_texture_id,
+                instance_offset: start as u32,
+                instance_count: (end - start) as u32,
+            });
+            start = end;
+        }
+        &self.batches
+    }
+
+    #[must_use]
+    pub fn sorted_sprites(&self) -> &[Sprite] {
+        &self.sprites
+    }
+}
+
+// ============================================================================
+// Localization String Table & SDF Text Layout (`TXT-002`, `A11Y-001`)
+// ============================================================================
+
+/// Multi-locale string lookup table supporting `{key}` interpolation and fallback locales (`A11Y-001`).
+#[derive(Clone, Debug)]
+pub struct StringTable {
+    pub active_locale: String,
+    pub fallback_locale: String,
+    locales: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Default for StringTable {
+    fn default() -> Self {
+        Self::new("en-AU")
+    }
+}
+
+impl StringTable {
+    #[must_use]
+    pub fn new(default_locale: impl Into<String>) -> Self {
+        let loc = default_locale.into();
+        Self {
+            active_locale: loc.clone(),
+            fallback_locale: loc,
+            locales: BTreeMap::new(),
+        }
+    }
+
+    pub fn insert(
+        &mut self,
+        locale: impl Into<String>,
+        key: impl Into<String>,
+        template: impl Into<String>,
+    ) {
+        self.locales
+            .entry(locale.into())
+            .or_default()
+            .insert(key.into(), template.into());
+    }
+
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.locales
+            .get(&self.active_locale)
+            .and_then(|m| m.get(key))
+            .or_else(|| {
+                self.locales
+                    .get(&self.fallback_locale)
+                    .and_then(|m| m.get(key))
+            })
+            .map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn format(&self, key: &str, args: &[(&str, &str)]) -> String {
+        let Some(template) = self.get(key) else {
+            return format!("[[missing:{key}]]");
+        };
+        let mut result = template.to_string();
+        for &(k, v) in args {
+            result = result.replace(&format!("{{{k}}}"), v);
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SdfGlyphMetric {
+    pub advance_em: f32,
+    pub width_em: f32,
+    pub height_em: f32,
+    pub uv_min: Vec2,
+    pub uv_max: Vec2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PositionedGlyph {
+    pub codepoint: char,
+    pub rect_min: Vec2,
+    pub rect_size: Vec2,
+    pub uv_min: Vec2,
+    pub uv_max: Vec2,
+}
+
+/// Lays out Unicode scalar glyphs from an SDF atlas at arbitrary `font_size_px * ui_scale` (`TXT-002`).
+#[must_use]
+pub fn layout_sdf_text_line(
+    text: &str,
+    origin: Vec2,
+    font_size_px: f32,
+    metrics: &BTreeMap<char, SdfGlyphMetric>,
+) -> (Vec<PositionedGlyph>, f32) {
+    let mut cursor_x = origin.x;
+    let mut out = Vec::with_capacity(text.chars().count());
+    let default_metric = SdfGlyphMetric {
+        advance_em: 0.55,
+        width_em: 0.50,
+        height_em: 0.75,
+        uv_min: Vec2::ZERO,
+        uv_max: Vec2::ONE,
+    };
+
+    for ch in text.chars() {
+        if ch == ' ' {
+            cursor_x += 0.30 * font_size_px;
+            continue;
+        }
+        let m = metrics.get(&ch).copied().unwrap_or(default_metric);
+        out.push(PositionedGlyph {
+            codepoint: ch,
+            rect_min: Vec2::new(cursor_x, origin.y),
+            rect_size: Vec2::new(m.width_em * font_size_px, m.height_em * font_size_px),
+            uv_min: m.uv_min,
+            uv_max: m.uv_max,
+        });
+        cursor_x += m.advance_em * font_size_px;
+    }
+    (out, cursor_x - origin.x)
+}
+
+// ============================================================================
+// Retained Flexbox UI & Semantic Accessibility Tree (`UI-001`, `A11Y-002`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UiNodeId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlexDirection {
+    Row,
+    Column,
+}
+
+/// Screen-reader semantic role (`AccessKit`-compatible, `A11Y-002`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessRole {
+    Panel,
+    Button,
+    Label,
+    Slider,
+    Heading,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiStyle {
+    pub direction: FlexDirection,
+    pub padding: f32,
+    pub gap: f32,
+    pub fixed_width: Option<f32>,
+    pub fixed_height: Option<f32>,
+    pub flex_grow: f32,
+}
+
+impl Default for UiStyle {
+    fn default() -> Self {
+        Self {
+            direction: FlexDirection::Column,
+            padding: 0.0,
+            gap: 0.0,
+            fixed_width: None,
+            fixed_height: None,
+            flex_grow: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ComputedRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl ComputedRect {
+    #[must_use]
+    pub fn contains(self, pt: Vec2) -> bool {
+        pt.x >= self.x
+            && pt.x <= self.x + self.width
+            && pt.y >= self.y
+            && pt.y <= self.y + self.height
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessSemanticNode {
+    pub id: UiNodeId,
+    pub role: AccessRole,
+    pub label: String,
+    pub bounds: ComputedRect,
+    pub focusable: bool,
+}
+
+#[derive(Clone, Debug)]
+struct UiNode {
+    id: UiNodeId,
+    role: AccessRole,
+    label: String,
+    style: UiStyle,
+    focusable: bool,
+    children: Vec<UiNodeId>,
+    computed: ComputedRect,
+}
+
+/// Retained UI layout tree shared by game HUDs and the M3 editor (`UI-001`, `A11Y-002`).
+#[derive(Clone, Debug)]
+pub struct UiTree {
+    nodes: Vec<UiNode>,
+    focused: Option<UiNodeId>,
+    pub ui_scale: f32,
+}
+
+impl Default for UiTree {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl UiTree {
+    #[must_use]
+    pub fn new(ui_scale: f32) -> Self {
+        let root = UiNode {
+            id: UiNodeId(0),
+            role: AccessRole::Panel,
+            label: "RootViewport".to_string(),
+            style: UiStyle::default(),
+            focusable: false,
+            children: Vec::new(),
+            computed: ComputedRect::default(),
+        };
+        Self {
+            nodes: vec![root],
+            focused: None,
+            ui_scale: ui_scale.clamp(0.5, 4.0),
+        }
+    }
+
+    pub fn set_root_style(&mut self, style: UiStyle) {
+        self.nodes[0].style = style;
+    }
+
+    pub fn add_child(
+        &mut self,
+        parent: UiNodeId,
+        role: AccessRole,
+        label: impl Into<String>,
+        style: UiStyle,
+        focusable: bool,
+    ) -> UiNodeId {
+        let id = UiNodeId(self.nodes.len() as u32);
+        self.nodes.push(UiNode {
+            id,
+            role,
+            label: label.into(),
+            style,
+            focusable,
+            children: Vec::new(),
+            computed: ComputedRect::default(),
+        });
+        if let Some(p) = self.nodes.get_mut(parent.0 as usize) {
+            p.children.push(id);
+        }
+        id
+    }
+
+    /// Computes scaled Flexbox rectangles across the entire tree (`UI-001`, `A11Y-002`).
+    pub fn compute_layout(&mut self, viewport_width: f32, viewport_height: f32) {
+        let root_rect = ComputedRect {
+            x: 0.0,
+            y: 0.0,
+            width: viewport_width,
+            height: viewport_height,
+        };
+        self.layout_subtree(UiNodeId(0), root_rect);
+    }
+
+    fn layout_subtree(&mut self, node_id: UiNodeId, rect: ComputedRect) {
+        let idx = node_id.0 as usize;
+        self.nodes[idx].computed = rect;
+        let style = self.nodes[idx].style;
+        let children = self.nodes[idx].children.clone();
+        if children.is_empty() {
+            return;
+        }
+
+        let scale = self.ui_scale;
+        let pad = style.padding * scale;
+        let gap = style.gap * scale;
+        let inner_w = (rect.width - 2.0 * pad).max(0.0);
+        let inner_h = (rect.height - 2.0 * pad).max(0.0);
+        let total_gaps = gap * ((children.len() - 1) as f32);
+
+        let mut fixed_sum = 0.0_f32;
+        let mut grow_sum = 0.0_f32;
+        for &cid in &children {
+            let cs = self.nodes[cid.0 as usize].style;
+            let fixed_main = match style.direction {
+                FlexDirection::Row => cs.fixed_width,
+                FlexDirection::Column => cs.fixed_height,
+            };
+            if let Some(fw) = fixed_main {
+                fixed_sum += fw * scale;
+            } else {
+                grow_sum += cs.flex_grow.max(1.0);
+            }
+        }
+
+        let main_avail = match style.direction {
+            FlexDirection::Row => inner_w,
+            FlexDirection::Column => inner_h,
+        };
+        let remaining_flex = (main_avail - fixed_sum - total_gaps).max(0.0);
+
+        let mut cursor_main = match style.direction {
+            FlexDirection::Row => rect.x + pad,
+            FlexDirection::Column => rect.y + pad,
+        };
+
+        for cid in children {
+            let cs = self.nodes[cid.0 as usize].style;
+            let child_rect = match style.direction {
+                FlexDirection::Row => {
+                    let w = cs.fixed_width.map_or_else(
+                        || remaining_flex * (cs.flex_grow.max(1.0) / grow_sum.max(1.0)),
+                        |fw| fw * scale,
+                    );
+                    let h = cs
+                        .fixed_height
+                        .map_or(inner_h, |fh| (fh * scale).min(inner_h));
+                    let r = ComputedRect {
+                        x: cursor_main,
+                        y: rect.y + pad,
+                        width: w,
+                        height: h,
+                    };
+                    cursor_main += w + gap;
+                    r
+                }
+                FlexDirection::Column => {
+                    let h = cs.fixed_height.map_or_else(
+                        || remaining_flex * (cs.flex_grow.max(1.0) / grow_sum.max(1.0)),
+                        |fh| fh * scale,
+                    );
+                    let w = cs
+                        .fixed_width
+                        .map_or(inner_w, |fw| (fw * scale).min(inner_w));
+                    let r = ComputedRect {
+                        x: rect.x + pad,
+                        y: cursor_main,
+                        width: w,
+                        height: h,
+                    };
+                    cursor_main += h + gap;
+                    r
+                }
+            };
+            self.layout_subtree(cid, child_rect);
+        }
+    }
+
+    #[must_use]
+    pub fn rect(&self, id: UiNodeId) -> Option<ComputedRect> {
+        self.nodes.get(id.0 as usize).map(|n| n.computed)
+    }
+
+    /// Deepest focusable/interactive widget containing `point`.
+    #[must_use]
+    pub fn hit_test(&self, point: Vec2) -> Option<UiNodeId> {
+        self.nodes
+            .iter()
+            .rev()
+            .find(|n| n.focusable && n.computed.contains(point))
+            .map(|n| n.id)
+    }
+
+    /// Advances keyboard/gamepad focus to the next `focusable` element (`A11Y-002`).
+    pub fn focus_next(&mut self) -> Option<UiNodeId> {
+        let focusables: Vec<UiNodeId> = self
+            .nodes
+            .iter()
+            .filter(|n| n.focusable)
+            .map(|n| n.id)
+            .collect();
+        if focusables.is_empty() {
+            self.focused = None;
+            return None;
+        }
+        let next = match self.focused {
+            None => focusables[0],
+            Some(curr) => {
+                let pos = focusables.iter().position(|&id| id == curr).unwrap_or(0);
+                focusables[(pos + 1) % focusables.len()]
+            }
+        };
+        self.focused = Some(next);
+        Some(next)
+    }
+
+    /// Exports the `AccessKit`-compatible semantic widget list (`A11Y-002`).
+    #[must_use]
+    pub fn export_accessibility_tree(&self) -> Vec<AccessSemanticNode> {
+        self.nodes
+            .iter()
+            .map(|n| AccessSemanticNode {
+                id: n.id,
+                role: n.role,
+                label: n.label.clone(),
+                bounds: n.computed,
+                focusable: n.focusable,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sprite_batcher_coalesces_matching_layers_and_textures() {
+        let mut batcher = SpriteBatcher::new();
+        let make = |layer, tex, z| Sprite {
+            position: Vec2::ZERO,
+            size: Vec2::ONE,
+            uv_min: Vec2::ZERO,
+            uv_max: Vec2::ONE,
+            tint: Vec4::new(1.0, 1.0, 1.0, 1.0),
+            layer,
+            z_order: z,
+            atlas_texture_id: tex,
+        };
+        batcher.push(make(1, 20, 5));
+        batcher.push(make(0, 10, 2));
+        batcher.push(make(0, 10, 1));
+
+        let batches = batcher.build_batches();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].layer, 0);
+        assert_eq!(batches[0].instance_count, 2);
+        assert_eq!(batches[1].layer, 1);
+        assert_eq!(batches[1].instance_count, 1);
+    }
+
+    #[test]
+    fn flexbox_ui_scales_independently_hit_tests_and_exports_a11y_tree() {
+        let mut ui = UiTree::new(1.5);
+        ui.set_root_style(UiStyle {
+            direction: FlexDirection::Column,
+            padding: 10.0,
+            gap: 8.0,
+            ..UiStyle::default()
+        });
+        let btn_play = ui.add_child(
+            UiNodeId(0),
+            AccessRole::Button,
+            "Start Campaign",
+            UiStyle {
+                fixed_height: Some(40.0),
+                ..UiStyle::default()
+            },
+            true,
+        );
+        let btn_quit = ui.add_child(
+            UiNodeId(0),
+            AccessRole::Button,
+            "Exit to Desktop",
+            UiStyle {
+                fixed_height: Some(40.0),
+                ..UiStyle::default()
+            },
+            true,
+        );
+
+        ui.compute_layout(1920.0, 1080.0);
+        let r_play = ui.rect(btn_play).unwrap();
+        // With ui_scale = 1.5: padding = 15, height = 60.
+        assert!((r_play.y - 15.0).abs() < 1e-4);
+        assert!((r_play.height - 60.0).abs() < 1e-4);
+        assert_eq!(ui.hit_test(Vec2::new(100.0, 30.0)), Some(btn_play));
+        assert_eq!(ui.focus_next(), Some(btn_play));
+        assert_eq!(ui.focus_next(), Some(btn_quit));
+        assert_eq!(ui.export_accessibility_tree().len(), 3);
+
+        let mut strings = StringTable::new("en-AU");
+        strings.insert("en-AU", "hud.hp", "HP: {val}");
+        assert_eq!(strings.format("hud.hp", &[("val", "100")]), "HP: 100");
+    }
+}
