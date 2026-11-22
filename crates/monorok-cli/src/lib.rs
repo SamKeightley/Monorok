@@ -9,7 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use monorok::prelude::*;
-use monorok_assets::{decode_wav_pcm16, pack_mrk_container, AssetKind, CookManifest};
+use monorok_assets::{
+    build_meshlets, cook_png_to_mipmapped_bc7_mrk, decode_wav_pcm16, extract_glb_mesh,
+    pack_meshlet_set_binary, pack_mrk_container, AssetKind, CookManifest,
+};
 use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, RawInputState};
 use monorok_platform::HardwareClock;
 use monorok_render::{FrameGraph, PassResourceAccess, RenderPassNode};
@@ -128,8 +131,89 @@ pub struct CookSummary {
     pub skipped_up_to_date: usize,
 }
 
-/// Incrementally cooks `.wav`, `.mrks`, and `.slang` assets in `src_dir` into `.mrk` binary
-/// containers inside `out_dir` (`TOOL-001`, `AST-002`, `AST-005`).
+fn cook_single_asset(
+    path: &Path,
+    src_dir: &Path,
+    ext: &str,
+    key_path: &str,
+    raw_bytes: &[u8],
+    stable_id: StableId,
+    compiler: &mut SlangCompiler,
+) -> Result<Option<Vec<u8>>, CliError> {
+    let map_err = |detail: String| CliError::CookFailed {
+        path: path.display().to_string(),
+        detail,
+    };
+    match ext {
+        "wav" => {
+            let wav = decode_wav_pcm16(raw_bytes).map_err(|e| map_err(e.to_string()))?;
+            let mut pcm_bytes = Vec::with_capacity(wav.samples.len() * 4);
+            for s in wav.samples {
+                pcm_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            Ok(Some(pack_mrk_container(
+                AssetKind::AudioStreamBank,
+                stable_id,
+                &pcm_bytes,
+            )))
+        }
+        "mrks" => {
+            let text = String::from_utf8_lossy(raw_bytes);
+            let scene = deserialize_scene_from_mrks(&text).map_err(|e| map_err(e.to_string()))?;
+            let canonical = serialize_scene_to_mrks(&scene);
+            Ok(Some(pack_mrk_container(
+                AssetKind::SceneBinary,
+                stable_id,
+                canonical.as_bytes(),
+            )))
+        }
+        "glb" => {
+            let mesh = extract_glb_mesh(raw_bytes).map_err(|e| map_err(e.to_string()))?;
+            let clusters = build_meshlets(&mesh.positions, &mesh.indices)
+                .map_err(|e| map_err(e.to_string()))?;
+            let payload = pack_meshlet_set_binary(&clusters);
+            Ok(Some(pack_mrk_container(
+                AssetKind::MeshletClusterSet,
+                stable_id,
+                &payload,
+            )))
+        }
+        "png" => {
+            let (mrk_blob, _mips) = cook_png_to_mipmapped_bc7_mrk(stable_id, raw_bytes)
+                .map_err(|e| map_err(e.to_string()))?;
+            Ok(Some(mrk_blob))
+        }
+        "slang" if key_path != "common.slang" && compiler.is_available() => {
+            let entry = if key_path.contains("cull") {
+                "csCullMeshlets"
+            } else if key_path.contains("hiz") {
+                "csBuildHiZMip"
+            } else if key_path.contains("motion") {
+                "csResolveMotionVectors"
+            } else {
+                "csShadePbr"
+            };
+            let spv = compiler
+                .compile_file(
+                    path,
+                    Some(src_dir),
+                    entry,
+                    ShaderStage::Compute,
+                    ShaderTarget::Spirv1_5,
+                )
+                .map_err(|e| map_err(e.to_string()))?;
+            Ok(Some(pack_mrk_container(
+                AssetKind::CompiledShaderBlob,
+                stable_id,
+                &spv.bytecode,
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Incrementally cooks `.wav`, `.mrks`, `.glb`, `.png`, and `.slang` assets in `src_dir` into
+/// `.mrk` binary containers inside `out_dir` (`TOOL-001`, `AST-002`, `AST-005`).
 ///
 /// # Errors
 /// Returns [`CliError`] on IO or source-asset format errors.
@@ -173,62 +257,15 @@ pub fn cook_directory(
         }
 
         let stable_id = StableId::from_path(&key_path);
-        let maybe_mrk = match ext {
-            "wav" => {
-                let wav = decode_wav_pcm16(&raw_bytes).map_err(|e| CliError::CookFailed {
-                    path: path.display().to_string(),
-                    detail: e.to_string(),
-                })?;
-                let mut pcm_bytes = Vec::with_capacity(wav.samples.len() * 4);
-                for s in wav.samples {
-                    pcm_bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                Some(pack_mrk_container(
-                    AssetKind::AudioStreamBank,
-                    stable_id,
-                    &pcm_bytes,
-                ))
-            }
-            "mrks" => {
-                let text = String::from_utf8_lossy(&raw_bytes);
-                let scene =
-                    deserialize_scene_from_mrks(&text).map_err(|e| CliError::CookFailed {
-                        path: path.display().to_string(),
-                        detail: e.to_string(),
-                    })?;
-                let canonical = serialize_scene_to_mrks(&scene);
-                Some(pack_mrk_container(
-                    AssetKind::SceneBinary,
-                    stable_id,
-                    canonical.as_bytes(),
-                ))
-            }
-            "slang" if key_path != "common.slang" && compiler.is_available() => {
-                let entry = if key_path.contains("cull") {
-                    "csCullMeshlets"
-                } else {
-                    "csShadePbr"
-                };
-                let spv = compiler
-                    .compile_file(
-                        &path,
-                        Some(src_dir),
-                        entry,
-                        ShaderStage::Compute,
-                        ShaderTarget::Spirv1_5,
-                    )
-                    .map_err(|e| CliError::CookFailed {
-                        path: path.display().to_string(),
-                        detail: e.to_string(),
-                    })?;
-                Some(pack_mrk_container(
-                    AssetKind::CompiledShaderBlob,
-                    stable_id,
-                    &spv.bytecode,
-                ))
-            }
-            _ => None,
-        };
+        let maybe_mrk = cook_single_asset(
+            &path,
+            src_dir,
+            ext,
+            &key_path,
+            &raw_bytes,
+            stable_id,
+            &mut compiler,
+        )?;
 
         if let Some(mrk_blob) = maybe_mrk {
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -410,6 +447,30 @@ mod tests {
         let c2 = cook_directory(&proj.join("scenes"), &cooked_out, &mut manifest).unwrap();
         assert_eq!(c2.cooked_files, 0);
         assert_eq!(c2.skipped_up_to_date, 1);
+
+        // Also verify `.glb` meshlet cooking and `.png` mipmapped BC7 cooking (`AST-001`, `AST-003`).
+        let art_src = temp.join("art");
+        fs::create_dir_all(&art_src).unwrap();
+        let glb_bytes = monorok_assets::encode_glb_mesh(&monorok_assets::ExtractedGlbMesh {
+            positions: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            normals: vec![Vec3::Z; 3],
+            uvs: vec![Vec2::ZERO; 3],
+            joint_indices: Vec::new(),
+            joint_weights: Vec::new(),
+            indices: vec![0, 1, 2],
+        });
+        fs::write(art_src.join("arch.glb"), &glb_bytes).unwrap();
+        let png_bytes = monorok_assets::encode_rgba8_to_png(8, 8, &[200u8; 8 * 8 * 4]).unwrap();
+        fs::write(art_src.join("albedo.png"), &png_bytes).unwrap();
+
+        let c_art = cook_directory(&art_src, &cooked_out, &mut manifest).unwrap();
+        assert_eq!(c_art.cooked_files, 2);
+        assert!(cooked_out.join("arch.mrk").is_file());
+        assert!(cooked_out.join("albedo.mrk").is_file());
         let _ = fs::remove_dir_all(&temp);
 
         let bench = run_budget_benchmarks();

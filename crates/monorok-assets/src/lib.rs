@@ -4,10 +4,20 @@
 //! tracking (`AST-006`), and deterministic GPU meshlet clusterizer (`AST-007`).
 
 pub mod codecs;
+pub mod gltf_mesh;
+pub mod png_bc7;
 
 pub use codecs::{
     compress_rgba8_to_bc1, decode_wav_pcm16, encode_wav_pcm16, parse_glb_chunks, DecodedWav,
     GlbChunks,
+};
+pub use gltf_mesh::{
+    encode_glb_mesh, extract_glb_mesh, pack_meshlet_set_binary, unpack_meshlet_set_binary,
+    ExtractedGlbMesh,
+};
+pub use png_bc7::{
+    compress_rgba8_to_bc7_mode6, cook_png_to_mipmapped_bc7_mrk, decode_bc7_mode6_block,
+    decode_png_to_rgba8, encode_rgba8_to_png, generate_rgba8_mip_chain, DecodedRgba8Image,
 };
 
 use std::collections::BTreeMap;
@@ -605,5 +615,81 @@ mod tests {
         glb.extend_from_slice(json_bytes);
         let chunks = parse_glb_chunks(&glb).unwrap();
         assert_eq!(chunks.json, json_bytes);
+    }
+
+    #[test]
+    fn full_glb_mesh_extractor_png_deflate_mipmaps_and_bc7_mode6_roundtrip() {
+        use monorok_core::Vec2;
+
+        // 1. Full glTF 2.0 `.glb` encode -> extract -> meshlet binary round-trip (`AST-001`, `AST-007`).
+        let src_mesh = ExtractedGlbMesh {
+            positions: vec![
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(1.0, 2.0, 0.0),
+                Vec3::new(-1.0, 2.0, 0.0),
+            ],
+            normals: vec![Vec3::Z; 4],
+            uvs: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(0.0, 1.0),
+            ],
+            joint_indices: Vec::new(),
+            joint_weights: Vec::new(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let glb_blob = encode_glb_mesh(&src_mesh);
+        let decoded_mesh = extract_glb_mesh(&glb_blob).unwrap();
+        assert_eq!(decoded_mesh.positions, src_mesh.positions);
+        assert_eq!(decoded_mesh.normals, src_mesh.normals);
+        assert_eq!(decoded_mesh.uvs, src_mesh.uvs);
+        assert_eq!(decoded_mesh.indices, src_mesh.indices);
+
+        let clusters = build_meshlets(&decoded_mesh.positions, &decoded_mesh.indices).unwrap();
+        let packed_clusters = pack_meshlet_set_binary(&clusters);
+        let unpacked_clusters = unpack_meshlet_set_binary(&packed_clusters).unwrap();
+        assert_eq!(clusters, unpacked_clusters);
+
+        // 2. PNG encode -> RFC 1950/1951 inflate + scanline reconstruct -> mipmap chain -> BC7 Mode 6!
+        let mut gradient = Vec::with_capacity(8 * 8 * 4);
+        for y in 0..8u8 {
+            for x in 0..8u8 {
+                gradient.extend_from_slice(&[x * 30, y * 30, 180, 255]);
+            }
+        }
+        let png = encode_rgba8_to_png(8, 8, &gradient).unwrap();
+        let decoded_png = decode_png_to_rgba8(&png).unwrap();
+        assert_eq!(decoded_png.width, 8);
+        assert_eq!(decoded_png.height, 8);
+        assert_eq!(decoded_png.rgba, gradient);
+
+        let mips = generate_rgba8_mip_chain(8, 8, &decoded_png.rgba).unwrap();
+        assert_eq!(mips.len(), 4); // 8x8 -> 4x4 -> 2x2 -> 1x1
+        assert_eq!((mips[3].width, mips[3].height), (1, 1));
+
+        // Verify BC7 Mode 6 block accuracy on a solid/gradient 4x4 block.
+        let mut block_rgba = [0u8; 4 * 4 * 4];
+        for (i, px) in block_rgba.chunks_exact_mut(4).enumerate() {
+            let v = (i as u8) * 16;
+            px.copy_from_slice(&[v, v, v, 255]);
+        }
+        let bc7 = compress_rgba8_to_bc7_mode6(4, 4, &block_rgba).unwrap();
+        assert_eq!(bc7.len(), 16);
+        let mut block16 = [0u8; 16];
+        block16.copy_from_slice(&bc7);
+        let recon = decode_bc7_mode6_block(&block16);
+        for (i, texel) in recon.iter().enumerate() {
+            let expected = (i as i32) * 16;
+            assert!((i32::from(texel[0]) - expected).abs() <= 4);
+            assert!(texel[3] >= 250);
+        }
+
+        let (mrk_tex, mip_count) =
+            cook_png_to_mipmapped_bc7_mrk(StableId::from_path("tex/stone.png"), &png).unwrap();
+        assert_eq!(mip_count, 4);
+        let mapped = map_mrk_slice(&mrk_tex, true).unwrap();
+        assert_eq!(mapped.header.kind, AssetKind::CompressedTextureBc);
     }
 }
