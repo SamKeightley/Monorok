@@ -304,6 +304,81 @@ mod tests {
         unsafe { std::slice::from_raw_parts(std::ptr::addr_of!(*val).cast::<u8>(), size_of::<T>()) }
     }
 
+    fn verify_live_m4_dag_and_restir(
+        gpu: &mut Vulkan13Device,
+        compiler: &mut SlangCompiler,
+        shaders_dir: &std::path::Path,
+        cam: &CameraUniforms,
+    ) {
+        let dag_spv = compiler
+            .compile_file(
+                &shaders_dir.join("dag_lod_select.slang"),
+                Some(shaders_dir),
+                "csSelectDagLod",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        let dag_nodes = [
+            GpuMeshletBound {
+                center: Vec3::ZERO,
+                radius: 0.0,
+                cone_axis: Vec3::ZERO,
+                cone_cutoff_cos: 1.0,
+            },
+            GpuMeshletBound {
+                center: Vec3::ZERO,
+                radius: 1.0,
+                cone_axis: Vec3::ZERO,
+                cone_cutoff_cos: 10.0,
+            },
+        ];
+        let dag_mask = gpu
+            .execute_spirv_cull_pass(
+                &dag_spv.bytecode,
+                "csSelectDagLod",
+                as_byte_slice(cam),
+                as_byte_slice(&dag_nodes),
+                2,
+            )
+            .unwrap();
+        assert_eq!(dag_mask, vec![1, 0]);
+
+        let restir_spv = compiler
+            .compile_file(
+                &shaders_dir.join("restir_di_gi.slang"),
+                Some(shaders_dir),
+                "csRestirResample",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        let lights = [
+            GpuMeshletBound {
+                center: Vec3::new(0.0, 1.0, 1.0),
+                radius: 50.0,
+                cone_axis: Vec3::ONE,
+                cone_cutoff_cos: 0.35,
+            },
+            GpuMeshletBound {
+                center: Vec3::new(0.0, 2.0, 1.0),
+                radius: 25.0,
+                cone_axis: Vec3::ONE,
+                cone_cutoff_cos: 0.50,
+            },
+        ];
+        let restir_milli_lux = gpu
+            .execute_spirv_cull_pass(
+                &restir_spv.bytecode,
+                "csRestirResample",
+                as_byte_slice(cam),
+                as_byte_slice(&lights),
+                2,
+            )
+            .unwrap();
+        assert!(restir_milli_lux[0] > 1_000 && restir_milli_lux[1] > 1_000);
+    }
+
     #[test]
     fn vulkan13_timeline_semaphore_and_breadcrumbs_record_cleanly() {
         let mut dev = Vulkan13Device::default();
@@ -387,6 +462,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(vis, vec![1, 0]);
+            verify_live_m4_dag_and_restir(&mut gpu, &mut compiler, &shaders_dir, &cam);
         }
 
         // 2. Live Win32 Swapchain (`VkWin32SurfaceKHR` + `VkSwapchainKHR`) 3-frame presentation!

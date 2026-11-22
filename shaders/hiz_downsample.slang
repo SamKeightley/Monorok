@@ -20,3 +20,4 @@ void csBuildHiZMip(uint3 tid : SV_DispatchThreadID)
     float conservativeMinReverseZ = min(min(d00, d10), min(d01, d11));
     gOutHiZMip[tid.xy] = conservativeMinReverseZ;
 }
+
