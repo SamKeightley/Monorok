@@ -1,0 +1,17 @@
+# Enforce deterministic LF line endings across Windows, macOS, and Linux checkouts
+# to match rustfmt.toml (newline_style = "Unix") and FNV-64 source hashing (DET-003).
+* text=auto eol=lf
+
+# Explicitly mark binary assets so Git never alters their bytes.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.mrk binary
+*.spv binary
+*.dxil binary
+*.wav binary
+*.ogg binary
+*.glb binary
+*.ttf binary
+*.otf binary
