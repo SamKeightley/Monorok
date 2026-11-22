@@ -2,6 +2,10 @@
 function on_setup()
     state.sentinel = world.spawn(vec3(0.0, 3.0, -12.0))
     state.ticks = 0
+    for i = 1, 2 do
+        local x_off: number = (i * 8.0) - 12.0
+        local _pylon = world.spawn(vec3(x_off, 2.0, -16.0))
+    end
 end
 
 function on_fixed_update(dt: number)

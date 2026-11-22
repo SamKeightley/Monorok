@@ -21,9 +21,11 @@ monorok-ui = { workspace = true }
 monorok-script = { workspace = true }
 monorok-rhi = { workspace = true }
 monorok-render = { workspace = true }
+monorok-rhi-dx12 = { workspace = true }
 monorok-rhi-vk = { workspace = true }
 monorok-platform = { workspace = true }
 monorok-replay = { workspace = true }
+monorok-studio = { workspace = true }
 
 [lints]
 workspace = true

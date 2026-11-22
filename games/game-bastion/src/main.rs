@@ -1,41 +1,50 @@
 #![forbid(unsafe_code)]
 //! `game-bastion`: Reference vertical-slice desktop executable built in 100% Safe Rust
-//! exercising the entire Monorok Engine stack: ECS, Scene/Prefabs, Input, Jolt Physics +
-//! `CharacterController`, Spatial Audio + `VoicePool`, `.mrk` Assets, Slang Shader layout,
-//! Two-Bone IK Animation, Retained Flexbox UI, Luau Scripting VM, Tiered `FrameGraph`, and
-//! bit-exact FNV-1a Replay verification.
+//! exercising the entire M0–M4 Monorok Engine stack: ECS, `.mrks` Scenes, `monorok-studio` PIE,
+//! Input Buffering + Coyote Time, Jolt Physics + `CharacterController`, Spatial Audio, LZ4
+//! `.mrkpak` Assets + BC7, Node `MaterialGraph` Slang Shaders, Two-Bone IK + Look-At Animation,
+//! Accessible Flexbox UI + Closed Captions, Luau VM (`for` loops), `HighEnd` Meshlet DAG +
+//! `ReSTIR` GI/DI + `BLAS`/`TLAS`, Vulkan 1.3 + DirectX 12 Ultimate HALs, and FNV-1a Replay.
 
 use monorok::{Engine, EngineContext, Game, SceneEnvironment};
-use monorok_anim::solve_two_bone_ik_positions;
+use monorok_anim::{solve_damped_look_at_quat, solve_two_bone_ik_positions};
 use monorok_assets::{
     build_meshlets, cook_png_to_mipmapped_bc7_mrk, encode_glb_mesh, encode_rgba8_to_png,
     extract_glb_mesh, pack_meshlet_set_binary, pack_mrk_container, AssetKind, ExtractedGlbMesh,
+    MrkPackArchive, MrkPackBuilder,
 };
 use monorok_audio::{spatialize_emitter_3d, SpatialAudioMixer, DEFAULT_SAMPLE_RATE};
-use monorok_core::{FixedClock, Fnv64Hasher, StableId, Vec2, Vec3};
+use monorok_core::{DeterministicRng, FixedClock, Fnv64Hasher, Mat4, Quat, StableId, Vec2, Vec3};
 use monorok_ecs::{
     AcousticOcclusionSystem, AudioEmitter, CapturePreviousTransformSystem, DeterministicSchedule,
     Entity, PhysicsBody, PhysicsIntegrationSystem, RenderCullAndSortSystem, Renderable,
     RigidBodyMode, Transform, Velocity, World,
 };
 use monorok_input::{
-    ActionId, ActionKind, ActionMap, GamepadAxis, InputSource, KeyCode, MouseButton, RawInputState,
+    ActionId, ActionKind, ActionMap, CoyoteTimer, GamepadAxis, InputBuffer, InputSource, KeyCode,
+    MouseButton, RawInputState,
 };
 use monorok_jolt::{BodyHandle, CharacterController, JoltWorld, RigidBodyDesc};
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
 use monorok_render::{
-    DiagnosticOverlay, FrameGraph, HiZPyramid, OverlayTelemetry, RenderExtractPacket, RenderTier,
-    VisibilityId64,
+    AccelStructureManager, DiagnosticOverlay, FrameGraph, HiZPyramid, MeshletLodDag,
+    OverlayTelemetry, RenderExtractPacket, RenderTier, RestirReservoir, RestirSample, TlasInstance,
+    VisibilityId64, WorldRadianceCache,
 };
 use monorok_replay::ReplayLog;
 use monorok_rhi::GraphicsDevice;
+use monorok_rhi_dx12::Dx12Device;
 use monorok_rhi_vk::Vulkan13Device;
-use monorok_scene::{Scene, SceneId, SceneManager};
+use monorok_scene::{deserialize_scene_from_mrks, SceneId, SceneManager};
 use monorok_script::{LuauValue, LuauVm, SandboxPolicy};
-use monorok_shader::MaterialAsset;
-use monorok_ui::{AccessRole, UiNodeId, UiStyle, UiTree};
+use monorok_shader::{MaterialAsset, MaterialGraph, MaterialNode};
+use monorok_studio::StudioEditor;
+use monorok_ui::{
+    AccessRole, AccessibilitySettings, CaptionQueue, ColorBlindMode, UiNodeId, UiStyle, UiTree,
+};
 
 const BASTION_DIRECTOR_LUAU: &str = include_str!("../scripts/bastion_director.luau");
+const CITADEL_SCENE_MRKS: &str = include_str!("../scenes/citadel.mrks");
 
 const ACTION_MOVE_FORWARD: ActionId = ActionId(1);
 const ACTION_STRAFE: ActionId = ActionId(2);
@@ -49,6 +58,7 @@ pub struct BastionRunSummary {
     pub compiled_barriers: usize,
     pub aliased_vram_saved_bytes: u64,
     pub cooked_meshlets: usize,
+    pub dag_lod_nodes: usize,
     pub a11y_ui_nodes: usize,
     pub sun_illuminance_lux: u32,
     pub final_combined_digest: u64,
@@ -87,7 +97,7 @@ fn configure_action_map() -> ActionMap {
     map
 }
 
-fn cook_procedural_bastion_pillar_and_hud() -> (usize, usize) {
+fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
     let glb = encode_glb_mesh(&ExtractedGlbMesh {
         positions: vec![
             Vec3::new(-0.5, 0.0, -0.5),
@@ -103,23 +113,81 @@ fn cook_procedural_bastion_pillar_and_hud() -> (usize, usize) {
     });
     let mesh = extract_glb_mesh(&glb).expect("valid procedural .glb mesh");
     let clusters = build_meshlets(&mesh.positions, &mesh.indices).expect("valid quad mesh");
-    let _mrk_bytes = pack_mrk_container(
+    let pillar_id = StableId::from_path("meshes/bastion_pillar.glb");
+    let mrk_bytes = pack_mrk_container(
         AssetKind::MeshletClusterSet,
-        StableId::from_path("meshes/bastion_pillar.glb"),
+        pillar_id,
         &pack_meshlet_set_binary(&clusters),
     );
 
     let basalt_png = encode_rgba8_to_png(4, 4, &[32u8; 4 * 4 * 4]).expect("valid 4x4 PNG");
-    let (_bc7_mrk, _mips) = cook_png_to_mipmapped_bc7_mrk(
-        StableId::from_path("textures/obsidian_basalt.png"),
-        &basalt_png,
-    )
-    .expect("valid BC7 mipmapped texture");
+    let tex_id = StableId::from_path("textures/obsidian_basalt.png");
+    let (bc7_mrk, _mips) =
+        cook_png_to_mipmapped_bc7_mrk(tex_id, &basalt_png).expect("valid BC7 mipmapped texture");
+
+    // Package cooked `.mrk` containers into an LZ4 `.mrkpak` shipping archive (`AST-009`).
+    let mut pak_builder = MrkPackBuilder::new();
+    pak_builder.add_asset(pillar_id, mrk_bytes.clone(), true);
+    pak_builder.add_asset(tex_id, bc7_mrk, true);
+    let pak_blob = pak_builder.build();
+    let archive = MrkPackArchive::open(&pak_blob).expect("valid .mrkpak archive");
+    assert_eq!(
+        archive.extract(pillar_id).expect("extract pillar"),
+        mrk_bytes
+    );
+
+    // Author M3 node-based PBR MaterialGraph -> Slang shader source (`SHD-006`).
     let _basalt_mat = MaterialAsset::standard_opaque("ObsidianBasalt", Vec3::splat(0.12), 0.7);
+    let mut mat_graph = MaterialGraph::new("ObsidianGildedTrim");
+    let c_albedo = mat_graph.add_node(MaterialNode::ConstantVec3(Vec3::new(0.12, 0.12, 0.14)));
+    let c_rough = mat_graph.add_node(MaterialNode::ConstantFloat(0.35));
+    let c_metal = mat_graph.add_node(MaterialNode::ConstantFloat(0.80));
+    let c_emissive = mat_graph.add_node(MaterialNode::ConstantVec3(Vec3::ZERO));
+    let _ = mat_graph.add_node(MaterialNode::PbrOutput {
+        base_color: c_albedo,
+        metallic: c_metal,
+        roughness: c_rough,
+        emissive: c_emissive,
+    });
+    let _slang_code = mat_graph
+        .emit_slang_shader("csEvalBastionTrim")
+        .expect("acyclic material graph");
+
+    // Build M4 `HighEnd` virtualized Meshlet LOD DAG (`REN-H01`).
+    let leaf_bounds: Vec<(Vec3, f32)> = clusters
+        .iter()
+        .map(|c| (c.bound_center, c.bound_radius))
+        .chain([
+            (Vec3::new(-6.0, 1.5, -12.0), 1.2),
+            (Vec3::new(6.0, 1.5, -12.0), 1.2),
+            (Vec3::new(0.0, 4.5, -20.0), 3.0),
+        ])
+        .collect();
+    let dag = MeshletLodDag::build_from_leaf_bounds(&leaf_bounds);
     let _vis_sample = VisibilityId64::pack(0, 0, 1);
     let _hiz = HiZPyramid::build_from_reverse_z(4, 4, &[0.5_f32; 16]);
 
-    let mut hud = UiTree::new(1.25);
+    (clusters.len(), dag.nodes().len())
+}
+
+fn build_bastion_accessible_hud(meshlet_count: usize) -> usize {
+    let a11y = AccessibilitySettings {
+        ui_scale: 1.25,
+        color_blind_mode: ColorBlindMode::Deuteranopia,
+        captions_enabled: true,
+        sfx_captions_enabled: true,
+        motion_intensity_scale: 0.85,
+    };
+    let mut captions = CaptionQueue::new();
+    captions.push(
+        &a11y,
+        "Citadel Warden",
+        "The obsidian braziers awaken.",
+        false,
+        4.0,
+    );
+
+    let mut hud = UiTree::new(a11y.ui_scale);
     let _ = hud.add_child(
         UiNodeId(0),
         AccessRole::Heading,
@@ -137,7 +205,7 @@ fn cook_procedural_bastion_pillar_and_hud() -> (usize, usize) {
             active_tier: RenderTier::HighEnd,
             avg_frame_ms: 2.1,
             p95_frame_ms: 2.8,
-            visible_meshlets: clusters.len() as u32,
+            visible_meshlets: meshlet_count as u32,
             culled_meshlets: 0,
             aliased_vram_saved_bytes: 21 * 1024 * 1024,
             active_audio_voices: 1,
@@ -147,13 +215,10 @@ fn cook_procedural_bastion_pillar_and_hud() -> (usize, usize) {
         2160.0,
         1.0,
     );
-    (
-        clusters.len(),
-        hud.export_accessibility_tree().len() + diag.quad_count,
-    )
+    hud.export_accessibility_tree().len() + diag.quad_count + captions.active_captions().len()
 }
 
-fn seed_bastion_world_and_scene() -> (World, Entity, DeterministicSchedule) {
+fn seed_bastion_world_and_studio_pie() -> (World, Entity, DeterministicSchedule) {
     let mut world = World::new();
     let player_entity = world.spawn();
     world
@@ -192,23 +257,19 @@ fn seed_bastion_world_and_scene() -> (World, Entity, DeterministicSchedule) {
         },
     );
 
-    let mut citadel = Scene::new(SceneId(1), "Obsidian Citadel", "scenes/citadel.mrk");
-    let courtyard = citadel
-        .add_child_node(
-            0,
-            "CourtyardSector",
-            Transform::from_xyz(0.0, 0.0, -8.0),
-            None,
-        )
-        .expect("root node exists");
-    citadel
-        .add_child_node(
-            courtyard,
-            "PlayerSpawnAnchor",
-            Transform::from_xyz(0.0, 2.0, 8.0),
-            Some(player_entity),
-        )
-        .expect("courtyard node exists");
+    let mut citadel =
+        deserialize_scene_from_mrks(CITADEL_SCENE_MRKS).expect("valid citadel.mrks text scene");
+
+    // Verify M3 `StudioEditor` instant Play-in-Editor (`PIE`) snapshot & bit-exact restore (`TOOL-004`).
+    let mut studio = StudioEditor::new();
+    let baseline_hash = world.state_hash();
+    assert!(studio.enter_play_in_editor(&citadel, &world));
+    let temp_probe = world.spawn();
+    world
+        .transforms
+        .insert(temp_probe, Transform::from_xyz(99.0, 99.0, 99.0));
+    assert!(studio.stop_play_in_editor(&mut citadel, &mut world));
+    assert_eq!(world.state_hash(), baseline_hash);
 
     let mut scenes = SceneManager::new();
     scenes.register_scene(citadel);
@@ -276,11 +337,55 @@ fn init_director_vm(world: &mut World, input: &monorok_input::DeterministicInput
     vm
 }
 
-/// Executes `ticks` deterministic frames of the Bastion vertical slice.
+fn step_high_end_rt_and_restir(
+    accel: &mut AccelStructureManager,
+    gi_cache: &mut WorldRadianceCache,
+    static_blas: monorok_render::BlasId,
+    skin_blas: monorok_render::BlasId,
+    rng: &mut DeterministicRng,
+    player_pos: Vec3,
+) -> Vec3 {
+    let _ = accel.queue_skinned_refit(skin_blas);
+    let _ = accel.build_frame_tlas(&[
+        TlasInstance {
+            blas: static_blas,
+            world_from_local: Mat4::IDENTITY,
+            instance_custom_index: 0,
+            mask: 0xFF,
+        },
+        TlasInstance {
+            blas: skin_blas,
+            world_from_local: Mat4::from_scale_rotation_translation(
+                Vec3::ONE,
+                Quat::IDENTITY,
+                player_pos,
+            ),
+            instance_custom_index: 1,
+            mask: 0xFF,
+        },
+    ]);
+
+    let mut reservoir = RestirReservoir::new();
+    for brazier_x in [-6.0_f32, 6.0_f32] {
+        let sample = RestirSample {
+            emitter_position: Vec3::new(brazier_x, 1.5, -12.0),
+            radiance: Vec3::new(14.0, 9.5, 4.0),
+            target_pdf: 3.2,
+        };
+        let _ = reservoir.update(sample, 6.4, rng);
+    }
+    reservoir.clamp_confidence(20);
+    let direct_rad = reservoir.finalize_weight();
+    gi_cache.inject_radiance(player_pos, direct_rad * 0.25);
+    gi_cache.query_irradiance(player_pos)
+}
+
+/// Executes `ticks` deterministic frames of the Bastion M0–M4 vertical slice.
 ///
 /// # Panics
 /// Panics if device texture allocation, script setup, or command submission fails.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
     let mut clock = FixedClock::new(FixedClock::HZ_60_NANOS);
     let env = SceneEnvironment::default();
@@ -295,13 +400,16 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
     );
     let mut action_map = configure_action_map();
     let mut raw_input = RawInputState::new();
-    let (cooked_meshlets, a11y_ui_nodes) = cook_procedural_bastion_pillar_and_hud();
-    let (mut world, player_entity, mut schedule) = seed_bastion_world_and_scene();
+    let mut jump_buffer = InputBuffer::new();
+    let mut coyote = CoyoteTimer::new(6);
+
+    let (cooked_meshlets, dag_lod_nodes) = cook_bastion_pak_materials_and_high_end_dag();
+    let a11y_ui_nodes = build_bastion_accessible_hud(cooked_meshlets);
+    let (mut world, player_entity, mut schedule) = seed_bastion_world_and_studio_pie();
     let (mut jolt, crate_body) = seed_bastion_physics();
     let controller = CharacterController::default();
 
     let mut luau_vm = init_director_vm(&mut world, &action_map.sample_frame(&raw_input, 0));
-
     let mut audio_mixer = SpatialAudioMixer::new(DEFAULT_SAMPLE_RATE, 4_200.0, -18.0, 0.32, -4.5);
     let mono_block = [0.25f32; 128];
     let mut stereo_block = [0.0f32; 256];
@@ -315,6 +423,13 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
         .unaliased_transient_bytes
         .saturating_sub(fg_report.aliased_transient_bytes);
 
+    let mut accel = AccelStructureManager::new();
+    let static_blas = accel.register_static_blas(4_096);
+    let skin_blas = accel.register_skinned_blas(1_024);
+    let mut gi_cache = WorldRadianceCache::new(2.0);
+    let mut restir_rng = DeterministicRng::new(0xBA57_1004);
+    let mut head_gaze = Quat::IDENTITY;
+
     let mut extract_packet = RenderExtractPacket::default();
     let mut replay = ReplayLog::new(0x4D4F_4E4F);
     let dt = clock.dt_seconds();
@@ -324,12 +439,21 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
     for tick in 0..ticks {
         platform.poll_os_input(&mut raw_input, tick);
         let input_frame = action_map.sample_frame_stateful(&raw_input, tick);
+        jump_buffer.record_frame(&input_frame);
+
+        let player_pos_pre = world
+            .entity(player_entity)
+            .map_or(Vec3::ZERO, monorok_ecs::EntityView::position);
+        let probe_pre =
+            controller.move_and_slide(&jolt, player_pos_pre, Vec3::new(0.0, -0.05, 0.0));
+        coyote.update(probe_pre.grounded);
 
         if let Some(vel) = world.velocities.get_mut_tracked(player_entity, tick) {
             vel.linear.z = -input_frame.axis_f32(ACTION_MOVE_FORWARD) * 5.0;
             vel.linear.x = input_frame.axis_f32(ACTION_STRAFE) * 4.0;
-            if input_frame.just_pressed(ACTION_JUMP) {
+            if coyote.can_jump() && jump_buffer.consume_buffered_press(ACTION_JUMP, tick, 8) {
                 vel.linear.y = 4.5;
+                coyote.consume();
             }
         }
 
@@ -345,7 +469,6 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
         schedule.step(&mut world, dt);
         let jolt_step = jolt.step_deterministic(dt);
 
-        // Evaluate kinematic character ground check & analytical foot IK target.
         let player_pos = world
             .entity(player_entity)
             .map_or(Vec3::ZERO, monorok_ecs::EntityView::position);
@@ -356,6 +479,22 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
             0.45,
             Vec3::new(player_pos.x, 0.0, player_pos.z),
             player_pos + Vec3::NEG_Z,
+        );
+        head_gaze = solve_damped_look_at_quat(
+            head_gaze,
+            player_pos + Vec3::new(0.0, 1.6, 0.0),
+            Vec3::new(0.0, 4.5, -20.0),
+            1.1,
+            12.0,
+            dt,
+        );
+        let gi_irradiance = step_high_end_rt_and_restir(
+            &mut accel,
+            &mut gi_cache,
+            static_blas,
+            skin_blas,
+            &mut restir_rng,
+            player_pos,
         );
 
         update_bastion_spatial_audio(&jolt, crate_body, player_pos, &mut audio_mixer);
@@ -371,6 +510,8 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
             digest.write_u64(h);
         }
         digest.write_vec3(foot_ik);
+        digest.write_quat(head_gaze);
+        digest.write_vec3(gi_irradiance);
         last_combined_digest = digest.finish();
         replay.record_frame(input_frame, last_combined_digest);
     }
@@ -381,6 +522,7 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
         compiled_barriers: fg_report.total_barriers,
         aliased_vram_saved_bytes,
         cooked_meshlets,
+        dag_lod_nodes,
         a11y_ui_nodes,
         sun_illuminance_lux: env.sun_illuminance_lux as u32,
         final_combined_digest: last_combined_digest,
@@ -426,20 +568,26 @@ fn main() {
         "Monorok deterministic replay invariant violated"
     );
 
-    let hw_probe = Vulkan13Device::new_hardware_or_headless(false);
-    println!("Monorok Engine — game-bastion vertical slice verified");
+    let vk_probe = Vulkan13Device::new_hardware_or_headless(false);
+    let dx12_probe = Dx12Device::new_hardware_or_headless(false);
+    println!("Monorok Engine — game-bastion M0–M4 vertical slice verified");
     println!(
-        "  Backend adapter       : {} (live_hw={})",
-        hw_probe.adapter_name(),
-        hw_probe.is_hardware_backed()
+        "  Vulkan 1.3 adapter    : {} (live_hw={})",
+        vk_probe.adapter_name(),
+        vk_probe.is_hardware_backed()
     );
     println!(
-        "  Ticks simulated       : {} (60 Hz fixed clock + Luau director)",
+        "  DirectX 12 adapter    : {} (live_hw={})",
+        dx12_probe.adapter_name(),
+        dx12_probe.is_hardware_backed()
+    );
+    println!(
+        "  Ticks simulated       : {} (60 Hz fixed clock + Luau director + Studio PIE)",
         run_a.ticks_executed
     );
     println!(
-        "  Cooked .mrk / UI A11y : {} meshlet(s) · {} semantic UI node(s)",
-        run_a.cooked_meshlets, run_a.a11y_ui_nodes
+        "  Meshlets / DAG / A11y : {} meshlet(s) · {} DAG node(s) · {} UI/caption item(s)",
+        run_a.cooked_meshlets, run_a.dag_lod_nodes, run_a.a11y_ui_nodes
     );
     println!("  Compiled RHI barriers : {}", run_a.compiled_barriers);
     println!(
@@ -470,6 +618,7 @@ mod tests {
         assert_eq!(first.gpu_fence_value, 60);
         assert!(first.compiled_barriers >= 5);
         assert!(first.aliased_vram_saved_bytes > 0);
-        assert!(first.a11y_ui_nodes >= 2);
+        assert!(first.dag_lod_nodes >= 7);
+        assert!(first.a11y_ui_nodes >= 3);
     }
 }
