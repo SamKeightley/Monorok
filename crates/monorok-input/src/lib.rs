@@ -5,6 +5,10 @@
 //! deterministic `[-1000, 1000]` fixed-point frames with context-layer masking and radial
 //! stick deadzones.
 
+pub mod buffering;
+
+pub use buffering::{CoyoteTimer, InputBuffer};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use monorok_core::{Fnv64Hasher, Vec2};
@@ -509,5 +513,39 @@ mod tests {
         let diag = std::f32::consts::FRAC_1_SQRT_2;
         let (qx, qy) = quantize_radial_2d(Vec2::new(diag, diag), 0.10);
         assert!((qx - qy).abs() <= 1 && qx > 650);
+    }
+
+    #[test]
+    fn jump_buffer_coyote_timer_chords_and_binding_roundtrip_work_cleanly() {
+        let mut map = ActionMap::new();
+        let jump = ActionId(1);
+        let dash = ActionId(2);
+        map.register_action(jump, "Jump", ActionKind::Digital, 0.1);
+        map.bind(jump, InputSource::Key(KeyCode::Space), 1.0);
+        map.register_action(dash, "Dash", ActionKind::Digital, 0.1);
+        map.bind(dash, InputSource::Key(KeyCode::ShiftLeft), 1.0);
+
+        let exported = map.export_bindings_text();
+        let mut reimported = ActionMap::import_bindings_text(&exported);
+
+        let mut raw = RawInputState::new();
+        raw.press_key(KeyCode::Space);
+        raw.press_key(KeyCode::ShiftLeft);
+        let f10 = reimported.sample_frame_stateful(&raw, 10);
+
+        let mut buf = InputBuffer::new();
+        buf.record_frame(&f10);
+        assert!(InputBuffer::is_chord_just_pressed(&[jump, dash], &f10));
+        assert_eq!(buf.hold_ticks(jump), 1);
+        // Player pressed jump 4 ticks before landing (`14 - 10 <= 6` window) -> consumed!
+        assert!(buf.consume_buffered_press(jump, 14, 6));
+        assert!(!buf.consume_buffered_press(jump, 14, 6));
+
+        let mut coyote = CoyoteTimer::new(5);
+        coyote.update(true);
+        coyote.update(false);
+        assert!(coyote.can_jump());
+        coyote.consume();
+        assert!(!coyote.can_jump());
     }
 }
