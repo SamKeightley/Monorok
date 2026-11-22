@@ -1,0 +1,12 @@
+[package]
+name = "monorok-rhi-metal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+monorok-core = { workspace = true }
+monorok-rhi = { workspace = true }
+
+[lints]
+workspace = true

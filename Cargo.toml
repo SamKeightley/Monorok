@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/monorok-core",
+  "crates/monorok-ecs",
+  "crates/monorok-scene",
+  "crates/monorok-input",
+  "crates/monorok-jolt",
+  "crates/monorok-audio",
+  "crates/monorok-rhi",
+  "crates/monorok-render",
+  "crates/monorok-rhi-dx12",
+  "crates/monorok-rhi-vk",
+  "crates/monorok-rhi-metal",
+  "crates/monorok-platform",
+  "crates/monorok-replay",
+  "games/game-bastion",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/OctoKeights/Monorok"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.dependencies]
+monorok-core = { path = "crates/monorok-core" }
+monorok-ecs = { path = "crates/monorok-ecs" }
+monorok-scene = { path = "crates/monorok-scene" }
+monorok-input = { path = "crates/monorok-input" }
+monorok-jolt = { path = "crates/monorok-jolt" }
+monorok-audio = { path = "crates/monorok-audio" }
+monorok-rhi = { path = "crates/monorok-rhi" }
+monorok-render = { path = "crates/monorok-render" }
+monorok-rhi-dx12 = { path = "crates/monorok-rhi-dx12" }
+monorok-rhi-vk = { path = "crates/monorok-rhi-vk" }
+monorok-rhi-metal = { path = "crates/monorok-rhi-metal" }
+monorok-platform = { path = "crates/monorok-platform" }
+monorok-replay = { path = "crates/monorok-replay" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

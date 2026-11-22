@@ -1,0 +1,21 @@
+[package]
+name = "game-bastion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+monorok-core = { workspace = true }
+monorok-ecs = { workspace = true }
+monorok-scene = { workspace = true }
+monorok-input = { workspace = true }
+monorok-jolt = { workspace = true }
+monorok-audio = { workspace = true }
+monorok-rhi = { workspace = true }
+monorok-render = { workspace = true }
+monorok-rhi-vk = { workspace = true }
+monorok-platform = { workspace = true }
+monorok-replay = { workspace = true }
+
+[lints]
+workspace = true
