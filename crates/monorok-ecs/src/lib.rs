@@ -1,18 +1,35 @@
 #![forbid(unsafe_code)]
-//! `monorok-ecs`: Deterministic Sparse-Set Entity Component System.
-//! Guarantees ascending entity-index iteration order across all platforms
-//! with zero `HashMap` seed variance and zero `unsafe` pointer aliasing.
+//! `monorok-ecs`: Deterministic Entity Component System with object-like `EntityView` handles,
+//! change-tracked contiguous component columns, extensible custom `Component` storage,
+//! deferred `CommandBuffer` sync points (`ENT-004`), component reflection (`ENT-005`),
+//! parent-child hierarchy components (`ENT-006`), and canonical frame schedules (`API-006`).
 
-use monorok_core::{Fnv64Hasher, GenerationId, Vec3};
+use std::any::{Any, TypeId};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::fmt;
 
+use monorok_core::{Fnv64Hasher, GenerationId, Mat4, Quat, StableId, Vec3};
+
+/// Generational entity handle (`HND-001`, `ENT-002`).
 pub type Entity = GenerationId;
 
-/// Deterministic sparse-set component storage keyed by `Entity` index.
+/// Blanket trait implemented automatically for all thread-safe debuggable component types.
+pub trait Component: Any + Send + Sync + fmt::Debug {}
+impl<T: Any + Send + Sync + fmt::Debug> Component for T {}
+
+// ============================================================================
+// Change-Tracked Deterministic SparseSet (`ENT-001`, `ENT-003`, `ENT-007`)
+// ============================================================================
+
+/// Contiguous dense component column keyed by `Entity` index in deterministic ascending order,
+/// with per-slot change-detection tick stamps (`ENT-007`).
 #[derive(Clone, Debug)]
 pub struct SparseSet<T> {
     sparse: Vec<Option<usize>>,
     dense_entities: Vec<Entity>,
     dense_values: Vec<T>,
+    changed_ticks: Vec<u64>,
 }
 
 impl<T> Default for SparseSet<T> {
@@ -22,23 +39,46 @@ impl<T> Default for SparseSet<T> {
 }
 
 impl<T> SparseSet<T> {
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             sparse: Vec::new(),
             dense_entities: Vec::new(),
             dense_values: Vec::new(),
+            changed_ticks: Vec::new(),
         }
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.dense_values.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.dense_values.is_empty()
     }
 
+    #[must_use]
+    pub fn entities(&self) -> &[Entity] {
+        &self.dense_entities
+    }
+
+    #[must_use]
+    pub fn values(&self) -> &[T] {
+        &self.dense_values
+    }
+
+    pub fn values_mut(&mut self) -> &mut [T] {
+        &mut self.dense_values
+    }
+
     pub fn insert(&mut self, entity: Entity, value: T) {
+        self.insert_tracked(entity, value, 0);
+    }
+
+    /// Inserts or overwrites `entity`'s component and records `tick` as its last-modified tick (`ENT-007`).
+    pub fn insert_tracked(&mut self, entity: Entity, value: T, tick: u64) {
         let idx = entity.index as usize;
         if idx >= self.sparse.len() {
             self.sparse.resize(idx + 1, None);
@@ -46,9 +86,10 @@ impl<T> SparseSet<T> {
         if let Some(dense_idx) = self.sparse[idx] {
             self.dense_entities[dense_idx] = entity;
             self.dense_values[dense_idx] = value;
+            self.changed_ticks[dense_idx] = tick;
             return;
         }
-        // Maintain sorted ascending entity index order in dense arrays for deterministic iteration
+        // Maintain sorted ascending entity index order in dense arrays for deterministic iteration.
         let insert_pos = self
             .dense_entities
             .binary_search_by_key(&entity.index, |e| e.index)
@@ -56,6 +97,7 @@ impl<T> SparseSet<T> {
 
         self.dense_entities.insert(insert_pos, entity);
         self.dense_values.insert(insert_pos, value);
+        self.changed_ticks.insert(insert_pos, tick);
         for (d_idx, ent) in self.dense_entities.iter().enumerate().skip(insert_pos) {
             self.sparse[ent.index as usize] = Some(d_idx);
         }
@@ -69,6 +111,7 @@ impl<T> SparseSet<T> {
         }
         self.sparse[idx] = None;
         self.dense_entities.remove(dense_idx);
+        self.changed_ticks.remove(dense_idx);
         let removed = self.dense_values.remove(dense_idx);
         for (d_idx, ent) in self.dense_entities.iter().enumerate().skip(dense_idx) {
             self.sparse[ent.index as usize] = Some(d_idx);
@@ -76,6 +119,12 @@ impl<T> SparseSet<T> {
         Some(removed)
     }
 
+    #[must_use]
+    pub fn contains(&self, entity: Entity) -> bool {
+        self.get(entity).is_some()
+    }
+
+    #[must_use]
     pub fn get(&self, entity: Entity) -> Option<&T> {
         let dense_idx = (*self.sparse.get(entity.index as usize)?)?;
         if self.dense_entities[dense_idx] == entity {
@@ -85,10 +134,33 @@ impl<T> SparseSet<T> {
         }
     }
 
+    #[must_use]
     pub fn get_mut(&mut self, entity: Entity) -> Option<&mut T> {
         let dense_idx = (*self.sparse.get(entity.index as usize)?)?;
         if self.dense_entities[dense_idx] == entity {
             Some(&mut self.dense_values[dense_idx])
+        } else {
+            None
+        }
+    }
+
+    /// Mutably borrows `entity`'s component while stamping `current_tick` for change detection (`ENT-007`).
+    #[must_use]
+    pub fn get_mut_tracked(&mut self, entity: Entity, current_tick: u64) -> Option<&mut T> {
+        let dense_idx = (*self.sparse.get(entity.index as usize)?)?;
+        if self.dense_entities[dense_idx] == entity {
+            self.changed_ticks[dense_idx] = current_tick;
+            Some(&mut self.dense_values[dense_idx])
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn changed_tick(&self, entity: Entity) -> Option<u64> {
+        let dense_idx = (*self.sparse.get(entity.index as usize)?)?;
+        if self.dense_entities[dense_idx] == entity {
+            Some(self.changed_ticks[dense_idx])
         } else {
             None
         }
@@ -107,31 +179,167 @@ impl<T> SparseSet<T> {
             .copied()
             .zip(self.dense_values.iter_mut())
     }
+
+    /// Iterates only components inserted or mutably tracked strictly after `since_tick` (`ENT-007`).
+    pub fn iter_changed_since(&self, since_tick: u64) -> impl Iterator<Item = (Entity, &T)> {
+        self.dense_entities
+            .iter()
+            .copied()
+            .zip(self.dense_values.iter())
+            .zip(self.changed_ticks.iter().copied())
+            .filter_map(move |((entity, value), tick)| {
+                (tick > since_tick).then_some((entity, value))
+            })
+    }
 }
 
-/// Spatial position, yaw orientation, and uniform scale in world or local space.
+trait ErasedColumn: fmt::Debug + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn remove_entity(&mut self, entity: Entity);
+    fn contains_entity(&self, entity: Entity) -> bool;
+}
+
+impl<T: Component> ErasedColumn for SparseSet<T> {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn remove_entity(&mut self, entity: Entity) {
+        self.remove(entity);
+    }
+
+    fn contains_entity(&self, entity: Entity) -> bool {
+        self.contains(entity)
+    }
+}
+
+// ============================================================================
+// Built-In Core Components (`MATH-002`, `ENT-006`, `PHY-003`)
+// ============================================================================
+
+/// Full 3D spatial translation, unit-quaternion orientation, and non-uniform scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
     pub position: Vec3,
-    pub rotation_y: f32,
-    pub scale: f32,
+    pub rotation: Quat,
+    pub scale: Vec3,
 }
 
 impl Default for Transform {
     fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Transform {
+    pub const IDENTITY: Self = Self {
+        position: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+    };
+
+    #[must_use]
+    pub const fn from_xyz(x: f32, y: f32, z: f32) -> Self {
+        Self::from_position(Vec3::new(x, y, z))
+    }
+
+    #[must_use]
+    pub const fn from_position(position: Vec3) -> Self {
         Self {
-            position: Vec3::ZERO,
-            rotation_y: 0.0,
-            scale: 1.0,
+            position,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        }
+    }
+
+    #[must_use]
+    pub fn with_rotation_y(mut self, yaw_radians: f32) -> Self {
+        self.rotation = Quat::from_rotation_y(yaw_radians);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_uniform_scale(mut self, uniform: f32) -> Self {
+        self.scale = Vec3::splat(uniform);
+        self
+    }
+
+    #[must_use]
+    pub fn forward(&self) -> Vec3 {
+        self.rotation * Vec3::NEG_Z
+    }
+
+    #[must_use]
+    pub fn right(&self) -> Vec3 {
+        self.rotation * Vec3::X
+    }
+
+    #[must_use]
+    pub fn up(&self) -> Vec3 {
+        self.rotation * Vec3::Y
+    }
+
+    #[must_use]
+    pub fn to_matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.position)
+    }
+
+    /// Composes `self` (parent world transform) with `child` (local transform).
+    #[must_use]
+    pub fn mul_transform(&self, child: &Self) -> Self {
+        let scaled_offset = self.scale.component_mul(child.position);
+        Self {
+            position: self.position + (self.rotation * scaled_offset),
+            rotation: (self.rotation * child.rotation).normalize(),
+            scale: self.scale.component_mul(child.scale),
+        }
+    }
+
+    /// Smoothly blends between `self` (previous tick) and `next` (current tick) by `alpha` (`PHY-003`).
+    #[must_use]
+    pub fn interpolate(&self, next: &Self, alpha: f32) -> Self {
+        let t = alpha.clamp(0.0, 1.0);
+        Self {
+            position: self.position.lerp(next.position, t),
+            rotation: self.rotation.slerp(next.rotation, t),
+            scale: self.scale.lerp(next.scale, t),
         }
     }
 }
 
-/// Linear velocity integrated each fixed simulation tick.
+/// Previous fixed-tick transform snapshot used for jitter-free render extraction (`PHY-003`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PreviousTransform(pub Transform);
+
+/// Linear and angular velocity integrated each fixed simulation tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Velocity {
     pub linear: Vec3,
+    pub angular_y: f32,
 }
+
+impl Velocity {
+    #[must_use]
+    pub const fn from_linear(linear: Vec3) -> Self {
+        Self {
+            linear,
+            angular_y: 0.0,
+        }
+    }
+}
+
+/// Parent relationship component for ECS-native hierarchies (`ENT-006`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parent(pub Entity);
+
+/// Ordered child list component for ECS-native hierarchies (`ENT-006`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Children(pub Vec<Entity>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RigidBodyMode {
@@ -169,38 +377,260 @@ pub struct AudioEmitter {
     pub attenuation: f32,
 }
 
-/// Complete deterministic ECS World holding generational entities and core component sets.
-#[derive(Clone, Debug, Default)]
+// ============================================================================
+// Component Reflection Metadata (`ENT-005`)
+// ============================================================================
+
+/// Scalar/composite field type reflected for editor inspectors and serialization (`ENT-005`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReflectedFieldKind {
+    Bool,
+    U16,
+    U32,
+    F32,
+    Vec3,
+    Quat,
+    EntityHandle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldMeta {
+    pub name: &'static str,
+    pub kind: ReflectedFieldKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentMeta {
+    pub type_name: &'static str,
+    pub stable_id: StableId,
+    pub fields: Vec<FieldMeta>,
+}
+
+/// Runtime component reflection registry driving editor inspectors, schemas, and scene serialization (`ENT-005`).
+#[derive(Clone, Debug)]
+pub struct ReflectionRegistry {
+    components: BTreeMap<StableId, ComponentMeta>,
+}
+
+impl Default for ReflectionRegistry {
+    fn default() -> Self {
+        Self::with_builtins()
+    }
+}
+
+impl ReflectionRegistry {
+    #[must_use]
+    pub fn with_builtins() -> Self {
+        let mut reg = Self {
+            components: BTreeMap::new(),
+        };
+        reg.register(
+            "Transform",
+            vec![
+                FieldMeta {
+                    name: "position",
+                    kind: ReflectedFieldKind::Vec3,
+                },
+                FieldMeta {
+                    name: "rotation",
+                    kind: ReflectedFieldKind::Quat,
+                },
+                FieldMeta {
+                    name: "scale",
+                    kind: ReflectedFieldKind::Vec3,
+                },
+            ],
+        );
+        reg.register(
+            "Velocity",
+            vec![
+                FieldMeta {
+                    name: "linear",
+                    kind: ReflectedFieldKind::Vec3,
+                },
+                FieldMeta {
+                    name: "angular_y",
+                    kind: ReflectedFieldKind::F32,
+                },
+            ],
+        );
+        reg.register(
+            "Renderable",
+            vec![
+                FieldMeta {
+                    name: "meshlet_asset_id",
+                    kind: ReflectedFieldKind::U32,
+                },
+                FieldMeta {
+                    name: "material_slot",
+                    kind: ReflectedFieldKind::U32,
+                },
+                FieldMeta {
+                    name: "cast_shadows",
+                    kind: ReflectedFieldKind::Bool,
+                },
+                FieldMeta {
+                    name: "visible",
+                    kind: ReflectedFieldKind::Bool,
+                },
+            ],
+        );
+        reg
+    }
+
+    pub fn register(&mut self, type_name: &'static str, fields: Vec<FieldMeta>) -> StableId {
+        let stable_id = StableId::from_path(type_name);
+        self.components.insert(
+            stable_id,
+            ComponentMeta {
+                type_name,
+                stable_id,
+                fields,
+            },
+        );
+        stable_id
+    }
+
+    #[must_use]
+    pub fn get_by_name(&self, type_name: &str) -> Option<&ComponentMeta> {
+        self.components.get(&StableId::from_path(type_name))
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.components.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.components.is_empty()
+    }
+}
+
+// ============================================================================
+// Archetype Summary & Friendly Object-Like `EntityView` (`ENT-001`, `ENT-002`)
+// ============================================================================
+
+/// Bitmask summary of built-in component membership grouping entities by shape (`ENT-001`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArchetypeMask(pub u16);
+
+impl ArchetypeMask {
+    pub const TRANSFORM: u16 = 1 << 0;
+    pub const VELOCITY: u16 = 1 << 1;
+    pub const PHYSICS: u16 = 1 << 2;
+    pub const RENDERABLE: u16 = 1 << 3;
+    pub const AUDIO: u16 = 1 << 4;
+    pub const HIERARCHY: u16 = 1 << 5;
+    pub const CUSTOM: u16 = 1 << 6;
+}
+
+/// Object-like read-only entity view (`DESIGN.md` §6.1, `ENT-002`, `API-003`).
+#[derive(Clone, Copy, Debug)]
+pub struct EntityView<'w> {
+    entity: Entity,
+    world: &'w World,
+}
+
+impl<'w> EntityView<'w> {
+    #[must_use]
+    pub const fn id(self) -> Entity {
+        self.entity
+    }
+
+    #[must_use]
+    pub fn transform(self) -> Option<&'w Transform> {
+        self.world.transforms.get(self.entity)
+    }
+
+    #[must_use]
+    pub fn position(self) -> Vec3 {
+        self.transform().map_or(Vec3::ZERO, |t| t.position)
+    }
+
+    #[must_use]
+    pub fn forward(self) -> Vec3 {
+        self.transform().map_or(Vec3::NEG_Z, Transform::forward)
+    }
+
+    #[must_use]
+    pub fn velocity(self) -> Option<&'w Velocity> {
+        self.world.velocities.get(self.entity)
+    }
+
+    #[must_use]
+    pub fn is_grounded(self) -> bool {
+        self.world
+            .physics_bodies
+            .get(self.entity)
+            .is_some_and(|b| b.grounded)
+    }
+
+    #[must_use]
+    pub fn custom<T: Component>(self) -> Option<&'w T> {
+        self.world.get_custom::<T>(self.entity)
+    }
+}
+
+// ============================================================================
+// ECS World & Deferred `CommandBuffer` (`ENT-004`, `HND-004`)
+// ============================================================================
+
+/// Complete deterministic ECS World holding generational entities, built-in hot columns,
+/// extensible custom component sets, stable IDs, and reflection metadata.
+#[derive(Debug, Default)]
 pub struct World {
     pub tick: u64,
     generations: Vec<u32>,
     alive: Vec<bool>,
-    free_indices: Vec<u32>,
+    free_indices: BinaryHeap<Reverse<u32>>,
+    live_count: usize,
+    stable_ids: BTreeMap<StableId, Entity>,
+    entity_stable_ids: SparseSet<StableId>,
     pub transforms: SparseSet<Transform>,
+    pub previous_transforms: SparseSet<PreviousTransform>,
     pub velocities: SparseSet<Velocity>,
     pub physics_bodies: SparseSet<PhysicsBody>,
     pub renderables: SparseSet<Renderable>,
     pub audio_emitters: SparseSet<AudioEmitter>,
+    pub parents: SparseSet<Parent>,
+    pub children: SparseSet<Children>,
+    custom_columns: BTreeMap<TypeId, Box<dyn ErasedColumn>>,
+    pub reflection: ReflectionRegistry,
 }
 
 impl World {
-    pub const fn new() -> Self {
+    #[must_use]
+    pub fn new() -> Self {
         Self {
-            tick: 0,
-            generations: Vec::new(),
-            alive: Vec::new(),
-            free_indices: Vec::new(),
-            transforms: SparseSet::new(),
-            velocities: SparseSet::new(),
-            physics_bodies: SparseSet::new(),
-            renderables: SparseSet::new(),
-            audio_emitters: SparseSet::new(),
+            reflection: ReflectionRegistry::with_builtins(),
+            ..Self::default()
         }
     }
 
+    #[must_use]
+    pub const fn entity_count(&self) -> usize {
+        self.live_count
+    }
+
+    #[must_use]
+    pub fn is_alive(&self, entity: Entity) -> bool {
+        let idx = entity.index as usize;
+        idx < self.alive.len() && self.alive[idx] && self.generations[idx] == entity.generation
+    }
+
+    /// Returns the object-like [`EntityView`] surface if `entity` is alive (`ENT-002`).
+    #[must_use]
+    pub fn entity(&self, entity: Entity) -> Option<EntityView<'_>> {
+        self.is_alive(entity).then_some(EntityView {
+            entity,
+            world: self,
+        })
+    }
+
     pub fn spawn(&mut self) -> Entity {
-        if let Some(index) = self.free_indices.first().copied() {
-            self.free_indices.remove(0);
+        self.live_count += 1;
+        if let Some(Reverse(index)) = self.free_indices.pop() {
             self.alive[index as usize] = true;
             Entity {
                 index,
@@ -217,40 +647,181 @@ impl World {
         }
     }
 
+    /// Spawns an entity bound to a persistent [`StableId`] for scene/save-game lookup (`HND-004`).
+    pub fn spawn_with_stable_id(&mut self, stable_id: StableId) -> Entity {
+        let entity = self.spawn();
+        self.stable_ids.insert(stable_id, entity);
+        self.entity_stable_ids
+            .insert_tracked(entity, stable_id, self.tick);
+        entity
+    }
+
+    #[must_use]
+    pub fn resolve_stable_id(&self, stable_id: StableId) -> Option<Entity> {
+        self.stable_ids
+            .get(&stable_id)
+            .copied()
+            .filter(|&e| self.is_alive(e))
+    }
+
     pub fn despawn(&mut self, entity: Entity) -> bool {
         let idx = entity.index as usize;
-        if idx >= self.alive.len()
-            || !self.alive[idx]
-            || self.generations[idx] != entity.generation
-        {
+        if !self.is_alive(entity) {
             return false;
         }
         self.alive[idx] = false;
         self.generations[idx] = self.generations[idx].wrapping_add(1).max(1);
+        self.live_count -= 1;
+
+        if let Some(stable_id) = self.entity_stable_ids.remove(entity) {
+            self.stable_ids.remove(&stable_id);
+        }
+        if let Some(Parent(parent_entity)) = self.parents.remove(entity) {
+            if let Some(Children(siblings)) = self.children.get_mut(parent_entity) {
+                siblings.retain(|&c| c != entity);
+            }
+        }
+        if let Some(Children(kids)) = self.children.remove(entity) {
+            for kid in kids {
+                self.parents.remove(kid);
+            }
+        }
+
         self.transforms.remove(entity);
+        self.previous_transforms.remove(entity);
         self.velocities.remove(entity);
         self.physics_bodies.remove(entity);
         self.renderables.remove(entity);
         self.audio_emitters.remove(entity);
-        self.free_indices.push(entity.index);
-        self.free_indices.sort_unstable();
+        for col in self.custom_columns.values_mut() {
+            col.remove_entity(entity);
+        }
+
+        self.free_indices.push(Reverse(entity.index));
         true
     }
 
-    pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
-        self.alive.iter().enumerate().filter_map(|(i, &is_alive)| {
-            if is_alive {
-                Some(Entity {
-                    index: i as u32,
-                    generation: self.generations[i],
-                })
-            } else {
-                None
+    /// Attaches `child` under `parent` in the ECS hierarchy (`ENT-006`).
+    pub fn set_parent(&mut self, child: Entity, parent: Entity) -> bool {
+        if child == parent || !self.is_alive(child) || !self.is_alive(parent) {
+            return false;
+        }
+        if let Some(Parent(old_parent)) = self.parents.get(child).copied() {
+            if let Some(Children(list)) = self.children.get_mut(old_parent) {
+                list.retain(|&c| c != child);
             }
-        })
+        }
+        self.parents
+            .insert_tracked(child, Parent(parent), self.tick);
+        if let Some(Children(list)) = self.children.get_mut_tracked(parent, self.tick) {
+            if !list.contains(&child) {
+                list.push(child);
+            }
+        } else {
+            self.children
+                .insert_tracked(parent, Children(vec![child]), self.tick);
+        }
+        true
     }
 
-    /// Computes a deterministic 64-bit FNV-1a digest over all live entities and components.
+    /// Inserts an arbitrary user-defined component `T` on `entity`.
+    pub fn insert_custom<T: Component>(&mut self, entity: Entity, component: T) {
+        if !self.is_alive(entity) {
+            return;
+        }
+        let tick = self.tick;
+        let col = self
+            .custom_columns
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Box::new(SparseSet::<T>::new()));
+        if let Some(typed) = col.as_any_mut().downcast_mut::<SparseSet<T>>() {
+            typed.insert_tracked(entity, component, tick);
+        }
+    }
+
+    #[must_use]
+    pub fn get_custom<T: Component>(&self, entity: Entity) -> Option<&T> {
+        let col = self.custom_columns.get(&TypeId::of::<T>())?;
+        col.as_any().downcast_ref::<SparseSet<T>>()?.get(entity)
+    }
+
+    #[must_use]
+    pub fn get_custom_mut<T: Component>(&mut self, entity: Entity) -> Option<&mut T> {
+        let tick = self.tick;
+        let col = self.custom_columns.get_mut(&TypeId::of::<T>())?;
+        col.as_any_mut()
+            .downcast_mut::<SparseSet<T>>()?
+            .get_mut_tracked(entity, tick)
+    }
+
+    #[must_use]
+    pub fn custom_column<T: Component>(&self) -> Option<&SparseSet<T>> {
+        self.custom_columns
+            .get(&TypeId::of::<T>())?
+            .as_any()
+            .downcast_ref::<SparseSet<T>>()
+    }
+
+    /// Computes interpolated visual transform for `entity` at `alpha` in `[0.0, 1.0]` (`PHY-003`).
+    #[must_use]
+    pub fn interpolated_transform(&self, entity: Entity, alpha: f32) -> Option<Transform> {
+        let curr = self.transforms.get(entity)?;
+        if let Some(PreviousTransform(prev)) = self.previous_transforms.get(entity) {
+            Some(prev.interpolate(curr, alpha))
+        } else {
+            Some(*curr)
+        }
+    }
+
+    /// Groups live entities by their built-in [`ArchetypeMask`] counts for diagnostics (`ENT-001`).
+    #[must_use]
+    pub fn archetype_counts(&self) -> BTreeMap<ArchetypeMask, usize> {
+        let mut counts = BTreeMap::new();
+        for entity in self.entities() {
+            let mut bits = 0u16;
+            if self.transforms.contains(entity) {
+                bits |= ArchetypeMask::TRANSFORM;
+            }
+            if self.velocities.contains(entity) {
+                bits |= ArchetypeMask::VELOCITY;
+            }
+            if self.physics_bodies.contains(entity) {
+                bits |= ArchetypeMask::PHYSICS;
+            }
+            if self.renderables.contains(entity) {
+                bits |= ArchetypeMask::RENDERABLE;
+            }
+            if self.audio_emitters.contains(entity) {
+                bits |= ArchetypeMask::AUDIO;
+            }
+            if self.parents.contains(entity) || self.children.contains(entity) {
+                bits |= ArchetypeMask::HIERARCHY;
+            }
+            if self
+                .custom_columns
+                .values()
+                .any(|col| col.contains_entity(entity))
+            {
+                bits |= ArchetypeMask::CUSTOM;
+            }
+            *counts.entry(ArchetypeMask(bits)).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.alive
+            .iter()
+            .enumerate()
+            .filter(|&(_, &is_alive)| is_alive)
+            .map(|(i, _)| Entity {
+                index: i as u32,
+                generation: self.generations[i],
+            })
+    }
+
+    /// Computes a deterministic 64-bit FNV-1a digest over all live entities and core components.
+    #[must_use]
     pub fn state_hash(&self) -> u64 {
         let mut hasher = Fnv64Hasher::new();
         hasher.write_u64(self.tick);
@@ -259,10 +830,12 @@ impl World {
             hasher.write_u32(entity.generation);
             if let Some(t) = self.transforms.get(entity) {
                 hasher.write_vec3(t.position);
-                hasher.write_quantized_f32(t.rotation_y);
+                hasher.write_quat(t.rotation);
+                hasher.write_vec3(t.scale);
             }
             if let Some(v) = self.velocities.get(entity) {
                 hasher.write_vec3(v.linear);
+                hasher.write_quantized_f32(v.angular_y);
             }
             if let Some(p) = self.physics_bodies.get(entity) {
                 hasher.write_u32(u32::from(p.grounded));
@@ -277,32 +850,114 @@ impl World {
     }
 }
 
-/// Trait implemented by deterministic fixed-timestep ECS systems.
-pub trait DeterministicSystem: Send + Sync {
-    fn name(&self) -> &'static str;
-    fn run(&mut self, world: &mut World, fixed_dt: f32);
+type BoxedWorldCommand = Box<dyn FnOnce(&mut World) + Send>;
+
+/// Deferred structural mutation queue applied at schedule sync points (`ENT-004`).
+#[derive(Default)]
+pub struct CommandBuffer {
+    commands: Vec<BoxedWorldCommand>,
 }
 
-/// Ordered deterministic system pipeline.
+impl fmt::Debug for CommandBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandBuffer")
+            .field("queued_commands", &self.commands.len())
+            .finish()
+    }
+}
+
+impl CommandBuffer {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            commands: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    /// Queues spawning an entity and initializing its components via `init`.
+    pub fn spawn_with<F>(&mut self, init: F)
+    where
+        F: FnOnce(&mut World, Entity) + Send + 'static,
+    {
+        self.commands.push(Box::new(move |world| {
+            let entity = world.spawn();
+            init(world, entity);
+        }));
+    }
+
+    /// Queues despawning `entity` at the next sync point.
+    pub fn despawn(&mut self, entity: Entity) {
+        self.commands.push(Box::new(move |world| {
+            world.despawn(entity);
+        }));
+    }
+
+    /// Queues inserting a custom component `T` onto `entity`.
+    pub fn insert_custom<T: Component>(&mut self, entity: Entity, value: T) {
+        self.commands.push(Box::new(move |world| {
+            world.insert_custom(entity, value);
+        }));
+    }
+
+    /// Applies all queued structural mutations in deterministic FIFO order, retaining capacity.
+    pub fn apply(&mut self, world: &mut World) {
+        for cmd in self.commands.drain(..) {
+            cmd(world);
+        }
+    }
+}
+
+// ============================================================================
+// Deterministic Systems & Canonical Frame Schedule (`API-006`, `GEN-008`)
+// ============================================================================
+
+/// Canonical frame execution stage (`SPEC.md API-006`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScheduleStage {
+    Input,
+    FixedUpdate,
+    Update,
+    LateUpdate,
+    RenderExtract,
+}
+
+/// Trait implemented by deterministic ECS systems.
+pub trait DeterministicSystem: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn run(&mut self, world: &mut World, dt: f32);
+}
+
+/// Ordered deterministic system pipeline for fixed-step simulation.
 #[derive(Default)]
 pub struct DeterministicSchedule {
     systems: Vec<Box<dyn DeterministicSystem>>,
+    command_buffer: CommandBuffer,
 }
 
-impl std::fmt::Debug for DeterministicSchedule {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for DeterministicSchedule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<&'static str> = self.systems.iter().map(|s| s.name()).collect();
         f.debug_struct("DeterministicSchedule")
             .field("systems", &names)
+            .field("command_buffer", &self.command_buffer)
             .finish()
     }
 }
 
 impl DeterministicSchedule {
+    #[must_use]
     pub fn new() -> Self {
-        Self {
-            systems: Vec::new(),
-        }
+        Self::default()
     }
 
     pub fn add_system<S: DeterministicSystem + 'static>(&mut self, system: S) -> &mut Self {
@@ -310,15 +965,80 @@ impl DeterministicSchedule {
         self
     }
 
+    pub fn commands_mut(&mut self) -> &mut CommandBuffer {
+        &mut self.command_buffer
+    }
+
     pub fn step(&mut self, world: &mut World, fixed_dt: f32) {
         for system in &mut self.systems {
             system.run(world, fixed_dt);
         }
+        self.command_buffer.apply(world);
         world.tick += 1;
     }
 }
 
-/// Stage 1: Integrates gravity, linear velocity, ground restitution, and sleep state.
+/// Multi-stage frame schedule implementing `API-006` (`Input -> FixedUpdate -> Update -> LateUpdate -> RenderExtract`).
+#[derive(Default)]
+pub struct FrameSchedule {
+    stages: BTreeMap<ScheduleStage, Vec<Box<dyn DeterministicSystem>>>,
+    commands: CommandBuffer,
+}
+
+impl fmt::Debug for FrameSchedule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameSchedule")
+            .field("stage_count", &self.stages.len())
+            .field("commands", &self.commands)
+            .finish()
+    }
+}
+
+impl FrameSchedule {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_system<S: DeterministicSystem + 'static>(
+        &mut self,
+        stage: ScheduleStage,
+        system: S,
+    ) -> &mut Self {
+        self.stages.entry(stage).or_default().push(Box::new(system));
+        self
+    }
+
+    pub fn run_stage(&mut self, stage: ScheduleStage, world: &mut World, dt: f32) {
+        if let Some(systems) = self.stages.get_mut(&stage) {
+            for sys in systems {
+                sys.run(world, dt);
+            }
+        }
+        self.commands.apply(world);
+    }
+}
+
+/// Stage 0: Snapshots `Transform` into `PreviousTransform` prior to fixed-step integration (`PHY-003`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CapturePreviousTransformSystem;
+
+impl DeterministicSystem for CapturePreviousTransformSystem {
+    fn name(&self) -> &'static str {
+        "CapturePreviousTransformSystem"
+    }
+
+    fn run(&mut self, world: &mut World, _dt: f32) {
+        let tick = world.tick;
+        let transforms = &world.transforms;
+        let prevs = &mut world.previous_transforms;
+        for (entity, &tr) in transforms.iter() {
+            prevs.insert_tracked(entity, PreviousTransform(tr), tick);
+        }
+    }
+}
+
+/// Stage 1: Zero-allocation split-borrow gravity, velocity, ground bounce, and sleep integrator.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PhysicsIntegrationSystem;
 
@@ -328,22 +1048,28 @@ impl DeterministicSystem for PhysicsIntegrationSystem {
     }
 
     fn run(&mut self, world: &mut World, fixed_dt: f32) {
-        let ids: Vec<Entity> = world.entities().collect();
-        for entity in ids {
-            let (Some(body), Some(vel), Some(tr)) = (
-                world.physics_bodies.get_mut(entity),
-                world.velocities.get_mut(entity),
-                world.transforms.get_mut(entity),
+        let tick = world.tick;
+        let bodies = &mut world.physics_bodies;
+        let velocities = &mut world.velocities;
+        let transforms = &mut world.transforms;
+
+        for (entity, body) in bodies.iter_mut() {
+            if body.mode != RigidBodyMode::Dynamic || body.sleeping {
+                continue;
+            }
+            let (Some(vel), Some(tr)) = (
+                velocities.get_mut_tracked(entity, tick),
+                transforms.get_mut_tracked(entity, tick),
             ) else {
                 continue;
             };
 
-            if body.mode != RigidBodyMode::Dynamic || body.sleeping {
-                continue;
-            }
-
             vel.linear.y -= 9.81 * fixed_dt;
-            tr.position = tr.position.add(vel.linear.scale(fixed_dt));
+            tr.position += vel.linear * fixed_dt;
+            if vel.angular_y.abs() > 1e-6 {
+                tr.rotation =
+                    (tr.rotation * Quat::from_rotation_y(vel.angular_y * fixed_dt)).normalize();
+            }
 
             if tr.position.y <= 0.0 {
                 tr.position.y = 0.0;
@@ -366,7 +1092,7 @@ impl DeterministicSystem for PhysicsIntegrationSystem {
     }
 }
 
-/// Stage 2: Updates spatial attenuation and geometric occlusion flags for `AudioEmitter`s.
+/// Stage 2: Zero-allocation split-borrow spatial attenuation and geometric occlusion updater.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AcousticOcclusionSystem {
     pub listener_pos: Vec3,
@@ -378,22 +1104,21 @@ impl DeterministicSystem for AcousticOcclusionSystem {
     }
 
     fn run(&mut self, world: &mut World, _fixed_dt: f32) {
-        let ids: Vec<Entity> = world.entities().collect();
-        for entity in ids {
-            let (Some(tr), Some(emitter)) = (
-                world.transforms.get(entity),
-                world.audio_emitters.get_mut(entity),
-            ) else {
+        let transforms = &world.transforms;
+        let emitters = &mut world.audio_emitters;
+
+        for (entity, emitter) in emitters.iter_mut() {
+            let Some(tr) = transforms.get(entity) else {
                 continue;
             };
-            let dist = tr.position.sub(self.listener_pos).length();
+            let dist = tr.position.distance(self.listener_pos);
             emitter.attenuation = (1.0 / (1.0 + dist * 0.05)).clamp(0.05, 1.0);
             emitter.occluded = tr.position.z < -14.0;
         }
     }
 }
 
-/// Stage 3: Evaluates deterministic distance culling for `Renderable` meshlets.
+/// Stage 3: Zero-allocation split-borrow deterministic distance culling for `Renderable` meshlets.
 #[derive(Clone, Copy, Debug)]
 pub struct RenderCullAndSortSystem {
     pub max_draw_distance: f32,
@@ -414,12 +1139,11 @@ impl DeterministicSystem for RenderCullAndSortSystem {
 
     fn run(&mut self, world: &mut World, _fixed_dt: f32) {
         let max_sq = self.max_draw_distance * self.max_draw_distance;
-        let ids: Vec<Entity> = world.entities().collect();
-        for entity in ids {
-            if let (Some(tr), Some(rend)) = (
-                world.transforms.get(entity),
-                world.renderables.get_mut(entity),
-            ) {
+        let transforms = &world.transforms;
+        let renderables = &mut world.renderables;
+
+        for (entity, rend) in renderables.iter_mut() {
+            if let Some(tr) = transforms.get(entity) {
                 rend.culled = tr.position.length_sq() > max_sq;
             }
         }
@@ -430,23 +1154,20 @@ impl DeterministicSystem for RenderCullAndSortSystem {
 mod tests {
     use super::*;
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Health {
+        hp: i32,
+    }
+
     fn build_seeded_world() -> (World, DeterministicSchedule) {
         let mut world = World::new();
         let e = world.spawn();
-        world.transforms.insert(
-            e,
-            Transform {
-                position: Vec3::new(2.0, 10.0, -8.0),
-                rotation_y: 0.0,
-                scale: 1.0,
-            },
-        );
-        world.velocities.insert(
-            e,
-            Velocity {
-                linear: Vec3::new(0.5, 0.0, 0.0),
-            },
-        );
+        world
+            .transforms
+            .insert(e, Transform::from_xyz(2.0, 10.0, -8.0));
+        world
+            .velocities
+            .insert(e, Velocity::from_linear(Vec3::new(0.5, 0.0, 0.0)));
         world.physics_bodies.insert(
             e,
             PhysicsBody {
@@ -470,6 +1191,7 @@ mod tests {
 
         let mut schedule = DeterministicSchedule::new();
         schedule
+            .add_system(CapturePreviousTransformSystem)
             .add_system(PhysicsIntegrationSystem)
             .add_system(AcousticOcclusionSystem::default())
             .add_system(RenderCullAndSortSystem::default());
@@ -487,5 +1209,42 @@ mod tests {
         }
 
         assert_eq!(world_a.state_hash(), world_b.state_hash());
+    }
+
+    #[test]
+    fn command_buffer_custom_components_and_change_detection_work_together() {
+        let mut world = World::new();
+        let mut cmd = CommandBuffer::new();
+        cmd.spawn_with(|w, e| {
+            w.transforms
+                .insert_tracked(e, Transform::from_xyz(1.0, 2.0, 3.0), 1);
+            w.insert_custom(e, Health { hp: 100 });
+        });
+        cmd.apply(&mut world);
+        assert_eq!(world.entity_count(), 1);
+
+        let e = world.entities().next().unwrap();
+        assert_eq!(
+            world.entity(e).unwrap().custom::<Health>(),
+            Some(&Health { hp: 100 })
+        );
+        assert_eq!(world.transforms.iter_changed_since(0).count(), 1);
+        assert_eq!(world.transforms.iter_changed_since(1).count(), 0);
+
+        world.tick = 5;
+        world.transforms.get_mut_tracked(e, 5).unwrap().position.x = 9.0;
+        assert_eq!(world.transforms.iter_changed_since(2).count(), 1);
+    }
+
+    #[test]
+    fn transform_interpolation_blends_between_fixed_ticks() {
+        let (mut world, mut sched) = build_seeded_world();
+        let e = world.entities().next().unwrap();
+        sched.step(&mut world, 1.0 / 60.0);
+
+        let prev = world.previous_transforms.get(e).unwrap().0.position;
+        let curr = world.transforms.get(e).unwrap().position;
+        let mid = world.interpolated_transform(e, 0.5).unwrap().position;
+        assert!((mid.x - f32::midpoint(prev.x, curr.x)).abs() < 1e-5);
     }
 }
