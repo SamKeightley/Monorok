@@ -1,0 +1,78 @@
+# Monorok Engine Script & Public API Schema (SPEC.md SCR-002 / API-005)
+# Single source of truth for generated script bindings, editor autocomplete (.d.luau),
+# and Rust/Script parity verification.
+
+schema_version = "0.2.0"
+namespace = "monorok"
+
+[[types]]
+name = "Entity"
+kind = "handle"
+type_tag = 0x454E_5459
+doc = "Generational handle referencing an entity owned by the Rust World."
+
+[[types]]
+name = "Vec3"
+kind = "value"
+fields = ["x: f32", "y: f32", "z: f32"]
+doc = "Right-handed Y-up 3D vector in metres."
+
+[[types]]
+name = "Quat"
+kind = "value"
+fields = ["x: f32", "y: f32", "z: f32", "w: f32"]
+doc = "Unit quaternion representing 3D orientation."
+
+[[types]]
+name = "Transform"
+kind = "value"
+fields = ["position: Vec3", "rotation: Quat", "scale: Vec3"]
+doc = "Local or world 3D translation, rotation, and scale."
+
+[[functions]]
+module = "world"
+name = "spawn"
+params = ["position: Vec3"]
+returns = "Entity"
+bulk = false
+doc = "Spawns a new entity at the given position via the deferred command buffer."
+
+[[functions]]
+module = "world"
+name = "despawn"
+params = ["entity: Entity"]
+returns = "bool"
+bulk = false
+doc = "Queues an entity for safe removal at the next frame synchronization point."
+
+[[functions]]
+module = "world"
+name = "integrate_velocities_batch"
+params = ["dt: f32"]
+returns = "u32"
+bulk = true
+doc = "Chunky bulk operation integrating linear velocities across all matching entities in Rust."
+
+[[functions]]
+module = "input"
+name = "axis"
+params = ["action_id: u16"]
+returns = "f32"
+bulk = false
+doc = "Reads the deterministic quantized axis value in [-1.0, 1.0] for the current tick."
+
+[[functions]]
+module = "input"
+name = "just_pressed"
+params = ["action_id: u16"]
+returns = "bool"
+bulk = false
+doc = "Returns true only on the tick an action transitions from released to pressed."
+
+[[functions]]
+module = "physics"
+name = "cast_ray"
+params = ["origin: Vec3", "direction: Vec3", "max_distance: f32"]
+returns = "Option<f32>"
+bulk = false
+doc = "Casts a ray against world colliders and returns the closest hit distance."
