@@ -1,13 +1,18 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 //! `monorok-rhi-vk`: Audited Vulkan 1.3 Hardware Abstraction Layer (`VK_KHR_dynamic_rendering`,
-//! `VK_KHR_synchronization2`, `VK_EXT_descriptor_buffer`, `VK_EXT_mesh_shader`).
+//! `VK_KHR_synchronization2`, `VK_EXT_descriptor_buffer`, `VK_EXT_mesh_shader`, `RES-001`).
+
+mod vk_hal;
+
+use std::sync::{Arc, Mutex};
 
 use monorok_core::TypedArena;
 use monorok_rhi::{
     BackendApi, BufferBarrier, BufferDesc, BufferHandle, BufferTag, CommandEncoder,
-    DeviceCapabilities, GraphicsDevice, HardwareQueue, MeshDispatchArgs, PipelineHandle,
-    ResourceBarrier, RhiError, TextureDesc, TextureHandle, TextureTag,
+    DeviceBreadcrumbLog, DeviceCapabilities, GraphicsDevice, HardwareQueue, MeshDispatchArgs,
+    PipelineHandle, ResourceBarrier, RhiError, SurfaceDesc, TextureDesc, TextureHandle, TextureTag,
 };
+use vk_hal::VulkanHardwareRuntime;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -18,7 +23,7 @@ struct VkTimelineSubmitInfo {
     signal_semaphore_value: u64,
 }
 
-/// Narrow audited FFI boundary modeling `vkQueueSubmit2` timeline semaphore signaling.
+/// Narrow audited FFI boundary modeling `vkQueueSubmit2` timeline semaphore signaling in headless mode.
 ///
 /// # Safety
 /// `submit_ptr` must be a valid, non-null, aligned pointer to an initialized `VkTimelineSubmitInfo`.
@@ -39,14 +44,16 @@ pub struct VulkanCommandEncoder {
     pub compute_dispatches: u32,
     pub ray_trace_dispatches: u32,
     pub debug_labels: Vec<&'static str>,
+    pub pass_queues: Vec<HardwareQueue>,
     bound_pipeline: Option<PipelineHandle>,
 }
 
 impl CommandEncoder for VulkanCommandEncoder {
-    fn begin_pass(&mut self, label: &'static str, _queue: HardwareQueue) {
+    fn begin_pass(&mut self, label: &'static str, queue: HardwareQueue) {
         // Maps to `vkCmdBeginDebugUtilsLabelEXT` + `vkCmdBeginRendering` (`GPU-009`).
         self.passes_recorded += 1;
         self.debug_labels.push(label);
+        self.pass_queues.push(queue);
     }
 
     fn transition_barriers(&mut self, barriers: &[ResourceBarrier]) {
@@ -84,13 +91,26 @@ impl CommandEncoder for VulkanCommandEncoder {
     fn end_pass(&mut self) {}
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Vulkan13Device {
     adapter_name: String,
     capabilities: DeviceCapabilities,
     textures: TypedArena<TextureDesc, TextureTag>,
     buffers: TypedArena<BufferDesc, BufferTag>,
     timeline_semaphore: u64,
+    breadcrumbs: DeviceBreadcrumbLog,
+    hardware: Option<Arc<Mutex<VulkanHardwareRuntime>>>,
+}
+
+impl std::fmt::Debug for Vulkan13Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Vulkan13Device")
+            .field("adapter_name", &self.adapter_name)
+            .field("capabilities", &self.capabilities)
+            .field("timeline_semaphore", &self.timeline_semaphore)
+            .field("is_hardware_connected", &self.hardware.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Vulkan13Device {
@@ -108,11 +128,50 @@ impl Vulkan13Device {
             textures: TypedArena::new(),
             buffers: TypedArena::new(),
             timeline_semaphore: 0,
+            breadcrumbs: DeviceBreadcrumbLog::with_capacity(64),
+            hardware: None,
         }
     }
 
+    /// Connects to a real physical Vulkan 1.3 GPU via `vulkan-1.dll`, optionally enabling
+    /// `VK_LAYER_KHRONOS_validation` (`GPU-007`, `GPU-008`).
     #[must_use]
-    pub const fn with_capabilities(mut self, capabilities: DeviceCapabilities) -> Self {
+    pub fn try_new_hardware(enable_validation: bool) -> Option<Self> {
+        let hw = VulkanHardwareRuntime::try_connect(enable_validation)?;
+        let adapter_name = hw.adapter_name.clone();
+        let capabilities = hw.capabilities;
+        Some(Self {
+            adapter_name,
+            capabilities,
+            textures: TypedArena::new(),
+            buffers: TypedArena::new(),
+            timeline_semaphore: 0,
+            breadcrumbs: DeviceBreadcrumbLog::with_capacity(64),
+            hardware: Some(Arc::new(Mutex::new(hw))),
+        })
+    }
+
+    /// Connects to real Vulkan 1.3 hardware if available, otherwise falls back to headless simulation (`RES-002`).
+    #[must_use]
+    pub fn new_hardware_or_headless(enable_validation: bool) -> Self {
+        Self::try_new_hardware(enable_validation).unwrap_or_default()
+    }
+
+    #[must_use]
+    pub const fn is_hardware_backed(&self) -> bool {
+        self.hardware.is_some()
+    }
+
+    #[must_use]
+    pub fn validation_layer_enabled(&self) -> bool {
+        self.hardware
+            .as_ref()
+            .and_then(|h| h.lock().ok().map(|g| g.validation_enabled))
+            .unwrap_or(false)
+    }
+
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: DeviceCapabilities) -> Self {
         self.capabilities = capabilities;
         self
     }
@@ -120,6 +179,56 @@ impl Vulkan13Device {
     #[must_use]
     pub const fn timeline_value(&self) -> u64 {
         self.timeline_semaphore
+    }
+
+    #[must_use]
+    pub const fn breadcrumbs(&self) -> &DeviceBreadcrumbLog {
+        &self.breadcrumbs
+    }
+
+    /// Attaches a real Win32 OS window surface and allocates a `VkSwapchainKHR` (`PLAT-001`, `GPU-001`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if this device is headless or swapchain creation fails.
+    pub fn attach_surface(&mut self, surface: &SurfaceDesc) -> Result<(), RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        guard.attach_surface(surface)
+    }
+
+    /// Executes a compiled Slang SPIR-V meshlet culling compute shader (`visbuffer_cull.slang`)
+    /// on the physical GPU and reads back the resulting visibility flags (`REN-M01`, `SHD-001`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if no hardware GPU is connected or SPIR-V pipeline dispatch fails.
+    pub fn execute_spirv_cull_pass(
+        &mut self,
+        spirv_bytes: &[u8],
+        entry_point: &str,
+        camera_bytes: &[u8],
+        meshlet_bounds_bytes: &[u8],
+        cluster_count: u32,
+    ) -> Result<Vec<u32>, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "SlangSpirvComputeCull",
+            HardwareQueue::AsyncCompute,
+        );
+        let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        guard.execute_spirv_cull_pass(
+            spirv_bytes,
+            entry_point,
+            camera_bytes,
+            meshlet_bounds_bytes,
+            cluster_count,
+            self.timeline_semaphore,
+        )
     }
 }
 
@@ -158,6 +267,16 @@ impl GraphicsDevice for Vulkan13Device {
 
     fn submit_and_present(&mut self, encoder: Self::Encoder) -> Result<u64, RhiError> {
         self.timeline_semaphore += 1;
+        for (&label, &queue) in encoder.debug_labels.iter().zip(encoder.pass_queues.iter()) {
+            self.breadcrumbs
+                .record(self.timeline_semaphore, label, queue);
+        }
+
+        if let Some(hw) = &self.hardware {
+            let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+            return guard.submit_frame(self.timeline_semaphore);
+        }
+
         let submit = VkTimelineSubmitInfo {
             pass_count: encoder.passes_recorded,
             image_barriers: encoder.image_memory_barriers + encoder.buffer_memory_barriers,
@@ -173,9 +292,20 @@ impl GraphicsDevice for Vulkan13Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monorok_core::{Mat4, Vec3};
+    use monorok_platform::{Win32Window, WindowConfig};
+    use monorok_shader::{
+        CameraUniforms, GpuMeshletBound, ShaderStage, ShaderTarget, SlangCompiler,
+    };
+
+    fn as_byte_slice<T: Copy>(val: &T) -> &[u8] {
+        // SAFETY: `T` is `#[repr(C)]` POD (`CameraUniforms` / `[GpuMeshletBound; N]`) with no uninit padding
+        // hazards for byte-wise GPU buffer upload over its valid lifetime.
+        unsafe { std::slice::from_raw_parts(std::ptr::addr_of!(*val).cast::<u8>(), size_of::<T>()) }
+    }
 
     #[test]
-    fn vulkan13_timeline_semaphore_increments_on_submit() {
+    fn vulkan13_timeline_semaphore_and_breadcrumbs_record_cleanly() {
         let mut dev = Vulkan13Device::default();
         let mut enc = dev.begin_frame();
         enc.begin_pass("HardwareRtgiPass", HardwareQueue::AsyncCompute);
@@ -185,5 +315,114 @@ mod tests {
         let timeline = dev.submit_and_present(enc).unwrap();
         assert_eq!(timeline, 1);
         assert_eq!(dev.api(), BackendApi::Vulkan13);
+        let report = dev
+            .breadcrumbs()
+            .format_crash_report(dev.adapter_name(), RhiError::DeviceLost);
+        assert!(report.contains("HardwareRtgiPass"));
+    }
+
+    #[test]
+    fn live_vulkan13_gpu_executes_slang_spirv_cull_and_presents_win32_swapchain() {
+        let Some(mut gpu) = Vulkan13Device::try_new_hardware(true) else {
+            return;
+        };
+        assert!(gpu.is_hardware_backed());
+        assert_ne!(gpu.adapter_name(), "");
+        println!(
+            "Connected live Vulkan 1.3 GPU: {} (validation={}, caps={:?})",
+            gpu.adapter_name(),
+            gpu.validation_layer_enabled(),
+            gpu.capabilities()
+        );
+
+        // 1. Live Slang SPIR-V 1.5 compute execution on physical GPU (`visbuffer_cull.slang`).
+        let mut compiler = SlangCompiler::discover();
+        if compiler.is_available() {
+            let shaders_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("shaders");
+            let spv = compiler
+                .compile_file(
+                    &shaders_dir.join("visbuffer_cull.slang"),
+                    Some(&shaders_dir),
+                    "csCullMeshlets",
+                    ShaderStage::Compute,
+                    ShaderTarget::Spirv1_5,
+                )
+                .unwrap();
+
+            let cam = CameraUniforms {
+                clip_from_world: Mat4::IDENTITY,
+                prev_clip_from_world: Mat4::IDENTITY,
+                camera_world_pos: Vec3::new(0.0, 0.0, 5.0),
+                exposure_ev100: 10.0,
+            };
+            // Cluster 0 faces camera (+Z normal toward camera at +5Z -> dot(toCluster=(0,0,-1), coneAxis=(0,0,1)) = -1 < 0.5 -> visible = 1!)
+            // Cluster 1 faces strictly away (-Z normal away from camera -> dot((0,0,-1), (0,0,-1)) = +1 >= 0.5 -> culled = 0!)
+            let bounds = [
+                GpuMeshletBound {
+                    center: Vec3::ZERO,
+                    radius: 1.0,
+                    cone_axis: Vec3::new(0.0, 0.0, 1.0),
+                    cone_cutoff_cos: 0.5,
+                },
+                GpuMeshletBound {
+                    center: Vec3::ZERO,
+                    radius: 1.0,
+                    cone_axis: Vec3::new(0.0, 0.0, -1.0),
+                    cone_cutoff_cos: 0.5,
+                },
+            ];
+
+            let vis = gpu
+                .execute_spirv_cull_pass(
+                    &spv.bytecode,
+                    "csCullMeshlets",
+                    as_byte_slice(&cam),
+                    as_byte_slice(&bounds),
+                    2,
+                )
+                .unwrap();
+            assert_eq!(vis, vec![1, 0]);
+        }
+
+        // 2. Live Win32 Swapchain (`VkWin32SurfaceKHR` + `VkSwapchainKHR`) 3-frame presentation!
+        if cfg!(target_os = "windows") {
+            let mut win = Win32Window::create(
+                &WindowConfig {
+                    title: "Monorok Vulkan 1.3 Swapchain Test".to_string(),
+                    width: 640,
+                    height: 360,
+                    borderless_fullscreen: false,
+                    dpi_scale_percent: 100,
+                    hdr_scrgb: false,
+                },
+                false,
+            )
+            .unwrap();
+            let mut raw = monorok_input::RawInputState::new();
+            let _ = win.pump_messages(&mut raw);
+
+            gpu.attach_surface(&SurfaceDesc {
+                hinstance: win.hinstance(),
+                hwnd: win.hwnd(),
+                width: 640,
+                height: 360,
+                vsync: true,
+                hdr_scrgb: false,
+            })
+            .unwrap();
+
+            for _ in 0..3 {
+                let mut enc = gpu.begin_frame();
+                enc.begin_pass("SwapchainPresentPass", HardwareQueue::Graphics);
+                enc.end_pass();
+                let fence = gpu.submit_and_present(enc).unwrap();
+                assert!(fence >= 1);
+            }
+        }
     }
 }
