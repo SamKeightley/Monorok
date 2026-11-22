@@ -1,13 +1,20 @@
 #![deny(unsafe_op_in_unsafe_fn)]
-//! `monorok-rhi-dx12`: Audited DirectX 12 Agile SDK Hardware Abstraction Layer.
-//! Isolates raw D3D12 descriptor heap and command-queue FFI pointers behind
-//! `monorok-rhi`'s 100% safe `GraphicsDevice` and `CommandEncoder` traits.
+//! `monorok-rhi-dx12`: Audited DirectX 12 Agile SDK Hardware Abstraction Layer (`GPU-002`,
+//! `GPU-007`, `GPU-008`, `RES-001`).
+//!
+//! Isolates raw D3D12/DXGI COM vtables behind `monorok-rhi`'s 100% safe `GraphicsDevice` and
+//! `CommandEncoder` traits.
 
+mod dx12_hal;
+
+use std::sync::{Arc, Mutex};
+
+use dx12_hal::Dx12HardwareRuntime;
 use monorok_core::TypedArena;
 use monorok_rhi::{
     BackendApi, BufferBarrier, BufferDesc, BufferHandle, BufferTag, CommandEncoder,
-    DeviceCapabilities, GraphicsDevice, HardwareQueue, MeshDispatchArgs, PipelineHandle,
-    ResourceBarrier, RhiError, TextureDesc, TextureHandle, TextureTag,
+    DeviceBreadcrumbLog, DeviceCapabilities, GraphicsDevice, HardwareQueue, MeshDispatchArgs,
+    PipelineHandle, ResourceBarrier, RhiError, SurfaceDesc, TextureDesc, TextureHandle, TextureTag,
 };
 
 #[repr(C)]
@@ -19,7 +26,8 @@ struct Dx12SubmissionPacket {
     fence_value: u64,
 }
 
-/// Narrow audited FFI boundary representing `ID3D12CommandQueue::ExecuteCommandLists` + `Signal`.
+/// Narrow audited FFI boundary representing `ID3D12CommandQueue::ExecuteCommandLists` + `Signal`
+/// when running in deterministic headless mode.
 ///
 /// # Safety
 /// `packet_ptr` must be a valid, non-null, properly aligned pointer to an initialized
@@ -45,14 +53,16 @@ pub struct Dx12CommandEncoder {
     pub compute_dispatches: u32,
     pub ray_dispatches: u32,
     pub pass_debug_markers: Vec<&'static str>,
+    pub pass_queues: Vec<HardwareQueue>,
     active_pipeline: Option<PipelineHandle>,
 }
 
 impl CommandEncoder for Dx12CommandEncoder {
-    fn begin_pass(&mut self, label: &'static str, _queue: HardwareQueue) {
+    fn begin_pass(&mut self, label: &'static str, queue: HardwareQueue) {
         // Maps to PIX `PIXBeginEventOnCommandList` debug marker (`GPU-009`).
         self.passes_recorded += 1;
         self.pass_debug_markers.push(label);
+        self.pass_queues.push(queue);
     }
 
     fn transition_barriers(&mut self, barriers: &[ResourceBarrier]) {
@@ -90,13 +100,32 @@ impl CommandEncoder for Dx12CommandEncoder {
     fn end_pass(&mut self) {}
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Dx12Device {
     adapter_name: String,
+    vendor_id: u32,
+    device_id: u32,
+    dedicated_vram_bytes: u64,
     capabilities: DeviceCapabilities,
     textures: TypedArena<TextureDesc, TextureTag>,
     buffers: TypedArena<BufferDesc, BufferTag>,
     fence_counter: u64,
+    breadcrumbs: DeviceBreadcrumbLog,
+    hardware: Option<Arc<Mutex<Dx12HardwareRuntime>>>,
+}
+
+impl std::fmt::Debug for Dx12Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dx12Device")
+            .field("adapter_name", &self.adapter_name)
+            .field("vendor_id", &self.vendor_id)
+            .field("device_id", &self.device_id)
+            .field("dedicated_vram_bytes", &self.dedicated_vram_bytes)
+            .field("capabilities", &self.capabilities)
+            .field("fence_counter", &self.fence_counter)
+            .field("is_hardware_connected", &self.hardware.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Dx12Device {
@@ -110,15 +139,64 @@ impl Dx12Device {
     pub fn new(adapter_name: impl Into<String>) -> Self {
         Self {
             adapter_name: adapter_name.into(),
+            vendor_id: 0,
+            device_id: 0,
+            dedicated_vram_bytes: 0,
             capabilities: DeviceCapabilities::ULTIMATE_DESKTOP,
             textures: TypedArena::new(),
             buffers: TypedArena::new(),
             fence_counter: 0,
+            breadcrumbs: DeviceBreadcrumbLog::with_capacity(64),
+            hardware: None,
         }
     }
 
+    /// Connects to a live Direct3D 12 hardware adapter via `dxgi.dll` + `d3d12.dll` (`GPU-002`).
     #[must_use]
-    pub const fn with_capabilities(mut self, capabilities: DeviceCapabilities) -> Self {
+    pub fn try_new_hardware(enable_debug_layer: bool) -> Option<Self> {
+        let hw = Dx12HardwareRuntime::try_connect(enable_debug_layer)?;
+        let adapter_name = hw.adapter_name.clone();
+        let vendor_id = hw.vendor_id;
+        let device_id = hw.device_id;
+        let dedicated_vram_bytes = hw.dedicated_vram_bytes;
+        let capabilities = hw.capabilities;
+        Some(Self {
+            adapter_name,
+            vendor_id,
+            device_id,
+            dedicated_vram_bytes,
+            capabilities,
+            textures: TypedArena::new(),
+            buffers: TypedArena::new(),
+            fence_counter: 0,
+            breadcrumbs: DeviceBreadcrumbLog::with_capacity(64),
+            hardware: Some(Arc::new(Mutex::new(hw))),
+        })
+    }
+
+    /// Connects to live DirectX 12 hardware if available, otherwise falls back to headless simulation (`RES-002`).
+    #[must_use]
+    pub fn new_hardware_or_headless(enable_debug_layer: bool) -> Self {
+        Self::try_new_hardware(enable_debug_layer).unwrap_or_default()
+    }
+
+    #[must_use]
+    pub const fn is_hardware_backed(&self) -> bool {
+        self.hardware.is_some()
+    }
+
+    #[must_use]
+    pub const fn pci_ids(&self) -> (u32, u32) {
+        (self.vendor_id, self.device_id)
+    }
+
+    #[must_use]
+    pub const fn dedicated_vram_bytes(&self) -> u64 {
+        self.dedicated_vram_bytes
+    }
+
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: DeviceCapabilities) -> Self {
         self.capabilities = capabilities;
         self
     }
@@ -126,6 +204,32 @@ impl Dx12Device {
     #[must_use]
     pub const fn completed_fence(&self) -> u64 {
         self.fence_counter
+    }
+
+    #[must_use]
+    pub const fn breadcrumbs(&self) -> &DeviceBreadcrumbLog {
+        &self.breadcrumbs
+    }
+
+    /// Queries `ID3D12Device::GetDeviceRemovedReason` (`0` = healthy `S_OK`, `RES-001`).
+    #[must_use]
+    pub fn device_removed_hresult(&self) -> i32 {
+        self.hardware
+            .as_ref()
+            .and_then(|h| h.lock().ok().map(|g| g.device_removed_reason()))
+            .unwrap_or(0)
+    }
+
+    /// Attaches a Win32 OS window `HWND` and creates an `IDXGISwapChain` (`DXGI_SWAP_EFFECT_FLIP_DISCARD`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if this device is headless or swapchain creation fails.
+    pub fn attach_surface(&mut self, surface: &SurfaceDesc) -> Result<(), RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        guard.attach_surface(surface)
     }
 }
 
@@ -164,6 +268,19 @@ impl GraphicsDevice for Dx12Device {
 
     fn submit_and_present(&mut self, encoder: Self::Encoder) -> Result<u64, RhiError> {
         self.fence_counter += 1;
+        for (&label, &queue) in encoder
+            .pass_debug_markers
+            .iter()
+            .zip(encoder.pass_queues.iter())
+        {
+            self.breadcrumbs.record(self.fence_counter, label, queue);
+        }
+
+        if let Some(hw) = &self.hardware {
+            let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+            return guard.submit_frame(self.fence_counter);
+        }
+
         let packet = Dx12SubmissionPacket {
             recorded_passes: encoder.passes_recorded,
             barriers_transitioned: encoder.barriers_recorded + encoder.buffer_barriers_recorded,
@@ -179,6 +296,7 @@ impl GraphicsDevice for Dx12Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monorok_platform::{Win32Window, WindowConfig};
 
     #[test]
     fn dx12_device_encodes_meshlets_and_advances_monotone_fence() {
@@ -206,5 +324,59 @@ mod tests {
         let fence = dev.submit_and_present(enc).unwrap();
         assert_eq!(fence, 1);
         assert_eq!(dev.api(), BackendApi::DirectX12);
+    }
+
+    #[test]
+    fn live_dx12_ultimate_gpu_discovers_capabilities_and_presents_dxgi_swapchain() {
+        let Some(mut dx12) = Dx12Device::try_new_hardware(false) else {
+            return;
+        };
+        assert!(dx12.is_hardware_backed());
+        assert_ne!(dx12.adapter_name(), "");
+        assert_eq!(dx12.device_removed_hresult(), 0);
+        println!(
+            "Connected live DirectX 12 GPU: {} (PCI {:04x}:{:04x}, VRAM={} MiB, caps={:?})",
+            dx12.adapter_name(),
+            dx12.pci_ids().0,
+            dx12.pci_ids().1,
+            dx12.dedicated_vram_bytes() / (1024 * 1024),
+            dx12.capabilities()
+        );
+
+        if cfg!(target_os = "windows") {
+            let mut win = Win32Window::create(
+                &WindowConfig {
+                    title: "Monorok DX12 Swapchain Test".to_string(),
+                    width: 640,
+                    height: 360,
+                    borderless_fullscreen: false,
+                    dpi_scale_percent: 100,
+                    hdr_scrgb: false,
+                },
+                false,
+            )
+            .unwrap();
+            let mut raw = monorok_input::RawInputState::new();
+            let _ = win.pump_messages(&mut raw);
+
+            dx12.attach_surface(&SurfaceDesc {
+                hinstance: win.hinstance(),
+                hwnd: win.hwnd(),
+                width: 640,
+                height: 360,
+                vsync: true,
+                hdr_scrgb: false,
+            })
+            .unwrap();
+
+            for expected_fence in 1..=3 {
+                let mut enc = dx12.begin_frame();
+                enc.begin_pass("Dx12SwapchainPresent", HardwareQueue::Graphics);
+                enc.end_pass();
+                let f = dx12.submit_and_present(enc).unwrap();
+                assert_eq!(f, expected_fence);
+            }
+            assert_eq!(dx12.device_removed_hresult(), 0);
+        }
     }
 }
