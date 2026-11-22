@@ -3,6 +3,10 @@
 //! bytecode cache (`GPU-011`), shared CPU/GPU `#[repr(C)]` constant-buffer layout contracts
 //! (`SHD-004`), specialization flags (`SHD-005`), and data-driven PBR materials (`SHD-006`).
 
+pub mod material_graph;
+
+pub use material_graph::{MaterialGraph, MaterialGraphError, MaterialNode, MaterialNodeId};
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -387,6 +391,33 @@ impl SlangCompiler {
         self.cache.insert(key, blob.clone());
         Ok(blob)
     }
+
+    /// Compiles generated in-memory `.slang` source (e.g. from [`MaterialGraph`]) into target bytecode (`SHD-006`).
+    ///
+    /// # Errors
+    /// Returns [`ShaderError`] if `slangc` is missing, temporary IO fails, or compilation fails.
+    pub fn compile_source(
+        &mut self,
+        virtual_name: &str,
+        slang_source: &str,
+        include_dir: Option<&Path>,
+        entry_point: &str,
+        stage: ShaderStage,
+        target: ShaderTarget,
+    ) -> Result<CompiledShaderBlob, ShaderError> {
+        let mut hasher = Fnv64Hasher::new();
+        hasher.write_str(virtual_name);
+        hasher.write_str(slang_source);
+        let digest = hasher.finish();
+        let temp_src = std::env::temp_dir().join(format!("monorok_gen_{digest:016x}.slang"));
+        std::fs::write(&temp_src, slang_source).map_err(|e| ShaderError::IoFailure {
+            path: temp_src.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        let res = self.compile_file(&temp_src, include_dir, entry_point, stage, target);
+        let _ = std::fs::remove_file(&temp_src);
+        res
+    }
 }
 
 #[cfg(test)]
@@ -472,5 +503,102 @@ mod tests {
             )
             .unwrap();
         assert!(motion_spv.bytecode.len() >= 64);
+    }
+
+    #[test]
+    fn slang_compiler_compiles_material_graph_and_high_end_dag_restir_shaders() {
+        let mut compiler = SlangCompiler::discover();
+        if !compiler.is_available() {
+            return;
+        }
+        let shaders_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("shaders");
+
+        // Compile M3 node-based PBR MaterialGraph -> Slang -> SPIR-V 1.5 (`SHD-006`).
+        let mut graph = MaterialGraph::new("ObsidianGilded");
+        let tex = graph.add_node(MaterialNode::TextureSample {
+            bindless_slot: 0,
+            uv_scale: 2.0,
+        });
+        let gold = graph.add_node(MaterialNode::ConstantVec3(Vec3::new(1.0, 0.78, 0.34)));
+        let fresnel = graph.add_node(MaterialNode::FresnelSchlick {
+            f0: gold,
+            power: 5.0,
+        });
+        let metal = graph.add_node(MaterialNode::ConstantFloat(0.85));
+        let rough = graph.add_node(MaterialNode::ConstantFloat(0.25));
+        let blend = graph.add_node(MaterialNode::Lerp {
+            a: tex,
+            b: fresnel,
+            t: metal,
+        });
+        let emissive = graph.add_node(MaterialNode::ConstantVec3(Vec3::ZERO));
+        let _out = graph.add_node(MaterialNode::PbrOutput {
+            base_color: blend,
+            metallic: metal,
+            roughness: rough,
+            emissive,
+        });
+
+        let slang_src = graph.emit_slang_shader("csEvalMaterialGraph").unwrap();
+        let mat_spv = compiler
+            .compile_source(
+                "obsidian_gilded.slang",
+                &slang_src,
+                None,
+                "csEvalMaterialGraph",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(mat_spv.bytecode.len() >= 64);
+
+        // Compile M4 `HighEnd`-tier DAG LOD cut and ReSTIR DI/GI compute shaders (`REN-H01`..`REN-H04`).
+        let dag_spv = compiler
+            .compile_file(
+                &shaders_dir.join("dag_lod_select.slang"),
+                Some(&shaders_dir),
+                "csSelectDagLod",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(dag_spv.bytecode.len() >= 64);
+
+        let restir_spv = compiler
+            .compile_file(
+                &shaders_dir.join("restir_di_gi.slang"),
+                Some(&shaders_dir),
+                "csRestirResample",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(restir_spv.bytecode.len() >= 64);
+    }
+
+    #[test]
+    fn material_graph_rejects_cycles() {
+        let mut graph = MaterialGraph::new("CyclicBad");
+        let a = graph.add_node(MaterialNode::Multiply {
+            lhs: MaterialNodeId(1),
+            rhs: MaterialNodeId(1),
+        });
+        let b = graph.add_node(MaterialNode::FresnelSchlick { f0: a, power: 5.0 });
+        let zero = graph.add_node(MaterialNode::ConstantFloat(0.5));
+        let _out = graph.add_node(MaterialNode::PbrOutput {
+            base_color: b,
+            metallic: zero,
+            roughness: zero,
+            emissive: zero,
+        });
+        assert_eq!(
+            graph.topological_order(),
+            Err(MaterialGraphError::CycleDetected(b))
+        );
     }
 }

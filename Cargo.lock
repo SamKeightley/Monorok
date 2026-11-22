@@ -18,10 +18,12 @@ dependencies = [
  "monorok-render",
  "monorok-replay",
  "monorok-rhi",
+ "monorok-rhi-dx12",
  "monorok-rhi-vk",
  "monorok-scene",
  "monorok-script",
  "monorok-shader",
+ "monorok-studio",
  "monorok-ui",
 ]
 
@@ -152,6 +154,8 @@ name = "monorok-rhi-dx12"
 version = "0.2.0"
 dependencies = [
  "monorok-core",
+ "monorok-input",
+ "monorok-platform",
  "monorok-rhi",
 ]
 
@@ -196,6 +200,18 @@ name = "monorok-shader"
 version = "0.2.0"
 dependencies = [
  "monorok-core",
+]
+
+[[package]]
+name = "monorok-studio"
+version = "0.2.0"
+dependencies = [
+ "monorok-assets",
+ "monorok-core",
+ "monorok-ecs",
+ "monorok-render",
+ "monorok-scene",
+ "monorok-ui",
 ]
 
 [[package]]

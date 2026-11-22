@@ -20,6 +20,7 @@ members = [
   "crates/monorok-platform",
   "crates/monorok-replay",
   "crates/monorok",
+  "crates/monorok-studio",
   "crates/monorok-cli",
   "games/game-bastion",
 ]
@@ -72,6 +73,7 @@ monorok-rhi-metal = { path = "crates/monorok-rhi-metal" }
 monorok-platform = { path = "crates/monorok-platform" }
 monorok-replay = { path = "crates/monorok-replay" }
 monorok = { path = "crates/monorok" }
+monorok-studio = { path = "crates/monorok-studio" }
 
 [profile.release]
 lto = "thin"

@@ -508,6 +508,143 @@ impl UiTree {
     }
 }
 
+// ============================================================================
+// Accessibility: Color-Blind Daltonization, Closed Captions & Motion (`A11Y-002`)
+// ============================================================================
+
+/// Color-vision deficiency compensation mode (`A11Y-002`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorBlindMode {
+    #[default]
+    None,
+    Protanopia,
+    Deuteranopia,
+    Tritanopia,
+}
+
+impl ColorBlindMode {
+    /// Applies a Daltonization color-contrast remapping so red/green or blue/yellow cues remain
+    /// distinguishable (`A11Y-002`).
+    #[must_use]
+    pub fn transform_rgba(self, color: Vec4) -> Vec4 {
+        let (r, g, b) = (color.x, color.y, color.z);
+        let (nr, ng, nb) = match self {
+            Self::None => (r, g, b),
+            Self::Protanopia => {
+                let sim_r = 0.56667 * r + 0.43333 * g;
+                let sim_g = 0.55833 * r + 0.44167 * g;
+                let sim_b = 0.24167 * g + 0.75833 * b;
+                let err_r = r - sim_r;
+                (
+                    sim_r,
+                    (sim_g + 0.7 * err_r).clamp(0.0, 1.0),
+                    (sim_b + 0.7 * err_r).clamp(0.0, 1.0),
+                )
+            }
+            Self::Deuteranopia => {
+                let sim_r = 0.625 * r + 0.375 * g;
+                let sim_g = 0.70 * r + 0.30 * g;
+                let sim_b = 0.30 * g + 0.70 * b;
+                let err_g = g - sim_g;
+                (
+                    (sim_r + 0.7 * err_g).clamp(0.0, 1.0),
+                    sim_g,
+                    (sim_b + 0.7 * err_g).clamp(0.0, 1.0),
+                )
+            }
+            Self::Tritanopia => {
+                let sim_r = 0.95 * r + 0.05 * g;
+                let sim_g = 0.43333 * g + 0.56667 * b;
+                let sim_b = 0.475 * g + 0.525 * b;
+                let err_b = b - sim_b;
+                (
+                    (sim_r + 0.7 * err_b).clamp(0.0, 1.0),
+                    (sim_g + 0.7 * err_b).clamp(0.0, 1.0),
+                    sim_b,
+                )
+            }
+        };
+        Vec4::new(nr, ng, nb, color.w)
+    }
+}
+
+/// Active subtitle or closed-caption entry (`A11Y-002`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptionEntry {
+    pub speaker: String,
+    pub text: String,
+    pub is_sfx: bool,
+    pub remaining_sec: f32,
+}
+
+/// User-configurable accessibility profile (`A11Y-002`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AccessibilitySettings {
+    pub ui_scale: f32,
+    pub color_blind_mode: ColorBlindMode,
+    pub captions_enabled: bool,
+    pub sfx_captions_enabled: bool,
+    pub motion_intensity_scale: f32,
+}
+
+impl Default for AccessibilitySettings {
+    fn default() -> Self {
+        Self {
+            ui_scale: 1.0,
+            color_blind_mode: ColorBlindMode::None,
+            captions_enabled: true,
+            sfx_captions_enabled: true,
+            motion_intensity_scale: 1.0,
+        }
+    }
+}
+
+/// Timed closed-caption queue filtering dialogue and `[SFX]` cues per [`AccessibilitySettings`] (`A11Y-002`).
+#[derive(Clone, Debug, Default)]
+pub struct CaptionQueue {
+    entries: Vec<CaptionEntry>,
+}
+
+impl CaptionQueue {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        settings: &AccessibilitySettings,
+        speaker: impl Into<String>,
+        text: impl Into<String>,
+        is_sfx: bool,
+        duration_sec: f32,
+    ) {
+        if !settings.captions_enabled || (is_sfx && !settings.sfx_captions_enabled) {
+            return;
+        }
+        self.entries.push(CaptionEntry {
+            speaker: speaker.into(),
+            text: text.into(),
+            is_sfx,
+            remaining_sec: duration_sec.max(0.25),
+        });
+    }
+
+    pub fn tick(&mut self, dt_sec: f32) {
+        for entry in &mut self.entries {
+            entry.remaining_sec -= dt_sec;
+        }
+        self.entries.retain(|e| e.remaining_sec > 0.0);
+    }
+
+    #[must_use]
+    pub fn active_captions(&self) -> &[CaptionEntry] {
+        &self.entries
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +717,21 @@ mod tests {
         let mut strings = StringTable::new("en-AU");
         strings.insert("en-AU", "hud.hp", "HP: {val}");
         assert_eq!(strings.format("hud.hp", &[("val", "100")]), "HP: 100");
+
+        let settings = AccessibilitySettings {
+            color_blind_mode: ColorBlindMode::Deuteranopia,
+            motion_intensity_scale: 0.25,
+            ..AccessibilitySettings::default()
+        };
+        let remapped = settings
+            .color_blind_mode
+            .transform_rgba(Vec4::new(0.1, 0.9, 0.1, 1.0));
+        assert!(remapped.z > 0.25);
+
+        let mut captions = CaptionQueue::new();
+        captions.push(&settings, "SFX", "[Obsidian Gate Unlocks]", true, 1.5);
+        assert_eq!(captions.active_captions().len(), 1);
+        captions.tick(2.0);
+        assert_eq!(captions.active_captions(), &[]);
     }
 }

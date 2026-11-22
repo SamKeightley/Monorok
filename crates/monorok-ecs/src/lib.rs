@@ -496,6 +496,10 @@ impl ReflectionRegistry {
         self.components.get(&StableId::from_path(type_name))
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&StableId, &ComponentMeta)> {
+        self.components.iter()
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.components.len()
@@ -848,6 +852,71 @@ impl World {
         }
         hasher.finish()
     }
+
+    /// Captures an in-memory snapshot of all built-in ECS state for instant Play-in-Editor (`TOOL-004`).
+    #[must_use]
+    pub fn capture_snapshot(&self) -> WorldSnapshot {
+        WorldSnapshot {
+            tick: self.tick,
+            generations: self.generations.clone(),
+            alive: self.alive.clone(),
+            free_indices: self.free_indices.iter().map(|r| r.0).collect(),
+            live_count: self.live_count,
+            stable_ids: self.stable_ids.clone(),
+            entity_stable_ids: self.entity_stable_ids.clone(),
+            transforms: self.transforms.clone(),
+            previous_transforms: self.previous_transforms.clone(),
+            velocities: self.velocities.clone(),
+            physics_bodies: self.physics_bodies.clone(),
+            renderables: self.renderables.clone(),
+            audio_emitters: self.audio_emitters.clone(),
+            parents: self.parents.clone(),
+            children: self.children.clone(),
+            reflection: self.reflection.clone(),
+        }
+    }
+
+    /// Restores a previously captured [`WorldSnapshot`] in place (`TOOL-004`).
+    pub fn restore_snapshot(&mut self, snap: WorldSnapshot) {
+        self.tick = snap.tick;
+        self.generations = snap.generations;
+        self.alive = snap.alive;
+        self.free_indices = snap.free_indices.into_iter().map(Reverse).collect();
+        self.live_count = snap.live_count;
+        self.stable_ids = snap.stable_ids;
+        self.entity_stable_ids = snap.entity_stable_ids;
+        self.transforms = snap.transforms;
+        self.previous_transforms = snap.previous_transforms;
+        self.velocities = snap.velocities;
+        self.physics_bodies = snap.physics_bodies;
+        self.renderables = snap.renderables;
+        self.audio_emitters = snap.audio_emitters;
+        self.parents = snap.parents;
+        self.children = snap.children;
+        self.reflection = snap.reflection;
+        self.custom_columns.clear();
+    }
+}
+
+/// Serializable/in-memory ECS world state snapshot used by Play-in-Editor (`TOOL-004`).
+#[derive(Clone, Debug)]
+pub struct WorldSnapshot {
+    pub tick: u64,
+    generations: Vec<u32>,
+    alive: Vec<bool>,
+    free_indices: Vec<u32>,
+    live_count: usize,
+    stable_ids: BTreeMap<StableId, Entity>,
+    entity_stable_ids: SparseSet<StableId>,
+    pub transforms: SparseSet<Transform>,
+    pub previous_transforms: SparseSet<PreviousTransform>,
+    pub velocities: SparseSet<Velocity>,
+    pub physics_bodies: SparseSet<PhysicsBody>,
+    pub renderables: SparseSet<Renderable>,
+    pub audio_emitters: SparseSet<AudioEmitter>,
+    pub parents: SparseSet<Parent>,
+    pub children: SparseSet<Children>,
+    pub reflection: ReflectionRegistry,
 }
 
 type BoxedWorldCommand = Box<dyn FnOnce(&mut World) + Send>;
