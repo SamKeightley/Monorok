@@ -1,0 +1,450 @@
+#![forbid(unsafe_code)]
+//! `monorok-shader`: Slang shader compilation driver (`SHD-001`..`SHD-003`), persistent
+//! bytecode cache (`GPU-011`), shared CPU/GPU `#[repr(C)]` constant-buffer layout contracts
+//! (`SHD-004`), specialization flags (`SHD-005`), and data-driven PBR materials (`SHD-006`).
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::mem::{align_of, size_of};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use monorok_core::{Fnv64Hasher, Mat4, StableId, Vec3, Vec4};
+
+/// SPIR-V little-endian magic word (`0x0723_0203`).
+pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+// ============================================================================
+// Shared CPU/GPU `#[repr(C)]` Constant & Structured Buffer Layouts (`SHD-004`)
+// ============================================================================
+
+/// Matches `struct CameraUniforms` in `shaders/common.slang` (`144` bytes, 16-byte aligned).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraUniforms {
+    pub clip_from_world: Mat4,
+    pub prev_clip_from_world: Mat4,
+    pub camera_world_pos: Vec3,
+    pub exposure_ev100: f32,
+}
+
+/// Matches `struct GpuInstanceData` in `shaders/common.slang` (`144` bytes, 16-byte aligned).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuInstanceData {
+    pub world_from_local: Mat4,
+    pub prev_world_from_local: Mat4,
+    pub meshlet_asset_id: u32,
+    pub material_slot: u32,
+    pub cast_shadows: u32,
+    pub pad0: u32,
+}
+
+/// Matches `struct GpuMeshletBound` in `shaders/common.slang` (`32` bytes, 16-byte aligned).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuMeshletBound {
+    pub center: Vec3,
+    pub radius: f32,
+    pub cone_axis: Vec3,
+    pub cone_cutoff_cos: f32,
+}
+
+// Static compile-time layout assertions preventing CPU/GPU struct drift (`SHD-004`).
+const _: () = {
+    assert!(size_of::<CameraUniforms>() == 144);
+    assert!(align_of::<CameraUniforms>() == 16);
+    assert!(size_of::<GpuInstanceData>() == 144);
+    assert!(align_of::<GpuInstanceData>() == 16);
+    assert!(size_of::<GpuMeshletBound>() == 32);
+    assert!(align_of::<GpuMeshletBound>() == 16);
+};
+
+// ============================================================================
+// Data-Driven PBR Material & Specialization Constants (`SHD-005`, `SHD-006`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AlphaMode {
+    Opaque,
+    Mask { cutoff: f32 },
+    Blend,
+}
+
+/// Bindless metallic-roughness PBR material asset (`SHD-006`, `REN-M03`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialAsset {
+    pub stable_id: StableId,
+    pub name: String,
+    pub base_color_factor: Vec4,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub emissive_lumens: Vec3,
+    pub albedo_bindless_slot: u32,
+    pub normal_bindless_slot: u32,
+    pub orm_bindless_slot: u32,
+    pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
+}
+
+impl MaterialAsset {
+    #[must_use]
+    pub fn standard_opaque(name: impl Into<String>, base_color: Vec3, roughness: f32) -> Self {
+        let mat_name = name.into();
+        Self {
+            stable_id: StableId::from_path(&format!("material:{mat_name}")),
+            name: mat_name,
+            base_color_factor: Vec4::from_vec3(base_color, 1.0),
+            metallic_factor: 0.0,
+            roughness_factor: roughness.clamp(0.04, 1.0),
+            emissive_lumens: Vec3::ZERO,
+            albedo_bindless_slot: 0,
+            normal_bindless_slot: 1,
+            orm_bindless_slot: 2,
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+        }
+    }
+
+    /// Computes specialization constant bitmask so PSO permutations stay minimal (`SHD-005`).
+    #[must_use]
+    pub const fn specialization_key(&self) -> u32 {
+        let alpha_bits = match self.alpha_mode {
+            AlphaMode::Opaque => 0,
+            AlphaMode::Mask { .. } => 1,
+            AlphaMode::Blend => 2,
+        };
+        alpha_bits | ((self.double_sided as u32) << 2)
+    }
+}
+
+// ============================================================================
+// Slang Bytecode Compiler & Cache (`SHD-001`..`SHD-003`, `GPU-011`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ShaderTarget {
+    Spirv1_5,
+    DxilSm6_6,
+    MetalMsl,
+}
+
+impl ShaderTarget {
+    #[must_use]
+    pub const fn slang_target_flag(self) -> &'static str {
+        match self {
+            Self::Spirv1_5 => "spirv",
+            Self::DxilSm6_6 => "dxil",
+            Self::MetalMsl => "metal",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ShaderStage {
+    Vertex,
+    Fragment,
+    Compute,
+    Mesh,
+    RayGen,
+}
+
+impl ShaderStage {
+    #[must_use]
+    pub const fn slang_stage_flag(self) -> &'static str {
+        match self {
+            Self::Vertex => "vertex",
+            Self::Fragment => "fragment",
+            Self::Compute => "compute",
+            Self::Mesh => "mesh",
+            Self::RayGen => "raygeneration",
+        }
+    }
+}
+
+/// Actionable shader compilation error (`GEN-010`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShaderError {
+    CompilerNotFound,
+    IoFailure {
+        path: String,
+        detail: String,
+    },
+    CompilationFailed {
+        file: String,
+        entry: String,
+        stderr: String,
+    },
+    InvalidSpirvHeader {
+        byte_len: usize,
+    },
+}
+
+impl fmt::Display for ShaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CompilerNotFound => write!(
+                f,
+                "slangc compiler binary not found on PATH or VULKAN_SDK/Bin; install Slang or Vulkan SDK"
+            ),
+            Self::IoFailure { path, detail } => {
+                write!(f, "shader file IO failed at '{path}': {detail}")
+            }
+            Self::CompilationFailed {
+                file,
+                entry,
+                stderr,
+            } => write!(
+                f,
+                "Slang compilation failed in '{file}' (entry '{entry}'):\n{stderr}"
+            ),
+            Self::InvalidSpirvHeader { byte_len } => write!(
+                f,
+                "compiled SPIR-V blob ({byte_len} bytes) lacks magic word 0x{SPIRV_MAGIC:08X}"
+            ),
+        }
+    }
+}
+
+impl Error for ShaderError {}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CacheKey {
+    source_fnv64: u64,
+    entry_point: String,
+    target: ShaderTarget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledShaderBlob {
+    pub entry_point: String,
+    pub target: ShaderTarget,
+    pub stage: ShaderStage,
+    pub source_fnv64: u64,
+    pub reload_generation: u32,
+    pub bytecode: Vec<u8>,
+}
+
+/// Discovers `slangc`, compiles `.slang` modules into SPIR-V/DXIL/MSL, and caches results (`SHD-001`..`SHD-003`).
+#[derive(Clone, Debug)]
+pub struct SlangCompiler {
+    slangc_path: Option<PathBuf>,
+    cache: BTreeMap<CacheKey, CompiledShaderBlob>,
+    cache_hits: u64,
+}
+
+impl Default for SlangCompiler {
+    fn default() -> Self {
+        Self::discover()
+    }
+}
+
+impl SlangCompiler {
+    /// Locates `slangc` via `SLANGC`, `VULKAN_SDK/Bin`, common Windows Vulkan SDK roots, or `PATH`.
+    #[must_use]
+    pub fn discover() -> Self {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(explicit) = std::env::var("SLANGC") {
+            candidates.push(PathBuf::from(explicit));
+        }
+        if let Ok(vk_sdk) = std::env::var("VULKAN_SDK") {
+            candidates.push(Path::new(&vk_sdk).join("Bin").join("slangc.exe"));
+            candidates.push(Path::new(&vk_sdk).join("bin").join("slangc"));
+        }
+        if let Ok(entries) = std::fs::read_dir("C:\\VulkanSDK") {
+            for entry in entries.flatten() {
+                let bin = entry.path().join("Bin").join("slangc.exe");
+                if bin.is_file() {
+                    candidates.push(bin);
+                }
+            }
+        }
+        candidates.push(PathBuf::from("slangc"));
+
+        let resolved = candidates.into_iter().find(|candidate| {
+            Command::new(candidate).arg("-v").output().is_ok_and(|out| {
+                out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty()
+            })
+        });
+
+        Self {
+            slangc_path: resolved,
+            cache: BTreeMap::new(),
+            cache_hits: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_available(&self) -> bool {
+        self.slangc_path.is_some()
+    }
+
+    #[must_use]
+    pub const fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+
+    /// Compiles `shader_file` for `entry_point` and `target`, returning a cached blob if source
+    /// bytes have not changed (`GPU-011`, `SHD-002`, `SHD-003`).
+    ///
+    /// # Errors
+    /// Returns [`ShaderError`] if `slangc` is unavailable, IO fails, or shader syntax/types fail check.
+    pub fn compile_file(
+        &mut self,
+        shader_file: &Path,
+        include_dir: Option<&Path>,
+        entry_point: &str,
+        stage: ShaderStage,
+        target: ShaderTarget,
+    ) -> Result<CompiledShaderBlob, ShaderError> {
+        let slangc = self
+            .slangc_path
+            .as_ref()
+            .ok_or(ShaderError::CompilerNotFound)?;
+        let src_bytes = std::fs::read(shader_file).map_err(|e| ShaderError::IoFailure {
+            path: shader_file.display().to_string(),
+            detail: e.to_string(),
+        })?;
+
+        let mut hasher = Fnv64Hasher::new();
+        hasher.write_bytes(&src_bytes);
+        let source_fnv64 = hasher.finish();
+
+        let key = CacheKey {
+            source_fnv64,
+            entry_point: entry_point.to_string(),
+            target,
+        };
+        if let Some(cached) = self.cache.get(&key) {
+            self.cache_hits += 1;
+            return Ok(cached.clone());
+        }
+
+        let temp_out = std::env::temp_dir().join(format!(
+            "monorok_shader_{source_fnv64:016x}_{entry_point}.bin"
+        ));
+
+        let mut cmd = Command::new(slangc);
+        cmd.arg(shader_file)
+            .arg("-target")
+            .arg(target.slang_target_flag())
+            .arg("-entry")
+            .arg(entry_point)
+            .arg("-stage")
+            .arg(stage.slang_stage_flag())
+            .arg("-o")
+            .arg(&temp_out);
+
+        if let Some(inc) = include_dir {
+            cmd.arg("-I").arg(inc);
+        }
+
+        let output = cmd.output().map_err(|e| ShaderError::IoFailure {
+            path: slangc.display().to_string(),
+            detail: e.to_string(),
+        })?;
+
+        if !output.status.success() {
+            return Err(ShaderError::CompilationFailed {
+                file: shader_file.display().to_string(),
+                entry: entry_point.to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
+        }
+
+        let bytecode = std::fs::read(&temp_out).map_err(|e| ShaderError::IoFailure {
+            path: temp_out.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        let _ = std::fs::remove_file(&temp_out);
+
+        if target == ShaderTarget::Spirv1_5 {
+            if bytecode.len() < 4 {
+                return Err(ShaderError::InvalidSpirvHeader {
+                    byte_len: bytecode.len(),
+                });
+            }
+            let magic = u32::from_le_bytes([bytecode[0], bytecode[1], bytecode[2], bytecode[3]]);
+            if magic != SPIRV_MAGIC {
+                return Err(ShaderError::InvalidSpirvHeader {
+                    byte_len: bytecode.len(),
+                });
+            }
+        }
+
+        let blob = CompiledShaderBlob {
+            entry_point: entry_point.to_string(),
+            target,
+            stage,
+            source_fnv64,
+            reload_generation: 1,
+            bytecode,
+        };
+        self.cache.insert(key, blob.clone());
+        Ok(blob)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pbr_material_specialization_key_tracks_alpha_and_sidedness() {
+        let mut mat = MaterialAsset::standard_opaque("ObsidianBasalt", Vec3::splat(0.1), 0.65);
+        assert_eq!(mat.specialization_key(), 0);
+        mat.alpha_mode = AlphaMode::Mask { cutoff: 0.5 };
+        mat.double_sided = true;
+        assert_eq!(mat.specialization_key(), 0b101);
+    }
+
+    #[test]
+    fn slang_compiler_compiles_engine_slang_modules_to_valid_spirv_and_caches() {
+        let mut compiler = SlangCompiler::discover();
+        if !compiler.is_available() {
+            return;
+        }
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let shaders_dir = manifest_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("shaders");
+
+        let cull_spv = compiler
+            .compile_file(
+                &shaders_dir.join("visbuffer_cull.slang"),
+                Some(&shaders_dir),
+                "csCullMeshlets",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(cull_spv.bytecode.len() >= 64);
+
+        let pbr_spv = compiler
+            .compile_file(
+                &shaders_dir.join("pbr_lighting.slang"),
+                Some(&shaders_dir),
+                "csShadePbr",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(pbr_spv.bytecode.len() >= 64);
+
+        // Second compilation of unchanged source hits cache immediately (`GPU-011`).
+        let _cached = compiler
+            .compile_file(
+                &shaders_dir.join("pbr_lighting.slang"),
+                Some(&shaders_dir),
+                "csShadePbr",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert_eq!(compiler.cache_hits(), 1);
+    }
+}
