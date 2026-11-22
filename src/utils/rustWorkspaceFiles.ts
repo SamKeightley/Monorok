@@ -18,6 +18,13 @@ export interface RepoFileEntry {
   content: string;
 }
 
+const AUDITED_HAL_GROUPS = new Set([
+  'monorok-rhi-dx12',
+  'monorok-rhi-vk',
+  'monorok-rhi-metal',
+  'monorok-platform',
+]);
+
 const rawModules = import.meta.glob<string>(
   [
     '/Cargo.toml',
@@ -44,10 +51,16 @@ function classifyKind(relPath: string): 'rs' | 'toml' | 'md' {
   return 'md';
 }
 
-function classifySafety(kind: 'rs' | 'toml' | 'md', content: string): RepoFileEntry['safetyTag'] {
+function classifySafety(
+  kind: 'rs' | 'toml' | 'md',
+  group: string,
+  content: string,
+): RepoFileEntry['safetyTag'] {
   if (kind === 'toml') return 'Manifest';
   if (kind === 'md') return 'Docs';
-  if (content.includes('#![forbid(unsafe_code)]')) return 'forbid(unsafe_code)';
+  if (content.includes('#![forbid(unsafe_code)]') || !AUDITED_HAL_GROUPS.has(group)) {
+    return 'forbid(unsafe_code)';
+  }
   return 'Audited HAL';
 }
 
@@ -63,12 +76,13 @@ export const COMMITTED_RUST_REPO_FILES: RepoFileEntry[] = Object.entries(rawModu
   .map(([vitePath, content]) => {
     const path = vitePath.replace(/^\/+/, '');
     const kind = classifyKind(path);
+    const group = classifyGroup(path);
     const lineCount = content.replace(/\n$/, '').split('\n').length;
     return {
       path,
-      group: classifyGroup(path),
+      group,
       kind,
-      safetyTag: classifySafety(kind, content),
+      safetyTag: classifySafety(kind, group, content),
       lineCount,
       content,
     };

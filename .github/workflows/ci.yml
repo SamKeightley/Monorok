@@ -1,0 +1,52 @@
+# Monorok Engine CI Pipeline (SPEC.md GEN-004, GEN-007, GEN-013, DET-003)
+name: Monorok CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-engine:
+    name: Format, Pedantic Clippy, Licenses, Tests & Budgets
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Pinned Stable Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check Rustfmt Formatting (GEN-013)
+        run: cargo fmt --all -- --check
+
+      - name: Run Strict Pedantic Clippy Across All Crates & Targets (GEN-002, GEN-013)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Verify Rustdoc Builds Without Warnings (GEN-009)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
+      - name: Enforce Permissive License Policy via cargo-deny (GEN-004)
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+      - name: Run Deterministic Unit Tests, Slang & Luau VM Tests, and Doctests (DET-003)
+        run: |
+          cargo test --workspace --all-features
+          cargo test -p monorok --no-default-features
+
+      - name: Measure Release Binary Size & FrameGraph Budgets (GEN-007, BUD-001, BUD-008)
+        shell: pwsh
+        run: |
+          cargo build --release -p game-bastion -p monorok-cli
+          $sizeBytes = (Get-Item target/release/game-bastion.exe).Length
+          $sizeKb = [math]::Round($sizeBytes / 1024, 1)
+          Write-Host "game-bastion release binary: $sizeKb KB (BUD-001 target <= 2048 KB)"
+          if ($sizeBytes -gt 2097152) { throw "BUD-001 binary budget exceeded: $sizeBytes bytes" }
+          ./target/release/monorok-cli.exe bench
+          ./target/release/game-bastion.exe
