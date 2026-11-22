@@ -335,6 +335,9 @@ impl SlangCompiler {
             .arg(stage.slang_stage_flag())
             .arg("-o")
             .arg(&temp_out);
+        if target == ShaderTarget::Spirv1_5 {
+            cmd.arg("-fvk-use-entrypoint-name");
+        }
 
         if let Some(inc) = include_dir {
             cmd.arg("-I").arg(inc);
@@ -446,5 +449,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(compiler.cache_hits(), 1);
+
+        // Compile M2 `Modern`-tier Hi-Z downsample and 64-bit Visibility Buffer motion-vector shaders.
+        let hiz_spv = compiler
+            .compile_file(
+                &shaders_dir.join("hiz_downsample.slang"),
+                Some(&shaders_dir),
+                "csBuildHiZMip",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(hiz_spv.bytecode.len() >= 64);
+
+        let motion_spv = compiler
+            .compile_file(
+                &shaders_dir.join("visbuffer_motion.slang"),
+                Some(&shaders_dir),
+                "csResolveMotionVectors",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(motion_spv.bytecode.len() >= 64);
     }
 }

@@ -11,6 +11,13 @@
 //! - Interpolated ECS render extraction (`API-006`, `PHY-003`).
 //! - Mermaid graph visualization export (`RG-008`).
 
+pub mod modern;
+
+pub use modern::{
+    compute_uv_motion_vector, halton_taa_jitter_ndc, DiagnosticOverlay, HiZMipLevel, HiZPyramid,
+    OverlayTelemetry, VisibilityId64,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -661,6 +668,28 @@ impl FrameGraph {
                 swapchain_hdr,
             )?;
         } else {
+            let motion_desc = TextureDesc {
+                label: "ScreenSpaceMotionVectorsRG16F",
+                width,
+                height,
+                mips: 1,
+            };
+            let motion_vecs = device.create_texture(&motion_desc)?;
+            graph.register_transient(motion_vecs, motion_desc.estimated_bytes());
+
+            graph.add_pass(RenderPassNode {
+                name: "ResolveMotionVectors",
+                queue: HardwareQueue::AsyncCompute,
+                has_side_effects: false,
+                accesses: vec![
+                    PassResourceAccess::read(vis_buffer, ResourceState::ShaderResource),
+                    PassResourceAccess::write(motion_vecs, ResourceState::UnorderedAccess),
+                ],
+                meshlet_groups: 0,
+                compute_groups: (width.div_ceil(8), height.div_ceil(8), 1),
+                trace_rays: None,
+            });
+
             graph.add_pass(RenderPassNode {
                 name: "ModernClusteredPbrAndFsrPost",
                 queue: HardwareQueue::Graphics,
@@ -668,6 +697,7 @@ impl FrameGraph {
                 accesses: vec![
                     PassResourceAccess::read(vis_buffer, ResourceState::ShaderResource),
                     PassResourceAccess::read(vsm_pages, ResourceState::ShaderResource),
+                    PassResourceAccess::read(motion_vecs, ResourceState::ShaderResource),
                     PassResourceAccess::write(swapchain_hdr, ResourceState::Present),
                 ],
                 meshlet_groups: 0,
@@ -929,5 +959,59 @@ mod tests {
             FrameGraph::build_tiered_pipeline(&mut broad_gpu, RenderTier::HighEnd, 1920, 1080, 256)
                 .unwrap();
         assert_eq!(resolved_tier, RenderTier::Modern);
+    }
+
+    #[test]
+    fn modern_visibility64_reverse_z_hiz_motion_vectors_and_overlay_work_cleanly() {
+        use monorok_core::{Vec2, Vec3};
+
+        // 1. Lossless 64-bit Visibility ID (`REN-M02`).
+        assert!(VisibilityId64::SKY.is_sky());
+        let vis = VisibilityId64::pack(42, 0x00AB_CDEF, 119);
+        assert_eq!(vis.unpack(), Some((42, 0x00AB_CDEF, 119)));
+
+        // 2. Conservative Reverse-Z `HiZPyramid` (`REN-M01`, `MATH-002`):
+        // Wall occluder covers all of 4x4 mip0 at Reverse-Z depth `0.65` (`1.0` = near, `0.0` = far).
+        let mip0 = [0.65_f32; 16];
+        let hiz = HiZPyramid::build_from_reverse_z(4, 4, &mip0);
+        assert_eq!(hiz.mip_count(), 3); // 4x4 -> 2x2 -> 1x1
+                                        // Object behind wall (`nearest_z = 0.30 < 0.65`) MUST be culled!
+        assert!(hiz.is_occluded_reverse_z(Vec2::new(0.1, 0.1), Vec2::new(0.9, 0.9), 0.30));
+        // Object in front of wall (`nearest_z = 0.85 >= 0.65`) MUST remain visible!
+        assert!(!hiz.is_occluded_reverse_z(Vec2::new(0.1, 0.1), Vec2::new(0.9, 0.9), 0.85));
+
+        // 3. Halton `(2, 3)` TAA jitter & screen-space velocity (`REN-008`, `REN-M05`).
+        let j0 = halton_taa_jitter_ndc(0, 1920, 1080);
+        let j1 = halton_taa_jitter_ndc(1, 1920, 1080);
+        assert_ne!(j0, j1);
+        assert!(j0.x.abs() <= 1.0 / 1920.0 + 1e-6);
+
+        let mv = compute_uv_motion_vector(
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+            Vec3::new(0.4, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+        );
+        assert!((mv.x - 0.2).abs() < 1e-5);
+
+        // 4. Retained accessible `DiagnosticOverlay` (`PROF-004`).
+        let overlay = DiagnosticOverlay::build(
+            &OverlayTelemetry {
+                adapter_name: "RTX 5070 Ti".to_string(),
+                active_tier: RenderTier::HighEnd,
+                avg_frame_ms: 4.2,
+                p95_frame_ms: 5.1,
+                visible_meshlets: 1840,
+                culled_meshlets: 612,
+                aliased_vram_saved_bytes: 21 * 1024 * 1024,
+                active_audio_voices: 6,
+                hot_reload_count: 2,
+            },
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        assert_eq!(overlay.quad_count, 2);
+        assert!(overlay.ui_tree.export_accessibility_tree().len() >= 5);
     }
 }

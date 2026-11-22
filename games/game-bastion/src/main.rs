@@ -5,11 +5,14 @@
 //! Two-Bone IK Animation, Retained Flexbox UI, Luau Scripting VM, Tiered `FrameGraph`, and
 //! bit-exact FNV-1a Replay verification.
 
-use monorok::SceneEnvironment;
+use monorok::{Engine, EngineContext, Game, SceneEnvironment};
 use monorok_anim::solve_two_bone_ik_positions;
-use monorok_assets::{build_meshlets, pack_mrk_container, AssetKind};
+use monorok_assets::{
+    build_meshlets, cook_png_to_mipmapped_bc7_mrk, encode_glb_mesh, encode_rgba8_to_png,
+    extract_glb_mesh, pack_meshlet_set_binary, pack_mrk_container, AssetKind, ExtractedGlbMesh,
+};
 use monorok_audio::{spatialize_emitter_3d, SpatialAudioMixer, DEFAULT_SAMPLE_RATE};
-use monorok_core::{FixedClock, Fnv64Hasher, StableId, Vec3};
+use monorok_core::{FixedClock, Fnv64Hasher, StableId, Vec2, Vec3};
 use monorok_ecs::{
     AcousticOcclusionSystem, AudioEmitter, CapturePreviousTransformSystem, DeterministicSchedule,
     Entity, PhysicsBody, PhysicsIntegrationSystem, RenderCullAndSortSystem, Renderable,
@@ -20,7 +23,10 @@ use monorok_input::{
 };
 use monorok_jolt::{BodyHandle, CharacterController, JoltWorld, RigidBodyDesc};
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
-use monorok_render::{FrameGraph, RenderExtractPacket, RenderTier};
+use monorok_render::{
+    DiagnosticOverlay, FrameGraph, HiZPyramid, OverlayTelemetry, RenderExtractPacket, RenderTier,
+    VisibilityId64,
+};
 use monorok_replay::ReplayLog;
 use monorok_rhi::GraphicsDevice;
 use monorok_rhi_vk::Vulkan13Device;
@@ -82,20 +88,36 @@ fn configure_action_map() -> ActionMap {
 }
 
 fn cook_procedural_bastion_pillar_and_hud() -> (usize, usize) {
-    let verts = [
-        Vec3::new(-0.5, 0.0, -0.5),
-        Vec3::new(0.5, 0.0, -0.5),
-        Vec3::new(0.5, 3.0, -0.5),
-        Vec3::new(-0.5, 3.0, -0.5),
-    ];
-    let indices = [0u32, 1, 2, 0, 2, 3];
-    let clusters = build_meshlets(&verts, &indices).expect("valid quad mesh");
+    let glb = encode_glb_mesh(&ExtractedGlbMesh {
+        positions: vec![
+            Vec3::new(-0.5, 0.0, -0.5),
+            Vec3::new(0.5, 0.0, -0.5),
+            Vec3::new(0.5, 3.0, -0.5),
+            Vec3::new(-0.5, 3.0, -0.5),
+        ],
+        normals: vec![Vec3::Z; 4],
+        uvs: vec![Vec2::ZERO; 4],
+        joint_indices: Vec::new(),
+        joint_weights: Vec::new(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+    });
+    let mesh = extract_glb_mesh(&glb).expect("valid procedural .glb mesh");
+    let clusters = build_meshlets(&mesh.positions, &mesh.indices).expect("valid quad mesh");
     let _mrk_bytes = pack_mrk_container(
         AssetKind::MeshletClusterSet,
-        StableId::from_path("meshes/bastion_pillar.gltf"),
-        &clusters[0].local_triangles,
+        StableId::from_path("meshes/bastion_pillar.glb"),
+        &pack_meshlet_set_binary(&clusters),
     );
+
+    let basalt_png = encode_rgba8_to_png(4, 4, &[32u8; 4 * 4 * 4]).expect("valid 4x4 PNG");
+    let (_bc7_mrk, _mips) = cook_png_to_mipmapped_bc7_mrk(
+        StableId::from_path("textures/obsidian_basalt.png"),
+        &basalt_png,
+    )
+    .expect("valid BC7 mipmapped texture");
     let _basalt_mat = MaterialAsset::standard_opaque("ObsidianBasalt", Vec3::splat(0.12), 0.7);
+    let _vis_sample = VisibilityId64::pack(0, 0, 1);
+    let _hiz = HiZPyramid::build_from_reverse_z(4, 4, &[0.5_f32; 16]);
 
     let mut hud = UiTree::new(1.25);
     let _ = hud.add_child(
@@ -109,7 +131,26 @@ fn cook_procedural_bastion_pillar_and_hud() -> (usize, usize) {
         false,
     );
     hud.compute_layout(3840.0, 2160.0);
-    (clusters.len(), hud.export_accessibility_tree().len())
+    let diag = DiagnosticOverlay::build(
+        &OverlayTelemetry {
+            adapter_name: "Bastion Reference".to_string(),
+            active_tier: RenderTier::HighEnd,
+            avg_frame_ms: 2.1,
+            p95_frame_ms: 2.8,
+            visible_meshlets: clusters.len() as u32,
+            culled_meshlets: 0,
+            aliased_vram_saved_bytes: 21 * 1024 * 1024,
+            active_audio_voices: 1,
+            hot_reload_count: 0,
+        },
+        3840.0,
+        2160.0,
+        1.0,
+    );
+    (
+        clusters.len(),
+        hud.export_accessibility_tree().len() + diag.quad_count,
+    )
 }
 
 fn seed_bastion_world_and_scene() -> (World, Entity, DeterministicSchedule) {
@@ -347,7 +388,37 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
     }
 }
 
+struct InteractiveBastionWindow {
+    hero: monorok_ecs::Entity,
+}
+
+impl Game for InteractiveBastionWindow {
+    fn setup(ctx: &mut EngineContext) -> Self {
+        Self {
+            hero: ctx.spawn_lit_mesh(Vec3::new(0.0, 1.5, -5.0), 101),
+        }
+    }
+
+    fn fixed_update(&mut self, ctx: &mut EngineContext, dt: f32) {
+        let dx = ctx.axis(ActionId(1)) * 5.0 * dt;
+        let dz = -ctx.axis(ActionId(2)) * 5.0 * dt;
+        ctx.translate(self.hero, Vec3::new(dx, 0.0, dz));
+    }
+}
+
 fn main() {
+    if std::env::args().any(|arg| arg == "--window") {
+        let summary = Engine::default()
+            .with_title("Bastion — Monorok Live Vulkan 1.3 Desktop")
+            .run_windowed::<InteractiveBastionWindow>(true, None)
+            .expect("interactive desktop window ran cleanly");
+        println!(
+            "Bastion windowed session closed cleanly after {} frames ({} fixed ticks)",
+            summary.frames_rendered, summary.fixed_ticks_run
+        );
+        return;
+    }
+
     let run_a = run_bastion_vertical_slice(60);
     let run_b = run_bastion_vertical_slice(60);
     assert_eq!(
@@ -355,10 +426,12 @@ fn main() {
         "Monorok deterministic replay invariant violated"
     );
 
+    let hw_probe = Vulkan13Device::new_hardware_or_headless(false);
     println!("Monorok Engine — game-bastion vertical slice verified");
     println!(
-        "  Backend adapter       : {}",
-        Vulkan13Device::default().adapter_name()
+        "  Backend adapter       : {} (live_hw={})",
+        hw_probe.adapter_name(),
+        hw_probe.is_hardware_backed()
     );
     println!(
         "  Ticks simulated       : {} (60 Hz fixed clock + Luau director)",

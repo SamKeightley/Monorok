@@ -129,6 +129,7 @@ dependencies = [
  "monorok-core",
  "monorok-ecs",
  "monorok-rhi",
+ "monorok-ui",
 ]
 
 [[package]]
@@ -167,7 +168,10 @@ name = "monorok-rhi-vk"
 version = "0.2.0"
 dependencies = [
  "monorok-core",
+ "monorok-input",
+ "monorok-platform",
  "monorok-rhi",
+ "monorok-shader",
 ]
 
 [[package]]

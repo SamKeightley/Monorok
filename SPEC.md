@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft v0.3 — 21-crate architecture, Slang/Luau/Anim/UI/CLI modules & measured M0/M1 baselines |
+| Status | Draft v0.4 — Live Win32/Vulkan 1.3/WASAPI hardware HAL, hot-reload watcher, glTF/PNG/BC7 cooker & Modern Hi-Z/VisBuffer64 |
 | Owner | Sam |
 | Created | 2026-11-11 |
 | Updated | 2026-11-22 |
@@ -550,3 +550,4 @@ Runtime crates currently compile with **zero external crates (`std` only)**. As 
 | 0.1 | 2026-11-11 | First draft |
 | 0.2 | 2026-11-22 | Reconciled workspace naming (`monorok-*`); added `GEN-013` (rustfmt/clippy), `DET-001`..`DET-004` (determinism), `INP-001`..`INP-003` (input contexts & radial deadzones), `REN-007`..`REN-008` (render extraction & motion vectors), `AUD-005`..`AUD-008` (lock-free spatial DSP & endpoint hot-swap), `ANIM-001`..`ANIM-004` (animation & GPU skinning), `SER-001`..`SER-003` (prefabs, Git-friendly text scenes & save migration), and `RES`/`A11Y` (device-lost diagnostics, localization & accessibility). |
 | 0.3 | 2026-11-22 | Added `monorok-shader` + `.slang` shader modules, embedded `LuauVm` scripting engine, `monorok-anim`, `monorok-ui`, `monorok-cli` (`new`, `cook`, `verify-schemas`, `bench`), `.mrks` text scenes, WAV/GLB/BC1 codecs, `JobPool`/`TaskGraph`, `Profiler`, `WorldPos64`, and recorded release hardware baselines for `BUD-001`..`BUD-009`. |
+| 0.4 | 2026-11-22 | Implemented M0–M2 live hardware & pipeline goals: real Win32 `HWND` + Per-Monitor V2 DPI + `WM_INPUT` raw mouse + `XInput1_4`, dynamic `vulkan-1.dll` Vulkan 1.3 hardware runtime + `VK_LAYER_KHRONOS_validation` + live Slang SPIR-V compute + `VkSwapchainKHR` + `DeviceBreadcrumbLog`, Win32 `DirectoryWatcher` + `HotReloadCoordinator`, full `.glb` vertex/UV/skin extractor + RFC 1950/1951 PNG decoder + mipmapped `BC7` Mode 6 compressor, WASAPI shared-mode event-driven audio + endpoint hot-swap, and `Modern`-tier `VisibilityId64`, Reverse-Z `HiZPyramid`, Halton TAA motion vectors, and `DiagnosticOverlay`. |
