@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use monorok::prelude::*;
 use monorok_assets::{
     build_meshlets, cook_png_to_mipmapped_bc7_mrk, decode_wav_pcm16, extract_glb_mesh,
-    pack_meshlet_set_binary, pack_mrk_container, AssetKind, CookManifest,
+    pack_meshlet_set_binary, pack_mrk_container, AssetKind, CookManifest, MrkPackBuilder,
 };
 use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, RawInputState};
 use monorok_platform::HardwareClock;
@@ -294,6 +294,58 @@ pub fn generate_schema_bindings(repo_root: &Path) -> Result<(PathBuf, PathBuf), 
     write_checked(&luau_path, schema.generate_luau_typedefs().as_bytes())?;
     write_checked(&docs_path, schema.generate_markdown_docs().as_bytes())?;
     Ok((luau_path, docs_path))
+}
+
+/// Bundles all cooked `.mrk` assets in `cooked_dir` into an LZ4-compressed `.mrkpak` archive (`TOOL-002`, `AST-009`).
+///
+/// # Errors
+/// Returns [`CliError`] if directory reading or output writing fails.
+pub fn package_cooked_directory(
+    cooked_dir: &Path,
+    out_pack_file: &Path,
+) -> Result<usize, CliError> {
+    let entries = fs::read_dir(cooked_dir).map_err(|e| CliError::Io {
+        path: cooked_dir.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    let mut builder = MrkPackBuilder::new();
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("mrk") {
+            let bytes = fs::read(&p).map_err(|e| CliError::Io {
+                path: p.display().to_string(),
+                detail: e.to_string(),
+            })?;
+            let rel = p.file_name().unwrap_or_default().to_string_lossy();
+            builder.add_asset(StableId::from_path(&rel), bytes, true);
+            count += 1;
+        }
+    }
+    let archive_bytes = builder.build();
+    write_checked(out_pack_file, &archive_bytes)?;
+    Ok(count)
+}
+
+/// Runs two independent deterministic simulation sessions and verifies bit-exact FNV-64 parity (`TOOL-002`, `DET-003`).
+#[must_use]
+pub fn verify_deterministic_replay(ticks: u64) -> (bool, u64) {
+    struct ReplayProbeGame {
+        e: Entity,
+    }
+    impl Game for ReplayProbeGame {
+        fn setup(ctx: &mut EngineContext) -> Self {
+            Self {
+                e: ctx.spawn_lit_mesh(Vec3::new(0.0, 2.0, -4.0), 1),
+            }
+        }
+        fn fixed_update(&mut self, ctx: &mut EngineContext, dt: f32) {
+            ctx.translate(self.e, Vec3::new(1.5 * dt, 0.0, -0.5 * dt));
+        }
+    }
+    let a = Engine::default().run_headless::<ReplayProbeGame>(ticks);
+    let b = Engine::default().run_headless::<ReplayProbeGame>(ticks);
+    (a == b, a.world_state_hash)
 }
 
 // ============================================================================

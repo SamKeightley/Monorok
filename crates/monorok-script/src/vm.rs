@@ -6,6 +6,7 @@ use monorok_core::{RawHandle, Vec3};
 use monorok_ecs::{Transform, World};
 use monorok_input::{ActionId, DeterministicInputFrame};
 
+use crate::dap::DapDebugSession;
 use crate::lexer::{tokenize_luau, Token, TokenKind};
 use crate::{SandboxPolicy, ScriptError, ScriptRuntime};
 
@@ -133,6 +134,17 @@ enum Stmt {
         body: Vec<Stmt>,
         line: u32,
     },
+    ForNumeric {
+        var: String,
+        start: Expr,
+        limit: Expr,
+        step: Option<Expr>,
+        body: Vec<Stmt>,
+        line: u32,
+    },
+    Break {
+        line: u32,
+    },
     Return {
         expr: Option<Expr>,
         line: u32,
@@ -141,6 +153,14 @@ enum Stmt {
         expr: Expr,
         line: u32,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BlockFlow {
+    Normal,
+    Break,
+    Return(LuauValue),
+    Paused,
 }
 
 #[derive(Clone, Debug)]
@@ -288,6 +308,36 @@ impl Parser {
                 self.expect(&TokenKind::KwEnd)?;
                 Ok(Stmt::While { cond, body, line })
             }
+            TokenKind::KwFor => {
+                self.bump();
+                let var = self.expect_ident()?;
+                self.skip_optional_type_annotation()?;
+                self.expect(&TokenKind::Assign)?;
+                let start = self.parse_expr(0)?;
+                self.expect(&TokenKind::Comma)?;
+                let limit = self.parse_expr(0)?;
+                let step = if self.peek().kind == TokenKind::Comma {
+                    self.bump();
+                    Some(self.parse_expr(0)?)
+                } else {
+                    None
+                };
+                self.expect(&TokenKind::KwDo)?;
+                let body = self.parse_block(&[TokenKind::KwEnd])?;
+                self.expect(&TokenKind::KwEnd)?;
+                Ok(Stmt::ForNumeric {
+                    var,
+                    start,
+                    limit,
+                    step,
+                    body,
+                    line,
+                })
+            }
+            TokenKind::KwBreak => {
+                self.bump();
+                Ok(Stmt::Break { line })
+            }
             TokenKind::KwReturn => {
                 self.bump();
                 let has_expr = !matches!(
@@ -420,6 +470,7 @@ impl Parser {
         let tok = self.bump();
         match tok.kind {
             TokenKind::Number(n) => Ok(Expr::Literal(LuauValue::Number(n))),
+            TokenKind::KwNil => Ok(Expr::Literal(LuauValue::Nil)),
             TokenKind::KwTrue => Ok(Expr::Literal(LuauValue::Bool(true))),
             TokenKind::KwFalse => Ok(Expr::Literal(LuauValue::Bool(false))),
             TokenKind::Minus => Ok(Expr::Neg {
@@ -554,7 +605,7 @@ impl LuauVm {
 
         let mut locals = BTreeMap::new();
         let mut ops = 0u32;
-        self.exec_block(&top, &mut locals, world, input, &mut ops)?;
+        let _ = self.exec_block(&top, &mut locals, world, input, &mut ops, None)?;
         Ok(self.reload_count)
     }
 
@@ -568,6 +619,21 @@ impl LuauVm {
         args: &[LuauValue],
         world: &mut World,
         input: &DeterministicInputFrame,
+    ) -> Result<LuauValue, ScriptError> {
+        self.call_with_debugger(func_name, args, world, input, None)
+    }
+
+    /// Invokes a named Luau function with an optional [`DapDebugSession`] attached (`SCR-008`).
+    ///
+    /// # Errors
+    /// Returns [`ScriptError`] on runtime or instruction-budget errors.
+    pub fn call_with_debugger(
+        &mut self,
+        func_name: &str,
+        args: &[LuauValue],
+        world: &mut World,
+        input: &DeterministicInputFrame,
+        mut debugger: Option<&mut DapDebugSession>,
     ) -> Result<LuauValue, ScriptError> {
         let Some(module) = &self.module else {
             return Err(make_err("<unloaded>", 1, "no Luau module loaded"));
@@ -587,10 +653,25 @@ impl LuauVm {
                 args.get(idx).copied().unwrap_or(LuauValue::Nil),
             );
         }
+        if let Some(dbg) = debugger.as_deref_mut() {
+            dbg.push_frame(func_name, &file, 1);
+        }
         let mut ops = 0u32;
-        Ok(self
-            .exec_block(&func.body, &mut locals, world, input, &mut ops)?
-            .unwrap_or(LuauValue::Nil))
+        let flow = self.exec_block(
+            &func.body,
+            &mut locals,
+            world,
+            input,
+            &mut ops,
+            debugger.as_deref_mut(),
+        )?;
+        if let Some(dbg) = debugger {
+            dbg.pop_frame();
+        }
+        Ok(match flow {
+            BlockFlow::Return(v) => v,
+            BlockFlow::Normal | BlockFlow::Break | BlockFlow::Paused => LuauValue::Nil,
+        })
     }
 
     fn charge_op(&self, line: u32, ops: &mut u32) -> Result<(), ScriptError> {
@@ -612,6 +693,7 @@ impl LuauVm {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn exec_block(
         &mut self,
         stmts: &[Stmt],
@@ -619,8 +701,32 @@ impl LuauVm {
         world: &mut World,
         input: &DeterministicInputFrame,
         ops: &mut u32,
-    ) -> Result<Option<LuauValue>, ScriptError> {
+        mut debugger: Option<&mut DapDebugSession>,
+    ) -> Result<BlockFlow, ScriptError> {
+        let file = self
+            .module
+            .as_ref()
+            .map_or("<luau>", |m| m.source_name.as_str())
+            .to_string();
+
         for stmt in stmts {
+            let stmt_line = match stmt {
+                Stmt::Local { line, .. }
+                | Stmt::AssignVar { line, .. }
+                | Stmt::AssignState { line, .. }
+                | Stmt::If { line, .. }
+                | Stmt::While { line, .. }
+                | Stmt::ForNumeric { line, .. }
+                | Stmt::Break { line }
+                | Stmt::Return { line, .. }
+                | Stmt::Evaluate { line, .. } => *line,
+            };
+            if let Some(dbg) = debugger.as_deref_mut() {
+                if dbg.check_statement_trap(&file, stmt_line, locals, &self.state_vars) {
+                    return Ok(BlockFlow::Paused);
+                }
+            }
+
             match stmt {
                 Stmt::Local { name, expr, line } | Stmt::AssignVar { name, expr, line } => {
                     self.charge_op(*line, ops)?;
@@ -642,25 +748,100 @@ impl LuauVm {
                     for (cond, body) in branches {
                         if self.eval_expr(cond, locals, world, input, ops)?.is_truthy() {
                             matched = true;
-                            if let Some(ret) = self.exec_block(body, locals, world, input, ops)? {
-                                return Ok(Some(ret));
+                            let flow = self.exec_block(
+                                body,
+                                locals,
+                                world,
+                                input,
+                                ops,
+                                debugger.as_deref_mut(),
+                            )?;
+                            if !matches!(flow, BlockFlow::Normal) {
+                                return Ok(flow);
                             }
                             break;
                         }
                     }
                     if !matched {
-                        if let Some(ret) = self.exec_block(else_body, locals, world, input, ops)? {
-                            return Ok(Some(ret));
+                        let flow = self.exec_block(
+                            else_body,
+                            locals,
+                            world,
+                            input,
+                            ops,
+                            debugger.as_deref_mut(),
+                        )?;
+                        if !matches!(flow, BlockFlow::Normal) {
+                            return Ok(flow);
                         }
                     }
                 }
                 Stmt::While { cond, body, line } => {
                     while self.eval_expr(cond, locals, world, input, ops)?.is_truthy() {
                         self.charge_op(*line, ops)?;
-                        if let Some(ret) = self.exec_block(body, locals, world, input, ops)? {
-                            return Ok(Some(ret));
+                        let flow = self.exec_block(
+                            body,
+                            locals,
+                            world,
+                            input,
+                            ops,
+                            debugger.as_deref_mut(),
+                        )?;
+                        match flow {
+                            BlockFlow::Normal => {}
+                            BlockFlow::Break => break,
+                            BlockFlow::Return(_) | BlockFlow::Paused => return Ok(flow),
                         }
                     }
+                }
+                Stmt::ForNumeric {
+                    var,
+                    start,
+                    limit,
+                    step,
+                    body,
+                    line,
+                } => {
+                    let mut cur = f64::from(
+                        self.eval_expr(start, locals, world, input, ops)?
+                            .as_f32(&file, *line)?,
+                    );
+                    let end = f64::from(
+                        self.eval_expr(limit, locals, world, input, ops)?
+                            .as_f32(&file, *line)?,
+                    );
+                    let delta = if let Some(s_expr) = step {
+                        f64::from(
+                            self.eval_expr(s_expr, locals, world, input, ops)?
+                                .as_f32(&file, *line)?,
+                        )
+                    } else {
+                        1.0
+                    };
+                    if delta.abs() < 1e-9 {
+                        return Err(make_err(&file, *line, "numeric for loop step cannot be 0"));
+                    }
+                    while (delta > 0.0 && cur <= end + 1e-9) || (delta < 0.0 && cur >= end - 1e-9) {
+                        self.charge_op(*line, ops)?;
+                        locals.insert(var.clone(), LuauValue::Number(cur));
+                        let flow = self.exec_block(
+                            body,
+                            locals,
+                            world,
+                            input,
+                            ops,
+                            debugger.as_deref_mut(),
+                        )?;
+                        match flow {
+                            BlockFlow::Normal => cur += delta,
+                            BlockFlow::Break => break,
+                            BlockFlow::Return(_) | BlockFlow::Paused => return Ok(flow),
+                        }
+                    }
+                }
+                Stmt::Break { line } => {
+                    self.charge_op(*line, ops)?;
+                    return Ok(BlockFlow::Break);
                 }
                 Stmt::Return { expr, line } => {
                     self.charge_op(*line, ops)?;
@@ -668,7 +849,7 @@ impl LuauVm {
                         Some(e) => self.eval_expr(e, locals, world, input, ops)?,
                         None => LuauValue::Nil,
                     };
-                    return Ok(Some(val));
+                    return Ok(BlockFlow::Return(val));
                 }
                 Stmt::Evaluate { expr, line } => {
                     self.charge_op(*line, ops)?;
@@ -676,7 +857,7 @@ impl LuauVm {
                 }
             }
         }
-        Ok(None)
+        Ok(BlockFlow::Normal)
     }
 
     fn eval_expr(
@@ -785,9 +966,12 @@ impl LuauVm {
         for (i, p) in func.params.iter().enumerate() {
             child_locals.insert(p.clone(), args.get(i).copied().unwrap_or(LuauValue::Nil));
         }
-        Ok(self
-            .exec_block(&func.body, &mut child_locals, world, input, ops)?
-            .unwrap_or(LuauValue::Nil))
+        Ok(
+            match self.exec_block(&func.body, &mut child_locals, world, input, ops, None)? {
+                BlockFlow::Return(v) => v,
+                BlockFlow::Normal | BlockFlow::Break | BlockFlow::Paused => LuauValue::Nil,
+            },
+        )
     }
 }
 

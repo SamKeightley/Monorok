@@ -5,6 +5,7 @@
 
 pub mod codecs;
 pub mod gltf_mesh;
+pub mod pack_archive;
 pub mod png_bc7;
 
 pub use codecs::{
@@ -14,6 +15,10 @@ pub use codecs::{
 pub use gltf_mesh::{
     encode_glb_mesh, extract_glb_mesh, pack_meshlet_set_binary, unpack_meshlet_set_binary,
     ExtractedGlbMesh,
+};
+pub use pack_archive::{
+    lz4_compress, lz4_decompress, AsyncStreamingQueue, MrkPackArchive, MrkPackBuilder,
+    PackTocEntry, StreamRequest, MRKPAK_MAGIC,
 };
 pub use png_bc7::{
     compress_rgba8_to_bc7_mode6, cook_png_to_mipmapped_bc7_mrk, decode_bc7_mode6_block,
@@ -691,5 +696,22 @@ mod tests {
         assert_eq!(mip_count, 4);
         let mapped = map_mrk_slice(&mrk_tex, true).unwrap();
         assert_eq!(mapped.header.kind, AssetKind::CompressedTextureBc);
+
+        // 3. LZ4 `.mrkpak` pack archive & priority mip streaming queue (`AST-008`, `AST-009`).
+        let mut pack = MrkPackBuilder::new();
+        let id_rep = StableId::from_path("meshes/repeated_wall.mrk");
+        let repetitive = vec![42u8; 4096];
+        pack.add_asset(id_rep, repetitive.clone(), true);
+        let pak_bytes = pack.build();
+        assert!(pak_bytes.len() < repetitive.len());
+        let archive = MrkPackArchive::open(&pak_bytes).unwrap();
+        assert_eq!(archive.extract(id_rep).unwrap(), repetitive);
+
+        let mut stream_q = AsyncStreamingQueue::new();
+        let id_far = StableId::from_path("tex/far.mrk");
+        let id_near = StableId::from_path("tex/near.mrk");
+        stream_q.enqueue(id_far, 2, 0.05);
+        stream_q.enqueue(id_near, 0, 0.85);
+        assert_eq!(stream_q.pop_highest_priority().unwrap().asset_id, id_near);
     }
 }

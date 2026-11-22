@@ -7,16 +7,109 @@ use std::process::ExitCode;
 
 use monorok_assets::CookManifest;
 use monorok_cli::{
-    cook_directory, generate_schema_bindings, run_budget_benchmarks, scaffold_project,
+    cook_directory, generate_schema_bindings, package_cooked_directory, run_budget_benchmarks,
+    scaffold_project, verify_deterministic_replay,
 };
 
 fn print_usage() {
     println!("Monorok Engine CLI (TOOL-001 / TOOL-002)");
     println!("Usage:");
     println!("  monorok-cli new <project-name> [target-dir]");
+    println!("  monorok-cli run [ticks]");
     println!("  monorok-cli cook <source-dir> <output-dir>");
+    println!("  monorok-cli package <cooked-dir> <output.mrkpak>");
+    println!("  monorok-cli verify-replay [ticks]");
     println!("  monorok-cli verify-schemas [repo-root]");
     println!("  monorok-cli bench");
+}
+
+fn cmd_new(args: &[String]) -> ExitCode {
+    let Some(name) = args.get(1) else {
+        eprintln!("error: missing <project-name>");
+        return ExitCode::FAILURE;
+    };
+    let root = args.get(2).map_or_else(|| Path::new("games"), Path::new);
+    match scaffold_project(root, name) {
+        Ok(path) => {
+            println!("Scaffolded Monorok project at {}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_cook(args: &[String]) -> ExitCode {
+    let (Some(src), Some(dst)) = (args.get(1), args.get(2)) else {
+        eprintln!("error: usage: monorok-cli cook <source-dir> <output-dir>");
+        return ExitCode::FAILURE;
+    };
+    let mut manifest = CookManifest::new();
+    match cook_directory(Path::new(src), Path::new(dst), &mut manifest) {
+        Ok(rep) => {
+            println!(
+                "Cook complete: {} .mrk files built, {} up-to-date skipped",
+                rep.cooked_files, rep.skipped_up_to_date
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_package(args: &[String]) -> ExitCode {
+    let (Some(cooked_dir), Some(out_pak)) = (args.get(1), args.get(2)) else {
+        eprintln!("error: usage: monorok-cli package <cooked-dir> <output.mrkpak>");
+        return ExitCode::FAILURE;
+    };
+    match package_cooked_directory(Path::new(cooked_dir), Path::new(out_pak)) {
+        Ok(count) => {
+            println!("Packaged {count} .mrk assets into {out_pak}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_verify_replay(args: &[String]) -> ExitCode {
+    let ticks = args
+        .get(1)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(60);
+    let (ok, digest) = verify_deterministic_replay(ticks);
+    if ok {
+        println!("Verified {ticks} deterministic ticks (FNV-64 state hash 0x{digest:016X})");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("error: deterministic replay diverged!");
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_bench() -> ExitCode {
+    let rep = run_budget_benchmarks();
+    println!("Monorok Engine — Performance Budget Baselines (SPEC.md §2.2)");
+    println!(
+        "  BUD-005 Empty-scene frame CPU    : {:8.2} us  (target <= 500.00 us)",
+        rep.empty_frame_us
+    );
+    println!(
+        "  BUD-008 100-pass FrameGraph CPU  : {:8.2} us  (target <= 100.00 us release)",
+        rep.frame_graph_100_passes_us
+    );
+    println!(
+        "  SCR-010 Luau VM tick dispatch    : {:8.2} us",
+        rep.luau_tick_call_us
+    );
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
@@ -27,43 +120,10 @@ fn main() -> ExitCode {
     };
 
     match cmd {
-        "new" => {
-            let Some(name) = args.get(1) else {
-                eprintln!("error: missing <project-name>");
-                return ExitCode::FAILURE;
-            };
-            let root = args.get(2).map_or_else(|| Path::new("games"), Path::new);
-            match scaffold_project(root, name) {
-                Ok(path) => {
-                    println!("Scaffolded Monorok project at {}", path.display());
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        "cook" => {
-            let (Some(src), Some(dst)) = (args.get(1), args.get(2)) else {
-                eprintln!("error: usage: monorok-cli cook <source-dir> <output-dir>");
-                return ExitCode::FAILURE;
-            };
-            let mut manifest = CookManifest::new();
-            match cook_directory(Path::new(src), Path::new(dst), &mut manifest) {
-                Ok(rep) => {
-                    println!(
-                        "Cook complete: {} .mrk files built, {} up-to-date skipped",
-                        rep.cooked_files, rep.skipped_up_to_date
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        "new" => cmd_new(&args),
+        "cook" => cmd_cook(&args),
+        "package" => cmd_package(&args),
+        "run" | "verify-replay" => cmd_verify_replay(&args),
         "verify-schemas" => {
             let root = args.get(1).map_or_else(|| Path::new("."), Path::new);
             match generate_schema_bindings(root) {
@@ -77,23 +137,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "bench" => {
-            let rep = run_budget_benchmarks();
-            println!("Monorok Engine — Performance Budget Baselines (SPEC.md §2.2)");
-            println!(
-                "  BUD-005 Empty-scene frame CPU    : {:8.2} us  (target <= 500.00 us)",
-                rep.empty_frame_us
-            );
-            println!(
-                "  BUD-008 100-pass FrameGraph CPU  : {:8.2} us  (target <= 100.00 us release)",
-                rep.frame_graph_100_passes_us
-            );
-            println!(
-                "  SCR-010 Luau VM tick dispatch    : {:8.2} us",
-                rep.luau_tick_call_us
-            );
-            ExitCode::SUCCESS
-        }
+        "bench" => cmd_bench(),
         other => {
             eprintln!("error: unknown command '{other}'");
             print_usage();

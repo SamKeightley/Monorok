@@ -5,9 +5,11 @@
 //! hot-reload module state migration (`SCR-005`), crash-proof error policy (`SCR-006`), and
 //! capability-based sandboxing (`SCR-007`).
 
+pub mod dap;
 pub mod lexer;
 pub mod vm;
 
+pub use dap::{DapDebugSession, DapPauseSnapshot, DapStackFrame, DapStepMode};
 pub use vm::{compile_luau_script, CompiledLuauScript, LuauValue, LuauVm};
 
 use std::collections::BTreeMap;
@@ -551,5 +553,35 @@ mod tests {
         )
         .unwrap();
         assert!(vm.call("hang", &[], &mut world, &input).is_err());
+
+        // Verify numeric `for` + `break` + DAP breakpoint & watch evaluation (`SCR-001`, `SCR-008`).
+        let for_script = "\
+function spawn_squad()\n\
+    local total: number = 0\n\
+    for i = 1, 5 do\n\
+        total = total + i\n\
+        if i == 4 then\n\
+            break\n\
+        end\n\
+    end\n\
+    state.squad_sum = total\n\
+    return total\n\
+end\n";
+        vm.load_or_reload("squad.luau", for_script, &mut world, &input)
+            .unwrap();
+        let sum = vm.call("spawn_squad", &[], &mut world, &input).unwrap();
+        assert_eq!(sum, LuauValue::Number(10.0)); // 1 + 2 + 3 + 4
+
+        let mut dap = DapDebugSession::new();
+        dap.set_breakpoint("squad.luau", 9);
+        let _ = vm
+            .call_with_debugger("spawn_squad", &[], &mut world, &input, Some(&mut dap))
+            .unwrap();
+        assert!(dap.is_paused());
+        assert_eq!(dap.evaluate_watch("total"), Some("Number(10.0)"));
+        assert!(dap
+            .format_dap_stopped_event()
+            .unwrap()
+            .contains("\"reason\":\"breakpoint\""));
     }
 }
