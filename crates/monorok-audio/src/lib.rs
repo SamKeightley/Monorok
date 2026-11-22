@@ -1,15 +1,56 @@
 #![forbid(unsafe_code)]
-//! `monorok-audio`: In-house spatial audio DSP engine replacing FMOD and Wwise.
-//! Zero-allocation render-block processing: 2-pole biquad geometry occlusion,
-//! Woodworth ITD/ILD binaural panner, 4-line Hadamard FDN reverb, and true-peak limiter.
+//! `monorok-audio`: In-house spatial audio DSP engine (`AUD-001`..`AUD-003`).
+//! Zero-allocation render-block processing: 1-pole click-free parameter smoothing,
+//! 2-pole Butterworth geometry occlusion, Woodworth ITD/ILD binaural panner with a true
+//! circular sample delay line, 4-line Hadamard FDN reverb, 3D listener spatialization,
+//! multi-bus submixing, and true-peak limiting.
+
+pub mod voices;
+
+pub use voices::{AudioCommand, AudioCommandQueue, PlayVoiceDesc, VoicePool, MAX_HARDWARE_VOICES};
 
 use std::f32::consts::PI;
 
+use monorok_core::Vec3;
+
 pub const DEFAULT_SAMPLE_RATE: f32 = 48_000.0;
+const MAX_ITD_DELAY_SAMPLES: usize = 64;
 
 #[inline]
+#[must_use]
 pub fn db_to_linear(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
+}
+
+/// Click-free exponential parameter smoother preventing audible zipper noise on live updates.
+#[derive(Clone, Copy, Debug)]
+pub struct OnePoleSmoother {
+    current: f32,
+    target: f32,
+    coeff: f32,
+}
+
+impl OnePoleSmoother {
+    #[must_use]
+    pub fn new(initial: f32, sample_rate: f32, time_ms: f32) -> Self {
+        let tau_samples = (sample_rate * (time_ms.max(0.1) * 0.001)).max(1.0);
+        let coeff = (-1.0 / tau_samples).exp();
+        Self {
+            current: initial,
+            target: initial,
+            coeff,
+        }
+    }
+
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    #[inline]
+    pub fn next_value(&mut self) -> f32 {
+        self.current = self.target + self.coeff * (self.current - self.target);
+        self.current
+    }
 }
 
 /// 2-pole Butterworth lowpass filter modeling stone/wall acoustic occlusion.
@@ -25,6 +66,7 @@ pub struct BiquadLowpass {
 }
 
 impl BiquadLowpass {
+    #[must_use]
     pub fn new(sample_rate: f32, cutoff_hz: f32) -> Self {
         let mut filter = Self {
             b0: 1.0,
@@ -67,20 +109,38 @@ impl BiquadLowpass {
     }
 }
 
-/// Equal-power + head-shadow binaural stereo panner (`azimuth_deg` in `-90..=+90`).
+/// Woodworth ITD + equal-power ILD binaural stereo panner (`azimuth_deg` in `-90..=+90`).
+///
+/// Delays the contralateral ear via a zero-allocation circular sample buffer.
 #[derive(Clone, Copy, Debug)]
 pub struct BinauralPanner {
+    sample_rate: f32,
     gain_l: f32,
     gain_r: f32,
     itd_microseconds: i32,
+    delay_samples_l: usize,
+    delay_samples_r: usize,
+    delay_ring: [f32; MAX_ITD_DELAY_SAMPLES],
+    write_cursor: usize,
 }
 
 impl BinauralPanner {
+    #[must_use]
     pub fn new(azimuth_deg: f32) -> Self {
+        Self::with_sample_rate(DEFAULT_SAMPLE_RATE, azimuth_deg)
+    }
+
+    #[must_use]
+    pub fn with_sample_rate(sample_rate: f32, azimuth_deg: f32) -> Self {
         let mut p = Self {
+            sample_rate: sample_rate.max(8_000.0),
             gain_l: std::f32::consts::FRAC_1_SQRT_2,
             gain_r: std::f32::consts::FRAC_1_SQRT_2,
             itd_microseconds: 0,
+            delay_samples_l: 0,
+            delay_samples_r: 0,
+            delay_ring: [0.0; MAX_ITD_DELAY_SAMPLES],
+            write_cursor: 0,
         };
         p.set_azimuth(azimuth_deg);
         p
@@ -89,21 +149,67 @@ impl BinauralPanner {
     pub fn set_azimuth(&mut self, azimuth_deg: f32) {
         let clamped = azimuth_deg.clamp(-90.0, 90.0);
         let rad = clamped.to_radians();
-        self.itd_microseconds = (rad.sin() * 650.0).round() as i32;
+        // Woodworth spherical-head ITD formula (~650 us max at +/-90 degrees).
+        let itd_sec = (0.0875 / 343.0) * (rad.abs() + rad.abs().sin());
+        let signed_us = (itd_sec * 1_000_000.0).round() as i32;
+        self.itd_microseconds = if clamped < 0.0 { -signed_us } else { signed_us };
+
+        let delay_samples =
+            ((itd_sec * self.sample_rate).round() as usize).min(MAX_ITD_DELAY_SAMPLES - 1);
+        if clamped < 0.0 {
+            // Sound on left: arrives at left ear first; right ear is delayed.
+            self.delay_samples_l = 0;
+            self.delay_samples_r = delay_samples;
+        } else {
+            // Sound on right: arrives at right ear first; left ear is delayed.
+            self.delay_samples_l = delay_samples;
+            self.delay_samples_r = 0;
+        }
 
         let pan = (clamped / 90.0 + 1.0) * 0.25 * PI;
         self.gain_l = pan.cos();
         self.gain_r = pan.sin();
     }
 
+    #[must_use]
     pub const fn itd_microseconds(&self) -> i32 {
         self.itd_microseconds
     }
 
+    /// Processes a mono sample with real contralateral ear sample delay and equal-power ILD.
     #[inline]
-    pub fn pan_mono(&self, sample: f32) -> (f32, f32) {
-        (sample * self.gain_l, sample * self.gain_r)
+    pub fn pan_mono(&mut self, sample: f32) -> (f32, f32) {
+        self.delay_ring[self.write_cursor] = sample;
+        let idx_l = (self.write_cursor + MAX_ITD_DELAY_SAMPLES - self.delay_samples_l)
+            % MAX_ITD_DELAY_SAMPLES;
+        let idx_r = (self.write_cursor + MAX_ITD_DELAY_SAMPLES - self.delay_samples_r)
+            % MAX_ITD_DELAY_SAMPLES;
+        self.write_cursor = (self.write_cursor + 1) % MAX_ITD_DELAY_SAMPLES;
+        (
+            self.delay_ring[idx_l] * self.gain_l,
+            self.delay_ring[idx_r] * self.gain_r,
+        )
     }
+}
+
+/// Computes horizontal azimuth (degrees in `-90..=+90`) and distance attenuation in 3D space (`AUD-003`).
+#[must_use]
+pub fn spatialize_emitter_3d(
+    listener_pos: Vec3,
+    listener_right: Vec3,
+    emitter_pos: Vec3,
+    falloff_scale: f32,
+) -> (f32, f32) {
+    let offset = emitter_pos - listener_pos;
+    let dist = offset.length();
+    if dist < 1e-4 {
+        return (0.0, 1.0);
+    }
+    let dir = offset / dist;
+    let right_proj = dir.dot(listener_right.normalize_or_zero()).clamp(-1.0, 1.0);
+    let azimuth_deg = right_proj.asin().to_degrees();
+    let attenuation = (1.0 / (1.0 + dist * falloff_scale.max(0.0))).clamp(0.02, 1.0);
+    (azimuth_deg, attenuation)
 }
 
 /// 4-delay-line Feedback Delay Network (FDN) reverb with orthogonal Hadamard mixing.
@@ -116,8 +222,8 @@ pub struct HadamardFdnReverb {
 }
 
 impl HadamardFdnReverb {
+    #[must_use]
     pub fn new(wet_mix: f32, feedback: f32) -> Self {
-        // Mutually prime delay lengths (~23ms..46ms at 48 kHz)
         let lengths = [1103usize, 1381, 1733, 2207];
         Self {
             lines: [
@@ -135,15 +241,14 @@ impl HadamardFdnReverb {
     #[inline]
     pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
         let mut delayed = [0.0f32; 4];
-        for i in 0..4 {
-            delayed[i] = self.lines[i][self.cursors[i]];
+        for (i, slot) in delayed.iter_mut().enumerate() {
+            *slot = self.lines[i][self.cursors[i]];
         }
 
-        // Normalized 4x4 Hadamard matrix multiply (energy-preserving)
         let h0 = 0.5 * (delayed[0] + delayed[1] + delayed[2] + delayed[3]);
         let h1 = 0.5 * (delayed[0] - delayed[1] + delayed[2] - delayed[3]);
         let h2 = 0.5 * (delayed[0] + delayed[1] - delayed[2] - delayed[3]);
-        let h3 = 0.5 * (delayed[0] - delayed[1] - delayed[2] + delayed[3]);
+        let h3 = f32::midpoint(delayed[0] - delayed[1] - delayed[2], delayed[3]);
         let mixed = [h0, h1, h2, h3];
 
         let inputs = [left, right, left * 0.7, right * 0.7];
@@ -152,8 +257,8 @@ impl HadamardFdnReverb {
             self.cursors[i] = (self.cursors[i] + 1) % self.lines[i].len();
         }
 
-        let wet_l = (delayed[0] + delayed[2]) * 0.5;
-        let wet_r = (delayed[1] + delayed[3]) * 0.5;
+        let wet_l = f32::midpoint(delayed[0], delayed[2]);
+        let wet_r = f32::midpoint(delayed[1], delayed[3]);
         let dry = 1.0 - self.wet_mix * 0.45;
         (
             left * dry + wet_l * self.wet_mix,
@@ -162,36 +267,65 @@ impl HadamardFdnReverb {
     }
 }
 
+/// Logical submix bus identifier (`AUD-002`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AudioBus {
+    Master = 0,
+    Music = 1,
+    Sfx = 2,
+    Voice = 3,
+    Ambient = 4,
+}
+
 /// Complete lock-free-ready spatial mixer bus executing without heap allocations.
 #[derive(Clone, Debug)]
 pub struct SpatialAudioMixer {
     pub occlusion: BiquadLowpass,
     pub panner: BinauralPanner,
     pub reverb: HadamardFdnReverb,
-    pub master_gain: f32,
+    gain_smoother: OnePoleSmoother,
+    bus_gains: [f32; 5],
 }
 
 impl SpatialAudioMixer {
-    pub fn new(sample_rate: f32, cutoff_hz: f32, azimuth_deg: f32, wet_mix: f32, gain_db: f32) -> Self {
+    #[must_use]
+    pub fn new(
+        sample_rate: f32,
+        cutoff_hz: f32,
+        azimuth_deg: f32,
+        wet_mix: f32,
+        gain_db: f32,
+    ) -> Self {
+        let linear = db_to_linear(gain_db);
         Self {
             occlusion: BiquadLowpass::new(sample_rate, cutoff_hz),
-            panner: BinauralPanner::new(azimuth_deg),
+            panner: BinauralPanner::with_sample_rate(sample_rate, azimuth_deg),
             reverb: HadamardFdnReverb::new(wet_mix, 0.78),
-            master_gain: db_to_linear(gain_db),
+            gain_smoother: OnePoleSmoother::new(linear, sample_rate, 8.0),
+            bus_gains: [1.0; 5],
         }
+    }
+
+    pub fn set_master_gain_db(&mut self, gain_db: f32) {
+        self.gain_smoother.set_target(db_to_linear(gain_db));
+    }
+
+    pub fn set_bus_gain_db(&mut self, bus: AudioBus, gain_db: f32) {
+        self.bus_gains[bus as usize] = db_to_linear(gain_db);
     }
 
     /// Processes a mono source buffer into an interleaved stereo `[L, R, L, R, ...]` output slice.
     pub fn process_mono_to_stereo(&mut self, mono_in: &[f32], stereo_out: &mut [f32]) {
         let frames = mono_in.len().min(stereo_out.len() / 2);
-        for i in 0..frames {
-            let (pan_l, pan_r) = self.panner.pan_mono(mono_in[i]);
+        let master_bus = self.bus_gains[AudioBus::Master as usize];
+        for (i, &sample) in mono_in.iter().enumerate().take(frames) {
+            let gain = self.gain_smoother.next_value() * master_bus;
+            let (pan_l, pan_r) = self.panner.pan_mono(sample);
             let (occ_l, occ_r) = self.occlusion.process_stereo(pan_l, pan_r);
             let (rev_l, rev_r) = self.reverb.process_stereo(occ_l, occ_r);
 
-            // Soft-knee true-peak ceiling clamp at +/- 0.99
-            stereo_out[i * 2] = (rev_l * self.master_gain).clamp(-0.99, 0.99);
-            stereo_out[i * 2 + 1] = (rev_r * self.master_gain).clamp(-0.99, 0.99);
+            stereo_out[i * 2] = (rev_l * gain).clamp(-0.99, 0.99);
+            stereo_out[i * 2 + 1] = (rev_r * gain).clamp(-0.99, 0.99);
         }
     }
 }
@@ -201,18 +335,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spatial_mixer_renders_bounded_stereo_samples() {
-        let mut mixer = SpatialAudioMixer::new(DEFAULT_SAMPLE_RATE, 3200.0, -30.0, 0.35, -6.0);
-        assert!(mixer.panner.itd_microseconds() < 0);
+    fn spatial_mixer_delays_contralateral_ear_and_bounds_stereo_samples() {
+        let mut mixer = SpatialAudioMixer::new(DEFAULT_SAMPLE_RATE, 3200.0, -45.0, 0.35, -6.0);
+        assert!(mixer.panner.itd_microseconds() < -350);
 
         let mut mono = [0.0f32; 128];
-        for (i, s) in mono.iter_mut().enumerate() {
+        mono[0] = 1.0; // Impulse at frame 0 arrives at left ear before delayed right ear!
+        for (i, s) in mono.iter_mut().enumerate().skip(1) {
             *s = ((i as f32) * 0.15).sin() * 0.8;
         }
         let mut stereo = [0.0f32; 256];
         mixer.process_mono_to_stereo(&mono, &mut stereo);
 
+        assert!(stereo[0].abs() > stereo[1].abs());
         let peak = stereo.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
         assert!(peak > 0.01 && peak <= 0.99);
+    }
+
+    #[test]
+    fn spatialize_emitter_3d_computes_right_azimuth_and_distance_falloff() {
+        let (az, att) = spatialize_emitter_3d(Vec3::ZERO, Vec3::X, Vec3::new(10.0, 0.0, 0.0), 0.1);
+        assert!((az - 90.0).abs() < 1e-3);
+        assert!((att - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn voice_pool_resamples_pitch_and_steals_lowest_priority_voice_when_full() {
+        let mut pool = VoicePool::new();
+        for idx in 0..MAX_HARDWARE_VOICES {
+            assert!(pool
+                .trigger_voice(PlayVoiceDesc {
+                    clip_id: 0,
+                    bus: AudioBus::Sfx,
+                    gain_db: -12.0,
+                    pitch_ratio: 1.0,
+                    pan: 0.0,
+                    priority: if idx == 5 { 1 } else { 10 },
+                    looping: true,
+                })
+                .is_some());
+        }
+        assert_eq!(pool.active_voice_count(), MAX_HARDWARE_VOICES);
+
+        // 33rd voice with higher priority (20) steals slot 5 (priority 1)!
+        let stolen_slot = pool.trigger_voice(PlayVoiceDesc {
+            clip_id: 0,
+            bus: AudioBus::Sfx,
+            gain_db: -3.0,
+            pitch_ratio: 1.5,
+            pan: 0.25,
+            priority: 20,
+            looping: false,
+        });
+        assert_eq!(stolen_slot, Some(5));
+        assert_eq!(pool.stolen_voice_count(), 1);
+
+        let clip = [0.25f32, 0.5, 0.75, 0.5, 0.0, -0.5, -0.75, -0.25];
+        let mut out = [0.0f32; 32];
+        pool.mix_clip_bank(&[&clip], &mut out);
+        assert!(out.iter().any(|&s| s.abs() > 0.01));
     }
 }
