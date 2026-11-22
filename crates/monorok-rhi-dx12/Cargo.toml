@@ -10,5 +10,9 @@ repository.workspace = true
 monorok-core = { workspace = true }
 monorok-rhi = { workspace = true }
 
+[dev-dependencies]
+monorok-input = { workspace = true }
+monorok-platform = { workspace = true }
+
 [lints]
 workspace = true
