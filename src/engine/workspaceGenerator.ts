@@ -1,0 +1,455 @@
+export type CrateLayer = 'safe_core' | 'unsafe_hal' | 'tooling';
+
+export interface MonorokCrate {
+  name: string;
+  layer: CrateLayer;
+  safetyPolicy: '#![forbid(unsafe_code)]' | 'Audited Unsafe Boundary';
+  estimatedLoc: number;
+  unsafeLines: number;
+  deps: string[];
+  responsibility: string;
+  invariantNote: string;
+  sampleCode: string;
+}
+
+export interface WorkspaceConfig {
+  backends: {
+    dx12: boolean;
+    vulkan: boolean;
+    metal: boolean;
+  };
+  subsystems: {
+    joltPhysics: boolean;
+    spatialAudio: boolean;
+    deterministicReplay: boolean;
+    editorTools: boolean;
+  };
+  gameCrates: string[];
+}
+
+export const MONOROK_CRATES: MonorokCrate[] = [
+  {
+    name: 'monorok-core',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 6400,
+    unsafeLines: 0,
+    deps: [],
+    responsibility:
+      'Deterministic fixed-step clock, generational arena handles, work-stealing job graph, and zero-dependency math primitives.',
+    invariantNote: '100% Safe Rust. Zero external runtime dependencies.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct GenerationIndex {
+    pub slot: u32,
+    pub generation: u32,
+}
+
+pub struct FixedClock {
+    pub tick: u64,
+    pub fixed_dt_ns: u64,
+}`,
+  },
+  {
+    name: 'monorok-ecs',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 8900,
+    unsafeLines: 0,
+    deps: ['monorok-core'],
+    responsibility:
+      'Archetype-based Entity Component System with deterministic iteration order, Transform/Renderable/PhysicsBody storage, and fixed-step schedules.',
+    invariantNote: 'Compile-time borrow checker enforces disjoint system queries without unsafe pointer aliasing.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub trait System: Send + Sync + 'static {
+    fn run(&mut self, world: &mut WorldView<'_>, tick: u64);
+}
+
+pub struct DeterministicSchedule {
+    stages: Vec<Vec<Box<dyn System>>>,
+}`,
+  },
+  {
+    name: 'monorok-scene',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 5400,
+    unsafeLines: 0,
+    deps: ['monorok-core', 'monorok-ecs'],
+    responsibility:
+      'Scene lifecycle manager (load, unload, switch levels) and deterministic parent-child object hierarchies with local-to-world transform propagation.',
+    invariantNote: 'Generational arena hierarchy prevents dangling parent pointers and rejects cyclic reparenting at runtime.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct SceneNode {
+    pub entity: Entity,
+    pub parent: Option<NodeHandle>,
+    pub children: Vec<NodeHandle>,
+}`,
+  },
+  {
+    name: 'monorok-input',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 3800,
+    unsafeLines: 0,
+    deps: ['monorok-core'],
+    responsibility:
+      'Unified input abstraction over keyboard, mouse, and gamepads with remappable action bindings and deterministic fixed-point deadzone quantization.',
+    invariantNote: 'Platform HALs feed normalized events; gameplay reads only deterministic ActionState snapshots.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct ActionMap {
+    bindings: BTreeMap<ActionId, Vec<InputBinding>>,
+    deadzone: f32,
+}`,
+  },
+  {
+    name: 'monorok-jolt',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 24600,
+    unsafeLines: 0,
+    deps: ['monorok-core'],
+    responsibility:
+      'Clean-room Safe Rust port of Jolt Physics: dual-tree broadphase, island builder, sequential impulse solver, and bit-exact deterministic replays.',
+    invariantNote: 'Replaces C++ raw pointers with typed arena indices and explicit SIMD intrinsics via portable safe wrappers.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct PhysicsStepResult {
+    pub active_islands: u32,
+    pub contact_manifolds: u32,
+    pub state_hash_fnv64: u64,
+}
+
+impl JoltWorld {
+    pub fn step_deterministic(&mut self, dt_sec: f32) -> PhysicsStepResult {
+        self.broadphase.update_dirty_aabbs(&self.bodies);
+        self.solver.solve_islands(&mut self.bodies, dt_sec)
+    }
+}`,
+  },
+  {
+    name: 'monorok-audio',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 11200,
+    unsafeLines: 0,
+    deps: ['monorok-core'],
+    responsibility:
+      'In-house spatial audio engine replacing FMOD and Wwise: lock-free DSP graph, binaural HRTF, geometry occlusion, and Hadamard FDN reverb.',
+    invariantNote: 'Audio render thread performs zero heap allocations; command ring buffer communicates safely via atomics.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub trait DspNode: Send {
+    fn process_block(&mut self, stereo_in: &[f32], stereo_out: &mut [f32]);
+}
+
+pub struct OcclusionFilter {
+    pub cutoff_hz: f32,
+    biquad_state: [f32; 4],
+}`,
+  },
+  {
+    name: 'monorok-render',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 28400,
+    unsafeLines: 0,
+    deps: ['monorok-core', 'monorok-ecs', 'monorok-rhi'],
+    responsibility:
+      'AAAA high-level renderer: frame-graph compiler, meshlet visibility buffer, virtual shadow maps, RTGI scheduler, and AgX filmic post stack.',
+    invariantNote: 'All resource lifetimes, barrier transitions, and bindless slots are validated in Safe Rust before encoding.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct FrameGraph {
+    passes: Vec<RenderPassNode>,
+    transient_resources: Vec<ResourceDesc>,
+}
+
+impl FrameGraph {
+    pub fn compile_barriers(&self) -> Vec<BarrierBatch> {
+        // Static hazard analysis across Graphics
+        // and Async Compute queues
+        analyze_hazards(&self.passes)
+    }
+}`,
+  },
+  {
+    name: 'monorok-rhi',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 5100,
+    unsafeLines: 0,
+    deps: ['monorok-core'],
+    responsibility:
+      'Thin, backend-agnostic hardware abstraction traits defining devices, command encoders, bindless descriptor heaps, and swapchains.',
+    invariantNote: 'Pure safe trait surface. Backends implement these traits behind feature flags.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub trait GraphicsDevice: Send + Sync {
+    type Encoder: CommandEncoder;
+    fn create_buffer(&self, desc: &BufferDesc) -> Result<BufferHandle, RhiError>;
+    fn submit_frame(&self, frame: RecordedFrame<Self::Encoder>);
+}`,
+  },
+  {
+    name: 'monorok-rhi-dx12',
+    layer: 'unsafe_hal',
+    safetyPolicy: 'Audited Unsafe Boundary',
+    estimatedLoc: 4800,
+    unsafeLines: 940,
+    deps: ['monorok-rhi'],
+    responsibility:
+      'DirectX 12 native backend for Windows: Enhanced Barriers, Shader Model 6.8 mesh shaders, DXR 1.1 inline raytracing, and DXGI swapchains.',
+    invariantNote: 'Every unsafe block carries a // SAFETY: proof verified against monorok-rhi frame-graph invariants.',
+    sampleCode: `// Audited HAL crate: unsafe strictly confined to COM FFI calls
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub(crate) fn submit_dx12_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    // SAFETY: All command lists were closed by FrameGraph::finish()
+    // and descriptor heaps remain alive until fence completion.
+    unsafe { queue.ExecuteCommandLists(lists); }
+}`,
+  },
+  {
+    name: 'monorok-rhi-vk',
+    layer: 'unsafe_hal',
+    safetyPolicy: 'Audited Unsafe Boundary',
+    estimatedLoc: 5400,
+    unsafeLines: 1080,
+    deps: ['monorok-rhi'],
+    responsibility:
+      'Vulkan 1.3 native backend for Windows and Linux: synchronization2, VK_EXT_mesh_shader, VK_EXT_descriptor_buffer, and KHR ray queries.',
+    invariantNote: 'Vulkan validation layers run in CI across every render-graph test scene.',
+    sampleCode: `// Audited HAL crate: unsafe strictly confined to Vulkan FFI calls
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub(crate) fn wait_timeline(device: &ash::Device, sem: vk::Semaphore, value: u64) {
+    let info = vk::SemaphoreWaitInfo::default()
+        .semaphores(std::slice::from_ref(&sem))
+        .values(std::slice::from_ref(&value));
+    // SAFETY: Device and semaphore handles are owned by VkDeviceState.
+    unsafe { let _ = device.wait_semaphores(&info, u64::MAX); }
+}`,
+  },
+  {
+    name: 'monorok-rhi-metal',
+    layer: 'unsafe_hal',
+    safetyPolicy: 'Audited Unsafe Boundary',
+    estimatedLoc: 4100,
+    unsafeLines: 790,
+    deps: ['monorok-rhi'],
+    responsibility:
+      'Apple Metal 3 backend for macOS Apple Silicon: unified memory heaps, Residency Sets, object/mesh pipelines, and Metal raytracing.',
+    invariantNote: 'Objective-C message sends are strictly confined behind RAII autorelease pool guards.',
+    sampleCode: `// Audited HAL crate: unsafe strictly confined to Metal Obj-C FFI
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub(crate) fn commit_metal_buffer(cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>) {
+    // SAFETY: All active MTLRenderCommandEncoders have called endEncoding().
+    unsafe { cmd_buf.commit(); }
+}`,
+  },
+  {
+    name: 'monorok-platform',
+    layer: 'unsafe_hal',
+    safetyPolicy: 'Audited Unsafe Boundary',
+    estimatedLoc: 2900,
+    unsafeLines: 620,
+    deps: ['monorok-core'],
+    responsibility:
+      'Minimal OS windowing, raw keyboard/mouse input, and low-latency OS audio output streams (WASAPI, PipeWire/ALSA, CoreAudio).',
+    invariantNote: 'Zero SDL/GLFW bloat; thin audited FFI wrappers over Win32, Wayland/X11, and AppKit.',
+    sampleCode: `// Audited HAL crate: direct OS audio callback bridge
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub struct AudioStreamConfig {
+    pub sample_rate: u32,
+    pub buffer_frames: u32,
+}`,
+  },
+  {
+    name: 'monorok-assets',
+    layer: 'tooling',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 5600,
+    unsafeLines: 0,
+    deps: ['monorok-core'],
+    responsibility:
+      'Offline meshlet clusterizer, virtual texture baker, shader cross-compiler driver (DXIL/SPIR-V/MSL), and deterministic asset packager.',
+    invariantNote: 'Pure Safe Rust build pipeline producing deterministic content-addressed .mrk asset packs.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub fn build_meshlets(positions: &[[f32; 3]], indices: &[u32]) -> Vec<MeshletCluster> {
+    // Greedy spatial partitioning targeting 64 vertices / 124 triangles per meshlet
+    clusterize_deterministic(positions, indices)
+}`,
+  },
+  {
+    name: 'monorok-replay',
+    layer: 'tooling',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 3200,
+    unsafeLines: 0,
+    deps: ['monorok-core', 'monorok-jolt'],
+    responsibility:
+      'Bit-exact input recorder, frame-hash divergence detector, and automated CI regression harness for all games built on Monorok.',
+    invariantNote: 'Verifies identical physics & gameplay FNV-1a hashes across Windows, Linux, and macOS.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub fn assert_replay_parity(log: &InputLog, expected_digest: u64) -> Result<(), Divergence> {
+    let actual = run_headless_simulation(log);
+    if actual == expected_digest { Ok(()) } else { Err(Divergence { expected_digest, actual }) }
+}`,
+  },
+];
+
+export const DEFAULT_WORKSPACE_CONFIG: WorkspaceConfig = {
+  backends: {
+    dx12: true,
+    vulkan: true,
+    metal: true,
+  },
+  subsystems: {
+    joltPhysics: true,
+    spatialAudio: true,
+    deterministicReplay: true,
+    editorTools: false,
+  },
+  gameCrates: ['game-bastion', 'game-ashfall'],
+};
+
+export interface SafetyMetrics {
+  totalCrates: number;
+  safeCrates: number;
+  halCrates: number;
+  totalLoc: number;
+  unsafeLines: number;
+  safeCodePct: number;
+}
+
+export function computeSafetyMetrics(crates: MonorokCrate[] = MONOROK_CRATES): SafetyMetrics {
+  const totalCrates = crates.length;
+  const safeCrates = crates.filter((c) => c.safetyPolicy === '#![forbid(unsafe_code)]').length;
+  const halCrates = totalCrates - safeCrates;
+  const totalLoc = crates.reduce((sum, c) => sum + c.estimatedLoc, 0);
+  const unsafeLines = crates.reduce((sum, c) => sum + c.unsafeLines, 0);
+  const safeCodePct = totalLoc > 0 ? Number((((totalLoc - unsafeLines) / totalLoc) * 100).toFixed(1)) : 100;
+
+  return {
+    totalCrates,
+    safeCrates,
+    halCrates,
+    totalLoc,
+    unsafeLines,
+    safeCodePct,
+  };
+}
+
+export function validateCrateName(
+  rawName: string,
+  existingGames: string[],
+): { valid: boolean; normalized: string; error: string | null } {
+  const trimmed = rawName.trim();
+  if (!trimmed) {
+    return { valid: false, normalized: '', error: 'Enter a crate name such as game-solstice.' };
+  }
+  if (!/^[a-z][a-z0-9_-]{1,31}$/.test(trimmed)) {
+    return {
+      valid: false,
+      normalized: trimmed,
+      error: 'Use 2–32 lowercase letters, digits, hyphens, or underscores starting with a letter.',
+    };
+  }
+  if (existingGames.includes(trimmed)) {
+    return {
+      valid: false,
+      normalized: trimmed,
+      error: `Crate "${trimmed}" is already in the workspace.`,
+    };
+  }
+  return { valid: true, normalized: trimmed, error: null };
+}
+
+export function generateCargoWorkspaceToml(config: WorkspaceConfig): string {
+  const engineMembers: string[] = [
+    'crates/monorok-core',
+    'crates/monorok-ecs',
+    'crates/monorok-scene',
+    'crates/monorok-input',
+    'crates/monorok-rhi',
+    'crates/monorok-render',
+    'crates/monorok-platform',
+    'crates/monorok-assets',
+  ];
+
+  if (config.backends.dx12) engineMembers.push('crates/monorok-rhi-dx12');
+  if (config.backends.vulkan) engineMembers.push('crates/monorok-rhi-vk');
+  if (config.backends.metal) engineMembers.push('crates/monorok-rhi-metal');
+  if (config.subsystems.joltPhysics) engineMembers.push('crates/monorok-jolt');
+  if (config.subsystems.spatialAudio) engineMembers.push('crates/monorok-audio');
+  if (config.subsystems.deterministicReplay) engineMembers.push('crates/monorok-replay');
+  if (config.subsystems.editorTools) engineMembers.push('tools/monorok-studio');
+
+  const gameMembers = config.gameCrates.map((g) => `games/${g}`);
+  const allMembers = [...engineMembers, ...gameMembers];
+
+  const defaultFeatures: string[] = [];
+  if (config.backends.dx12) defaultFeatures.push('"backend-dx12"');
+  if (config.backends.vulkan) defaultFeatures.push('"backend-vulkan"');
+  if (config.backends.metal) defaultFeatures.push('"backend-metal"');
+  if (config.subsystems.joltPhysics) defaultFeatures.push('"jolt-physics"');
+  if (config.subsystems.spatialAudio) defaultFeatures.push('"spatial-audio"');
+
+  const membersBlock = allMembers.map((m) => `  "${m}",`).join('\n');
+
+  return `# Monorok Engine Workspace Manifest
+# Repository: https://github.com/OctoKeights/Monorok
+
+[workspace]
+resolver = "2"
+members = [
+${membersBlock}
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/OctoKeights/Monorok"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"          # Overridden strictly in monorok-rhi-* & monorok-platform
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.dependencies]
+monorok-core = { path = "crates/monorok-core" }
+monorok-ecs = { path = "crates/monorok-ecs" }
+monorok-scene = { path = "crates/monorok-scene" }
+monorok-input = { path = "crates/monorok-input" }
+monorok-rhi = { path = "crates/monorok-rhi" }
+monorok-render = { path = "crates/monorok-render" }${
+    config.subsystems.joltPhysics
+      ? '\nmonorok-jolt = { path = "crates/monorok-jolt" }'
+      : ''
+  }${
+    config.subsystems.spatialAudio
+      ? '\nmonorok-audio = { path = "crates/monorok-audio" }'
+      : ''
+  }${
+    config.subsystems.deterministicReplay
+      ? '\nmonorok-replay = { path = "crates/monorok-replay" }'
+      : ''
+  }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+# Active Feature Set: [${defaultFeatures.join(', ')}]
+`;
+}
