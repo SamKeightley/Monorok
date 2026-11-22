@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
-//! `monorok-input`: Platform-agnostic desktop input abstraction layer.
-//! Normalizes keyboard, mouse, and gamepad state into remappable game actions
-//! quantized to deterministic `[-1000, 1000]` fixed-point frames for bit-exact replays.
+//! `monorok-input`: Platform-agnostic desktop input abstraction layer (`PLAT-002`, `PLAT-004`).
+//! Exposes both an ordered [`InputEvent`] stream (including separate `TextInput` events) and
+//! polled action state (`is_pressed`, `just_pressed`, `just_released`) quantized to
+//! deterministic `[-1000, 1000]` fixed-point frames with context-layer masking and radial
+//! stick deadzones.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use monorok_core::{Fnv64Hasher, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeyCode {
@@ -63,7 +67,24 @@ pub enum InputSource {
     GamepadAxis(GamepadAxis),
 }
 
-/// Hardware-independent snapshot populated each frame by `monorok-platform`.
+/// Ordered hardware input event (`PLAT-002`, `PLAT-004`).
+///
+/// Text entry (`TextInput`) is delivered separately from physical key scancodes so UI text
+/// fields work across international keyboard layouts and IME composition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InputEvent {
+    KeyPressed(KeyCode),
+    KeyReleased(KeyCode),
+    TextInput(char),
+    MouseButtonPressed(MouseButton),
+    MouseButtonReleased(MouseButton),
+    MouseMoved { delta_x: f32, delta_y: f32 },
+    MouseScrolled { delta_y: f32 },
+    GamepadButtonPressed(GamepadButton),
+    GamepadButtonReleased(GamepadButton),
+}
+
+/// Hardware-independent snapshot and event queue populated each frame by `monorok-platform`.
 #[derive(Clone, Debug, Default)]
 pub struct RawInputState {
     pub keys_down: BTreeSet<KeyCode>,
@@ -72,28 +93,54 @@ pub struct RawInputState {
     pub mouse_delta: (f32, f32),
     pub mouse_wheel_y: f32,
     pub gamepad_axes: BTreeMap<GamepadAxis, f32>,
+    events: Vec<InputEvent>,
 }
 
 impl RawInputState {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Clears transient per-frame deltas and ordered events while preserving held button states.
+    pub fn begin_frame(&mut self) {
+        self.mouse_delta = (0.0, 0.0);
+        self.mouse_wheel_y = 0.0;
+        self.events.clear();
+    }
+
     pub fn press_key(&mut self, key: KeyCode) {
-        self.keys_down.insert(key);
+        if self.keys_down.insert(key) {
+            self.events.push(InputEvent::KeyPressed(key));
+        }
     }
 
     pub fn release_key(&mut self, key: KeyCode) {
-        self.keys_down.remove(&key);
+        if self.keys_down.remove(&key) {
+            self.events.push(InputEvent::KeyReleased(key));
+        }
+    }
+
+    pub fn push_text_input(&mut self, ch: char) {
+        self.events.push(InputEvent::TextInput(ch));
     }
 
     pub fn set_gamepad_axis(&mut self, axis: GamepadAxis, value: f32) {
         self.gamepad_axes.insert(axis, value.clamp(-1.0, 1.0));
     }
+
+    #[must_use]
+    pub fn events(&self) -> &[InputEvent] {
+        &self.events
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ActionId(pub u16);
+
+/// Logical input layer (for example `Gameplay` vs `UiOverlay`) allowing clean context muting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ActionContextId(pub u16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
@@ -110,30 +157,63 @@ pub struct InputBinding {
 #[derive(Clone, Debug)]
 pub struct ActionDescriptor {
     pub id: ActionId,
+    pub context: ActionContextId,
     pub name: String,
     pub kind: ActionKind,
     pub deadzone: f32,
     pub bindings: Vec<InputBinding>,
 }
 
-/// Quantized fixed-point action state (`[-1000, +1000]`) safe for network & replay logs.
+/// Quantized fixed-point action state (`[-1000, +1000]`) with edge-transition sets (`PLAT-004`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeterministicInputFrame {
     pub tick: u64,
     pub values_milli: BTreeMap<ActionId, i16>,
+    pub just_pressed_actions: BTreeSet<ActionId>,
+    pub just_released_actions: BTreeSet<ActionId>,
 }
 
 impl DeterministicInputFrame {
+    pub const DIGITAL_THRESHOLD_MILLI: i16 = 500;
+
+    #[must_use]
     pub fn axis_f32(&self, id: ActionId) -> f32 {
-        self.values_milli.get(&id).copied().unwrap_or(0) as f32 / 1000.0
+        f32::from(self.values_milli.get(&id).copied().unwrap_or(0)) / 1000.0
     }
 
+    /// Returns `true` whenever the action is currently held above the activation threshold.
+    #[must_use]
     pub fn is_pressed(&self, id: ActionId) -> bool {
-        self.values_milli.get(&id).copied().unwrap_or(0).abs() >= 500
+        self.values_milli.get(&id).copied().unwrap_or(0).abs() >= Self::DIGITAL_THRESHOLD_MILLI
+    }
+
+    /// Returns `true` only on the tick the action transitioned from released to pressed (`PLAT-004`).
+    #[must_use]
+    pub fn just_pressed(&self, id: ActionId) -> bool {
+        self.just_pressed_actions.contains(&id)
+    }
+
+    /// Returns `true` only on the tick the action transitioned from pressed to released (`PLAT-004`).
+    #[must_use]
+    pub fn just_released(&self, id: ActionId) -> bool {
+        self.just_released_actions.contains(&id)
+    }
+
+    /// Computes a deterministic 64-bit FNV-1a digest of this quantized input frame.
+    #[must_use]
+    pub fn digest(&self) -> u64 {
+        let mut hasher = Fnv64Hasher::new();
+        hasher.write_u64(self.tick);
+        for (&id, &val) in &self.values_milli {
+            hasher.write_u32(u32::from(id.0));
+            hasher.write_i32(i32::from(val));
+        }
+        hasher.finish()
     }
 }
 
-/// Applies radial/axial deadzone rescaling and quantizes to milli-units (`[-1000, 1000]`).
+/// Applies axial deadzone rescaling and quantizes to milli-units (`[-1000, 1000]`).
+#[must_use]
 pub fn quantize_with_deadzone(raw: f32, deadzone: f32) -> i16 {
     let clamped = raw.clamp(-1.0, 1.0);
     let abs = clamped.abs();
@@ -145,16 +225,37 @@ pub fn quantize_with_deadzone(raw: f32, deadzone: f32) -> i16 {
     (signed * 1000.0).round() as i16
 }
 
-/// Maps abstract game actions to one or more keyboard, mouse, or gamepad inputs.
+/// Applies circular radial deadzone rescaling to a 2D analog stick vector, avoiding axial cross snapping.
+#[must_use]
+pub fn quantize_radial_2d(stick: Vec2, deadzone: f32) -> (i16, i16) {
+    let dz = deadzone.clamp(0.0, 0.9);
+    let mag = stick.length().min(1.0);
+    if mag < dz {
+        return (0, 0);
+    }
+    let rescaled_mag = (mag - dz) / (1.0 - dz).max(0.001);
+    let dir = stick.normalize_or_zero() * rescaled_mag;
+    (
+        (dir.x * 1000.0).round() as i16,
+        (dir.y * 1000.0).round() as i16,
+    )
+}
+
+/// Maps abstract game actions across contexts to keyboard, mouse, or gamepad inputs.
 #[derive(Clone, Debug, Default)]
 pub struct ActionMap {
     actions: BTreeMap<ActionId, ActionDescriptor>,
+    muted_contexts: BTreeSet<ActionContextId>,
+    previous_pressed: BTreeSet<ActionId>,
 }
 
 impl ActionMap {
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             actions: BTreeMap::new(),
+            muted_contexts: BTreeSet::new(),
+            previous_pressed: BTreeSet::new(),
         }
     }
 
@@ -165,16 +266,36 @@ impl ActionMap {
         kind: ActionKind,
         deadzone: f32,
     ) {
+        self.register_action_in_context(id, ActionContextId(0), name, kind, deadzone);
+    }
+
+    pub fn register_action_in_context(
+        &mut self,
+        id: ActionId,
+        context: ActionContextId,
+        name: impl Into<String>,
+        kind: ActionKind,
+        deadzone: f32,
+    ) {
         self.actions.insert(
             id,
             ActionDescriptor {
                 id,
+                context,
                 name: name.into(),
                 kind,
                 deadzone: deadzone.clamp(0.0, 0.9),
                 bindings: Vec::new(),
             },
         );
+    }
+
+    pub fn set_context_enabled(&mut self, context: ActionContextId, enabled: bool) {
+        if enabled {
+            self.muted_contexts.remove(&context);
+        } else {
+            self.muted_contexts.insert(context);
+        }
     }
 
     pub fn bind(&mut self, id: ActionId, source: InputSource, scale: f32) -> bool {
@@ -197,10 +318,14 @@ impl ActionMap {
         desc.bindings.len() != before
     }
 
-    pub fn sample_frame(&self, raw: &RawInputState, tick: u64) -> DeterministicInputFrame {
+    #[must_use]
+    fn evaluate_values(&self, raw: &RawInputState) -> BTreeMap<ActionId, i16> {
         let mut values_milli = BTreeMap::new();
-
         for (&id, desc) in &self.actions {
+            if self.muted_contexts.contains(&desc.context) {
+                values_milli.insert(id, 0);
+                continue;
+            }
             let mut best: i16 = 0;
             for binding in &desc.bindings {
                 let sample_q: i16 = match binding.source {
@@ -238,15 +363,52 @@ impl ActionMap {
                         quantize_with_deadzone(v * binding.scale, desc.deadzone)
                     }
                 };
-
                 if sample_q.abs() > best.abs() {
                     best = sample_q;
                 }
             }
             values_milli.insert(id, best);
         }
+        values_milli
+    }
 
-        DeterministicInputFrame { tick, values_milli }
+    /// Stateless snapshot evaluation (treats any active digital action as `just_pressed` relative to empty prior state).
+    #[must_use]
+    pub fn sample_frame(&self, raw: &RawInputState, tick: u64) -> DeterministicInputFrame {
+        let values_milli = self.evaluate_values(raw);
+        let mut just_pressed_actions = BTreeSet::new();
+        let mut just_released_actions = BTreeSet::new();
+        for (&id, &val) in &values_milli {
+            let now = val.abs() >= DeterministicInputFrame::DIGITAL_THRESHOLD_MILLI;
+            let was = self.previous_pressed.contains(&id);
+            if now && !was {
+                just_pressed_actions.insert(id);
+            } else if !now && was {
+                just_released_actions.insert(id);
+            }
+        }
+        DeterministicInputFrame {
+            tick,
+            values_milli,
+            just_pressed_actions,
+            just_released_actions,
+        }
+    }
+
+    /// Samples `raw` while advancing internal edge-detection history (`just_pressed` / `just_released`).
+    pub fn sample_frame_stateful(
+        &mut self,
+        raw: &RawInputState,
+        tick: u64,
+    ) -> DeterministicInputFrame {
+        let frame = self.sample_frame(raw, tick);
+        self.previous_pressed.clear();
+        for (&id, &val) in &frame.values_milli {
+            if val.abs() >= DeterministicInputFrame::DIGITAL_THRESHOLD_MILLI {
+                self.previous_pressed.insert(id);
+            }
+        }
+        frame
     }
 }
 
@@ -255,7 +417,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unified_action_map_evaluates_keyboard_and_gamepad_axes() {
+    fn unified_action_map_evaluates_axes_edge_transitions_and_events() {
         let mut map = ActionMap::new();
         let move_fwd = ActionId(1);
         let jump = ActionId(2);
@@ -263,7 +425,11 @@ mod tests {
         map.register_action(move_fwd, "MoveForward", ActionKind::Axis, 0.12);
         map.bind(move_fwd, InputSource::Key(KeyCode::KeyW), 1.0);
         map.bind(move_fwd, InputSource::Key(KeyCode::KeyS), -1.0);
-        map.bind(move_fwd, InputSource::GamepadAxis(GamepadAxis::LeftStickY), 1.0);
+        map.bind(
+            move_fwd,
+            InputSource::GamepadAxis(GamepadAxis::LeftStickY),
+            1.0,
+        );
 
         map.register_action(jump, "Jump", ActionKind::Digital, 0.1);
         map.bind(jump, InputSource::Key(KeyCode::Space), 1.0);
@@ -272,13 +438,33 @@ mod tests {
         let mut raw = RawInputState::new();
         raw.set_gamepad_axis(GamepadAxis::LeftStickY, 0.05); // Inside deadzone -> 0
         raw.press_key(KeyCode::Space);
+        raw.push_text_input(' ');
+        assert_eq!(raw.events().len(), 2);
 
-        let frame = map.sample_frame(&raw, 1);
-        assert_eq!(frame.axis_f32(move_fwd), 0.0);
-        assert!(frame.is_pressed(jump));
+        let f1 = map.sample_frame_stateful(&raw, 1);
+        assert!(f1.axis_f32(move_fwd).abs() < 1e-6);
+        assert!(f1.is_pressed(jump));
+        assert!(f1.just_pressed(jump));
 
+        // Holding Space on tick 2 keeps `is_pressed` true, while `just_pressed` becomes false.
+        let f2 = map.sample_frame_stateful(&raw, 2);
+        assert!(f2.is_pressed(jump));
+        assert!(!f2.just_pressed(jump));
+
+        // Releasing Space triggers `just_released`.
+        raw.release_key(KeyCode::Space);
         raw.set_gamepad_axis(GamepadAxis::LeftStickY, -1.0);
-        let frame2 = map.sample_frame(&raw, 2);
-        assert_eq!(frame2.axis_f32(move_fwd), -1.0);
+        let f3 = map.sample_frame_stateful(&raw, 3);
+        assert!(!f3.is_pressed(jump));
+        assert!(f3.just_released(jump));
+        assert!((f3.axis_f32(move_fwd) + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn radial_deadzone_preserves_diagonal_direction_and_zeros_center_drift() {
+        assert_eq!(quantize_radial_2d(Vec2::new(0.05, -0.05), 0.15), (0, 0));
+        let diag = std::f32::consts::FRAC_1_SQRT_2;
+        let (qx, qy) = quantize_radial_2d(Vec2::new(diag, diag), 0.10);
+        assert!((qx - qy).abs() <= 1 && qx > 650);
     }
 }
