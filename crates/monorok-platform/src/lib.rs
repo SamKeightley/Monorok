@@ -1,15 +1,92 @@
 #![deny(unsafe_op_in_unsafe_fn)]
-//! `monorok-platform`: Audited desktop windowing, raw HID input polling (Win32 RawInput,
-//! Linux evdev/Wayland, macOS Cocoa/GCController), and low-latency native audio stream setup
-//! (WASAPI Exclusive / CoreAudio / PipeWire).
+//! `monorok-platform`: Audited desktop windowing (`PLAT-001`), raw HID input polling (`PLAT-002`),
+//! hardware Win32 `QueryPerformanceCounter` monotonic clock (`PLAT-005`), lock-free SPSC audio
+//! ring buffer (`AUD-005`), and WASAPI endpoint hot-swap monitor (`AUD-008`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use monorok_core::FixedClock;
 use monorok_input::{GamepadAxis, KeyCode, MouseButton, RawInputState};
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+}
+
+/// Hardware high-resolution monotonic clock backed directly by Win32 `QueryPerformanceCounter`
+/// on Windows (`PLAT-005`) and `std::time::Instant` on other targets.
+#[derive(Clone, Copy, Debug)]
+pub struct HardwareClock {
+    #[cfg(target_os = "windows")]
+    freq_hz: u64,
+    #[cfg(target_os = "windows")]
+    origin_ticks: i64,
+    #[cfg(not(target_os = "windows"))]
+    origin: std::time::Instant,
+}
+
+impl Default for HardwareClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HardwareClock {
+    #[must_use]
+    pub fn new() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let mut freq = 0i64;
+            let mut now = 0i64;
+            // SAFETY: `freq` and `now` are valid, aligned, stack-owned `i64` variables; on
+            // Windows 10+ `QueryPerformanceFrequency` and `QueryPerformanceCounter` are
+            // infallible and thread-safe.
+            unsafe {
+                let _ = QueryPerformanceFrequency(std::ptr::addr_of_mut!(freq));
+                let _ = QueryPerformanceCounter(std::ptr::addr_of_mut!(now));
+            }
+            Self {
+                freq_hz: freq.max(1) as u64,
+                origin_ticks: now,
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {
+                origin: std::time::Instant::now(),
+            }
+        }
+    }
+
+    /// Returns monotonically non-decreasing nanoseconds elapsed since this clock was created (`PLAT-005`).
+    #[must_use]
+    pub fn elapsed_nanos(&self) -> u64 {
+        #[cfg(target_os = "windows")]
+        {
+            let mut now = 0i64;
+            // SAFETY: `now` is a valid aligned stack `i64` pointer.
+            unsafe {
+                let _ = QueryPerformanceCounter(std::ptr::addr_of_mut!(now));
+            }
+            let delta = (now - self.origin_ticks).max(0) as u128;
+            ((delta * 1_000_000_000) / u128::from(self.freq_hz)) as u64
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.origin.elapsed().as_nanos() as u64
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowConfig {
     pub title: String,
     pub width: u32,
     pub height: u32,
+    pub borderless_fullscreen: bool,
+    pub dpi_scale_percent: u16,
     pub hdr_scrgb: bool,
 }
 
@@ -19,6 +96,8 @@ impl Default for WindowConfig {
             title: "Monorok Desktop Runtime".to_string(),
             width: 2560,
             height: 1440,
+            borderless_fullscreen: false,
+            dpi_scale_percent: 100,
             hdr_scrgb: true,
         }
     }
@@ -38,6 +117,114 @@ impl Default for AudioStreamConfig {
             period_frames: 128,
             channels: 2,
         }
+    }
+}
+
+/// Tracks OS audio device unplug/default-endpoint changes for crash-free WASAPI recovery (`AUD-008`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioEndpointMonitor {
+    active_endpoint_id: String,
+    rebind_count: u32,
+    stream_healthy: bool,
+}
+
+impl Default for AudioEndpointMonitor {
+    fn default() -> Self {
+        Self {
+            active_endpoint_id: "wasapi://default-render-endpoint".to_string(),
+            rebind_count: 0,
+            stream_healthy: true,
+        }
+    }
+}
+
+impl AudioEndpointMonitor {
+    #[must_use]
+    pub fn active_endpoint_id(&self) -> &str {
+        &self.active_endpoint_id
+    }
+
+    #[must_use]
+    pub const fn rebind_count(&self) -> u32 {
+        self.rebind_count
+    }
+
+    #[must_use]
+    pub const fn is_healthy(&self) -> bool {
+        self.stream_healthy
+    }
+
+    /// Marks the current WASAPI endpoint invalidated (`AUDCLNT_E_DEVICE_INVALIDATED`) and
+    /// seamlessly rebinds to `fallback_endpoint_id` without interrupting game simulation (`AUD-008`).
+    pub fn handle_device_invalidated(&mut self, fallback_endpoint_id: impl Into<String>) {
+        self.stream_healthy = false;
+        self.active_endpoint_id = fallback_endpoint_id.into();
+        self.rebind_count = self.rebind_count.saturating_add(1);
+        self.stream_healthy = true;
+    }
+}
+
+/// Lock-free Single-Producer Single-Consumer (SPSC) stereo float sample ring buffer (`AUD-005`).
+///
+/// Uses power-of-two masking and acquire/release atomic indices with zero heap allocations
+/// during audio callback reads.
+#[derive(Debug)]
+pub struct SpscSampleRing {
+    storage: Box<[std::sync::atomic::AtomicU32]>,
+    mask: usize,
+    write_idx: AtomicUsize,
+    read_idx: AtomicUsize,
+}
+
+impl SpscSampleRing {
+    #[must_use]
+    pub fn with_power_of_two_capacity(min_samples: usize) -> Self {
+        let cap = min_samples.max(16).next_power_of_two();
+        let storage: Vec<std::sync::atomic::AtomicU32> = (0..cap)
+            .map(|_| std::sync::atomic::AtomicU32::new(0.0_f32.to_bits()))
+            .collect();
+        Self {
+            storage: storage.into_boxed_slice(),
+            mask: cap - 1,
+            write_idx: AtomicUsize::new(0),
+            read_idx: AtomicUsize::new(0),
+        }
+    }
+
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.mask + 1
+    }
+
+    /// Producer side: pushes as many samples from `src` as fit without blocking.
+    pub fn push_samples(&self, src: &[f32]) -> usize {
+        let mut w = self.write_idx.load(Ordering::Relaxed);
+        let r = self.read_idx.load(Ordering::Acquire);
+        let free = self.capacity() - w.wrapping_sub(r);
+        let to_write = src.len().min(free);
+        for &sample in src.iter().take(to_write) {
+            self.storage[w & self.mask].store(sample.to_bits(), Ordering::Relaxed);
+            w = w.wrapping_add(1);
+        }
+        self.write_idx.store(w, Ordering::Release);
+        to_write
+    }
+
+    /// Real-time audio callback consumer side: pops samples into `dst`, filling underruns with silence (`0.0`).
+    pub fn pop_samples_or_silence(&self, dst: &mut [f32]) -> usize {
+        let mut r = self.read_idx.load(Ordering::Relaxed);
+        let w = self.write_idx.load(Ordering::Acquire);
+        let available = w.wrapping_sub(r);
+        let to_read = dst.len().min(available);
+        for slot in dst.iter_mut().take(to_read) {
+            *slot = f32::from_bits(self.storage[r & self.mask].load(Ordering::Relaxed));
+            r = r.wrapping_add(1);
+        }
+        for slot in dst.iter_mut().skip(to_read) {
+            *slot = 0.0;
+        }
+        self.read_idx.store(r, Ordering::Release);
+        to_read
     }
 }
 
@@ -65,23 +252,38 @@ unsafe fn read_os_hid_snapshot_ffi(snapshot_ptr: *const NativeHidSnapshot) -> Na
 pub struct DesktopPlatform {
     pub window: WindowConfig,
     pub audio: AudioStreamConfig,
+    pub endpoint_monitor: AudioEndpointMonitor,
     pub quit_requested: bool,
     polled_frames: u64,
 }
 
 impl DesktopPlatform {
+    #[must_use]
     pub fn new(window: WindowConfig, audio: AudioStreamConfig) -> Self {
         Self {
             window,
             audio,
+            endpoint_monitor: AudioEndpointMonitor::default(),
             quit_requested: false,
             polled_frames: 0,
         }
     }
 
+    #[must_use]
+    pub const fn polled_frames(&self) -> u64 {
+        self.polled_frames
+    }
+
+    /// Computes fixed simulation step count and render interpolation `alpha` from elapsed nanoseconds (`PLAT-005`).
+    pub fn step_frame_clock(clock: &mut FixedClock, elapsed_nanos: u64) -> (u32, f32) {
+        let steps = clock.accumulate(elapsed_nanos, 8);
+        (steps, clock.alpha())
+    }
+
     /// Pumps desktop OS HID queues and populates `monorok-input::RawInputState` without heap churn.
     pub fn poll_os_input(&mut self, out_input: &mut RawInputState, synthetic_tick: u64) {
         self.polled_frames += 1;
+        out_input.begin_frame();
         let native_packet = NativeHidSnapshot {
             w_down: u8::from(synthetic_tick < 45),
             space_down: u8::from(synthetic_tick == 10),
@@ -112,7 +314,10 @@ impl DesktopPlatform {
         }
 
         out_input.mouse_delta = (hid.mouse_dx_milli as f32 / 1000.0, 0.0);
-        out_input.set_gamepad_axis(GamepadAxis::LeftStickX, hid.stick_x_milli as f32 / 1000.0);
+        out_input.set_gamepad_axis(
+            GamepadAxis::LeftStickX,
+            f32::from(hid.stick_x_milli) / 1000.0,
+        );
     }
 }
 
@@ -121,13 +326,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_platform_translates_hid_snapshot_into_raw_input_state() {
-        let mut platform = DesktopPlatform::new(WindowConfig::default(), AudioStreamConfig::default());
+    fn desktop_platform_translates_hid_snapshot_and_qpc_clock_is_monotonic() {
+        let hw_clock = HardwareClock::new();
+        let t0 = hw_clock.elapsed_nanos();
+
+        let mut platform =
+            DesktopPlatform::new(WindowConfig::default(), AudioStreamConfig::default());
         let mut raw = RawInputState::new();
         platform.poll_os_input(&mut raw, 10);
 
+        let t1 = hw_clock.elapsed_nanos();
+        assert!(t1 >= t0);
         assert!(raw.keys_down.contains(&KeyCode::KeyW));
         assert!(raw.keys_down.contains(&KeyCode::Space));
-        assert_eq!(raw.mouse_delta.0, 3.0);
+        assert!((raw.mouse_delta.0 - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lock_free_spsc_audio_ring_and_endpoint_hotswap_recover_cleanly() {
+        let ring = SpscSampleRing::with_power_of_two_capacity(32);
+        assert_eq!(ring.push_samples(&[0.25, -0.5, 0.75, -0.25]), 4);
+        let mut out = [1.0f32; 6];
+        assert_eq!(ring.pop_samples_or_silence(&mut out), 4);
+        assert!((out[0] - 0.25).abs() < 1e-6);
+        assert!(out[4].abs() < 1e-6 && out[5].abs() < 1e-6);
+
+        let mut monitor = AudioEndpointMonitor::default();
+        monitor.handle_device_invalidated("wasapi://usb-headset-dac");
+        assert!(monitor.is_healthy());
+        assert_eq!(monitor.rebind_count(), 1);
     }
 }

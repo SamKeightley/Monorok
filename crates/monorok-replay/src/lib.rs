@@ -2,6 +2,9 @@
 //! `monorok-replay`: Deterministic input stream recorder and 64-bit FNV-1a
 //! simulation state digest verifier for lockstep netcode and CI regression tests.
 
+use std::error::Error;
+use std::fmt;
+
 use monorok_core::Fnv64Hasher;
 use monorok_input::DeterministicInputFrame;
 
@@ -11,11 +14,38 @@ pub struct ReplayFrameRecord {
     pub world_state_hash: u64,
 }
 
+/// Actionable replay verification error (`GEN-010`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayError {
-    MissingTick { tick: u64 },
-    DigestMismatch { tick: u64, expected: u64, actual: u64 },
+    MissingTick {
+        tick: u64,
+    },
+    DigestMismatch {
+        tick: u64,
+        expected: u64,
+        actual: u64,
+    },
 }
+
+impl fmt::Display for ReplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingTick { tick } => {
+                write!(f, "replay journal has no recorded frame at tick {tick}")
+            }
+            Self::DigestMismatch {
+                tick,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "deterministic replay divergence at tick {tick}: expected 0x{expected:016X}, got 0x{actual:016X}"
+            ),
+        }
+    }
+}
+
+impl Error for ReplayError {}
 
 /// Deterministic input & state-hash journal for reproducible multi-platform replays.
 #[derive(Clone, Debug, Default)]
@@ -25,6 +55,7 @@ pub struct ReplayLog {
 }
 
 impl ReplayLog {
+    #[must_use]
     pub const fn new(seed: u32) -> Self {
         Self {
             seed,
@@ -32,10 +63,12 @@ impl ReplayLog {
         }
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.frames.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
@@ -47,11 +80,15 @@ impl ReplayLog {
         });
     }
 
+    #[must_use]
     pub fn frame_at(&self, tick: u64) -> Option<&ReplayFrameRecord> {
         self.frames.iter().find(|f| f.input.tick == tick)
     }
 
     /// Verifies that a re-simulated frame produced the exact same 64-bit FNV-1a state digest.
+    ///
+    /// # Errors
+    /// Returns [`ReplayError::MissingTick`] or [`ReplayError::DigestMismatch`] on divergence.
     pub fn verify_frame_digest(&self, tick: u64, actual_hash: u64) -> Result<(), ReplayError> {
         let record = self
             .frame_at(tick)
@@ -67,6 +104,7 @@ impl ReplayLog {
     }
 
     /// Computes a single master 64-bit FNV-1a checksum across the entire recorded session.
+    #[must_use]
     pub fn session_digest(&self) -> u64 {
         let mut hasher = Fnv64Hasher::new();
         hasher.write_u32(self.seed);
@@ -87,7 +125,7 @@ impl ReplayLog {
 mod tests {
     use super::*;
     use monorok_input::ActionId;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn replay_log_detects_any_divergent_frame_digest() {
@@ -98,6 +136,8 @@ mod tests {
             DeterministicInputFrame {
                 tick: 0,
                 values_milli: values,
+                just_pressed_actions: BTreeSet::new(),
+                just_released_actions: BTreeSet::new(),
             },
             0xABCD_1234_5678_90EF,
         );
