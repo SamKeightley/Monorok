@@ -3,10 +3,11 @@
 //! Isolates raw D3D12 descriptor heap and command-queue FFI pointers behind
 //! `monorok-rhi`'s 100% safe `GraphicsDevice` and `CommandEncoder` traits.
 
-use monorok_core::Arena;
+use monorok_core::TypedArena;
 use monorok_rhi::{
-    BackendApi, BufferDesc, BufferHandle, CommandEncoder, GraphicsDevice, HardwareQueue,
-    MeshDispatchArgs, PipelineHandle, ResourceBarrier, RhiError, TextureDesc, TextureHandle,
+    BackendApi, BufferBarrier, BufferDesc, BufferHandle, BufferTag, CommandEncoder,
+    DeviceCapabilities, GraphicsDevice, HardwareQueue, MeshDispatchArgs, PipelineHandle,
+    ResourceBarrier, RhiError, TextureDesc, TextureHandle, TextureTag,
 };
 
 #[repr(C)]
@@ -39,20 +40,28 @@ unsafe fn submit_dx12_command_list_ffi(packet_ptr: *const Dx12SubmissionPacket) 
 pub struct Dx12CommandEncoder {
     pub passes_recorded: u32,
     pub barriers_recorded: u32,
+    pub buffer_barriers_recorded: u32,
     pub meshlet_groups_dispatched: u32,
     pub compute_dispatches: u32,
     pub ray_dispatches: u32,
+    pub pass_debug_markers: Vec<&'static str>,
     active_pipeline: Option<PipelineHandle>,
 }
 
 impl CommandEncoder for Dx12CommandEncoder {
-    fn begin_pass(&mut self, _label: &'static str, _queue: HardwareQueue) {
+    fn begin_pass(&mut self, label: &'static str, _queue: HardwareQueue) {
+        // Maps to PIX `PIXBeginEventOnCommandList` debug marker (`GPU-009`).
         self.passes_recorded += 1;
+        self.pass_debug_markers.push(label);
     }
 
     fn transition_barriers(&mut self, barriers: &[ResourceBarrier]) {
-        // Maps to D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`)
+        // Maps to D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`).
         self.barriers_recorded += barriers.len() as u32;
+    }
+
+    fn transition_buffer_barriers(&mut self, barriers: &[BufferBarrier]) {
+        self.buffer_barriers_recorded += barriers.len() as u32;
     }
 
     fn bind_pipeline(&mut self, pipeline: PipelineHandle) {
@@ -60,7 +69,7 @@ impl CommandEncoder for Dx12CommandEncoder {
     }
 
     fn dispatch_meshlets(&mut self, args: MeshDispatchArgs) {
-        // Maps to `ID3D12GraphicsCommandList6::DispatchMesh`
+        // Maps to `ID3D12GraphicsCommandList6::DispatchMesh`.
         self.meshlet_groups_dispatched +=
             args.group_count_x * args.group_count_y.max(1) * args.group_count_z.max(1);
     }
@@ -72,7 +81,7 @@ impl CommandEncoder for Dx12CommandEncoder {
     }
 
     fn dispatch_rays(&mut self, width: u32, height: u32) {
-        // Maps to DXR 1.1 `ID3D12GraphicsCommandList4::DispatchRays`
+        // Maps to DXR 1.1 `ID3D12GraphicsCommandList4::DispatchRays`.
         if width > 0 && height > 0 {
             self.ray_dispatches += 1;
         }
@@ -84,8 +93,9 @@ impl CommandEncoder for Dx12CommandEncoder {
 #[derive(Clone, Debug)]
 pub struct Dx12Device {
     adapter_name: String,
-    textures: Arena<TextureDesc>,
-    buffers: Arena<BufferDesc>,
+    capabilities: DeviceCapabilities,
+    textures: TypedArena<TextureDesc, TextureTag>,
+    buffers: TypedArena<BufferDesc, BufferTag>,
     fence_counter: u64,
 }
 
@@ -96,15 +106,24 @@ impl Default for Dx12Device {
 }
 
 impl Dx12Device {
+    #[must_use]
     pub fn new(adapter_name: impl Into<String>) -> Self {
         Self {
             adapter_name: adapter_name.into(),
-            textures: Arena::new(),
-            buffers: Arena::new(),
+            capabilities: DeviceCapabilities::ULTIMATE_DESKTOP,
+            textures: TypedArena::new(),
+            buffers: TypedArena::new(),
             fence_counter: 0,
         }
     }
 
+    #[must_use]
+    pub const fn with_capabilities(mut self, capabilities: DeviceCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    #[must_use]
     pub const fn completed_fence(&self) -> u64 {
         self.fence_counter
     }
@@ -119,6 +138,10 @@ impl GraphicsDevice for Dx12Device {
 
     fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.capabilities
     }
 
     fn create_texture(&mut self, desc: &TextureDesc) -> Result<TextureHandle, RhiError> {
@@ -143,7 +166,7 @@ impl GraphicsDevice for Dx12Device {
         self.fence_counter += 1;
         let packet = Dx12SubmissionPacket {
             recorded_passes: encoder.passes_recorded,
-            barriers_transitioned: encoder.barriers_recorded,
+            barriers_transitioned: encoder.barriers_recorded + encoder.buffer_barriers_recorded,
             meshlet_groups: encoder.meshlet_groups_dispatched,
             fence_value: self.fence_counter,
         };
@@ -168,7 +191,8 @@ mod tests {
                 mips: 1,
             })
             .unwrap();
-        assert_eq!(tex.generation, 1);
+        assert_eq!(tex.generation(), 1);
+        assert!(dev.capabilities().mesh_shaders);
 
         let mut enc = dev.begin_frame();
         enc.begin_pass("VisBufferMeshPass", HardwareQueue::Graphics);

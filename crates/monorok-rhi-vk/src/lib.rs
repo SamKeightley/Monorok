@@ -2,10 +2,11 @@
 //! `monorok-rhi-vk`: Audited Vulkan 1.3 Hardware Abstraction Layer (`VK_KHR_dynamic_rendering`,
 //! `VK_KHR_synchronization2`, `VK_EXT_descriptor_buffer`, `VK_EXT_mesh_shader`).
 
-use monorok_core::Arena;
+use monorok_core::TypedArena;
 use monorok_rhi::{
-    BackendApi, BufferDesc, BufferHandle, CommandEncoder, GraphicsDevice, HardwareQueue,
-    MeshDispatchArgs, PipelineHandle, ResourceBarrier, RhiError, TextureDesc, TextureHandle,
+    BackendApi, BufferBarrier, BufferDesc, BufferHandle, BufferTag, CommandEncoder,
+    DeviceCapabilities, GraphicsDevice, HardwareQueue, MeshDispatchArgs, PipelineHandle,
+    ResourceBarrier, RhiError, TextureDesc, TextureHandle, TextureTag,
 };
 
 #[repr(C)]
@@ -33,21 +34,28 @@ unsafe fn vk_queue_submit2_ffi(submit_ptr: *const VkTimelineSubmitInfo) -> u64 {
 pub struct VulkanCommandEncoder {
     pub passes_recorded: u32,
     pub image_memory_barriers: u32,
+    pub buffer_memory_barriers: u32,
     pub mesh_tasks_groups: u32,
     pub compute_dispatches: u32,
     pub ray_trace_dispatches: u32,
+    pub debug_labels: Vec<&'static str>,
     bound_pipeline: Option<PipelineHandle>,
 }
 
 impl CommandEncoder for VulkanCommandEncoder {
-    fn begin_pass(&mut self, _label: &'static str, _queue: HardwareQueue) {
-        // Maps to `vkCmdBeginRendering` (dynamic rendering without VkRenderPass objects)
+    fn begin_pass(&mut self, label: &'static str, _queue: HardwareQueue) {
+        // Maps to `vkCmdBeginDebugUtilsLabelEXT` + `vkCmdBeginRendering` (`GPU-009`).
         self.passes_recorded += 1;
+        self.debug_labels.push(label);
     }
 
     fn transition_barriers(&mut self, barriers: &[ResourceBarrier]) {
-        // Maps to `vkCmdPipelineBarrier2` (`VkImageMemoryBarrier2`)
+        // Maps to `vkCmdPipelineBarrier2` (`VkImageMemoryBarrier2`).
         self.image_memory_barriers += barriers.len() as u32;
+    }
+
+    fn transition_buffer_barriers(&mut self, barriers: &[BufferBarrier]) {
+        self.buffer_memory_barriers += barriers.len() as u32;
     }
 
     fn bind_pipeline(&mut self, pipeline: PipelineHandle) {
@@ -55,7 +63,7 @@ impl CommandEncoder for VulkanCommandEncoder {
     }
 
     fn dispatch_meshlets(&mut self, args: MeshDispatchArgs) {
-        // Maps to `vkCmdDrawMeshTasksEXT`
+        // Maps to `vkCmdDrawMeshTasksEXT`.
         self.mesh_tasks_groups +=
             args.group_count_x * args.group_count_y.max(1) * args.group_count_z.max(1);
     }
@@ -67,7 +75,7 @@ impl CommandEncoder for VulkanCommandEncoder {
     }
 
     fn dispatch_rays(&mut self, width: u32, height: u32) {
-        // Maps to `vkCmdTraceRaysKHR`
+        // Maps to `vkCmdTraceRaysKHR`.
         if width > 0 && height > 0 {
             self.ray_trace_dispatches += 1;
         }
@@ -79,8 +87,9 @@ impl CommandEncoder for VulkanCommandEncoder {
 #[derive(Clone, Debug)]
 pub struct Vulkan13Device {
     adapter_name: String,
-    textures: Arena<TextureDesc>,
-    buffers: Arena<BufferDesc>,
+    capabilities: DeviceCapabilities,
+    textures: TypedArena<TextureDesc, TextureTag>,
+    buffers: TypedArena<BufferDesc, BufferTag>,
     timeline_semaphore: u64,
 }
 
@@ -91,15 +100,24 @@ impl Default for Vulkan13Device {
 }
 
 impl Vulkan13Device {
+    #[must_use]
     pub fn new(adapter_name: impl Into<String>) -> Self {
         Self {
             adapter_name: adapter_name.into(),
-            textures: Arena::new(),
-            buffers: Arena::new(),
+            capabilities: DeviceCapabilities::ULTIMATE_DESKTOP,
+            textures: TypedArena::new(),
+            buffers: TypedArena::new(),
             timeline_semaphore: 0,
         }
     }
 
+    #[must_use]
+    pub const fn with_capabilities(mut self, capabilities: DeviceCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    #[must_use]
     pub const fn timeline_value(&self) -> u64 {
         self.timeline_semaphore
     }
@@ -114,6 +132,10 @@ impl GraphicsDevice for Vulkan13Device {
 
     fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.capabilities
     }
 
     fn create_texture(&mut self, desc: &TextureDesc) -> Result<TextureHandle, RhiError> {
@@ -138,7 +160,7 @@ impl GraphicsDevice for Vulkan13Device {
         self.timeline_semaphore += 1;
         let submit = VkTimelineSubmitInfo {
             pass_count: encoder.passes_recorded,
-            image_barriers: encoder.image_memory_barriers,
+            image_barriers: encoder.image_memory_barriers + encoder.buffer_memory_barriers,
             ray_dispatches: encoder.ray_trace_dispatches,
             signal_semaphore_value: self.timeline_semaphore,
         };
