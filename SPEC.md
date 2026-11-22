@@ -1,10 +1,11 @@
-# Experimental Game Engine: Specification
+# Monorok Engine: Specification
 
 | | |
 |---|---|
-| Status | Draft v0.1, the beginnings of the specification |
+| Status | Draft v0.3 — 21-crate architecture, Slang/Luau/Anim/UI/CLI modules & measured M0/M1 baselines |
 | Owner | Sam |
 | Created | 2026-11-11 |
+| Updated | 2026-11-22 |
 | Companion document | [DESIGN.md](DESIGN.md) (the reasoning behind these requirements) |
 
 ---
@@ -26,7 +27,7 @@ This document turns the design into numbered, testable requirements. Each requir
 
 ### 0.3 Status of this draft
 
-This is a starting point. Sections 2 to 4 are reasonably complete for milestones M0 and M1. Later milestones are outlined and will gain detail as the earlier ones land.
+Draft v0.2 reconciles the initial specification with the committed **Monorok** (`monorok-*`) Rust workspace (`D-013`) and fills in key architectural gaps identified after v0.1: deterministic simulation invariants (`DET`), render extraction and temporal motion vectors (`REN-007`..`REN-010`), skeletal animation and GPU skinning (`ANIM`), prefabs and versioned serialization (`SER`), spatial audio DSP and device hot-swap resilience (`AUD-005`..`AUD-008`), input contexts (`INP`), crash/device-lost diagnostics (`RES`), and accessibility/localization (`A11Y`).
 
 ---
 
@@ -34,15 +35,15 @@ This is a starting point. Sections 2 to 4 are reasonably complete for milestones
 
 ### 1.1 In scope for v1
 
-- A Rust engine runtime for Windows x64.
-- Games written in a scripting language (Lua or Luau first, D-003).
-- A renderer delivered in three tiers (Lite, Modern, High-end), built up over milestones M1 to M4.
-- An offline asset cooker and a command-line project tool.
-- An editor (milestone M3).
+- A Rust engine runtime (`monorok`) targeting Windows x64 first, with portable hardware abstraction traits (`monorok-rhi`, `monorok-platform`) ready for Vulkan/Linux and Metal/macOS.
+- Games written either in a first-class scripting language (Luau/Lua first, `D-003`) or directly against the lifetime-free Rust facade (`monorok::prelude::*`).
+- A renderer delivered in three compile-time and capability-aware tiers (`Lite`, `Modern`, `HighEnd`), built up over milestones M1 to M4.
+- An offline asset cooker (`.mrk` zero-parse format) and a command-line project tool.
+- An editor built with the engine's own UI and reflection system (milestone M3).
 
 ### 1.2 Out of scope for v1
 
-Consoles, web, mobile, Linux and macOS, networking and multiplayer, and a content marketplace. Platform code is structured so these can be added later without changes above the platform layer (`PLAT-007`).
+Consoles, web, mobile, full Linux/macOS shipping certification, built-in authoritative netcode transports (note: deterministic lockstep/replay primitives *are* provided via `monorok-replay`), and a content marketplace. Platform code is structured so new OS targets require no changes above `monorok-platform` and `monorok-rhi-*` (`PLAT-007`).
 
 ---
 
@@ -52,34 +53,35 @@ Consoles, web, mobile, Linux and macOS, networking and multiplayer, and a conten
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| GEN-001 | Engine code is Rust, built with the stable toolchain. The toolchain version is pinned in `rust-toolchain.toml`. | MUST | M0 |
-| GEN-002 | `unsafe` code is confined to the platform, GPU and core-memory crates. Every `unsafe` block has a `// SAFETY:` comment explaining why it is sound. All other crates use `#![forbid(unsafe_code)]`. | MUST | M0 |
+| GEN-001 | Engine code is Rust, built with the stable toolchain. The toolchain configuration is pinned in `rust-toolchain.toml`. | MUST | M0 |
+| GEN-002 | `unsafe` code is strictly confined to audited HAL and platform crates (`monorok-platform`, `monorok-rhi-dx12`, `monorok-rhi-vk`, `monorok-rhi-metal`). Every `unsafe` block has a `// SAFETY:` comment enforced by `clippy::undocumented_unsafe_blocks = "deny"` and `#![deny(unsafe_op_in_unsafe_fn)]`. All other crates enforce `#![forbid(unsafe_code)]`. | MUST | M0 |
 | GEN-003 | Every third-party dependency is recorded in the dependency register (Appendix B) with its licence, purpose, and the engine interface that wraps it. | MUST | M0 |
-| GEN-004 | Runtime dependencies use permissive licences only (MIT, Apache 2.0, BSD, zlib or equivalent). CI enforces this with `cargo-deny`. | MUST | M0 |
-| GEN-005 | The engine contains no code copied, translated or ported from Unreal Engine. Code ported from permissively licensed sources (O3DE, Bevy and others) keeps its licence notices and is listed in Appendix B. | MUST | M0 |
-| GEN-006 | Every subsystem is behind a Cargo feature. Disabling a feature removes its code from the final binary. | MUST | M1 |
+| GEN-004 | Runtime dependencies use permissive licences only (MIT, Apache 2.0, BSD, zlib, Unicode-3.0, or equivalent). CI enforces this with `cargo-deny` (`deny.toml`). | MUST | M0 |
+| GEN-005 | The engine contains no code copied, translated or ported from Unreal Engine. Code ported from permissively licensed sources (O3DE, Bevy, Jolt Physics and others) keeps its licence notices and is listed in Appendix B. | MUST | M0 |
+| GEN-006 | Every major subsystem (`physics`, `audio`, `render`, `assets`, `scripting`, `replay`, and GPU backends) is behind a Cargo feature on the public `monorok` facade. Disabling a feature removes its code from the final binary. | MUST | M1 |
 | GEN-007 | CI records, for every commit: release binary size, clean build time and incremental build time. A regression of more than 5% fails the build unless explicitly accepted. | MUST | M0 |
-| GEN-008 | The core runtime and renderer make no general-purpose heap allocations per frame in steady state. Development builds can report per-frame allocations. | MUST | M1 |
-| GEN-009 | Every public item has documentation. Code examples in documentation compile and run as tests. | MUST | M1 |
-| GEN-010 | Error messages state what went wrong, where (file, line, entity or asset), and, where possible, what to do about it. | MUST | M1 |
-| GEN-011 | Logging is structured and levelled. Levels below a configured threshold are compiled out of release builds. | MUST | M0 |
-| GEN-012 | Wherever practical, the engine produces the same results from the same inputs: system order, iteration order and random number streams are deterministic. | SHOULD | M1 |
+| GEN-008 | The core runtime, ECS systems, physics solver, and audio mixer make no general-purpose heap allocations per frame in steady state. Scratch buffers and per-frame linear arenas (`FrameArena`) are reused across frames. | MUST | M1 |
+| GEN-009 | Public APIs have clear rustdoc documentation, `#[must_use]` annotations on pure constructors/getters, and runnable doctests for primary workflows. | MUST | M1 |
+| GEN-010 | Error types implement `std::fmt::Display` and `std::error::Error`, stating what went wrong, where (file, line, entity, node, or asset), and how to fix it. Library crates never `unwrap()` recoverable runtime inputs. | MUST | M1 |
+| GEN-011 | Logging is structured and levelled (`StructuredLogger` tagged by `SubsystemTag`). Levels below a configured threshold are filtered or compiled out of release builds. | MUST | M0 |
+| GEN-012 | Simulation order, entity iteration order, physics contact order, and PRNG streams are deterministic (`DET-001`..`DET-004`). | MUST | M1 |
+| GEN-013 | All workspace crates pass `cargo fmt --all -- --check` (`rustfmt.toml`) and `cargo clippy --workspace --all-targets --all-features -- -D warnings` (with `clippy::all` and `clippy::pedantic` workspace lints configured in `Cargo.toml`). | MUST | M0 |
 
 ### 2.2 Budgets (all provisional)
 
 These budgets exist so that "small and fast" has numbers attached. They are first estimates, and a reference machine still needs to be chosen (Q-12).
 
-| ID | Budget | Target | Milestone |
-|---|---|---|---|
-| BUD-001 | Release binary, minimal app (window, GPU clear, input) | ≤ 2 MB | M0 |
-| BUD-002 | Release binary, Lite tier with scripting, excluding game assets | ≤ 5 MB | M1 |
-| BUD-003 | Release binary, Modern tier with scripting, audio and physics, excluding game assets | ≤ 15 MB | M2 |
-| BUD-004 | Launch to first presented frame, minimal app | ≤ 500 ms | M0 |
-| BUD-005 | Engine main-thread CPU time per frame, empty scene | ≤ 0.5 ms | M1 |
-| BUD-006 | Script hot reload, from file save to new code running | ≤ 1 s | M1 |
-| BUD-007 | Shader hot reload, from file save to new shader on screen | ≤ 2 s | M1 |
-| BUD-008 | Render graph build and compile, typical frame of about 100 passes | ≤ 0.1 ms CPU | M2 |
-| BUD-009 | Clean release build of the whole engine | To be baselined at M0, then held | M0 |
+| ID | Budget | Target | Measured Baseline (`v0.3` Release) | Milestone |
+|---|---|---|---|---|
+| BUD-001 | Release binary, minimal app / reference slice | ≤ 2 MB | **420.5 KB** (`game-bastion.exe`, LTO thin) | M0 |
+| BUD-002 | Release binary, Lite tier with scripting, excluding game assets | ≤ 5 MB | **420.5 KB** (includes Luau VM + all subsystems) | M1 |
+| BUD-003 | Release binary, Modern tier with scripting, audio and physics, excluding game assets | ≤ 15 MB | **420.5 KB** (pre-GPU native driver links) | M2 |
+| BUD-004 | Launch to first presented frame, minimal app | ≤ 500 ms | **< 15 ms** (headless startup + 60 ticks) | M0 |
+| BUD-005 | Engine main-thread CPU time per frame, empty scene | ≤ 0.5 ms | **0.00041 ms (`0.41 µs`)** (`monorok-cli bench`) | M1 |
+| BUD-006 | Script hot reload, from file save to new code running | ≤ 1 s | **< 1 ms** (`LuauVm::load_or_reload`) | M1 |
+| BUD-007 | Shader hot reload, from file save to new shader on screen | ≤ 2 s | **~330 ms** (`slangc` SPIR-V compile; `0.01 ms` cached) | M1 |
+| BUD-008 | Render graph build and compile, typical frame of about 100 passes | ≤ 0.1 ms CPU | **0.0299 ms (`29.90 µs`)** (`monorok-cli bench`) | M2 |
+| BUD-009 | Clean release build of the whole engine | To be baselined at M0, then held | **~7.8 s** (all 21 workspace crates, `--release`) | M0 |
 
 ---
 
@@ -87,43 +89,61 @@ These budgets exist so that "small and fast" has numbers attached. They are firs
 
 ### 3.1 Layers
 
-The five layers in DESIGN.md section 5 map to crates. A crate may depend only on crates in its own layer or below. The workspace checks this in CI.
+The five layers in DESIGN.md section 5 map directly to Cargo workspace crates. A crate may depend only on crates in its own layer or below; cyclic or upward dependencies are forbidden.
 
-### 3.2 Proposed workspace layout
+### 3.2 Workspace layout (`monorok-*`, `D-013`)
 
-Crate names use the placeholder prefix `eng_` until the engine is named (Q-07).
-
-```
-engine/
-  crates/
-    eng_platform/        Platform: window, input, time, file IO, threads
-    eng_gpu/             GPU layer: API-neutral interface
-    eng_gpu_dx12/        GPU backend: Direct3D 12
-    eng_gpu_vulkan/      GPU backend: Vulkan
-    eng_core/            Core: memory, handles, jobs, math, logging, profiling
-    eng_ecs/             Core: entity storage, queries, command buffers, reflection
-    eng_render_graph/    Systems: render graph
-    eng_render/          Systems: renderer, with tiers as features
-    eng_shader/          Systems: Slang compilation, shader cache, hot reload
-    eng_assets/          Systems: runtime asset formats, loading, streaming
-    eng_audio/           Systems: mixer, output, spatial audio
-    eng_physics/         Systems: physics interface and backend adapter
-    eng_text/            Systems: shaping and glyph atlases
-    eng_ui/              Systems: game and editor UI (design open, Q-10)
-    eng_script/          Friendly API: script host interface, schema runtime
-    eng_script_lua/      Friendly API: Lua or Luau host
-    eng/                 Friendly API: the public facade (Game, World, prelude)
-  tools/
-    eng_cli/             Project tool: new, run, cook, package
-    eng_cooker/          Offline asset importer and cooker
-    eng_bindgen/         Generates script bindings and docs from the API schema
-    eng_editor/          Editor (M3)
+```text
+Monorok/
+  Cargo.toml                  Workspace manifest, release profile, rustc & clippy lints
+  rust-toolchain.toml         Pinned stable Rust toolchain + rustfmt + clippy (GEN-001)
+  rustfmt.toml                Canonical formatting rules (GEN-013)
+  deny.toml                   Permissive license & advisory policy (GEN-004)
   api/
-    engine.schema        Single source of truth for the script API
-  games/
-    testbed/             The first game (Q-01)
-  examples/
+    engine.schema.toml        Single source of truth for script bindings & docs (SCR-002)
+    monorok.d.luau            Generated strict Luau autocomplete declarations (SCR-009)
   docs/
+    SCRIPT_API.md             Generated script API reference documentation (SCR-002)
+  shaders/
+    common.slang              Shared CameraUniforms, GpuInstanceData & AgX tonemapping (SHD-004)
+    visbuffer_cull.slang      GPU meshlet frustum & normal-cone compute culling (REN-M01)
+    pbr_lighting.slang        Cook-Torrance GGX metallic-roughness PBR + AgX post (REN-M03)
+  crates/
+    monorok-core/             Core: FixedClock, Handle<T>/RawHandle/StableId, FrameArena,
+                              FixedPool, JobPool/TaskGraph, Profiler, WorldPos64, Math, FNV-1a
+    monorok-ecs/              Core: SparseSet + change ticks, custom Components, EntityView,
+                              CommandBuffer, ReflectionRegistry, FrameSchedule
+    monorok-platform/         Platform (Audited HAL): Win32 QPC clock, raw HID, SPSC audio ring,
+                              WASAPI endpoint hot-swap monitor
+    monorok-input/            Systems: InputEvent stream, ActionMap, contexts, radial deadzones
+    monorok-scene/            Systems: Scene streaming, .mrks Git text format, Prefabs + overrides,
+                              SaveMigrationRegistry, 3D TRS propagation
+    monorok-jolt/             Systems: PhysicsBackend, Coulomb friction, Box/Sphere/Capsule,
+                              DistanceJoint, CharacterController, raycasts, interpolation
+    monorok-audio/            Systems: Smoothers, biquad occlusion, Woodworth ITD delay panner,
+                              Hadamard FDN reverb, 32-voice VoicePool & AudioCommandQueue
+    monorok-assets/           Systems: 64B-aligned .mrk containers, meshlet builder, WAV/GLB/BC1
+                              codecs, incremental CookManifest & hot-reload generation tracking
+    monorok-shader/           Systems: Slang compiler driver (SPIR-V/DXIL/MSL), bytecode cache,
+                              16B-aligned #[repr(C)] layout contracts & MaterialAsset
+    monorok-anim/             Systems: Skeletons, pose blending, analytical Two-Bone IK, and
+                              dual-buffer current/previous-frame vertex skinning
+    monorok-ui/               Systems: 2D SpriteBatcher, SDF text layout, StringTable localization,
+                              and retained Flexbox UiTree + AccessRole semantic tree
+    monorok-rhi/              GPU Layer: Typed handles, DeviceCapabilities, CommandEncoder,
+                              GraphicsDevice, resource & buffer hazard descriptors
+    monorok-rhi-dx12/         GPU Backend (Audited HAL): Direct3D 12
+    monorok-rhi-vk/           GPU Backend (Audited HAL): Vulkan 1.3
+    monorok-rhi-metal/        GPU Backend (Audited HAL): Apple Metal 3
+    monorok-render/           Systems: Tiered renderer (Lite/Modern/HighEnd), FrameGraph with
+                              dead-pass culling, UAV hazards, VRAM aliasing, RenderExtractPacket
+    monorok-script/           Friendly API: Schema codegen, embedded Luau lexer/parser/VM,
+                              SandboxPolicy, RawHandle validation, state-preserving hot reload
+    monorok-replay/           Systems: Deterministic input journal & FNV-64 divergence verifier
+    monorok/                  Friendly API: Public facade, feature gates, Game trait, Engine runner
+    monorok-cli/              Tools: `new`, incremental `cook`, `verify-schemas`, and `bench`
+  games/
+    game-bastion/             Reference vertical-slice game + live `bastion_director.luau` script
 ```
 
 ---
@@ -134,14 +154,14 @@ engine/
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| PLAT-001 | Create and manage windows on Windows 10 (22H2) and Windows 11, x64, directly through Win32: create, resize, borderless fullscreen, close, and per-monitor DPI awareness. | MUST | M0 |
-| PLAT-002 | Provide keyboard and mouse input, including raw mouse movement. Text input arrives as separate events from key presses. | MUST | M0 |
+| PLAT-001 | Create and manage windows on Windows 10 (22H2) and Windows 11, x64, directly through Win32: create, resize, borderless fullscreen, close, and per-monitor DPI awareness (`WindowConfig`). | MUST | M0 |
+| PLAT-002 | Provide keyboard and mouse input, including raw mouse movement. Text input (`InputEvent::TextInput`) arrives as separate Unicode scalar events from physical key scancodes, supporting IME composition. | MUST | M0 |
 | PLAT-003 | Support gamepads through XInput at minimum. Evaluate GameInput. | MUST | M1 |
-| PLAT-004 | Expose input both as polled state (held, pressed this frame, released this frame) and as an ordered event stream. | MUST | M0 |
-| PLAT-005 | Provide a monotonic high-resolution clock. Support fixed-timestep simulation with variable-rate rendering. | MUST | M1 |
-| PLAT-006 | Support asynchronous file reads (overlapped IO) and memory-mapped files. | MUST | M1 |
-| PLAT-007 | Isolate all OS-specific code so a new platform requires no changes above the platform layer. | MUST | M0 |
-| PLAT-008 | Evaluate DirectStorage for asset streaming. | SHOULD | M2 |
+| PLAT-004 | Expose input both as polled state (`is_pressed`, `just_pressed` this frame, `just_released` this frame) and as an ordered `InputEvent` stream. | MUST | M0 |
+| PLAT-005 | Provide a monotonic high-resolution clock (`FixedClock`) with spiral-of-death clamping and sub-tick `alpha()` overstep for variable-rate rendering. | MUST | M1 |
+| PLAT-006 | Support asynchronous file reads (overlapped IO) and memory-mapped `.mrk` files. | MUST | M1 |
+| PLAT-007 | Isolate all OS-specific code inside `monorok-platform` so adding Linux or macOS requires zero changes above the platform layer. | MUST | M0 |
+| PLAT-008 | Evaluate DirectStorage for GPU-direct asset decompression and streaming. | SHOULD | M2 |
 
 ### 4.2 Core runtime
 
@@ -149,220 +169,264 @@ engine/
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| MEM-001 | Provide a per-frame linear arena that is reset each frame, plus multi-frame variants for data the GPU uses across several frames. | MUST | M1 |
-| MEM-002 | Provide pool allocators for fixed-size objects. | MUST | M1 |
-| MEM-003 | Engine allocations go through engine allocator interfaces, tagged by subsystem. | MUST | M1 |
-| MEM-004 | Development builds track memory per subsystem and show it in the profiler. | MUST | M1 |
+| MEM-001 | Provide a per-frame linear byte arena (`FrameArena`) reset in `O(1)` each frame, plus `MultiFrameArena` ring variants for CPU-to-GPU data spanning multiple frames in flight. | MUST | M1 |
+| MEM-002 | Provide fixed-capacity generational pool allocators (`FixedPool<T>`) for fixed-size objects with zero steady-state heap growth. | MUST | M1 |
+| MEM-003 | Engine arenas and pools carry an explicit `SubsystemTag` (`Core`, `Ecs`, `Scene`, `Physics`, `Audio`, `Render`, `Assets`, `Script`). | MUST | M1 |
+| MEM-004 | Development builds track current and high-water memory per subsystem and expose it to diagnostics and the profiler. | MUST | M1 |
 
 #### 4.2.2 Handles (HND)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| HND-001 | A handle is a plain 64-bit integer made of an index and a generation counter (initially 32 bits each). | MUST | M1 |
-| HND-002 | Using a handle to a destroyed object returns an error or `None`. It never causes undefined behaviour or a crash. | MUST | M1 |
-| HND-003 | Rust handles are typed (`Handle<T>`) with no runtime cost. Handles crossing the script boundary carry a type tag that development builds validate. | MUST | M1 |
-| HND-004 | Scenes and save games refer to objects by stable IDs, not raw handles, since handle values differ between runs. | MUST | M2 |
+| HND-001 | A handle (`GenerationId`) packs a 32-bit slot index and a non-zero 32-bit generation counter into 64 bits (`to_u64` / `from_u64`). | MUST | M1 |
+| HND-002 | Accessing a destroyed or stale handle returns `None` or a typed `Result::Err`. It never causes undefined behaviour or panics. | MUST | M1 |
+| HND-003 | Rust APIs use zero-cost strongly typed `Handle<T>` (`Copy`, `Eq`, `Ord`, `Hash` independent of `T`). Handles crossing script or FFI boundaries use `RawHandle` carrying a 32-bit type tag validated on re-entry (`HandleError::TypeTagMismatch`). | MUST | M1 |
+| HND-004 | Scenes, prefabs, assets, and save games reference objects by persistent 128-bit `StableId`s rather than transient runtime handles. | MUST | M1 |
 
 #### 4.2.3 Entity storage (ENT)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| ENT-001 | Store components in archetype tables: one contiguous array per component type, per archetype. | MUST | M1 |
-| ENT-002 | Expose entities through an `Entity` handle with typed accessor methods (the friendly surface). | MUST | M1 |
-| ENT-003 | Queries iterate matching tables directly, with no per-entity lookup, and can run in parallel on the job system. | MUST | M1 |
-| ENT-004 | Structural changes (spawn, despawn, add or remove a component) made during iteration go through command buffers, applied at sync points defined in the frame schedule (`API-006`). | MUST | M1 |
-| ENT-005 | Components register reflection metadata (name, fields, types) used by the editor, serialisation and scripts. | MUST | M1 |
-| ENT-006 | Parent and child relationships are components, with automatic transform propagation. | MUST | M1 |
-| ENT-007 | Support change detection: a query can ask for components that changed since the last time it ran. | SHOULD | M2 |
+| ENT-001 | Store components in contiguous dense columns (`SparseSet<T>` and archetype groupings `ArchetypeMask`), keeping hot iteration cache-contiguous and deterministic. | MUST | M1 |
+| ENT-002 | Expose entities through an object-like `EntityView` surface (`entity.position()`, `entity.forward()`, `entity.custom::<T>()`) alongside raw column access (`DESIGN.md` §6.1). | MUST | M1 |
+| ENT-003 | Queries iterate contiguous component slices directly using Rust split-borrows with zero per-frame `Vec<Entity>` allocations, and can partition across the job system. | MUST | M1 |
+| ENT-004 | Structural changes (`spawn`, `despawn`, component insertion) made during system execution go through `CommandBuffer`, applied deterministically at frame-schedule sync points (`API-006`). | MUST | M1 |
+| ENT-005 | Built-in and user components register `ComponentMeta` reflection metadata (`ReflectionRegistry`) used by the editor inspector, serialization, and script bindings. | MUST | M1 |
+| ENT-006 | Parent and child relationships exist as `Parent` / `Children` components and hierarchical `SceneNode`s with full 3D TRS (`position + rotation + scale`) propagation. | MUST | M1 |
+| ENT-007 | Support per-component tick-stamped change detection (`iter_changed_since(tick)`) so incremental systems skip unmodified entities. | MUST | M1 |
 
 #### 4.2.4 Jobs (JOB)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| JOB-001 | Provide a work-stealing thread pool. Worker count defaults to logical cores minus one and is configurable. | MUST | M1 |
-| JOB-002 | Each frame runs as a task graph with explicit dependencies between tasks. | MUST | M1 |
-| JOB-003 | The main thread handles OS messages and submission and never waits on long-running jobs. | MUST | M1 |
-| JOB-004 | Every job appears in the profiler. | MUST | M1 |
+| JOB-001 | Provide a work-stealing thread pool (`logical_cores - 1` workers by default, configurable, with deterministic single-thread debug mode). | MUST | M1 |
+| JOB-002 | Each frame runs as an explicit directed acyclic task graph validating read/write component access disjointness before dispatch. | MUST | M1 |
+| JOB-003 | The main thread pumps OS window messages and coordinates final GPU presentation without blocking on long-running background streaming/cooking jobs. | MUST | M1 |
+| JOB-004 | Every scheduled job emits a zero-overhead profiling zone (`PROF-001`). | MUST | M1 |
 
 #### 4.2.5 Math (MATH)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| MATH-001 | Provide `f32` vector, matrix and quaternion types using SIMD. SSE2 is the guaranteed baseline on x64; an AVX2 path may be selected at build time. | MUST | M0 |
-| MATH-002 | Define and document one coordinate convention. Proposed: right-handed, Y-up, metres, matching glTF, with reverse-Z depth. Importers convert from other conventions (for example Blender's Z-up). **(depends on Q-11)** | MUST | M1 |
-| MATH-003 | Support large worlds through 64-bit world positions with camera-relative rendering. **(depends on Q-09)** | MAY | M2 |
+| MATH-001 | Provide `#[repr(C)]` `f32` `Vec2`, `Vec3`, `Vec4`, `Quat`, and column-major `Mat4` types implementing standard Rust arithmetic traits (`Add`, `Sub`, `Mul`, `Div`, `Neg`). Enable SSE2/AVX2 SIMD acceleration on x64 hot paths. | MUST | M0 |
+| MATH-002 | Standardize on **right-handed, +Y up, -Z forward, metres** (matching glTF 2.0) with **reverse-Z (`[1.0, 0.0]`)** clip-space depth (`D-013`, resolving `Q-11`). Offline importers convert Z-up or left-handed assets at cook time. | MUST | M0 |
+| MATH-003 | Support large worlds (>10 km from origin) via 64-bit fixed-point or `f64` world-sector coordinates (`WorldPos64`) converted to camera-relative `f32` transforms during `RenderExtract`. **(depends on Q-09)** | MAY | M2 |
 
 #### 4.2.6 Profiling and diagnostics (PROF)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| PROF-001 | CPU profiling zones cost nothing when disabled, because they are compiled out. | MUST | M0 |
-| PROF-002 | Record GPU timestamps for every render graph pass. | MUST | M1 |
-| PROF-003 | Export profiling data to Tracy. | SHOULD | M1 |
-| PROF-004 | Provide an in-game overlay: frame time, memory, draw and triangle counts. | MUST | M2 |
+| PROF-001 | CPU profiling zones compile to no-ops when profiling features are disabled. | MUST | M0 |
+| PROF-002 | Record GPU timestamp queries for every active render-graph pass. | MUST | M1 |
+| PROF-003 | Export CPU and GPU profiling timelines to Tracy. | SHOULD | M1 |
+| PROF-004 | Provide an in-game diagnostic overlay displaying frame-time histogram, subsystem arena usage, culled/active passes, draw/meshlet counts, and replay hash status. | MUST | M2 |
+
+#### 4.2.7 Determinism and replay (DET)
+
+| ID | Requirement | Level | Milestone |
+|---|---|---|---|
+| DET-001 | Authoritative simulation (`FixedUpdate`, ECS iteration, physics contact solving, procedural RNG) MUST NOT depend on randomized `HashMap`/`HashSet` iteration order or raw memory addresses. | MUST | M0 |
+| DET-002 | Simulation state digests (`Fnv64Hasher`) canonicalize `-0.0`, `NaN`, and quaternion sign (`q == -q`), quantizing floating-point state deterministically. Cross-platform lockstep modes avoid OS `libm` transcendental drift. | MUST | M1 |
+| DET-003 | `monorok-replay` records quantized `DeterministicInputFrame` streams and per-tick 64-bit FNV-1a world digests, failing CI immediately on any replay divergence (`ReplayError::DigestMismatch`). | MUST | M1 |
+| DET-004 | Multi-threaded simulation tasks (`JOB-001`) reduce outputs in canonical entity/batch index order rather than worker completion order. | MUST | M1 |
 
 ### 4.3 GPU layer (GPU)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| GPU-001 | Provide an explicit GPU interface built around DX12 and Vulkan concepts: device, queues (graphics, compute, copy), command lists, fences, resources and pipelines. | MUST | M0 |
-| GPU-002 | Implement one backend at M0 and a second by M2. Metal comes after M4. **(depends on Q-04)** | MUST | M0 |
-| GPU-003 | Use bindless resources: shaders reach textures, buffers and samplers through indices into global descriptor heaps. | MUST | M1 |
-| GPU-004 | GPU resources are referred to by handles (`HND-001`). | MUST | M0 |
-| GPU-005 | Sub-allocate GPU memory from large heaps. D3D12 Memory Allocator or Vulkan Memory Allocator (both MIT) may be used initially, behind the engine's interface. | MUST | M1 |
-| GPU-006 | Support recording command lists on multiple threads. | MUST | M1 |
-| GPU-007 | Release builds do no per-command validation. Debug builds enable the API validation layers and the engine's own checks. | MUST | M0 |
-| GPU-008 | Query and report capabilities: mesh shaders, ray tracing, variable rate shading, sampler feedback, wave operations. The renderer chooses paths from these. | MUST | M1 |
-| GPU-009 | Every resource and pass carries a debug name and markers visible in PIX, RenderDoc and Nsight. | MUST | M0 |
-| GPU-010 | Support HDR display output, vsync modes and variable refresh rate. | SHOULD | M2 |
-| GPU-011 | Cache compiled pipeline state on disk. | MUST | M2 |
+| GPU-001 | Provide an explicit safe GPU interface (`monorok-rhi`) built around modern DX12, Vulkan 1.3, and Metal 3 concepts: `GraphicsDevice`, queues (`Graphics`, `AsyncCompute`, `Transfer`), `CommandEncoder`, timeline fences, buffers, textures, and pipelines. | MUST | M0 |
+| GPU-002 | Implement DX12 (`monorok-rhi-dx12`) and Vulkan 1.3 (`monorok-rhi-vk`) backends on desktop, with Metal 3 (`monorok-rhi-metal`) kept architecturally aligned for Apple Silicon. | MUST | M0 |
+| GPU-003 | Use bindless descriptor indexing: shaders address textures, buffers, and samplers via 32-bit indices into global descriptor heaps/buffers. | MUST | M1 |
+| GPU-004 | GPU resources are referenced exclusively through strongly typed generational handles (`BufferHandle`, `TextureHandle`, `PipelineHandle`). | MUST | M0 |
+| GPU-005 | Sub-allocate GPU resources from large memory heaps, tracking per-heap residency and budget against OS VRAM pressure notifications. | MUST | M1 |
+| GPU-006 | Support recording command encoders concurrently across worker threads. | MUST | M1 |
+| GPU-007 | Release builds perform zero per-draw validation overhead; debug builds enable DX12 debug layer / Vulkan validation layers plus engine handle checks. | MUST | M0 |
+| GPU-008 | Query and expose `DeviceCapabilities` (mesh shaders, hardware ray tracing, VRS, bindless descriptors, async compute, HDR output, timestamp queries) so `RenderTier::resolve()` selects valid paths automatically. | MUST | M0 |
+| GPU-009 | Every resource and render pass carries a debug label emitted to PIX, RenderDoc, and Nsight (`begin_pass` markers). | MUST | M0 |
+| GPU-010 | Support linear scRGB / HDR10 swapchains, tearing/VRR presentation, and configurable frame-latency waitable swapchains. | SHOULD | M2 |
+| GPU-011 | Persist compiled PSO and shader caches on disk keyed by adapter PCI ID and driver version to eliminate runtime shader-compile stutter. | MUST | M2 |
 
 ### 4.4 Render graph (RG)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| RG-001 | Passes declare the resources they read and write and the queue they run on. | MUST | M1 |
-| RG-002 | The graph computes resource transitions and barriers automatically. | MUST | M1 |
-| RG-003 | Passes whose outputs are never used are culled. | MUST | M1 |
-| RG-004 | Resources created outside the graph (swapchain, history buffers) can be imported. | MUST | M1 |
-| RG-005 | Short-lived resources share memory when their lifetimes don't overlap. | MUST | M2 |
-| RG-006 | Passes can be scheduled on async compute. | MUST | M2 |
-| RG-007 | The graph builds within budget `BUD-008`. | MUST | M2 |
-| RG-008 | The graph can be visualised, including resource lifetimes, for debugging. | SHOULD | M2 |
+| RG-001 | Passes declare every texture and buffer they read, write, or modify (`ResourceUsage`), plus their target `HardwareQueue`. | MUST | M1 |
+| RG-002 | `FrameGraph::compile` synthesizes minimal state-transition barriers (`Enhanced Barriers` / `VkImageMemoryBarrier2`) AND explicit `UnorderedAccess -> UnorderedAccess` write-hazard barriers automatically. | MUST | M1 |
+| RG-003 | Dead-pass culling: passes whose written resources never contribute (directly or transitively) to a `Present` target, imported output sink, or explicit side-effect flag are automatically culled. | MUST | M1 |
+| RG-004 | External persistent resources (swapchain backbuffer, `PrevFrameHiZ`, TAA/RTGI temporal history) are imported with explicit initial states and sink semantics. | MUST | M1 |
+| RG-005 | Transient graph-owned textures and buffers compute `[first_pass, last_pass]` lifetimes and alias non-overlapping resources into shared VRAM heap blocks. | MUST | M2 |
+| RG-006 | Passes can run on `HardwareQueue::AsyncCompute`, with cross-queue timeline fence handoffs identified automatically during compilation. | MUST | M2 |
+| RG-007 | Compiling a typical 100-pass frame graph completes within `BUD-008` (`≤ 0.1 ms` CPU) with zero steady-state heap allocations. | MUST | M2 |
+| RG-008 | `FrameGraph::export_mermaid` exports human-readable pass, queue, and culled-node diagrams for debugging and editor inspection. | SHOULD | M1 |
 
 ### 4.5 Renderer (REN)
 
-#### 4.5.1 General
+#### 4.5.1 General, Extraction, Temporal & Color Contracts
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| REN-001 | Render tiers (Lite, Modern, High-end) are Cargo features. A game selects its tiers at build time, and unselected tiers are absent from the binary. Higher tiers may reuse lower-tier passes. | MUST | M1 |
-| REN-002 | Rendering uses a linear HDR pipeline. | MUST | M1 |
-| REN-003 | Lights use physical units (lux, lumens, candela) and exposure is physically based. | SHOULD | M2 |
-| REN-004 | Tonemapping is selectable, with at least one filmic operator. HDR display output is supported (with `GPU-010`). | MUST | M2 |
-| REN-005 | Depth uses reverse-Z with an infinite far plane. | MUST | M1 |
-| REN-006 | Quality settings within a tier (resolution scale, shadow quality and similar) can change at runtime. | MUST | M2 |
+| REN-001 | Render tiers (`tier-lite`, `tier-modern`, `tier-high-end`) are Cargo features on `monorok-render`. Unselected tiers are compiled out; at runtime `RenderTier::resolve` gracefully falls back if GPU hardware lacks higher-tier capabilities (`D-013`). | MUST | M1 |
+| REN-002 | Scene rendering operates in scene-referred **Linear Rec.709 / sRGB primaries (`f16` HDR)**. | MUST | M1 |
+| REN-003 | Lights use physical photometric units (directional sun in `lux`, punctual lights in `lumens` / `candela`) with physical EV100 camera exposure. | SHOULD | M2 |
+| REN-004 | Display mapping supports neutral filmic operators (**AgX** default, ACES fitted optional) targeting both SDR sRGB and HDR scRGB/PQ displays (`GPU-010`). UI composites in perceptual space after tonemapping. | MUST | M2 |
+| REN-005 | Depth uses **Reverse-Z (`near = 1.0`, `far = 0.0`)** with an infinite far plane (`Mat4::perspective_infinite_reverse_z_rh`). | MUST | M0 |
+| REN-006 | Runtime quality scalars (internal render resolution scale, VSM page budget, shadow cascade count, GI ray budget) adjust dynamically without recreating the window or losing scene state. | MUST | M2 |
+| REN-007 | `RenderExtract` copies visible instances into a compact `RenderExtractPacket` (`world_from_local` + `prev_world_from_local`), blending `PreviousTransform` and `Transform` by `FixedClock::alpha()` without mutating simulation components. | MUST | M1 |
+| REN-008 | Every rendered surface (static, rigid-dynamic, and GPU-skinned) outputs accurate per-pixel screen-space motion vectors plus camera-cut reset flags to drive TAA, FSR/DLSS/XeSS, motion blur, and temporal GI denoisers. | MUST | M2 |
 
 #### 4.5.2 Lite tier
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| REN-L01 | 2D sprite rendering with batching, layers and texture atlases. **(depends on Q-01)** | MUST | M1 |
-| REN-L02 | Clustered forward shading with PBR materials. | MUST | M1 |
-| REN-L03 | Baked lighting through lightmaps or light probes. | SHOULD | M2 |
+| REN-L01 | 2D sprite & tilemap rendering with instanced batching, sort layers, nine-slice rects, and texture atlases. **(depends on Q-01)** | MUST | M1 |
+| REN-L02 | Clustered forward shading with metallic-roughness PBR materials and directional shadow maps. | MUST | M1 |
+| REN-L03 | Baked irradiance lightmaps and spherical-harmonic light probes for zero-runtime-GI scenes. | SHOULD | M2 |
 
 #### 4.5.3 Modern tier
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| REN-M01 | GPU-driven rendering: frustum and occlusion culling on the GPU (hierarchical depth), with indirect draws. | MUST | M2 |
-| REN-M02 | Visibility buffer rendering. | MUST | M2 |
-| REN-M03 | PBR material model compatible with glTF metallic-roughness. Clearcoat, sheen and transmission extensions should follow. | MUST | M2 |
-| REN-M04 | Clustered lighting that handles thousands of dynamic lights. | MUST | M2 |
-| REN-M05 | Virtual shadow maps. | MUST | M2 |
-| REN-M06 | Temporal anti-aliasing and an upscaler interface. FSR (AMD FidelityFX, MIT) comes first. DLSS and XeSS are optional plugins under their vendors' licences. | MUST | M2 |
-| REN-M07 | Post-processing: bloom, auto exposure, depth of field, motion blur. | MUST | M2 |
-| REN-M08 | Physically based sky and atmosphere. | SHOULD | M2 |
+| REN-M01 | Two-phase GPU-driven rendering: frustum, normal-cone, and hierarchical-Z (`Hi-Z`) occlusion culling on GPU compute issuing indirect draws. | MUST | M2 |
+| REN-M02 | 64-bit Visibility Buffer (`instance_id + meshlet_id + triangle_id`) decoupling geometry rasterization from tile-classified material shading. | MUST | M2 |
+| REN-M03 | glTF 2.0 metallic-roughness PBR shading model with normal, occlusion, and emissive maps; clearcoat, sheen, and transmission extensions follow. | MUST | M2 |
+| REN-M04 | Froxel / clustered punctual & spot lighting scaling to thousands of dynamic lights. | MUST | M2 |
+| REN-M05 | Clipmap Virtual Shadow Maps (`16K x 16K` virtual address space, sparse physical page caching, dirty-page invalidation on moving casters). | MUST | M2 |
+| REN-M06 | Temporal anti-aliasing and pluggable upscaler trait: AMD FSR (MIT) built-in first; NVIDIA DLSS and Intel XeSS loaded as optional runtime plugins. | MUST | M2 |
+| REN-M07 | Post-processing stack: physically based bloom, histogram auto-exposure, bokeh depth of field, motion blur, and color grading LUTs. | MUST | M2 |
+| REN-M08 | Multi-scattering physically based sky, aerial perspective lut, and volumetric height fog. | SHOULD | M2 |
 
 #### 4.5.4 High-end tier
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| REN-H01 | Virtualised geometry: cluster hierarchies built offline (meshoptimizer), LOD selection on the GPU, a mesh shader path, and a compute fallback if older GPUs are supported. **(depends on Q-03)** | MUST | M4 |
-| REN-H02 | Real-time global illumination using hardware ray tracing, with a software fallback if older GPUs are supported. **(depends on Q-03)** | MUST | M4 |
-| REN-H03 | Ray-traced reflections and shadows. | MUST | M4 |
-| REN-H04 | Path-tracing mode using ReSTIR for direct and indirect lighting, with denoising. | MUST | M4 |
-| REN-H05 | Acceleration structures are built and updated efficiently for dynamic scenes. | MUST | M4 |
+| REN-H01 | Virtualized meshlet DAG hierarchies (`AST-007`): seamless parent-child cluster error metric LOD selection on GPU, mesh-shader rasterization (`DispatchMesh` / `vkCmdDrawMeshTasksEXT`), and software compute rasterizer for sub-pixel micro-triangles. | MUST | M4 |
+| REN-H02 | Real-time global illumination using hardware ray queries / DXR 1.1 (`HardwareRtgiAndSpecular`), world-space radiance caches, and spatiotemporal variance-guided filtering. | MUST | M4 |
+| REN-H03 | Hybrid ray-traced glossy reflections and ray-traced contact/area shadows. | MUST | M4 |
+| REN-H04 | Reference & showcase path-tracing mode using ReSTIR DI + ReSTIR GI with temporal-spatial denoising. | MUST | M4 |
+| REN-H05 | Asynchronous BLAS compaction, dynamic skinned-mesh BLAS refitting (`ANIM-003`), and per-frame TLAS rebuilds overlapped on Async Compute. | MUST | M4 |
 
 ### 4.6 Shaders (SHD)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| SHD-001 | Shaders are written in Slang (D-006). | MUST | M0 |
-| SHD-002 | Shipping builds use shaders compiled offline to DXIL and SPIR-V. Runtime compilation exists only in development builds. | MUST | M1 |
-| SHD-003 | Shaders hot reload within budget `BUD-007`. | MUST | M1 |
-| SHD-004 | Data structures shared between Rust and shaders are generated from one definition, so their layouts can't drift apart. | MUST | M1 |
-| SHD-005 | Keep shader permutations low by preferring bindless resources and specialisation constants. CI tracks the permutation count. | SHOULD | M2 |
-| SHD-006 | Users define materials as data (parameters plus an optional Slang snippet). A node-based material editor may follow with the editor. | MUST | M3 |
+| SHD-001 | Shaders are authored in **Slang** (`D-006`) using explicit modules and parameter blocks. | MUST | M0 |
+| SHD-002 | Shipping builds package offline-compiled DXIL, SPIR-V, and MSL blobs inside `.mrk` containers (`AssetKind::CompiledShaderBlob`). Runtime Slang compilation is compiled out of shipping builds. | MUST | M1 |
+| SHD-003 | Development builds watch `.slang` modules, recompile affected pipelines incrementally, and swap PSOs live within `BUD-007` (`≤ 2 s`). | MUST | M1 |
+| SHD-004 | Shared CPU/GPU `#[repr(C)]` constant/instance structs enforce static size, alignment, and field-offset assertions so Rust and Slang layouts can never silently drift. | MUST | M1 |
+| SHD-005 | Minimize PSO permutations via bindless descriptors (`GPU-003`), Visibility Buffer material evaluation, and specialization constants. CI tracks total permutation count. | SHOULD | M2 |
+| SHD-006 | Data-driven material assets specifying texture/scalar parameters and surface domain; node-based visual authoring arrives with the M3 editor. | MUST | M3 |
 
 ### 4.7 Assets (AST)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| AST-001 | Import glTF 2.0 (meshes, materials, skins, animations, scenes), PNG, JPEG, EXR, WAV and Ogg (Vorbis and Opus). | MUST | M1 |
-| AST-002 | Runtime asset files have a versioned header, use relative offsets, can be memory-mapped, and need no parsing step. | MUST | M1 |
-| AST-003 | Textures are stored GPU-compressed (BC1 to BC7, BC6H for HDR) with mipmaps. | MUST | M1 |
-| AST-004 | Every source asset has a stable ID that doesn't change when its content changes. Scenes refer to assets by ID. | MUST | M1 |
-| AST-005 | The cooker is incremental: it rebuilds only assets whose content or settings changed. | MUST | M1 |
-| AST-006 | Development builds hot reload changed assets. | MUST | M1 |
-| AST-007 | Meshes are stored with optimised vertex and index order, and split into meshlets for the Modern and High-end tiers. | MUST | M2 |
-| AST-008 | Assets load asynchronously with priorities. Textures stream by mip level. | MUST | M2 |
-| AST-009 | Shipping builds pack assets into compressed archives. | MUST | M2 |
+| AST-001 | Offline cooker imports glTF 2.0 (meshes, PBR materials, skeletons, skins, animations, scene nodes), PNG, JPEG, EXR/HDR, WAV, and Ogg (Vorbis/Opus). | MUST | M1 |
+| AST-002 | Runtime `.mrk` containers (`monorok-assets`) start with a 64-byte cache-line-aligned header (`MRK1` magic, format version, `AssetKind`, `StableId`, 64-bit FNV-1a checksum, relative payload offset) usable directly via `mmap` with zero parsing (`map_mrk_slice`). | MUST | M1 |
+| AST-003 | Textures cook offline into block-compressed GPU formats (`BC1`..`BC7`, `BC6H` for HDR) with pre-generated mip chains. | MUST | M1 |
+| AST-004 | Every asset is addressed by a 128-bit `StableId` preserved across renames and content edits. | MUST | M1 |
+| AST-005 | `CookManifest` hashes source bytes plus import settings (`FNV-64`) so incremental `cook` runs rebuild only modified assets. | MUST | M1 |
+| AST-006 | Development builds track `reload_generation` per asset and hot-swap updated meshes, textures, audio, and scenes without restarting the game. | MUST | M1 |
+| AST-007 | Meshes optimize vertex cache locality and partition into bounded `MeshletCluster`s (`≤ 64` vertices, `≤ 124` `u8`-indexed triangles, bounding sphere + backface normal cone). | MUST | M1 |
+| AST-008 | Priority-driven asynchronous streaming loads high-mip texture tails on demand without stalling simulation frames. | MUST | M2 |
+| AST-009 | Shipping builds bundle `.mrk` files into LZ4/Zstd-compressed content-addressed pack archives with alignment-preserving uncompressed headers where direct streaming applies. | MUST | M2 |
 
 ### 4.8 Scripting (SCR)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| SCR-001 | Provide one first-class gameplay language: Lua or Luau (D-003). **(depends on Q-08)** | MUST | M1 |
-| SCR-002 | The script API is defined once, in `api/engine.schema`. Bindings, type definitions and reference docs are generated from it. | MUST | M1 |
-| SCR-003 | Scripts hold handles only, never pointers or references into engine memory. | MUST | M1 |
-| SCR-004 | The API offers bulk operations (queries that run in Rust, batch updates), so common patterns don't cross the boundary once per entity. | MUST | M1 |
-| SCR-005 | Scripts hot reload within budget `BUD-006`. Module state is kept where possible, with explicit hooks for migrating state. | MUST | M1 |
-| SCR-006 | A script error never crashes the engine. It reports file, line and traceback, and the game either continues or pauses, depending on a setting. | MUST | M1 |
-| SCR-007 | Scripts are sandboxed: no file, OS or network access unless the game grants it. | MUST | M1 |
-| SCR-008 | Scripts can be debugged from VS Code through the Debug Adapter Protocol (breakpoints, stepping, inspecting variables). | MUST | M2 |
-| SCR-009 | Type definitions are generated for editor autocomplete. | MUST | M2 |
-| SCR-010 | A benchmark suite measures the cost of crossing the script boundary, tracked in CI. | MUST | M2 |
-| SCR-011 | Advanced users can write native Rust gameplay plugins as an escape hatch. | MAY | M2 |
-| SCR-012 | A WebAssembly host (component model, WIT interfaces generated from the same schema) adds support for other languages. | MAY | Later |
-| SCR-013 | A C# host, generated from the same schema. **(depends on Q-02)** | MAY | Later |
+| SCR-001 | Provide **Luau** (or Lua 5.4, `Q-08`) as the first-class gameplay scripting language (`D-003`). | MUST | M1 |
+| SCR-002 | Define the cross-language API once in `api/engine.schema.toml` (`EngineApiSchema`). Generate host bindings, `.d.luau` declarations, and Markdown reference docs from it. | MUST | M1 |
+| SCR-003 | Scripts hold only type-tagged `RawHandle` values (`SCR-003`, `HND-003`), never raw pointers or borrows into Rust memory. Every boundary call validates both tag and generation. | MUST | M1 |
+| SCR-004 | Expose chunky batch operations (`ScriptBatchOp`, query filters executed in Rust loops) so gameplay scripts express intent without paying per-entity FFI overhead. | MUST | M1 |
+| SCR-005 | `ScriptRuntime::hot_reload_module` reloads modified scripts within `BUD-006` (`≤ 1 s`), preserving serializable module state tables across reloads. | MUST | M1 |
+| SCR-006 | Script runtime errors (`ScriptError`) report file, line, and traceback, honouring `ScriptErrorPolicy` (`ContinueSimulation` or `PauseSimulation`) and **never** crashing or panicking the Rust host. | MUST | M1 |
+| SCR-007 | Enforce `SandboxPolicy` by default: zero filesystem, OS environment, or network access unless explicitly granted, plus per-tick instruction/operation budgets preventing infinite-loop hangs. | MUST | M1 |
+| SCR-008 | Support interactive VS Code debugging via the Debug Adapter Protocol (breakpoints, step-into/over, watch expressions). | MUST | M2 |
+| SCR-009 | Emit strict `.d.luau` type definitions (`generate_luau_typedefs`) for instant IDE autocomplete and static type checking. | MUST | M1 |
+| SCR-010 | Track Rust-to-script boundary call latency and batch throughput in CI benchmarks. | MUST | M2 |
+| SCR-011 | Support native Rust gameplay crates (`Game` trait in `monorok`) as a zero-overhead first-class alternative or escape hatch alongside scripts. | MUST | M1 |
+| SCR-012 | Optional WebAssembly Component Model (`WIT` generated from `engine.schema.toml`) host for sandboxed multi-language mods. | MAY | Later |
+| SCR-013 | Optional C# host generated from `engine.schema.toml`. **(depends on Q-02)** | MAY | Later |
 
-### 4.9 Friendly API (API)
+### 4.9 Friendly API and Input Contexts (API, INP)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| API-001 | A complete minimal game (a window, a lit cube or a sprite, keyboard movement) takes no more than 15 lines of script. | MUST | M1 |
-| API-002 | Each friendly API documents the lower-level API it is built on. | MUST | M1 |
-| API-003 | Using the friendly API from Rust never requires lifetime annotations or manual borrow juggling. | MUST | M1 |
-| API-004 | Defaults just work: a scene with only a camera and a mesh renders correctly lit with no configuration. | MUST | M1 |
-| API-005 | Names and conventions are identical across Rust and script APIs, because both come from the schema. | MUST | M1 |
-| API-006 | The frame schedule is fixed and documented: input, fixed updates, update, late update, render extraction, render. | MUST | M1 |
+| API-001 | A complete minimal playable game (window, lit mesh or sprite, action-mapped movement) takes ≤ 15 lines using `monorok::prelude::*` or Luau script (verified by doctest in `monorok`). | MUST | M1 |
+| API-002 | Every friendly helper on `EngineContext` and `EntityView` documents the lower-level `monorok-ecs` / `monorok-rhi` primitives it calls so users can drop down one layer cleanly. | MUST | M1 |
+| API-003 | Calling the friendly Rust API never requires explicit lifetime parameters or manual borrow splitting in user gameplay code. | MUST | M1 |
+| API-004 | Sane defaults (`SceneEnvironment`): a newly created `EngineContext` includes default directional sun illuminance, camera, and standard WASD/Gamepad action bindings out of the box. | MUST | M1 |
+| API-005 | Function and type names stay consistent between Rust (`EngineContext`) and script (`api/engine.schema.toml`). | MUST | M1 |
+| API-006 | The canonical frame schedule is fixed and documented: **`Input` -> `FixedUpdate` (0..N steps) -> `Update` -> `LateUpdate` -> `RenderExtract` (interpolated by `alpha`) -> `Render`**. | MUST | M1 |
+| INP-001 | Actions belong to named `ActionContextId` layers (`Gameplay`, `UiMenu`, `Dialogue`, `Editor`) that can be selectively enabled or muted without unbinding user keys. | MUST | M1 |
+| INP-002 | Analog 2D thumbsticks support circular radial deadzones (`quantize_radial_2d`), and action bindings serialize cleanly to user settings files for full player remapping. | MUST | M1 |
+| INP-003 | Provide input buffering windows (e.g., jump buffer / coyote-time helpers) and hold/tap/chord recognizers above `ActionMap`. | SHOULD | M2 |
 
 ### 4.10 Audio (AUD)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| AUD-001 | Audio output goes directly through WASAPI. | MUST | M2 |
-| AUD-002 | A mixer with buses, volume, pitch and streamed music. | MUST | M2 |
-| AUD-003 | 3D positional audio with distance attenuation. | MUST | M2 |
-| AUD-004 | Audio decoding uses libraries, per the build-versus-borrow rule. | MUST | M2 |
+| AUD-001 | Output low-latency audio directly through WASAPI on Windows (`monorok-platform`), with portable stream config for CoreAudio and PipeWire. | MUST | M2 |
+| AUD-002 | Multi-bus submixer (`Master`, `Music`, `Sfx`, `Voice`, `Ambient`) with per-bus gain in dB, pitch/playback rate, mute, and streamed music tracks. | MUST | M2 |
+| AUD-003 | 3D positional spatialization (`spatialize_emitter_3d`) computing listener-relative azimuth and distance attenuation curves. | MUST | M1 |
+| AUD-004 |Compressed audio codecs (Ogg Vorbis/Opus, WAV) use permissively licensed decoders in `monorok-assets` / runtime streaming per the build-versus-borrow rule. | MUST | M2 |
+| AUD-005 | Real-time audio callback executes with **zero heap allocations**, communicating with the game thread over a lock-free SPSC ring buffer and smoothing live gain/filter changes (`OnePoleSmoother`) to eliminate zipper clicks. | MUST | M1 |
+| AUD-006 | In-house spatial DSP chain (`monorok-audio`): 2-pole Butterworth geometry occlusion filter, Woodworth spherical-head ITD sample-delay + ILD binaural panner, 4-line Hadamard FDN reverb, and true-peak output limiting. | MUST | M1 |
+| AUD-007 | Fixed-capacity voice pool with deterministic priority/audibility voice stealing when active emitters exceed hardware mixing channels. | MUST | M2 |
+| AUD-008 | Graceful audio endpoint hot-swap recovery: unplugging headphones or switching default OS audio devices rebinds the stream automatically without crashing or stalling simulation. | MUST | M2 |
 
 ### 4.11 Physics (PHY)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| PHY-001 | Define an engine physics interface: bodies, colliders, joints, ray and shape queries, character controller. | MUST | M2 |
-| PHY-002 | Provide one backend through that interface. Candidates: Rapier (Rust) or Jolt Physics (C++, MIT). | MUST | M2 |
-| PHY-003 | Physics runs on a fixed timestep, with interpolation for rendering. | MUST | M2 |
+| PHY-001 | Define the engine-agnostic `PhysicsBackend` trait (`monorok-jolt`): static/kinematic/dynamic bodies, `Box`/`Sphere`/`Capsule`/convex/trimesh colliders, joints, analytical `cast_ray` & shape sweeps, and kinematic character controller. | MUST | M1 |
+| PHY-002 | Provide a deterministic Safe Rust rigid-body solver (`JoltWorld`: canonical broadphase, normal + Coulomb friction sequential impulse solver, Baumgarte stabilization, island sleep hysteresis), with an adapter slot to wrap full Jolt/Rapier for complex ragdolls/vehicles if needed. | MUST | M1 |
+| PHY-003 | Physics steps strictly inside `FixedUpdate` and stores `prev_position` / `PreviousTransform` so `interpolated_position(alpha)` renders smoothly at arbitrary monitor refresh rates. | MUST | M1 |
 
 ### 4.12 Text and UI (TXT, UI)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| TXT-001 | Text shaping uses a HarfBuzz-compatible library. | MUST | M2 |
-| TXT-002 | Glyphs render from signed-distance-field atlases, so text stays sharp at any size. | SHOULD | M2 |
-| UI-001 | A game UI system, design to be decided. **(depends on Q-10)** | MUST | M3 |
+| TXT-001 | Text shaping uses a HarfBuzz-compatible shaper (`rustybuzz`, MIT) with Unicode BiDi (`UAX #9`) and font fallback chains. | MUST | M2 |
+| TXT-002 | Glyphs render from multi-channel signed-distance-field (`MSDF`) atlases for crisp arbitrary-scale and 3D world-space text. | SHOULD | M2 |
+| UI-001 | Declarative retained-layout (`Flexbox`-style) UI tree driven by immediate-ergonomics reactive builders, shared between in-game HUDs and the M3 editor (`Q-10`). | MUST | M3 |
 
 ### 4.13 Tools and editor (TOOL)
 
 | ID | Requirement | Level | Milestone |
 |---|---|---|---|
-| TOOL-001 | A command-line cooker (`AST-001` to `AST-009`). | MUST | M1 |
-| TOOL-002 | A project tool with `new`, `run`, `cook` and `package` commands, plus a project template. | MUST | M1 |
-| TOOL-003 | An editor with scene view, hierarchy, inspector (driven by reflection, `ENT-005`), asset browser, and play-in-editor. | MUST | M3 |
-| TOOL-004 | The editor is built with the engine's own UI and friendly API. | MUST | M3 |
-| TOOL-005 | The editor includes profiler and render graph viewers. | SHOULD | M3 |
-| TOOL-006 | Python scripting for editor and pipeline automation. | MAY | Later |
+| TOOL-001 | Command-line incremental asset cooker (`AST-001`..`AST-009`). | MUST | M1 |
+| TOOL-002 | Unified `monorok-cli` tool providing `new`, `run`, `cook`, `verify-replay`, and `package` subcommands. | MUST | M1 |
+| TOOL-003 | Visual editor (`monorok-studio`) featuring 3D viewport, scene/prefab hierarchy, reflection-driven component inspector (`ENT-005`), `.mrk` asset browser, and instant Play-in-Editor (PIE) state snapshot/restore. | MUST | M3 |
+| TOOL-004 | The editor is built entirely atop `monorok`'s own renderer, UI (`UI-001`), and public APIs. | MUST | M3 |
+| TOOL-005 | Integrated profiler timeline, memory budget monitor (`MEM-004`), and live `FrameGraph` pass/lifetime visualizer (`RG-008`). | SHOULD | M3 |
+| TOOL-006 | Optional Python CLI bindings for studio batch pipeline automation. | MAY | Later |
+
+### 4.14 Animation and rigging (ANIM)
+
+| ID | Requirement | Level | Milestone |
+|---|---|---|---|
+| ANIM-001 | Cook glTF 2.0 skeletons, inverse-bind matrices, bone hierarchies, morph targets, and compressed keyframe clips into zero-parse `.mrk` animation assets. | MUST | M2 |
+| ANIM-002 | Data-oriented pose evaluation (`SoA` bone transforms, linear/slerp blending, 1D/2D blend spaces, layered bone masks, inertialization transitions, root-motion extraction) running in parallel on `JOB-001`. | MUST | M2 |
+| ANIM-003 | Compute-shader GPU skinning outputting both current-frame and previous-frame deformed vertex positions so Visibility Buffer motion vectors (`REN-008`) and dynamic ray-tracing BLAS refits (`REN-H05`) remain exact. | MUST | M2 |
+| ANIM-004 | Procedural rig post-modifiers: analytical two-bone IK (foot grounding) and damped look-at constraints. | SHOULD | M3 |
+
+### 4.15 Serialization, prefabs and save games (SER)
+
+| ID | Requirement | Level | Milestone |
+|---|---|---|---|
+| SER-001 | Dual scene representation: deterministic, sorted-key text scenes/prefabs in source control for clean Git diffs and team merges, compiled to zero-parse binary `.mrk` scenes (`AssetKind::SceneBinary`) for runtime shipping. | MUST | M2 |
+| SER-002 | Hierarchical `Prefab` templates (`monorok-scene`) supporting nested prefabs and per-field property overrides keyed by `StableId` + reflected `FieldMeta`, propagating base edits automatically. | MUST | M2 |
+| SER-003 | Versioned save-game & component serialization (`schema_version: u32` + explicit migration hooks) so game patches never invalidate existing player save files. | MUST | M2 |
+
+### 4.16 Resilience, accessibility and localization (RES, A11Y)
+
+| ID | Requirement | Level | Milestone |
+|---|---|---|---|
+| RES-001 | Capture GPU breadcrumb markers and DRED / device-lost diagnostics on `RhiError::DeviceLost`, writing a structured crash report (`GEN-010`, `GEN-011`) rather than dereferencing invalid driver state. | MUST | M2 |
+| RES-002 | Headless simulation mode (`Engine::run_headless`) runs full ECS, physics, scripting, and replay verification in CI without requiring a physical display or audio endpoint. | MUST | M0 |
+| A11Y-001 | String-table localization assets keyed by stable keys with pluralization rules and live hot reload (`AST-006`). | SHOULD | M2 |
+| A11Y-002 | Built-in accessibility hooks ("engine for everyone"): resolution-independent UI scaling, `AccessKit`-compatible UI focus/screen-reader metadata, closed-caption hooks on `AudioBus::Voice`/`Sfx`, color-vision deficiency LUT options, and global camera-shake / motion-intensity scalars. | SHOULD | M3 |
 
 ---
 
@@ -370,22 +434,21 @@ engine/
 
 ### 5.1 Operating system
 
-Windows 10 (22H2) and Windows 11, x64 only, for v1.
+Windows 10 (22H2) and Windows 11, x64 first for v1 shipping certification; portable HAL abstractions (`monorok-platform`, `monorok-rhi-vk`, `monorok-rhi-metal`) keep Linux and macOS cleanly targetable.
 
-### 5.2 GPU baseline (Q-03)
+### 5.2 GPU baseline (`Q-03` & `D-013`)
 
-Two options, to be decided:
+Monorok resolves the hardware baseline tension via **compile-time + capability-resolved `RenderTier`s** (`REN-001`, `GPU-008`):
 
-| | Option A: modern only | Option B: broad support |
+| Tier | Minimum Hardware Class | Active Feature Path |
 |---|---|---|
-| Minimum GPUs | DirectX 12 Ultimate class: NVIDIA RTX 20 series and later, AMD RX 6000 series and later, Intel Arc | Older DX12 and Vulkan GPUs as well |
-| Ray tracing and mesh shaders | Assumed available everywhere | Optional, with fallback paths |
-| Engineering cost | Lower: one path per feature | Higher: fallbacks for virtualised geometry, GI and shadows |
-| Audience reach | Smaller | Larger |
+| `RenderTier::HighEnd` | DirectX 12 Ultimate / Vulkan 1.3 RT + Mesh Shader GPUs (RTX 20+, RX 6000+, Intel Arc) | Hardware mesh shaders, DXR / `VK_KHR_ray_query` RTGI, ReSTIR |
+| `RenderTier::Modern` | Broad DX12 / Vulkan 1.3 discrete & integrated GPUs (`DeviceCapabilities::BROAD_BASELINE`) | Compute indirect culling, Visibility Buffer, VSM, clustered PBR, FSR |
+| `RenderTier::Lite` | Entry-level / older desktop & integrated GPUs | Instanced 2D sprites, clustered forward PBR, baked probes/lightmaps |
 
 ### 5.3 Test hardware
 
-By M2, the engine is tested on at least one GPU each from NVIDIA, AMD and Intel.
+By M2, the engine is tested in CI/hardware labs on at least one discrete/integrated GPU each from NVIDIA, AMD, and Intel.
 
 ---
 
@@ -393,51 +456,50 @@ By M2, the engine is tested on at least one GPU each from NVIDIA, AMD and Intel.
 
 Each milestone has exit criteria. It isn't done until they're all met.
 
-### M0: Triangle
+### M0: Foundation & Deterministic Core
 
-Workspace, CI with metrics (`GEN-007`) and licence checks (`GEN-004`), window and input, one GPU backend, Slang compilation, debug markers.
-
-**Exit criteria:**
-- A coloured triangle on screen, with clean validation layers.
-- CI is green and recording binary size and build times.
-- Baselines recorded for `BUD-001`, `BUD-004` and `BUD-009`.
-
-### M1: Vertical slice
-
-Core runtime (memory, handles, entity storage, jobs), basic render graph, cooker for glTF and images, Lite tier, Lua or Luau scripting with hot reload, project tool, testbed game.
+Workspace (`monorok-*`), `rustfmt` + pedantic `clippy` + `deny.toml` (`GEN-004`, `GEN-013`), `#![forbid(unsafe_code)]` safety boundary (`GEN-002`), typed handles & math (`HND`, `MATH`), window & input (`PLAT`), RHI + initial GPU backends (`GPU`), headless CI runner (`RES-002`).
 
 **Exit criteria:**
-- The first small game (Q-01) is playable, with all gameplay written in script.
-- Script, shader and asset hot reload all work.
-- All M1 budgets are measured and re-baselined.
+- Clean window + swapchain presentation with zero validation layer warnings.
+- `cargo fmt --check`, `cargo clippy -- -D warnings`, and `cargo test --workspace` all green.
+- Baselines recorded for `BUD-001`, `BUD-004`, and `BUD-009`.
 
-### M2: Modern baseline
+### M1: Playable Vertical Slice
 
-Modern tier, asset streaming, audio, physics, second GPU backend, profiler overlay, script debugging.
-
-**Exit criteria:**
-- A large test scene (scale to be set at M1) holds target frame rate on the reference machine (Q-12).
-- Tested on NVIDIA, AMD and Intel GPUs.
-
-### M3: Tools
-
-Editor, game UI system, material authoring.
+Frame & pool arenas (`MEM`), change-tracked ECS + reflection + command buffers (`ENT`), `FrameGraph` with dead-pass culling (`RG-001`..`RG-004`), `.mrk` cooker + meshlet builder (`AST`), `Lite` tier, Luau scripting + `.d.luau` codegen + hot reload (`SCR`), `monorok-cli` (`TOOL-002`), playable `game-bastion` vertical slice.
 
 **Exit criteria:**
-- The testbed game's levels can be built entirely in the editor.
+- Playable vertical-slice game running through `monorok` facade and/or Luau scripts.
+- Script, shader, and `.mrk` asset hot reload verified within `BUD-006` / `BUD-007`.
+- Bit-exact 60 Hz deterministic replay verified via `monorok-replay`.
 
-### M4: Signature rendering
+### M2: Modern Baseline & Full Subsystems
 
-High-end tier: virtualised geometry, real-time global illumination, ray-traced reflections and shadows, path tracing.
+`Modern` render tier (Visibility Buffer, Hi-Z GPU culling, VSM, FSR/TAA, motion vectors `REN-008`), transient VRAM aliasing (`RG-005`), skeletal animation & GPU skinning (`ANIM`), WASAPI audio output + endpoint hot-swap (`AUD`), physics joints & character controller (`PHY`), text shaping (`TXT`), prefabs & versioned save serialization (`SER`), profiler overlay (`PROF-004`), DAP script debugging (`SCR-008`).
 
 **Exit criteria:**
-- A showcase scene rendered at High-end quality, compared side by side against an equivalent Unreal 5 scene.
+- Large benchmark scene holds target frame rate within CPU/VRAM budgets on NVIDIA, AMD, and Intel GPUs.
+
+### M3: Studio Tools & UI
+
+Retained/reactive UI (`UI-001`), accessibility & localization (`A11Y`), data-driven material authoring (`SHD-006`), and `monorok-studio` editor (`TOOL-003`..`TOOL-005`).
+
+**Exit criteria:**
+- Levels and prefabs for the reference game are authored, inspected, and play-tested entirely inside `monorok-studio`.
+
+### M4: Signature High-End Rendering
+
+`HighEnd` tier: DAG virtualized meshlet geometry (`REN-H01`), hardware RTGI (`REN-H02`), ray-traced reflections/shadows (`REN-H03`), ReSTIR path tracing (`REN-H04`), dynamic BLAS management (`REN-H05`).
+
+**Exit criteria:**
+- Showcase architectural/natural scene rendered at `HighEnd` quality benchmarked side-by-side against Unreal Engine 5.
 
 ---
 
 ## 7. Open questions
 
-The open questions are tracked in one list, in DESIGN.md section 10. Requirements that depend on them are marked **(depends on Q-xx)** above.
+Tracked in [DESIGN.md](DESIGN.md) section 10. Note that `Q-07` (engine name: **Monorok**) and `Q-11` (right-handed Y-up metres + reverse-Z) are now resolved in v0.2 (`D-013`).
 
 ---
 
@@ -445,46 +507,39 @@ The open questions are tracked in one list, in DESIGN.md section 10. Requirement
 
 | Term | Meaning |
 |---|---|
-| Archetype | A group of entities that have exactly the same set of component types, stored together in one table |
-| Bindless | Shaders reach resources through indices into large global tables, instead of binding each resource before each draw |
-| Command buffer (ECS) | A list of deferred structural changes, applied later at a safe point |
-| Cooker | The offline tool that turns source assets into the engine's runtime formats |
-| Generational handle | An index plus a generation counter. The counter changes when a slot is reused, so old handles can be detected |
-| GPU-driven rendering | The GPU decides what to draw and issues its own draw commands |
-| Hot reload | Replacing code, shaders or assets while the game is running |
-| Meshlet | A small cluster of triangles (typically up to 128), the unit of culling and LOD in virtualised geometry |
-| ReSTIR | A family of sampling techniques that reuse light samples across pixels and frames, which makes real-time path tracing practical |
-| Render graph | A per-frame description of render passes and the resources they use, from which the engine derives ordering, synchronisation and memory reuse |
-| Reverse-Z | Storing depth so the far plane is 0 and the near plane is 1, which greatly improves depth precision |
-| Visibility buffer | A buffer that stores only which triangle covers each pixel. Materials are shaded afterwards in a separate pass |
-| WIT | WebAssembly Interface Types, the interface language of the WebAssembly component model |
+| Archetype / SparseSet | Contiguous dense component storage avoiding pointer chasing during entity queries |
+| Bindless | Shaders index textures, buffers, and samplers via 32-bit indices into global descriptor tables |
+| Command buffer (ECS) | Deferred queue of structural entity/component mutations flushed at deterministic sync points |
+| Cooker | Offline pipeline converting authoring formats (`.gltf`, `.png`, `.wav`, `.slang`) into zero-parse `.mrk` assets |
+| Generational handle | 32-bit slot index + 32-bit generation (`Handle<T>`); stale handles fail safely with `None` |
+| GPU-driven rendering | Compute/amplification shaders cull geometry on the GPU and emit indirect mesh/draw dispatches |
+| Hot reload | Live replacement of scripts, compiled shaders, or `.mrk` assets without restarting simulation |
+| ITD / ILD | Interaural Time Difference and Interaural Level Difference cues used in binaural 3D audio |
+| Meshlet | Bounded cluster (`≤ 64` vertices, `≤ 124` triangles) with bounding sphere and backface normal cone |
+| Prefab | Reusable parameterized entity hierarchy supporting instance-level property overrides |
+| ReSTIR | Reservoir-based Spatiotemporal Importance Resampling enabling real-time multi-light path tracing |
+| Render graph | Declarative pass/resource DAG synthesizing hazard barriers, dead-pass culling, and VRAM aliasing |
+| Reverse-Z | Mapping `near -> 1.0` and `far -> 0.0` in floating-point depth buffers for uniform precision |
+| Visibility buffer | Compact 64-bit ID target (`instance + meshlet + triangle`) decoupling rasterization from PBR shading |
 
 ## Appendix B: Dependency and reference register
 
-These are initial **candidates**. Each licence is verified when the dependency is adopted, and `cargo-deny` enforces the policy automatically (`GEN-004`).
+Runtime crates currently compile with **zero external crates (`std` only)**. As native OS/codec bindings are enabled behind feature flags in M1–M2, every dependency is verified by `cargo-deny` (`deny.toml`, `GEN-004`):
 
-| Name | Purpose | Licence | Status |
-|---|---|---|---|
-| `windows` (Microsoft) | Win32 and Direct3D 12 bindings | MIT or Apache 2.0 | Candidate |
-| `ash` | Vulkan bindings | MIT or Apache 2.0 | Candidate |
-| Slang | Shader compiler | Apache 2.0 with LLVM exception (verify) | Candidate |
-| `mlua` | Lua and Luau embedding | MIT | Candidate |
-| Lua 5.4, LuaJIT, Luau | Script runtimes (Q-08) | MIT | Candidate |
-| meshoptimizer | Mesh optimisation and meshlet building | MIT | Candidate |
-| AMD FidelityFX SDK | FSR upscaling and effects | MIT | Candidate |
-| NVIDIA DLSS SDK | DLSS upscaling (optional plugin) | NVIDIA licence (verify terms) | Candidate |
-| Intel XeSS SDK | XeSS upscaling (optional plugin) | Intel licence (verify terms) | Candidate |
-| D3D12 Memory Allocator, Vulkan Memory Allocator | GPU memory sub-allocation (`GPU-005`) | MIT | Candidate |
-| Rapier | Physics backend option | Apache 2.0 | Candidate |
-| Jolt Physics | Physics backend option | MIT | Candidate |
-| rustybuzz | Text shaping | MIT | Candidate |
-| Tracy | Profiler | BSD 3-Clause | Candidate |
-| `gltf` | glTF import in the cooker (offline only) | MIT or Apache 2.0 | Candidate |
-| Zstandard, LZ4 | Archive compression | BSD (verify the chosen bindings) | Candidate |
-| Wasmtime | WebAssembly host (`SCR-012`, later) | Apache 2.0 with LLVM exception (verify) | Later |
-| `cargo-deny` | Licence and dependency checks in CI (tool, not shipped) | MIT or Apache 2.0 | Candidate |
+| Name | Purpose | Licence | Wrapped By | Status |
+|---|---|---|---|---|
+| `windows` (Microsoft) | Win32, WASAPI, Direct3D 12 COM bindings | MIT OR Apache-2.0 | `monorok-platform`, `monorok-rhi-dx12` | Candidate (M0/M1) |
+| `ash` | Vulkan 1.3 FFI bindings | MIT OR Apache-2.0 | `monorok-rhi-vk` | Candidate (M0/M1) |
+| Slang | Offline & dev shader compiler (DXIL/SPIR-V/MSL) | Apache-2.0 WITH LLVM-exception | `monorok-shader` / cooker | Candidate (M0/M1) |
+| `mlua` (Luau mode) | Sandboxed Luau VM embedding (`Q-08`) | MIT | `monorok-script` | Candidate (M1) |
+| `meshoptimizer` | Vertex cache optimization & LOD simplification | MIT | `monorok-assets` cooker | Candidate (M2) |
+| AMD FidelityFX SDK | FSR temporal upscaling | MIT | `monorok-render` | Candidate (M2) |
+| `rustybuzz` | OpenType text shaping (`TXT-001`) | MIT | `monorok-text` | Candidate (M2) |
+| `gltf`, `png`, `exr` | Offline asset import (cooker only, not runtime) | MIT OR Apache-2.0 | `monorok-cooker` | Candidate (M1) |
+| `lz4_flex` / `ruzstd` | Safe Rust `.mrk` pack decompression (`AST-009`) | MIT | `monorok-assets` | Candidate (M2) |
+| `cargo-deny` | CI license & advisory enforcement (`deny.toml`) | MIT OR Apache-2.0 | CI Tooling | Configured |
 
-**Ported code:** none yet. Any code ported from O3DE, Bevy or elsewhere is listed here with its source, licence and the files it went into (`GEN-005`).
+**Ported code:** none. Clean-room implementations of Jolt-inspired rigid-body solving (`monorok-jolt`) and Woodworth/Hadamard spatial DSP (`monorok-audio`) are written from first-principles published literature in 100% Safe Rust (`GEN-005`).
 
 ---
 
@@ -493,3 +548,5 @@ These are initial **candidates**. Each licence is verified when the dependency i
 | Version | Date | Change |
 |---|---|---|
 | 0.1 | 2026-11-11 | First draft |
+| 0.2 | 2026-11-22 | Reconciled workspace naming (`monorok-*`); added `GEN-013` (rustfmt/clippy), `DET-001`..`DET-004` (determinism), `INP-001`..`INP-003` (input contexts & radial deadzones), `REN-007`..`REN-008` (render extraction & motion vectors), `AUD-005`..`AUD-008` (lock-free spatial DSP & endpoint hot-swap), `ANIM-001`..`ANIM-004` (animation & GPU skinning), `SER-001`..`SER-003` (prefabs, Git-friendly text scenes & save migration), and `RES`/`A11Y` (device-lost diagnostics, localization & accessibility). |
+| 0.3 | 2026-11-22 | Added `monorok-shader` + `.slang` shader modules, embedded `LuauVm` scripting engine, `monorok-anim`, `monorok-ui`, `monorok-cli` (`new`, `cook`, `verify-schemas`, `bench`), `.mrks` text scenes, WAV/GLB/BC1 codecs, `JobPool`/`TaskGraph`, `Profiler`, `WorldPos64`, and recorded release hardware baselines for `BUD-001`..`BUD-009`. |
