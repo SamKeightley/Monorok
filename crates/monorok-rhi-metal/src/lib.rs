@@ -3,10 +3,11 @@
 //! Wraps `MTLHeap` hazard-untracked allocations, Tier-2 Argument Buffers, object/mesh
 //! shaders, and `MTLSharedEvent` synchronization behind `monorok-rhi`.
 
-use monorok_core::Arena;
+use monorok_core::TypedArena;
 use monorok_rhi::{
-    BackendApi, BufferDesc, BufferHandle, CommandEncoder, GraphicsDevice, HardwareQueue,
-    MeshDispatchArgs, PipelineHandle, ResourceBarrier, RhiError, TextureDesc, TextureHandle,
+    BackendApi, BufferBarrier, BufferDesc, BufferHandle, BufferTag, CommandEncoder,
+    DeviceCapabilities, GraphicsDevice, HardwareQueue, MeshDispatchArgs, PipelineHandle,
+    ResourceBarrier, RhiError, TextureDesc, TextureHandle, TextureTag,
 };
 
 #[repr(C)]
@@ -45,7 +46,11 @@ impl CommandEncoder for Metal3CommandEncoder {
     }
 
     fn transition_barriers(&mut self, barriers: &[ResourceBarrier]) {
-        // Untracked MTLHeap explicit `MTLFence` wait/update pairs
+        // Untracked MTLHeap explicit `MTLFence` wait/update pairs.
+        self.mtl_fences_updated += barriers.len() as u32;
+    }
+
+    fn transition_buffer_barriers(&mut self, barriers: &[BufferBarrier]) {
         self.mtl_fences_updated += barriers.len() as u32;
     }
 
@@ -54,7 +59,7 @@ impl CommandEncoder for Metal3CommandEncoder {
     }
 
     fn dispatch_meshlets(&mut self, args: MeshDispatchArgs) {
-        // Maps to `drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:`
+        // Maps to `drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:`.
         self.mesh_threadgroups +=
             args.group_count_x * args.group_count_y.max(1) * args.group_count_z.max(1);
     }
@@ -77,8 +82,9 @@ impl CommandEncoder for Metal3CommandEncoder {
 #[derive(Clone, Debug)]
 pub struct Metal3Device {
     adapter_name: String,
-    textures: Arena<TextureDesc>,
-    buffers: Arena<BufferDesc>,
+    capabilities: DeviceCapabilities,
+    textures: TypedArena<TextureDesc, TextureTag>,
+    buffers: TypedArena<BufferDesc, BufferTag>,
     shared_event_counter: u64,
 }
 
@@ -89,11 +95,13 @@ impl Default for Metal3Device {
 }
 
 impl Metal3Device {
+    #[must_use]
     pub fn new(adapter_name: impl Into<String>) -> Self {
         Self {
             adapter_name: adapter_name.into(),
-            textures: Arena::new(),
-            buffers: Arena::new(),
+            capabilities: DeviceCapabilities::ULTIMATE_DESKTOP,
+            textures: TypedArena::new(),
+            buffers: TypedArena::new(),
             shared_event_counter: 0,
         }
     }
@@ -108,6 +116,10 @@ impl GraphicsDevice for Metal3Device {
 
     fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.capabilities
     }
 
     fn create_texture(&mut self, desc: &TextureDesc) -> Result<TextureHandle, RhiError> {
