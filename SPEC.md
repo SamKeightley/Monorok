@@ -2,10 +2,10 @@
 
 | | |
 |---|---|
-| Status | Draft v0.4 — Live Win32/Vulkan 1.3/WASAPI hardware HAL, hot-reload watcher, glTF/PNG/BC7 cooker & Modern Hi-Z/VisBuffer64 |
+| Status | Draft v0.5 — Complete M0–M4 Milestone Implementation: Live DX12U + Vulkan 1.3 + Win32 + WASAPI HALs, Luau DAP + LZ4 `.mrkpak`, `monorok-studio` Editor & PIE, and `HighEnd` DAG Meshlets + `ReSTIR` GI/DI |
 | Owner | Sam |
 | Created | 2026-11-11 |
-| Updated | 2026-11-22 |
+| Updated | 2026-11-23 |
 | Companion document | [DESIGN.md](DESIGN.md) (the reasoning behind these requirements) |
 
 ---
@@ -551,3 +551,4 @@ Runtime crates currently compile with **zero external crates (`std` only)**. As 
 | 0.2 | 2026-11-22 | Reconciled workspace naming (`monorok-*`); added `GEN-013` (rustfmt/clippy), `DET-001`..`DET-004` (determinism), `INP-001`..`INP-003` (input contexts & radial deadzones), `REN-007`..`REN-008` (render extraction & motion vectors), `AUD-005`..`AUD-008` (lock-free spatial DSP & endpoint hot-swap), `ANIM-001`..`ANIM-004` (animation & GPU skinning), `SER-001`..`SER-003` (prefabs, Git-friendly text scenes & save migration), and `RES`/`A11Y` (device-lost diagnostics, localization & accessibility). |
 | 0.3 | 2026-11-22 | Added `monorok-shader` + `.slang` shader modules, embedded `LuauVm` scripting engine, `monorok-anim`, `monorok-ui`, `monorok-cli` (`new`, `cook`, `verify-schemas`, `bench`), `.mrks` text scenes, WAV/GLB/BC1 codecs, `JobPool`/`TaskGraph`, `Profiler`, `WorldPos64`, and recorded release hardware baselines for `BUD-001`..`BUD-009`. |
 | 0.4 | 2026-11-22 | Implemented M0–M2 live hardware & pipeline goals: real Win32 `HWND` + Per-Monitor V2 DPI + `WM_INPUT` raw mouse + `XInput1_4`, dynamic `vulkan-1.dll` Vulkan 1.3 hardware runtime + `VK_LAYER_KHRONOS_validation` + live Slang SPIR-V compute + `VkSwapchainKHR` + `DeviceBreadcrumbLog`, Win32 `DirectoryWatcher` + `HotReloadCoordinator`, full `.glb` vertex/UV/skin extractor + RFC 1950/1951 PNG decoder + mipmapped `BC7` Mode 6 compressor, WASAPI shared-mode event-driven audio + endpoint hot-swap, and `Modern`-tier `VisibilityId64`, Reverse-Z `HiZPyramid`, Halton TAA motion vectors, and `DiagnosticOverlay`. |
+| 0.5 | 2026-11-23 | Completed M3, M4, and remaining M0–M2 specification goals across all 22 workspace crates: live DirectX 12 Ultimate HAL (`dxgi.dll` + `d3d12.dll` + `CreateSwapChainForHwnd` + DXR/MeshShader/VRS feature queries + `GetDeviceRemovedReason` `GPU-002`, `RES-001`), Luau numeric `for`/`break` + Debug Adapter Protocol `DapDebugSession` (`SCR-001`, `SCR-008`), `InputBuffer` + `CoyoteTimer` + keybinding import/export (`INP-002`, `INP-003`), clean-room LZ4 `.mrkpak` archives + `AsyncStreamingQueue` (`AST-008`, `AST-009`), node-based `MaterialGraph` -> Slang -> SPIR-V (`SHD-006`), `BlendSpace1D` + inertialization + damped Look-At (`ANIM-002`, `ANIM-004`), Daltonization LUTs + `CaptionQueue` (`A11Y-002`), `monorok-studio` visual editor & instant Play-in-Editor (`TOOL-003`..`TOOL-005`), and `HighEnd` crack-free `MeshletLodDag`, `AccelStructureManager`, `WorldRadianceCache`, and live GPU `ReSTIR` compute shaders (`REN-H01`..`REN-H05`). |
