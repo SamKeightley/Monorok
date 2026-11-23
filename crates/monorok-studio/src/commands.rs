@@ -1,5 +1,6 @@
 //! Reversible Undo/Redo editor command stack (`TOOL-003`).
 
+use monorok_core::Vec3;
 use monorok_ecs::{Transform, World};
 use monorok_scene::{Scene, SceneError};
 
@@ -25,6 +26,16 @@ pub enum EditorCommand {
         node_id: u32,
         old_parent: u32,
         new_parent: u32,
+    },
+    SetMaterialSlot {
+        node_id: u32,
+        before: u32,
+        after: u32,
+    },
+    SetLinearVelocity {
+        node_id: u32,
+        before: Vec3,
+        after: Vec3,
     },
 }
 
@@ -67,6 +78,38 @@ impl EditorCommand {
             } => {
                 scene.reparent_node(node_id, if forward { new_parent } else { old_parent })?;
                 scene.propagate_transforms(world);
+                Ok(())
+            }
+            Self::SetMaterialSlot {
+                node_id,
+                before,
+                after,
+            } => {
+                let node = scene
+                    .nodes()
+                    .get(node_id as usize)
+                    .ok_or(SceneError::NodeNotFound(node_id))?;
+                if let (Some(ent), Some(w)) = (node.entity, world) {
+                    if let Some(r) = w.renderables.get_mut_tracked(ent, w.tick) {
+                        r.material_slot = if forward { after } else { before };
+                    }
+                }
+                Ok(())
+            }
+            Self::SetLinearVelocity {
+                node_id,
+                before,
+                after,
+            } => {
+                let node = scene
+                    .nodes()
+                    .get(node_id as usize)
+                    .ok_or(SceneError::NodeNotFound(node_id))?;
+                if let (Some(ent), Some(w)) = (node.entity, world) {
+                    if let Some(v) = w.velocities.get_mut_tracked(ent, w.tick) {
+                        v.linear = if forward { after } else { before };
+                    }
+                }
                 Ok(())
             }
         }
