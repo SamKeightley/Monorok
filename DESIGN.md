@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | v1.0 |
+| Status | v2.0 |
 | Owner | Sam |
 | Created | 2026-11-11 |
 | Updated | 2026-11-23 |

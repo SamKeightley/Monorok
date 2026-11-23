@@ -4,6 +4,13 @@
 //! Visibility Buffer & ray-tracing motion vectors (`ANIM-003`, `REN-008`), and analytical
 //! Two-Bone Inverse Kinematics (`ANIM-004`).
 
+pub mod state_machine;
+
+pub use state_machine::{
+    solve_fabrik_chain, AnimNotifyMarker, AnimParamValue, AnimStateMachine, AnimStateMotion,
+    AnimStateNode, AnimTransition, GpuSkinDualPalette, GpuSkinVertex, TransitionCondition,
+};
+
 use std::error::Error;
 use std::fmt;
 

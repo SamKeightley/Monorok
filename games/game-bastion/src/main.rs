@@ -7,7 +7,11 @@
 //! `ReSTIR` GI/DI + `BLAS`/`TLAS`, Vulkan 1.3 + DirectX 12 Ultimate HALs, and FNV-1a Replay.
 
 use monorok::{AppBuilder, Engine, EngineContext, Game, Plugin, SceneEnvironment};
-use monorok_anim::{solve_damped_look_at_quat, solve_two_bone_ik_positions};
+use monorok_anim::{
+    solve_damped_look_at_quat, solve_fabrik_chain, solve_two_bone_ik_positions, AnimNotifyMarker,
+    AnimStateMachine, AnimStateMotion, AnimStateNode, AnimTransition, AnimationClip, Skeleton,
+    TransitionCondition,
+};
 use monorok_assets::{
     build_meshlets, compress_hdr_to_bc6h_uf16, cook_png_to_mipmapped_bc7_mrk, decode_jpeg_to_rgba8,
     decode_ogg_audio, decode_radiance_hdr, encode_glb_skinned_scene, encode_ogg_adpcm,
@@ -15,7 +19,10 @@ use monorok_assets::{
     extract_glb_scene, pack_meshlet_set_binary, pack_mrk_container, AssetKind, ExtractedGlbMesh,
     GlbPbrMaterial, MrkPackArchive, MrkPackBuilder,
 };
-use monorok_audio::{spatialize_emitter_3d, SpatialAudioMixer, DEFAULT_SAMPLE_RATE};
+use monorok_audio::{
+    compute_multi_ray_obstruction, spatialize_emitter_3d, synthesize_builtin_sfx_bank, AudioBus,
+    AudioListener3d, SpatialAudioGraph, SpatialAudioMixer, SpatialVoiceDesc, DEFAULT_SAMPLE_RATE,
+};
 use monorok_core::{
     DeterministicRng, FixedClock, Fnv64Hasher, Mat4, MemoryBudgetTracker, Quat, StableId,
     SubsystemTag, Vec2, Vec3, WorldPos64,
@@ -33,10 +40,10 @@ use monorok_jolt::{BodyHandle, CharacterController, JoltWorld, PhysicsSyncBridge
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
 use monorok_render::{
     AccelStructureManager, ColorGradingLut3D, DiagnosticOverlay, FrameGraph, FsrTemporalUpscaler,
-    HiZPyramid, MeshletLodDag, OverlayTelemetry, PostProcessSettings, PostProcessStack,
-    RenderExtractPacket, RenderQualitySettings, RenderTier, RestirReservoir, RestirSample,
-    ShProbe9, SvgfDenoiser, SvgfPixelSample, TemporalUpscaler, TlasInstance, UpscaleInput,
-    VirtualShadowMapCache, VisibilityId64, WorldRadianceCache,
+    HiZPyramid, MeshletLodDag, OverlayTelemetry, ParticleEmitterDesc, PostProcessSettings,
+    PostProcessStack, RenderExtractPacket, RenderQualitySettings, RenderTier, RestirReservoir,
+    RestirSample, ShProbe9, SvgfDenoiser, SvgfPixelSample, TemporalUpscaler, TlasInstance,
+    UpscaleInput, VfxSimulation, VirtualShadowMapCache, VisibilityId64, WorldRadianceCache,
 };
 use monorok_replay::ReplayLog;
 use monorok_rhi::{GpuHeapSubAllocator, GraphicsDevice};
@@ -433,6 +440,44 @@ fn seed_bastion_physics() -> (JoltWorld, BodyHandle) {
         restitution: 0.1,
         friction: 0.8,
     });
+    // v2.0 BVH-accelerated TriMesh ramp + GJK/EPA ConvexHull relic + CCD projectile!
+    let ramp_mesh = jolt.register_trimesh(
+        vec![
+            Vec3::new(-4.0, 0.0, -10.0),
+            Vec3::new(4.0, 0.0, -10.0),
+            Vec3::new(4.0, 1.2, -14.0),
+            Vec3::new(-4.0, 1.2, -14.0),
+        ],
+        &[0, 1, 2, 0, 2, 3],
+    );
+    let _ramp = jolt.add_shaped_body(
+        RigidBodyDesc {
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(4.0, 1.0, 2.0),
+            inv_mass: 0.0,
+            restitution: 0.1,
+            friction: 0.8,
+        },
+        ramp_mesh,
+    );
+    let relic_hull = jolt.register_convex_hull(vec![
+        Vec3::new(-0.4, -0.4, -0.4),
+        Vec3::new(0.4, -0.4, -0.4),
+        Vec3::new(0.0, -0.4, 0.4),
+        Vec3::new(0.0, 0.5, 0.0),
+    ]);
+    let _relic = jolt.add_shaped_body(
+        RigidBodyDesc {
+            position: Vec3::new(-3.0, 2.5, -4.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.4),
+            inv_mass: 0.5,
+            restitution: 0.15,
+            friction: 0.75,
+        },
+        relic_hull,
+    );
     let crate_body = jolt.add_body(RigidBodyDesc {
         position: Vec3::new(0.0, 5.0, -4.0),
         velocity: Vec3::new(1.5, 0.0, 0.0),
@@ -441,7 +486,56 @@ fn seed_bastion_physics() -> (JoltWorld, BodyHandle) {
         restitution: 0.25,
         friction: 0.65,
     });
+    jolt.set_body_ccd(crate_body, true);
     (jolt, crate_body)
+}
+
+fn build_bastion_anim_state_machine() -> (Skeleton, AnimStateMachine) {
+    let mut skel = Skeleton::new();
+    let root = skel
+        .add_joint("Pelvis", None, Transform::IDENTITY, Mat4::IDENTITY)
+        .expect("valid root joint");
+    let _cloak = skel
+        .add_joint(
+            "CloakTip",
+            Some(root),
+            Transform::from_xyz(0.0, 1.2, 0.0),
+            Mat4::IDENTITY,
+        )
+        .expect("valid child joint");
+
+    let mut sm = AnimStateMachine::new();
+    let st_idle = sm.add_state(AnimStateNode {
+        name: "Idle".to_string(),
+        motion: AnimStateMotion::Clip {
+            clip: AnimationClip::new("Idle", 1.0),
+            looping: true,
+        },
+        notifies: Vec::new(),
+    });
+    let st_patrol = sm.add_state(AnimStateNode {
+        name: "Patrol".to_string(),
+        motion: AnimStateMotion::Clip {
+            clip: AnimationClip::new("Patrol", 0.5),
+            looping: true,
+        },
+        notifies: vec![AnimNotifyMarker {
+            time_sec: 0.20,
+            tag: "footstep_stone".to_string(),
+        }],
+    });
+    sm.add_transition(AnimTransition {
+        from_state: st_idle,
+        to_state: st_patrol,
+        conditions: vec![TransitionCondition::FloatGreater(
+            "move_speed".to_string(),
+            0.5,
+        )],
+        blend_duration_sec: 0.12,
+        inertialize_half_life_sec: 0.04,
+    });
+    sm.set_float("move_speed", 3.2);
+    (skel, sm)
 }
 
 fn update_bastion_spatial_audio(
@@ -547,6 +641,26 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
 
     let mut luau_vm = init_director_vm(&mut world, &action_map.sample_frame(&raw_input, 0));
     let mut audio_mixer = SpatialAudioMixer::new(DEFAULT_SAMPLE_RATE, 4_200.0, -18.0, 0.32, -4.5);
+    let mut spatial_graph = SpatialAudioGraph::new(DEFAULT_SAMPLE_RATE);
+    let sfx_bank = synthesize_builtin_sfx_bank(DEFAULT_SAMPLE_RATE);
+    let _music_slot = spatial_graph.spawn_voice(SpatialVoiceDesc {
+        clip_id: 2,
+        bus: AudioBus::Music,
+        gain_db: -8.0,
+        spatialized: false,
+        looping: true,
+        ..SpatialVoiceDesc::default()
+    });
+    let (bastion_skel, mut anim_sm) = build_bastion_anim_state_machine();
+    let mut anim_pose = Vec::new();
+    let mut vfx_brazier = VfxSimulation::with_capacity(
+        128,
+        0xBA57,
+        ParticleEmitterDesc {
+            origin: Vec3::new(0.0, 1.5, -12.0),
+            ..ParticleEmitterDesc::default()
+        },
+    );
     let mono_block = [0.25f32; 128];
     let mut stereo_block = [0.0f32; 256];
 
@@ -634,6 +748,45 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
         );
 
         let _joined_active = query_join_2(&world.transforms, &world.velocities).count();
+        anim_sm.step(&bastion_skel, dt, &mut anim_pose);
+        let mut banner_chain = [
+            player_pos + Vec3::new(0.0, 1.8, 0.0),
+            player_pos + Vec3::new(0.0, 1.3, 0.2),
+            player_pos + Vec3::new(0.0, 0.8, 0.4),
+        ];
+        let _ik_err = solve_fabrik_chain(
+            &mut banner_chain,
+            player_pos + Vec3::new(0.2, 0.7, 0.6),
+            Some(1.1),
+            1e-3,
+            8,
+        );
+        vfx_brazier.step(dt);
+
+        spatial_graph.set_listener(AudioListener3d {
+            position: player_pos,
+            right: Vec3::X,
+            velocity: Vec3::ZERO,
+        });
+        for _notify in anim_sm.drain_notifies() {
+            let (obs, _fc) =
+                compute_multi_ray_obstruction(player_pos, Vec3::X, banner_chain[2], |o, d| {
+                    let delta = d - o;
+                    let len = delta.length();
+                    len > 0.05 && jolt.cast_ray(o, delta / len, len).is_some()
+                });
+            let _ = spatial_graph.spawn_voice(SpatialVoiceDesc {
+                clip_id: 0,
+                bus: AudioBus::Sfx,
+                gain_db: -4.0,
+                position: player_pos,
+                obstruction: obs,
+                ..SpatialVoiceDesc::default()
+            });
+            vfx_brazier.emit_burst(4);
+        }
+        let sfx_refs: [&[f32]; 4] = [&sfx_bank[0], &sfx_bank[1], &sfx_bank[2], &sfx_bank[3]];
+        spatial_graph.render_stereo_block(&sfx_refs, &mut stereo_block);
         update_bastion_spatial_audio(&jolt, crate_body, player_pos, &mut audio_mixer);
         audio_mixer.process_mono_to_stereo(&mono_block, &mut stereo_block);
         extract_packet.extract_from_world(&world, clock.alpha());
@@ -647,6 +800,8 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
             digest.write_u64(h);
         }
         digest.write_vec3(foot_ik);
+        digest.write_vec3(banner_chain[2]);
+        digest.write_u64(vfx_brazier.active_count() as u64);
         digest.write_quat(head_gaze);
         digest.write_vec3(gi_irradiance);
         last_combined_digest = digest.finish();
