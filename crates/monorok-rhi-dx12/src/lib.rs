@@ -6,8 +6,21 @@
 //! `CommandEncoder` traits.
 
 mod dx12_hal;
+#[cfg(target_os = "windows")]
+mod dx12_rt;
 
 use std::sync::{Arc, Mutex};
+
+/// Hardware DirectX Raytracing (`DXR 1.1`) acceleration-structure build telemetry (`GPU-002`, `REN-H06`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dx12RtSceneStats {
+    pub blas_gpu_va: u64,
+    pub tlas_gpu_va: u64,
+    pub blas_prebuild_bytes: u64,
+    pub tlas_prebuild_bytes: u64,
+    pub blas_compacted_bytes: u64,
+    pub tlas_compacted_bytes: u64,
+}
 
 use dx12_hal::Dx12HardwareRuntime;
 use monorok_core::TypedArena;
@@ -241,6 +254,33 @@ impl Dx12Device {
             .unwrap_or(false)
     }
 
+    /// Queries `ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo` and executes
+    /// hardware DXR 1.1 `BLAS` + `TLAS` construction on the GPU via
+    /// `ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure`, reading back the
+    /// GPU-emitted compacted BVH byte sizes (`GPU-002`, `REN-H06`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if DXR 1.1 is unavailable, geometry slices are empty, or GPU submission fails.
+    #[cfg(target_os = "windows")]
+    pub fn build_hardware_dxr_scene(
+        &mut self,
+        vertices_xyz: &[[f32; 3]],
+        indices: &[u32],
+        instances_3x4: &[[[f32; 4]; 3]],
+    ) -> Result<Dx12RtSceneStats, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.fence_counter += 1;
+        self.breadcrumbs.record(
+            self.fence_counter,
+            "Dx12HardwareDxrBlasTlasBuild",
+            HardwareQueue::AsyncCompute,
+        );
+        let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        guard.build_hardware_dxr_scene(vertices_xyz, indices, instances_3x4, self.fence_counter)
+    }
+
     /// Uploads an sRGB `rgba8` (`width * height * 4`) framebuffer into a 256B-aligned
     /// `D3D12_HEAP_TYPE_UPLOAD` buffer, copies it into the current `IDXGISwapChain3` backbuffer via
     /// `ID3D12GraphicsCommandList::CopyTextureRegion`, and presents (`GPU-002`, `GPU-010`).
@@ -412,6 +452,37 @@ mod tests {
                 assert_eq!(f, expected_fence);
             }
             let _vrr = dx12.vrr_tearing_supported();
+            if dx12.capabilities().hardware_ray_tracing {
+                let verts = [
+                    [-1.0, -1.0, 0.0],
+                    [1.0, -1.0, 0.0],
+                    [0.0, 1.5, 0.0],
+                    [0.0, 0.0, -1.5],
+                ];
+                let indices = [0u32, 1, 2, 0, 2, 3, 1, 3, 2, 0, 3, 1];
+                let insts = [
+                    [
+                        [1.0, 0.0, 0.0, -1.5],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                    ],
+                    [
+                        [1.0, 0.0, 0.0, 1.5],
+                        [0.0, 1.0, 0.0, 0.5],
+                        [0.0, 0.0, 1.0, -0.5],
+                    ],
+                ];
+                let dxr_stats = dx12
+                    .build_hardware_dxr_scene(&verts, &indices, &insts)
+                    .unwrap();
+                println!("Built live DXR 1.1 BLAS + TLAS: {dxr_stats:?}");
+                assert_ne!(dxr_stats.blas_gpu_va, 0);
+                assert_ne!(dxr_stats.tlas_gpu_va, 0);
+                assert!(dxr_stats.blas_prebuild_bytes >= 256);
+                assert!(dxr_stats.tlas_prebuild_bytes >= 256);
+                assert!(dxr_stats.blas_compacted_bytes > 0);
+                assert!(dxr_stats.tlas_compacted_bytes > 0);
+            }
             assert_eq!(dx12.device_removed_hresult(), 0);
         }
     }

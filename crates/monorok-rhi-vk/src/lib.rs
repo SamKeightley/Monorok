@@ -46,6 +46,37 @@ pub struct GpuRtInstanceDesc {
     pub custom_index: u32,
 }
 
+/// Arbitrary triangle mesh asset (`POSITION`, smooth `NORMAL`, `TEXCOORD_0`, `INDICES`) uploaded
+/// into a dedicated hardware `VkAccelerationStructureKHR` `BLAS` (`REN-H05`, `REN-H06`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuRtMeshAsset {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+}
+
+/// 48-byte `#[repr(C, align(16))]` metallic-roughness PBR material uploaded to RT Core shaders (`REN-H06`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuRtMaterial {
+    pub base_color: [f32; 4],
+    pub emissive: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub checker_scale: f32,
+    pub pad0: [f32; 2],
+}
+
+/// Multi-mesh hardware `TLAS` instance binding a [`GpuRtMeshAsset`] and [`GpuRtMaterial`] (`REN-H06`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuRtMeshInstance {
+    pub mesh_index: u32,
+    pub material_index: u32,
+    pub custom_id: u32,
+    pub transform_3x4: [[f32; 4]; 3],
+}
+
 use monorok_core::TypedArena;
 use monorok_rhi::{
     BackendApi, BufferBarrier, BufferDesc, BufferHandle, BufferTag, CommandEncoder,
@@ -384,6 +415,56 @@ impl Vulkan13Device {
         )
     }
 
+    /// Builds one hardware `BLAS` per [`GpuRtMeshAsset`], assembles a multi-mesh `TLAS`, and
+    /// executes barycentric smooth-normal + UV + Cook-Torrance GGX PBR + shadow + GI bounce ray
+    /// tracing on the GPU's RT Cores (`REN-H02`..`REN-H06`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if hardware ray tracing is unavailable or mesh/material slices are empty.
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_hardware_rt_scene(
+        &mut self,
+        spirv_bytes: &[u8],
+        entry_point: &str,
+        view: &GpuFullscreenRtView,
+        meshes: &[GpuRtMeshAsset],
+        materials: &[GpuRtMaterial],
+        instances: &[GpuRtMeshInstance],
+    ) -> Result<Vec<u8>, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        let pixel_count = view.width.saturating_mul(view.height);
+        if pixel_count == 0 {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        // SAFETY: `GpuFullscreenRtView` is a 96-byte `#[repr(C, align(16))]` POD struct.
+        let view_bytes = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::addr_of!(*view).cast::<u8>(),
+                std::mem::size_of::<GpuFullscreenRtView>(),
+            )
+        };
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "SolariMultiMeshPbrHardwareRt",
+            HardwareQueue::AsyncCompute,
+        );
+        let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        guard.render_hardware_rt_scene(
+            spirv_bytes,
+            entry_point,
+            view_bytes,
+            pixel_count,
+            meshes,
+            materials,
+            instances,
+            self.timeline_semaphore,
+        )
+    }
+
     /// Uploads an sRGB `rgba8` (`width * height * 4`) framebuffer into the acquired `VkSwapchainKHR`
     /// image via `vkCmdCopyBufferToImage` (swizzling `RGBA -> BGRA` automatically when needed) and
     /// presents it (`PLAT-001`, `GPU-001`).
@@ -708,6 +789,55 @@ mod tests {
             let center_off = (9 * 32 + 16) * 4;
             assert!(rt_rgba[center_off] > rt_rgba[center_off + 2]);
             assert!(rt_rgba[2] > rt_rgba[0]);
+
+            // Multi-mesh custom smooth-normal pyramid BLAS + metallic gold GGX PBR test (`REN-H02`..`REN-H06`).
+            let pyramid_mesh = GpuRtMeshAsset {
+                positions: vec![
+                    [-1.2, 0.0, 1.2],
+                    [1.2, 0.0, 1.2],
+                    [1.2, 0.0, -1.2],
+                    [-1.2, 0.0, -1.2],
+                    [0.0, 2.2, 0.0],
+                ],
+                normals: vec![
+                    [-0.5, 0.7, 0.5],
+                    [0.5, 0.7, 0.5],
+                    [0.5, 0.7, -0.5],
+                    [-0.5, 0.7, -0.5],
+                    [0.0, 1.0, 0.0],
+                ],
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.5, 0.5]],
+                indices: vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4],
+            };
+            let gold_mat = GpuRtMaterial {
+                base_color: [1.0, 0.78, 0.28, 1.0],
+                emissive: [0.05, 0.03, 0.0],
+                metallic: 0.90,
+                roughness: 0.22,
+                checker_scale: 0.0,
+                pad0: [0.0; 2],
+            };
+            let multi_rgba = gpu
+                .render_hardware_rt_scene(
+                    &fs_spv.bytecode,
+                    "csSolariFullscreenRt",
+                    &fs_view,
+                    &[pyramid_mesh],
+                    &[gold_mat],
+                    &[GpuRtMeshInstance {
+                        mesh_index: 0,
+                        material_index: 0,
+                        custom_id: 1,
+                        transform_3x4: [
+                            [1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                        ],
+                    }],
+                )
+                .unwrap();
+            assert_eq!(multi_rgba.len(), 32 * 18 * 4);
+            assert!(multi_rgba[center_off] > multi_rgba[center_off + 2]);
         }
     }
 

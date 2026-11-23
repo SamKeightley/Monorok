@@ -9,7 +9,7 @@
 use monorok_rhi::{DeviceCapabilities, RhiError, SurfaceDesc};
 
 #[cfg(target_os = "windows")]
-mod imp {
+pub(crate) mod imp {
     use std::ffi::{c_char, c_void, CStr};
     use std::mem::{size_of, transmute_copy, zeroed};
     use std::ptr::{addr_of, addr_of_mut, null, null_mut};
@@ -18,11 +18,11 @@ mod imp {
 
     type Hmodule = isize;
     type Handle = isize;
-    type Hresult = i32;
+    pub(crate) type Hresult = i32;
 
     const D3D_FEATURE_LEVEL_12_0: u32 = 0xC000;
     const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
-    const DXGI_FORMAT_UNKNOWN: u32 = 0;
+    pub(crate) const DXGI_FORMAT_UNKNOWN: u32 = 0;
     const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
     const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
     const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x0000_0020;
@@ -33,13 +33,13 @@ mod imp {
     const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12;
 
     const D3D12_COMMAND_LIST_TYPE_DIRECT: u32 = 0;
-    const D3D12_HEAP_TYPE_UPLOAD: u32 = 2;
-    const D3D12_RESOURCE_DIMENSION_BUFFER: u32 = 1;
-    const D3D12_TEXTURE_LAYOUT_ROW_MAJOR: u32 = 1;
+    pub(crate) const D3D12_HEAP_TYPE_UPLOAD: u32 = 2;
+    pub(crate) const D3D12_RESOURCE_DIMENSION_BUFFER: u32 = 1;
+    pub(crate) const D3D12_TEXTURE_LAYOUT_ROW_MAJOR: u32 = 1;
     const D3D12_RESOURCE_STATE_PRESENT: u32 = 0;
     const D3D12_RESOURCE_STATE_COPY_DEST: u32 = 0x0400;
-    const D3D12_RESOURCE_STATE_GENERIC_READ: u32 = 0x0AC3;
-    const D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = 0xFFFF_FFFF;
+    pub(crate) const D3D12_RESOURCE_STATE_GENERIC_READ: u32 = 0x0AC3;
+    pub(crate) const D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = 0xFFFF_FFFF;
     const D3D12_FEATURE_OPTIONS5: u32 = 27;
     const D3D12_FEATURE_OPTIONS6: u32 = 30;
     const D3D12_FEATURE_OPTIONS7: u32 = 32;
@@ -49,11 +49,11 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
+    pub(crate) struct Guid {
+        pub(crate) data1: u32,
+        pub(crate) data2: u16,
+        pub(crate) data3: u16,
+        pub(crate) data4: [u8; 8],
     }
 
     static IID_IDXGIFACTORY2: Guid = Guid {
@@ -98,7 +98,7 @@ mod imp {
         data3: 0x4B91,
         data4: [0xAD, 0xF6, 0xBE, 0x5A, 0x60, 0xD9, 0x5A, 0x76],
     };
-    static IID_ID3D12RESOURCE: Guid = Guid {
+    pub(crate) static IID_ID3D12RESOURCE: Guid = Guid {
         data1: 0x6964_42BE,
         data2: 0xA72E,
         data3: 0x4059,
@@ -118,7 +118,7 @@ mod imp {
     };
 
     #[repr(C)]
-    struct ComObj {
+    pub(crate) struct ComObj {
         vtbl: *const *const c_void,
     }
 
@@ -179,32 +179,32 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct DxgiSampleDesc {
-        count: u32,
-        quality: u32,
+    pub(crate) struct DxgiSampleDesc {
+        pub(crate) count: u32,
+        pub(crate) quality: u32,
     }
 
     #[repr(C)]
-    struct D3d12HeapProperties {
-        ty: u32,
-        cpu_page_property: u32,
-        memory_pool_preference: u32,
-        creation_node_mask: u32,
-        visible_node_mask: u32,
+    pub(crate) struct D3d12HeapProperties {
+        pub(crate) ty: u32,
+        pub(crate) cpu_page_property: u32,
+        pub(crate) memory_pool_preference: u32,
+        pub(crate) creation_node_mask: u32,
+        pub(crate) visible_node_mask: u32,
     }
 
     #[repr(C)]
-    struct D3d12ResourceDesc {
-        dimension: u32,
-        alignment: u64,
-        width: u64,
-        height: u32,
-        depth_or_array_size: u16,
-        mip_levels: u16,
-        format: u32,
-        sample_desc: DxgiSampleDesc,
-        layout: u32,
-        flags: u32,
+    pub(crate) struct D3d12ResourceDesc {
+        pub(crate) dimension: u32,
+        pub(crate) alignment: u64,
+        pub(crate) width: u64,
+        pub(crate) height: u32,
+        pub(crate) depth_or_array_size: u16,
+        pub(crate) mip_levels: u16,
+        pub(crate) format: u32,
+        pub(crate) sample_desc: DxgiSampleDesc,
+        pub(crate) layout: u32,
+        pub(crate) flags: u32,
     }
 
     #[repr(C)]
@@ -235,14 +235,14 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct D3d12ResourceBarrier {
-        ty: u32,
-        flags: u32,
-        p_resource: *mut ComObj,
-        subresource: u32,
-        state_before: u32,
-        state_after: u32,
-        _pad: u32,
+    pub(crate) struct D3d12ResourceBarrier {
+        pub(crate) ty: u32,
+        pub(crate) flags: u32,
+        pub(crate) p_resource: *mut ComObj,
+        pub(crate) subresource: u32,
+        pub(crate) state_before: u32,
+        pub(crate) state_after: u32,
+        pub(crate) _pad: u32,
     }
 
     const _: () = assert!(size_of::<D3d12ResourceDesc>() == 56);
@@ -292,7 +292,7 @@ mod imp {
         }
     }
 
-    unsafe fn vtbl_fn<F: Copy>(obj: *mut ComObj, slot: usize) -> F {
+    pub(crate) unsafe fn vtbl_fn<F: Copy>(obj: *mut ComObj, slot: usize) -> F {
         debug_assert!(!obj.is_null());
         debug_assert_eq!(size_of::<*const c_void>(), size_of::<F>());
         // SAFETY: `obj` is a valid COM interface pointer with at least `slot + 1` methods.
@@ -302,7 +302,7 @@ mod imp {
         }
     }
 
-    unsafe fn com_release(obj: *mut ComObj) {
+    pub(crate) unsafe fn com_release(obj: *mut ComObj) {
         if !obj.is_null() {
             type ReleaseFn = unsafe extern "system" fn(*mut ComObj) -> u32;
             // SAFETY: Slot 2 on every COM object is `IUnknown::Release`.
@@ -322,10 +322,10 @@ mod imp {
         dxgi_mod: Hmodule,
         d3d12_mod: Hmodule,
         factory: usize,
-        device: usize,
-        command_queue: usize,
-        command_allocator: usize,
-        command_list: usize,
+        pub(crate) device: usize,
+        pub(crate) command_queue: usize,
+        pub(crate) command_allocator: usize,
+        pub(crate) command_list: usize,
         fence: usize,
         fence_event: Handle,
         swapchain: usize,
@@ -671,7 +671,7 @@ mod imp {
             })
         }
 
-        fn wait_for_gpu_idle(&self, fence_val: u64) -> Result<(), RhiError> {
+        pub(crate) fn wait_for_gpu_idle(&self, fence_val: u64) -> Result<(), RhiError> {
             type SignalFn = unsafe extern "system" fn(*mut ComObj, *mut ComObj, u64) -> Hresult;
             type GetCompletedFn = unsafe extern "system" fn(*mut ComObj) -> u64;
             type SetEventFn = unsafe extern "system" fn(*mut ComObj, u64, Handle) -> Hresult;
