@@ -4,6 +4,10 @@
 //! deferred `CommandBuffer` sync points (`ENT-004`), component reflection (`ENT-005`),
 //! parent-child hierarchy components (`ENT-006`), and canonical frame schedules (`API-006`).
 
+pub mod resources_events;
+
+pub use resources_events::{ArchetypeFilter, Event, EventBus, Events, Resource, ResourceStore};
+
 use std::any::{Any, TypeId};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -600,6 +604,8 @@ pub struct World {
     pub parents: SparseSet<Parent>,
     pub children: SparseSet<Children>,
     custom_columns: BTreeMap<TypeId, Box<dyn ErasedColumn>>,
+    pub resources: ResourceStore,
+    pub events: EventBus,
     pub reflection: ReflectionRegistry,
 }
 
@@ -779,38 +785,85 @@ impl World {
 
     /// Groups live entities by their built-in [`ArchetypeMask`] counts for diagnostics (`ENT-001`).
     #[must_use]
+    pub fn entity_archetype_mask(&self, entity: Entity) -> ArchetypeMask {
+        let mut bits = 0u16;
+        if self.transforms.contains(entity) {
+            bits |= ArchetypeMask::TRANSFORM;
+        }
+        if self.velocities.contains(entity) {
+            bits |= ArchetypeMask::VELOCITY;
+        }
+        if self.physics_bodies.contains(entity) {
+            bits |= ArchetypeMask::PHYSICS;
+        }
+        if self.renderables.contains(entity) {
+            bits |= ArchetypeMask::RENDERABLE;
+        }
+        if self.audio_emitters.contains(entity) {
+            bits |= ArchetypeMask::AUDIO;
+        }
+        if self.parents.contains(entity) || self.children.contains(entity) {
+            bits |= ArchetypeMask::HIERARCHY;
+        }
+        if self
+            .custom_columns
+            .values()
+            .any(|col| col.contains_entity(entity))
+        {
+            bits |= ArchetypeMask::CUSTOM;
+        }
+        ArchetypeMask(bits)
+    }
+
+    /// Groups live entities by their built-in [`ArchetypeMask`] counts for diagnostics (`ENT-001`).
+    #[must_use]
     pub fn archetype_counts(&self) -> BTreeMap<ArchetypeMask, usize> {
         let mut counts = BTreeMap::new();
         for entity in self.entities() {
-            let mut bits = 0u16;
-            if self.transforms.contains(entity) {
-                bits |= ArchetypeMask::TRANSFORM;
-            }
-            if self.velocities.contains(entity) {
-                bits |= ArchetypeMask::VELOCITY;
-            }
-            if self.physics_bodies.contains(entity) {
-                bits |= ArchetypeMask::PHYSICS;
-            }
-            if self.renderables.contains(entity) {
-                bits |= ArchetypeMask::RENDERABLE;
-            }
-            if self.audio_emitters.contains(entity) {
-                bits |= ArchetypeMask::AUDIO;
-            }
-            if self.parents.contains(entity) || self.children.contains(entity) {
-                bits |= ArchetypeMask::HIERARCHY;
-            }
-            if self
-                .custom_columns
-                .values()
-                .any(|col| col.contains_entity(entity))
-            {
-                bits |= ArchetypeMask::CUSTOM;
-            }
-            *counts.entry(ArchetypeMask(bits)).or_insert(0) += 1;
+            *counts
+                .entry(self.entity_archetype_mask(entity))
+                .or_insert(0) += 1;
         }
         counts
+    }
+
+    /// Iterates live entities matching `filter` (`With` / `Without` component masks, `ENT-010`).
+    pub fn query_filtered(&self, filter: ArchetypeFilter) -> impl Iterator<Item = Entity> + '_ {
+        self.entities()
+            .filter(move |&e| filter.matches(self.entity_archetype_mask(e)))
+    }
+
+    /// Inserts or overwrites a singleton resource `R` on `self` (`ENT-008`).
+    pub fn insert_resource<R: Resource>(&mut self, resource: R) {
+        self.resources.insert(resource);
+    }
+
+    #[must_use]
+    pub fn resource<R: Resource>(&self) -> Option<&R> {
+        self.resources.get::<R>()
+    }
+
+    #[must_use]
+    pub fn resource_mut<R: Resource>(&mut self) -> Option<&mut R> {
+        self.resources.get_mut::<R>()
+    }
+
+    /// Emits a frame event `E` into the double-buffered [`EventBus`] (`ENT-008`).
+    pub fn send_event<E: Event>(&mut self, event: E) {
+        self.events.send(event);
+    }
+
+    /// Reads all active events of type `E` across the current and previous frame (`ENT-008`).
+    #[must_use]
+    pub fn read_events<E: Event>(&self) -> Vec<&E> {
+        self.events
+            .channel::<E>()
+            .map_or_else(Vec::new, |ch| ch.iter().collect())
+    }
+
+    /// Advances all double-buffered event channels at frame boundaries (`ENT-008`).
+    pub fn swap_event_buffers(&mut self) {
+        self.events.swap_all_buffers();
     }
 
     pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
@@ -895,6 +948,7 @@ impl World {
         self.children = snap.children;
         self.reflection = snap.reflection;
         self.custom_columns.clear();
+        self.events.clear_all();
     }
 }
 
@@ -1307,6 +1361,13 @@ mod tests {
 
     #[test]
     fn transform_interpolation_blends_between_fixed_ticks() {
+        #[derive(Debug, PartialEq)]
+        struct MatchClock(u32);
+        #[derive(Debug, PartialEq)]
+        struct DamageDealt {
+            amount: i32,
+        }
+
         let (mut world, mut sched) = build_seeded_world();
         let e = world.entities().next().unwrap();
         sched.step(&mut world, 1.0 / 60.0);
@@ -1315,5 +1376,22 @@ mod tests {
         let curr = world.transforms.get(e).unwrap().position;
         let mid = world.interpolated_transform(e, 0.5).unwrap().position;
         assert!((mid.x - f32::midpoint(prev.x, curr.x)).abs() < 1e-5);
+
+        // Verify typed Resources, double-buffered Events<E>, and ArchetypeFilter (`ENT-008`, `ENT-010`).
+        world.insert_resource(MatchClock(90));
+        world.resource_mut::<MatchClock>().unwrap().0 -= 1;
+        assert_eq!(world.resource::<MatchClock>(), Some(&MatchClock(89)));
+
+        world.send_event(DamageDealt { amount: 25 });
+        assert_eq!(world.read_events::<DamageDealt>().len(), 1);
+        world.swap_event_buffers();
+        assert_eq!(world.read_events::<DamageDealt>().len(), 1);
+        world.swap_event_buffers();
+        assert_eq!(world.read_events::<DamageDealt>().len(), 0);
+
+        let filter = ArchetypeFilter::new()
+            .with(ArchetypeMask::TRANSFORM | ArchetypeMask::RENDERABLE)
+            .without(ArchetypeMask::AUDIO);
+        assert_eq!(world.query_filtered(filter).count(), 1);
     }
 }
