@@ -9,10 +9,12 @@
 //! metres (matching glTF 2.0), paired with **reverse-Z (`[1.0, 0.0]`) infinite far-plane**
 //! clip-space projection for uniform floating-point depth precision across large worlds.
 
+pub mod fixed_math;
 pub mod jobs;
 pub mod profiler;
 pub mod world_pos;
 
+pub use fixed_math::{Fix32, FixVec2};
 pub use jobs::{ComponentAccess, JobPool, TaskGraph, TaskGraphError, TaskId};
 pub use profiler::{
     FrameTelemetrySummary, MemoryBudgetTracker, ProfileSpan, Profiler, SubsystemMemoryStats,
@@ -1583,6 +1585,13 @@ mod tests {
         assert!((rel.z + 0.75).abs() < 1e-5);
         assert!((det_sin(FRAC_PI_2) - 1.0).abs() < 1e-5);
         assert!(det_cos(FRAC_PI_2).abs() < 1e-5);
+
+        // Verify integer-only Q16.16 `Fix32` & `FixVec2` bit-exact RTS lockstep math (`DET-002`).
+        let fv = FixVec2::new(Fix32::from_int(3), Fix32::from_int(4));
+        assert_eq!(fv.length(), Fix32::from_int(5));
+        let norm = fv.normalize_or_zero();
+        assert!((norm.x.to_f32() - 0.6).abs() < 1e-3);
+        assert!((norm.y.to_f32() - 0.8).abs() < 1e-3);
     }
 
     #[test]

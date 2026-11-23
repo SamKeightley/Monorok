@@ -6,6 +6,7 @@
 pub mod behavior;
 pub mod crowd;
 pub mod navmesh;
+pub mod rts_grid;
 
 pub use behavior::{
     Blackboard, BlackboardValue, BtNode, BtStatus, ResponseCurve, UtilityAction, UtilityBrain,
@@ -13,6 +14,10 @@ pub use behavior::{
 };
 pub use crowd::{CrowdAgent, CrowdSimulator};
 pub use navmesh::{NavMesh, NavMeshBuildConfig, NavPath, NavPoly, NavWaypoint, OffMeshLink};
+pub use rts_grid::{
+    compute_squad_formation_slots, CellVisibility, FlowField2D, FogOfWarGrid, SquadFormation,
+    FLOW_COST_IMPASSABLE,
+};
 
 #[cfg(test)]
 mod tests {
@@ -167,5 +172,35 @@ mod tests {
         });
         let (best_id, _) = brain.select_best_action(&bb).unwrap();
         assert_eq!(best_id, 1); // Low health (`22/100`) strongly favors `Heal`!
+    }
+
+    #[test]
+    fn rts_flow_field_and_fog_of_war_los_route_and_occlude_cleanly() {
+        let mut ff = FlowField2D::new(8, 8, 2.0, monorok_core::Vec2::ZERO);
+        for z in 0..6 {
+            ff.set_cost(4, z, FLOW_COST_IMPASSABLE);
+        }
+        ff.compute_for_goals(&[(7, 2)]);
+        // Unit at `(1, 2)` (`world = (2.5, 4.5)`) must flow toward gap at `z >= 6` (`flow.y > 0`)!
+        let dir = ff.sample_flow_world(2.5, 4.5);
+        assert!(dir.length() > 0.9 && dir.y > 0.0);
+
+        let mut fow = FogOfWarGrid::new(8, 8);
+        fow.reveal_sight_radius((2, 2), 5, |x, _z| x == 4);
+        assert_eq!(fow.get(3, 2), CellVisibility::Visible);
+        assert_eq!(fow.get(6, 2), CellVisibility::Unexplored); // Occluded behind ridge at `x == 4`!
+        fow.step_decay_visible_to_explored();
+        assert_eq!(fow.get(3, 2), CellVisibility::ShroudExplored);
+
+        let wedge = compute_squad_formation_slots(
+            monorok_core::Vec2::new(10.0, 10.0),
+            monorok_core::Vec2::new(0.0, 1.0),
+            6,
+            2.0,
+            SquadFormation::Wedge,
+        );
+        assert_eq!(wedge.len(), 6);
+        assert!((wedge[0] - monorok_core::Vec2::new(10.0, 10.0)).length() < 1e-4);
+        assert!(wedge[1].y < 10.0 && wedge[2].y < 10.0);
     }
 }
