@@ -6,6 +6,7 @@
 pub mod gpu_batch;
 pub mod msdf;
 pub mod text_bidi;
+pub mod tilemap;
 
 pub use gpu_batch::{
     build_ui_gpu_batches, encode_msdf_glyphs_bytes, encode_ui_quads_bytes, GpuMsdfGlyphCmd,
@@ -19,6 +20,7 @@ pub use text_bidi::{
     expand_nine_slice_sprites, shape_bidi_runs, FontFallbackChain, PluralCategory, ShapedTextRun,
     TextDirection,
 };
+pub use tilemap::{TileFlipbook, TilemapLayer, TilemapProjection};
 
 use std::collections::BTreeMap;
 
@@ -790,5 +792,18 @@ mod tests {
         assert!(msdf.sample_coverage('L', Vec2::new(0.60, 0.40), 12.0) < 0.05);
         // Right inside the sharp 90-degree bottom-left corner `(0.17, 0.83)` at high magnification: sharp!
         assert!(msdf.sample_coverage('L', Vec2::new(0.18, 0.82), 16.0) > 0.70);
+
+        // Verify `2:1` Isometric Diamond tilemap picking, flipbook animation & grenade tile destruction!
+        let tile_sz = Vec2::new(64.0, 32.0);
+        let iso_w = TilemapProjection::IsometricDiamond.tile_to_world(3.5, 5.5, tile_sz);
+        assert_eq!(
+            TilemapProjection::IsometricDiamond.world_to_tile(iso_w, tile_sz),
+            (3, 5)
+        );
+        let mut tmap = TilemapLayer::new(8, 8, 0, 1);
+        tmap.rubble_tile_id = 9;
+        tmap.set_tile(4, 4, 2, 10);
+        assert_eq!(tmap.apply_explosion_damage(4, 4, 1, 15), 1);
+        assert_eq!(tmap.tiles[4 * 8 + 4], 9);
     }
 }

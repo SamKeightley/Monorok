@@ -9,9 +9,9 @@ pub mod spatial_graph;
 pub mod voices;
 
 pub use spatial_graph::{
-    compute_doppler_pitch_ratio, compute_multi_ray_obstruction, sample_hermite_4pt,
-    synthesize_builtin_sfx_bank, AudioListener3d, LookaheadTruePeakLimiter, SidechainCompressor,
-    SpatialAudioGraph, SpatialVoiceDesc, SPEED_OF_SOUND_MPS,
+    compute_doppler_pitch_ratio, compute_multi_ray_obstruction, evaluate_reverb_zones,
+    sample_hermite_4pt, synthesize_builtin_sfx_bank, AudioListener3d, LookaheadTruePeakLimiter,
+    ReverbZone3D, SidechainCompressor, SpatialAudioGraph, SpatialVoiceDesc, SPEED_OF_SOUND_MPS,
 };
 pub use voices::{AudioCommand, AudioCommandQueue, PlayVoiceDesc, VoicePool, MAX_HARDWARE_VOICES};
 
@@ -244,6 +244,11 @@ impl HadamardFdnReverb {
         }
     }
 
+    pub fn set_room_params(&mut self, wet_mix: f32, feedback: f32) {
+        self.wet_mix = wet_mix.clamp(0.0, 1.0);
+        self.feedback = feedback.clamp(0.0, 0.94);
+    }
+
     #[inline]
     pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
         let mut delayed = [0.0f32; 4];
@@ -403,6 +408,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn hermite_resampler_3d_doppler_multi_ray_occlusion_sidechain_ducking_and_limiter_work() {
         // 1. 4-point Hermite spline hits exact knots and smoothly interpolates midpoints.
         let wave = [
@@ -509,5 +515,23 @@ mod tests {
         assert!(graph_ducked.music_ducker.current_envelope() > 0.5);
         let max_peak = out_combined.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
         assert!(max_peak <= db_to_linear(-0.3) + 1e-3);
+
+        // 5. 3D acoustic ReverbZone3D smooth portal transition (`outdoor` -> `blend margin` -> `stone vault`).
+        let crypt = ReverbZone3D {
+            center: Vec3::ZERO,
+            half_extents: Vec3::new(4.0, 3.0, 4.0),
+            blend_margin_m: 2.0,
+            wet_mix: 0.68,
+            feedback: 0.88,
+            priority: 2,
+        };
+        let (w_out, fb_out) =
+            evaluate_reverb_zones(&[crypt], Vec3::new(10.0, 0.0, 0.0), 0.08, 0.35);
+        let (w_mid, _) = evaluate_reverb_zones(&[crypt], Vec3::new(5.0, 0.0, 0.0), 0.08, 0.35);
+        let (w_in, fb_in) = evaluate_reverb_zones(&[crypt], Vec3::ZERO, 0.08, 0.35);
+        assert!((w_out - 0.08).abs() < 1e-5 && (fb_out - 0.35).abs() < 1e-5);
+        assert!(w_mid > w_out && w_mid < w_in);
+        assert!((w_in - 0.68).abs() < 1e-5 && (fb_in - 0.88).abs() < 1e-5);
+        graph_ducked.reverb.set_room_params(w_in, fb_in);
     }
 }
