@@ -1,0 +1,245 @@
+//! Composable `Plugin` registration, `AppState<S>` finite state machines (`OnEnter` / `OnExit` /
+//! `in_state`), and `AppBuilder` (`SPEC.md ENT-009`, `D-014` Bevy replacement ergonomics).
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use monorok_ecs::{DeterministicSystem, Event, FrameSchedule, Resource, ScheduleStage, World};
+
+/// Blanket trait implemented for enum/unit game states (`ENT-009`).
+pub trait AppState: Copy + Eq + Ord + fmt::Debug + Send + Sync + 'static {}
+impl<S: Copy + Eq + Ord + fmt::Debug + Send + Sync + 'static> AppState for S {}
+
+/// Singleton resource storing the active and queued next state `S` inside [`World`] (`ENT-009`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State<S: AppState> {
+    current: S,
+    next: Option<S>,
+}
+
+impl<S: AppState> State<S> {
+    #[must_use]
+    pub const fn new(initial: S) -> Self {
+        Self {
+            current: initial,
+            next: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn get(&self) -> S {
+        self.current
+    }
+
+    #[must_use]
+    pub const fn pending_next(&self) -> Option<S> {
+        self.next
+    }
+
+    pub fn set_next(&mut self, next: S) {
+        if next != self.current {
+            self.next = Some(next);
+        }
+    }
+}
+
+type StateHook = Box<dyn FnMut(&mut World) + Send + Sync>;
+
+/// Finite state machine managing `OnEnter(S)` and `OnExit(S)` transition hooks (`ENT-009`).
+pub struct StateMachine<S: AppState> {
+    on_enter: BTreeMap<S, Vec<StateHook>>,
+    on_exit: BTreeMap<S, Vec<StateHook>>,
+}
+
+impl<S: AppState> Default for StateMachine<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: AppState> fmt::Debug for StateMachine<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateMachine")
+            .field("enter_states", &self.on_enter.len())
+            .field("exit_states", &self.on_exit.len())
+            .finish()
+    }
+}
+
+impl<S: AppState> StateMachine<S> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            on_enter: BTreeMap::new(),
+            on_exit: BTreeMap::new(),
+        }
+    }
+
+    pub fn add_on_enter<F>(&mut self, state: S, hook: F) -> &mut Self
+    where
+        F: FnMut(&mut World) + Send + Sync + 'static,
+    {
+        self.on_enter.entry(state).or_default().push(Box::new(hook));
+        self
+    }
+
+    pub fn add_on_exit<F>(&mut self, state: S, hook: F) -> &mut Self
+    where
+        F: FnMut(&mut World) + Send + Sync + 'static,
+    {
+        self.on_exit.entry(state).or_default().push(Box::new(hook));
+        self
+    }
+
+    /// Initializes `State<S>` inside `world` and fires `OnEnter(initial)`.
+    pub fn initialize(&mut self, world: &mut World, initial: S) {
+        world.insert_resource(State::new(initial));
+        if let Some(hooks) = self.on_enter.get_mut(&initial) {
+            for hook in hooks {
+                hook(world);
+            }
+        }
+    }
+
+    /// Applies any queued `State<S>::set_next` transition, running `OnExit(old)` then `OnEnter(new)`.
+    pub fn apply_transitions(&mut self, world: &mut World) -> bool {
+        let transition = world.resource_mut::<State<S>>().and_then(|st| {
+            let next = st.next.take()?;
+            let prev = st.current;
+            st.current = next;
+            Some((prev, next))
+        });
+        let Some((old_state, new_state)) = transition else {
+            return false;
+        };
+        if let Some(exits) = self.on_exit.get_mut(&old_state) {
+            for hook in exits {
+                hook(world);
+            }
+        }
+        if let Some(enters) = self.on_enter.get_mut(&new_state) {
+            for hook in enters {
+                hook(world);
+            }
+        }
+        true
+    }
+}
+
+/// System wrapper executing `inner` only while `State<S>::get() == required_state` (`ENT-009`).
+#[derive(Debug)]
+pub struct RunIfInState<S: AppState, Sys: DeterministicSystem> {
+    required_state: S,
+    inner: Sys,
+}
+
+impl<S: AppState, Sys: DeterministicSystem> RunIfInState<S, Sys> {
+    #[must_use]
+    pub const fn new(required_state: S, inner: Sys) -> Self {
+        Self {
+            required_state,
+            inner,
+        }
+    }
+}
+
+impl<S: AppState, Sys: DeterministicSystem> DeterministicSystem for RunIfInState<S, Sys> {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn run(&mut self, world: &mut World, dt: f32) {
+        if world
+            .resource::<State<S>>()
+            .is_some_and(|st| st.get() == self.required_state)
+        {
+            self.inner.run(world, dt);
+        }
+    }
+}
+
+/// Modular feature bundle mirroring Bevy's `Plugin` pattern without proc-macro/trait-solver overhead (`ENT-009`).
+pub trait Plugin {
+    fn build(&self, app: &mut AppBuilder);
+}
+
+/// Composable application builder assembling [`Plugin`]s, resources, states, and systems (`ENT-009`).
+#[derive(Debug, Default)]
+pub struct AppBuilder {
+    pub world: World,
+    pub schedule: FrameSchedule,
+    plugin_count: usize,
+}
+
+impl AppBuilder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            world: World::new(),
+            schedule: FrameSchedule::new(),
+            plugin_count: 0,
+        }
+    }
+
+    pub fn add_plugin<P: Plugin>(&mut self, plugin: &P) -> &mut Self {
+        plugin.build(self);
+        self.plugin_count += 1;
+        self
+    }
+
+    pub fn insert_resource<R: Resource>(&mut self, resource: R) -> &mut Self {
+        self.world.insert_resource(resource);
+        self
+    }
+
+    pub fn init_state<S: AppState>(&mut self, initial: S) -> &mut Self {
+        self.world.insert_resource(State::new(initial));
+        self
+    }
+
+    pub fn send_event<E: Event>(&mut self, event: E) -> &mut Self {
+        self.world.send_event(event);
+        self
+    }
+
+    pub fn add_system<Sys: DeterministicSystem + 'static>(
+        &mut self,
+        stage: ScheduleStage,
+        system: Sys,
+    ) -> &mut Self {
+        self.schedule.add_system(stage, system);
+        self
+    }
+
+    pub fn add_system_in_state<S: AppState, Sys: DeterministicSystem + 'static>(
+        &mut self,
+        stage: ScheduleStage,
+        state: S,
+        system: Sys,
+    ) -> &mut Self {
+        self.schedule
+            .add_system(stage, RunIfInState::new(state, system));
+        self
+    }
+
+    #[must_use]
+    pub const fn plugin_count(&self) -> usize {
+        self.plugin_count
+    }
+
+    /// Steps one frame through `Input -> FixedUpdate -> Update -> LateUpdate -> RenderExtract`
+    /// and rotates double-buffered events (`API-006`, `ENT-008`).
+    pub fn step_frame(&mut self, dt: f32) {
+        for stage in [
+            ScheduleStage::Input,
+            ScheduleStage::FixedUpdate,
+            ScheduleStage::Update,
+            ScheduleStage::LateUpdate,
+            ScheduleStage::RenderExtract,
+        ] {
+            self.schedule.run_stage(stage, &mut self.world, dt);
+        }
+        self.world.tick += 1;
+        self.world.swap_event_buffers();
+    }
+}
