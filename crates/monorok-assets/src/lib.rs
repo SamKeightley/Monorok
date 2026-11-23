@@ -5,7 +5,9 @@
 
 pub mod codecs;
 pub mod gltf_mesh;
+pub mod gltf_scene_anim;
 pub mod hdr_bc6h;
+pub mod jpeg_ogg;
 pub mod pack_archive;
 pub mod png_bc7;
 
@@ -17,9 +19,17 @@ pub use gltf_mesh::{
     encode_glb_mesh, extract_glb_mesh, pack_meshlet_set_binary, unpack_meshlet_set_binary,
     ExtractedGlbMesh,
 };
+pub use gltf_scene_anim::{
+    encode_glb_skinned_scene, extract_glb_scene, ExtractedGlbScene, GlbAnimChannel, GlbAnimPath,
+    GlbAnimation, GlbNode, GlbPbrMaterial, GlbSkin,
+};
 pub use hdr_bc6h::{
     compress_hdr_to_bc6h_uf16, decode_radiance_hdr, encode_radiance_hdr, f32_to_uf16_bits,
     uf16_bits_to_f32,
+};
+pub use jpeg_ogg::{
+    cook_jpeg_to_mipmapped_bc7_mrk, decode_jpeg_to_rgba8, decode_ogg_audio, encode_ogg_adpcm,
+    encode_rgba8_to_jpeg, ogg_crc32,
 };
 pub use pack_archive::{
     lz4_compress, lz4_decompress, AsyncStreamingQueue, MrkPackArchive, MrkPackBuilder,
@@ -730,5 +740,83 @@ mod tests {
         let bc6h = compress_hdr_to_bc6h_uf16(4, 4, &decoded_hdr);
         assert_eq!(bc6h.len(), 16);
         assert!((uf16_bits_to_f32(f32_to_uf16_bits(12.5)) - 12.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn gltf_scene_skin_anim_jpeg_idct_and_ogg_adpcm_crc32_roundtrip() {
+        use monorok_core::{Vec2, Vec4};
+
+        // 1. Multi-node glTF 2.0 scene + PBR material + skin + animation clip (`AST-001`, `ANIM-001`).
+        let mesh = ExtractedGlbMesh {
+            positions: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            normals: vec![Vec3::Z; 3],
+            uvs: vec![Vec2::ZERO; 3],
+            joint_indices: Vec::new(),
+            joint_weights: Vec::new(),
+            indices: vec![0, 1, 2],
+        };
+        let mat = GlbPbrMaterial {
+            name: "ObsidianGold".to_string(),
+            base_color_factor: Vec4::new(0.95, 0.78, 0.22, 1.0),
+            metallic_factor: 0.9,
+            roughness_factor: 0.25,
+            emissive_factor: Vec3::ZERO,
+        };
+        let glb = encode_glb_skinned_scene(&mesh, &mat);
+        let scene = extract_glb_scene(&glb).unwrap();
+        assert_eq!(scene.nodes.len(), 3);
+        assert_eq!(scene.materials[0].name, "ObsidianGold");
+        assert!((scene.materials[0].metallic_factor - 0.9).abs() < 1e-4);
+        assert_eq!(scene.skins[0].joints, vec![1, 2]);
+        assert!((scene.skins[0].inverse_bind_matrices[1].cols[3][1] + 1.0).abs() < 1e-4);
+        assert_eq!(scene.animations[0].name, "Walk");
+        assert!((scene.animations[0].channels[0].translations[1].x - 1.5).abs() < 1e-4);
+
+        // 2. Baseline JPEG (`SOF0`/`DQT`/`DHT`/`SOS` 8x8 FDCT -> IDCT) + BC7 `.mrk` cook (`AST-001`).
+        let mut img = vec![0u8; 8 * 8 * 4];
+        for px in img.chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 120, 60, 255]);
+        }
+        let jpg = encode_rgba8_to_jpeg(8, 8, &img, 92).unwrap();
+        let dec_jpg = decode_jpeg_to_rgba8(&jpg).unwrap();
+        assert_eq!((dec_jpg.width, dec_jpg.height), (8, 8));
+        assert!((i32::from(dec_jpg.rgba[0]) - 200).abs() <= 4);
+        assert!((i32::from(dec_jpg.rgba[1]) - 120).abs() <= 4);
+        assert!((i32::from(dec_jpg.rgba[2]) - 60).abs() <= 4);
+        let (mrk_jpg, mips) =
+            cook_jpeg_to_mipmapped_bc7_mrk(StableId::from_path("tex/brick.jpg"), &jpg).unwrap();
+        assert_eq!(mips, 4);
+        assert_eq!(
+            map_mrk_slice(&mrk_jpg, true).unwrap().header.kind,
+            AssetKind::CompressedTextureBc
+        );
+
+        // 3. `OggS` CRC-32 (`0x04C11DB7`) framing + 4:1 IMA-ADPCM audio stream (`AUD-004`).
+        let sine: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.08).sin() * 0.65).collect();
+        let mut ogg = encode_ogg_adpcm(48_000, 1, &sine, 0xCAFE_1234);
+        assert!(ogg.len() < sine.len() * 2);
+        let dec_ogg = decode_ogg_audio(&ogg).unwrap();
+        assert_eq!(dec_ogg.sample_rate_hz, 48_000);
+        assert_eq!(dec_ogg.samples.len(), sine.len());
+        let rmse = (sine
+            .iter()
+            .zip(&dec_ogg.samples)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / (sine.len() as f32))
+            .sqrt();
+        assert!(rmse < 0.05);
+
+        // Flip one payload bit -> `OggS` CRC-32 must reject corruption!
+        let last = ogg.len() - 1;
+        ogg[last] ^= 0x40;
+        assert!(matches!(
+            decode_ogg_audio(&ogg),
+            Err(AssetError::ChecksumMismatch { .. })
+        ));
     }
 }

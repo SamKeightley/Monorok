@@ -23,7 +23,7 @@ pub struct ExtractedGlbMesh {
 // ============================================================================
 
 #[derive(Clone, Debug)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool,
     Num(f64),
@@ -33,28 +33,35 @@ enum JsonVal {
 }
 
 impl JsonVal {
-    fn as_usize(&self) -> Option<usize> {
+    pub(crate) fn as_f32(&self) -> Option<f32> {
+        match self {
+            Self::Num(n) => Some(*n as f32),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_usize(&self) -> Option<usize> {
         match self {
             Self::Num(n) if *n >= 0.0 => Some(*n as usize),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_arr(&self) -> Option<&[JsonVal]> {
+    pub(crate) fn as_arr(&self) -> Option<&[JsonVal]> {
         match self {
             Self::Arr(a) => Some(a.as_slice()),
             _ => None,
         }
     }
 
-    fn get(&self, key: &str) -> Option<&JsonVal> {
+    pub(crate) fn get(&self, key: &str) -> Option<&JsonVal> {
         match self {
             Self::Obj(m) => m.get(key),
             _ => None,
@@ -62,13 +69,13 @@ impl JsonVal {
     }
 }
 
-struct JsonParser<'a> {
+pub(crate) struct JsonParser<'a> {
     src: &'a [u8],
     pos: usize,
 }
 
 impl<'a> JsonParser<'a> {
-    const fn new(src: &'a [u8]) -> Self {
+    pub(crate) const fn new(src: &'a [u8]) -> Self {
         Self { src, pos: 0 }
     }
 
@@ -130,7 +137,7 @@ impl<'a> JsonParser<'a> {
             .ok()
     }
 
-    fn parse_value(&mut self) -> Option<JsonVal> {
+    pub(crate) fn parse_value(&mut self) -> Option<JsonVal> {
         match self.peek()? {
             b'"' => self.parse_string().map(JsonVal::Str),
             b'{' => self.parse_object(),
@@ -199,14 +206,14 @@ impl<'a> JsonParser<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct AccessorView<'a> {
-    bytes: &'a [u8],
-    stride: usize,
-    component_type: usize,
-    count: usize,
+pub(crate) struct AccessorView<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) stride: usize,
+    pub(crate) component_type: usize,
+    pub(crate) count: usize,
 }
 
-fn resolve_accessor<'a>(
+pub(crate) fn resolve_accessor<'a>(
     root: &JsonVal,
     bin: &'a [u8],
     acc_idx: usize,
@@ -254,11 +261,11 @@ fn resolve_accessor<'a>(
     })
 }
 
-fn read_f32_le(b: &[u8]) -> f32 {
+pub(crate) fn read_f32_le(b: &[u8]) -> f32 {
     f32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
-fn decode_vec3_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<Vec3>> {
+pub(crate) fn decode_vec3_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<Vec3>> {
     let av = resolve_accessor(root, bin, idx, 12)?;
     if av.component_type != 5126 {
         return None;
@@ -277,7 +284,7 @@ fn decode_vec3_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<Ve
     )
 }
 
-fn decode_vec2_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<Vec2>> {
+pub(crate) fn decode_vec2_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<Vec2>> {
     let av = resolve_accessor(root, bin, idx, 8)?;
     if av.component_type != 5126 {
         return None;
@@ -292,7 +299,11 @@ fn decode_vec2_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<Ve
     )
 }
 
-fn decode_joints_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<[u16; 4]>> {
+pub(crate) fn decode_joints_accessor(
+    root: &JsonVal,
+    bin: &[u8],
+    idx: usize,
+) -> Option<Vec<[u16; 4]>> {
     let acc = root.get("accessors")?.as_arr()?.get(idx)?;
     let ct = acc.get("componentType")?.as_usize()?;
     let elem_sz = if ct == 5121 { 4 } else { 8 };
@@ -328,7 +339,7 @@ fn decode_joints_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<
     }
 }
 
-fn decode_weights_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<Vec4>> {
+pub(crate) fn decode_weights_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<Vec4>> {
     let av = resolve_accessor(root, bin, idx, 16)?;
     if av.component_type != 5126 {
         return None;
@@ -348,7 +359,7 @@ fn decode_weights_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec
     )
 }
 
-fn decode_indices_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<u32>> {
+pub(crate) fn decode_indices_accessor(root: &JsonVal, bin: &[u8], idx: usize) -> Option<Vec<u32>> {
     let acc = root.get("accessors")?.as_arr()?.get(idx)?;
     let ct = acc.get("componentType")?.as_usize()?;
     let elem_sz = match ct {
