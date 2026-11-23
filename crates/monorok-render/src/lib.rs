@@ -11,6 +11,7 @@
 //! - Interpolated ECS render extraction (`API-006`, `PHY-003`).
 //! - Mermaid graph visualization export (`RG-008`).
 
+pub mod billboards;
 pub mod high_end;
 pub mod large_world;
 pub mod lighting;
@@ -21,6 +22,9 @@ pub mod terrain;
 pub mod upscaler_post;
 pub mod vfx;
 
+pub use billboards::{
+    build_3d_billboard_quad, select_8way_sprite_angle, Billboard3dVertex, BillboardLockMode,
+};
 pub use terrain::{
     evaluate_terrain_splat_weights, ClipmapRingVertex, ClipmapTerrain, FoliageScatterField,
     GpuFoliageInstance,
@@ -35,9 +39,9 @@ pub use high_end::{
     MeshletDagNode, MeshletLodDag, RestirReservoir, RestirSample, TlasInstance, WorldRadianceCache,
 };
 pub use lighting::{
-    apply_tonemap, compute_auto_exposure_ev100, evaluate_sky_and_aerial_fog, ClusteredLightGrid,
-    PunctualLight, RenderQualitySettings, ShProbe9, TonemapOperator, VirtualShadowMapCache,
-    VsmPageEntry,
+    adapt_exposure_ev100_temporal, apply_tonemap, compute_auto_exposure_ev100,
+    evaluate_sky_and_aerial_fog, ClusteredLightGrid, PunctualLight, RenderQualitySettings,
+    ShProbe9, TonemapOperator, VirtualShadowMapCache, VsmPageEntry,
 };
 pub use modern::{
     compute_uv_motion_vector, halton_taa_jitter_ndc, DiagnosticOverlay, HiZMipLevel, HiZPyramid,
@@ -1240,5 +1244,10 @@ mod tests {
         // Neighboring pixel `(4, 3)` receives Dual-Kawase bloom + bokeh + motion blur energy!
         assert!(ldr[3 * 8 + 4].x > ldr[0].x);
         assert!(ldr.iter().all(|c| c.x >= 0.0 && c.x <= 1.0));
+
+        // 3. Asymmetric temporal eye-adaptation (`brighten` faster than `darken`).
+        let step_bright = adapt_exposure_ev100_temporal(4.0, 14.0, 4.0, 1.0, 0.25);
+        let step_dark = adapt_exposure_ev100_temporal(14.0, 4.0, 4.0, 1.0, 0.25);
+        assert!((step_bright - 4.0) > (14.0 - step_dark));
     }
 }

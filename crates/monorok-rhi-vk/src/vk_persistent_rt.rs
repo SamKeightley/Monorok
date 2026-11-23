@@ -52,13 +52,13 @@ use crate::vk_rt::{
     VK_BUILD_AS_MODE_UPDATE_KHR, VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
     VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
     VK_FORMAT_R32G32B32_SFLOAT, VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR,
-    VK_GEOMETRY_OPAQUE_BIT_KHR, VK_GEOMETRY_TYPE_INSTANCES_KHR, VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-    VK_INDEX_TYPE_UINT32,
+    VK_GEOMETRY_TYPE_INSTANCES_KHR, VK_GEOMETRY_TYPE_TRIANGLES_KHR, VK_INDEX_TYPE_UINT32,
 };
 use crate::{GpuFullscreenRtView, GpuRtMeshAsset, GpuRtMeshInstance};
 
 /// 64-byte `#[repr(C, align(16))]` textured metallic-roughness PBR material matching
 /// `struct GpuRtTexturedMaterial` in `shaders/solari_pbr_post_chain.slang` (`SHD-004`, `REN-H06`).
+/// Set `alpha_cutoff > 0.0` (e.g. `0.5`) to enable hardware `RayQuery` alpha-cutout primary/shadow/GI testing.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuRtTexturedMaterial {
@@ -70,7 +70,8 @@ pub struct GpuRtTexturedMaterial {
     pub albedo_tile: u32,
     pub normal_tile: u32,
     pub mr_tile: u32,
-    pub pad0: [u32; 3],
+    pub alpha_cutoff: f32,
+    pub pad0: [u32; 2],
 }
 
 const _: () = assert!(size_of::<GpuRtTexturedMaterial>() == 64);
@@ -612,7 +613,7 @@ fn build_persistent_blas(
                 transform_data: 0,
             },
         },
-        flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
+        flags: 0,
     };
     let build_flags = if deformable {
         VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR
@@ -1114,7 +1115,7 @@ impl VulkanPersistentRtScene {
                         transform_data: 0,
                     },
                 },
-                flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
+                flags: 0,
             };
             let build_info = VkAsBuildGeometryInfoKHR {
                 s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
@@ -1258,7 +1259,7 @@ impl VulkanPersistentRtScene {
                     data: inst_addr,
                 },
             },
-            flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
+            flags: 0,
         };
         let (tlas, tlas_buf, tlas_mem, _) = guard.build_single_as(
             &rt,

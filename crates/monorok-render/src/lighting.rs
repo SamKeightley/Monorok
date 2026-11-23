@@ -96,6 +96,28 @@ pub fn compute_auto_exposure_ev100(luminance_cd_m2: &[f32]) -> f32 {
     (avg_log2 + 3.0).clamp(-4.0, 20.0)
 }
 
+/// Framerate-independent asymmetric eye-adaptation smoother (`REN-M07`): adapts rapidly when
+/// stepping into bright sunlight (`speed_brighten`, cone response) and gradually when entering
+/// dark interiors (`speed_darken`, rod response).
+#[must_use]
+pub fn adapt_exposure_ev100_temporal(
+    current_ev100: f32,
+    target_ev100: f32,
+    speed_brighten: f32,
+    speed_darken: f32,
+    dt_seconds: f32,
+) -> f32 {
+    let target = target_ev100.clamp(-4.0, 20.0);
+    let current = current_ev100.clamp(-4.0, 20.0);
+    let rate = if target >= current {
+        speed_brighten.max(0.05)
+    } else {
+        speed_darken.max(0.05)
+    };
+    let alpha = 1.0 - (-rate * dt_seconds.max(0.0)).exp();
+    (current + (target - current) * alpha).clamp(-4.0, 20.0)
+}
+
 /// Evaluates Rayleigh/Mie sky radiance and exponential height fog (`REN-M08`).
 #[must_use]
 pub fn evaluate_sky_and_aerial_fog(

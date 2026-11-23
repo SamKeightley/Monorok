@@ -53,9 +53,9 @@ struct GpuRtTexturedMaterial
     uint albedoTile;
     uint normalTile;
     uint mrTile;
+    float alphaCutoff;
     uint pad0;
     uint pad1;
-    uint pad2;
 };
 
 struct GpuHdrGbufferPixel
@@ -101,6 +101,25 @@ float2 atlasTileUv(uint tileIndex, float2 rawUv)
     float ox = ((tileIndex & 1u) != 0u) ? 0.5 : 0.0;
     float oy = ((tileIndex & 2u) != 0u) ? 0.5 : 0.0;
     return float2(ox, oy) + inset;
+}
+
+bool evalCandidateAlphaPasses(uint instIdx, uint primIdx, float2 bary)
+{
+    GpuRtInstanceMeta meta = gInstances[instIdx];
+    GpuRtTexturedMaterial mat = gMaterials[meta.materialIndex];
+    if (mat.alphaCutoff <= 0.0)
+    {
+        return true;
+    }
+    float b0 = 1.0 - bary.x - bary.y;
+    uint4 tri = gTriangles[meta.firstTriangle + primIdx];
+    GpuRtPackedVertex v0 = gVertices[tri.x];
+    GpuRtPackedVertex v1 = gVertices[tri.y];
+    GpuRtPackedVertex v2 = gVertices[tri.z];
+    float scale = max(0.05, mat.uvScale);
+    float2 uv = (float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * bary.x + float2(v2.u, v2.v) * bary.y) * scale;
+    float alpha = mat.baseColor.w * gPbrAtlas.SampleLevel(gLinearSampler, atlasTileUv(mat.albedoTile, uv), 0.0).w;
+    return alpha >= mat.alphaCutoff;
 }
 
 float3 evalSky(float3 dir, float3 toSun)
@@ -177,10 +196,21 @@ void csSolariPersistentPbrRt(uint3 dispatchThreadId : SV_DispatchThreadID)
     primaryRay.TMin = 0.02;
     primaryRay.TMax = 200.0;
 
-    RayQuery<RAY_FLAG_CULL_NON_OPAQUE> rqPrimary;
+    RayQuery<RAY_FLAG_NONE> rqPrimary;
     rqPrimary.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0xFFu, primaryRay);
     while (rqPrimary.Proceed())
     {
+        if (rqPrimary.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            if (evalCandidateAlphaPasses(
+                    rqPrimary.CandidateInstanceID(),
+                    rqPrimary.CandidatePrimitiveIndex(),
+                    rqPrimary.CandidateTriangleBarycentrics()
+                ))
+            {
+                rqPrimary.CommitNonOpaqueTriangleHit();
+            }
+        }
     }
 
     GpuHdrGbufferPixel outSample;
@@ -235,10 +265,21 @@ void csSolariPersistentPbrRt(uint3 dispatchThreadId : SV_DispatchThreadID)
         shadowRay.Direction = v.toSun;
         shadowRay.TMin = 0.01;
         shadowRay.TMax = 140.0;
-        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rqShadow;
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqShadow;
         rqShadow.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0xFFu, shadowRay);
         while (rqShadow.Proceed())
         {
+            if (rqShadow.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                if (evalCandidateAlphaPasses(
+                        rqShadow.CandidateInstanceID(),
+                        rqShadow.CandidatePrimitiveIndex(),
+                        rqShadow.CandidateTriangleBarycentrics()
+                    ))
+                {
+                    rqShadow.CommitNonOpaqueTriangleHit();
+                }
+            }
         }
         float shadowVis = (rqShadow.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.08 : 1.0;
 
@@ -247,10 +288,21 @@ void csSolariPersistentPbrRt(uint3 dispatchThreadId : SV_DispatchThreadID)
         giRay.Direction = normalize(nWorld + float3(0.14, 0.78, 0.10));
         giRay.TMin = 0.01;
         giRay.TMax = 10.0;
-        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rqGi;
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqGi;
         rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0xFFu, giRay);
         while (rqGi.Proceed())
         {
+            if (rqGi.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                if (evalCandidateAlphaPasses(
+                        rqGi.CandidateInstanceID(),
+                        rqGi.CandidatePrimitiveIndex(),
+                        rqGi.CandidateTriangleBarycentrics()
+                    ))
+                {
+                    rqGi.CommitNonOpaqueTriangleHit();
+                }
+            }
         }
         float aoVis = (rqGi.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.35 : 1.0;
 
