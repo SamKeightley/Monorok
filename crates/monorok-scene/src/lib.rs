@@ -314,6 +314,25 @@ impl Scene {
         Ok(())
     }
 
+    /// Replaces `node_id`'s full 3D `local_transform` (`position`, `rotation`, `scale`) and cascades
+    /// world transforms (`TOOL-003`).
+    ///
+    /// # Errors
+    /// Returns [`SceneError::NodeNotFound`] if `node_id` is invalid.
+    pub fn set_local_transform(
+        &mut self,
+        node_id: u32,
+        local_transform: Transform,
+    ) -> Result<(), SceneError> {
+        let node = self
+            .nodes
+            .get_mut(node_id as usize)
+            .ok_or(SceneError::NodeNotFound(node_id))?;
+        node.local_transform = local_transform;
+        self.propagate_transforms(None);
+        Ok(())
+    }
+
     /// Deterministic zero-allocation breadth-first TRS transform cascade from `WorldRoot`,
     /// optionally writing resolved world transforms into `monorok-ecs::World`.
     pub fn propagate_transforms(&mut self, mut ecs_world: Option<&mut World>) {

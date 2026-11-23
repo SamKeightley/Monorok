@@ -14,10 +14,10 @@ pub use viewport::{EditorViewportCamera, GizmoMode, Ray3D};
 use std::path::Path;
 
 use monorok_assets::{map_mrk_slice, AssetKind};
-use monorok_core::{MemoryBudgetTracker, Profiler, StableId, Vec2};
+use monorok_core::{MemoryBudgetTracker, Profiler, Quat, StableId, Vec2, Vec3};
 use monorok_ecs::{Entity, ReflectedFieldKind, World, WorldSnapshot};
 use monorok_render::FrameGraphReport;
-use monorok_scene::Scene;
+use monorok_scene::{serialize_scene_to_mrks, Scene, SceneError};
 use monorok_ui::{AccessRole, FlexDirection, UiNodeId, UiStyle, UiTree};
 
 /// Single reflected property row surfaced in the Studio Inspector panel (`ENT-005`, `TOOL-003`).
@@ -78,6 +78,79 @@ impl StudioEditor {
     ) -> Option<u32> {
         self.selected_node = self.camera.pick_scene_node(scene, uv, aspect_ratio, 0.75);
         self.selected_node
+    }
+
+    /// Cycles the active 3D viewport gizmo (`Select -> Translate -> Rotate -> Scale`) (`TOOL-003`).
+    pub fn cycle_gizmo_mode(&mut self) -> GizmoMode {
+        self.gizmo_mode = match self.gizmo_mode {
+            GizmoMode::Select => GizmoMode::Translate,
+            GizmoMode::Translate => GizmoMode::Rotate,
+            GizmoMode::Rotate => GizmoMode::Scale,
+            GizmoMode::Scale => GizmoMode::Select,
+        };
+        self.gizmo_mode
+    }
+
+    /// Applies an interactive gizmo manipulation (`Translate`, `Rotate`, or `Scale`) to
+    /// `self.selected_node`, pushing a reversible [`EditorCommand::SetLocalTransform`] onto
+    /// `self.commands` (`TOOL-003`).
+    ///
+    /// # Errors
+    /// Returns [`SceneError`] if `self.selected_node` is invalid.
+    pub fn apply_gizmo_delta(
+        &mut self,
+        scene: &mut Scene,
+        world: Option<&mut World>,
+        delta: f32,
+    ) -> Result<bool, SceneError> {
+        let Some(node_id) = self.selected_node else {
+            return Ok(false);
+        };
+        if node_id == 0 || self.gizmo_mode == GizmoMode::Select || delta.abs() < 1e-6 {
+            return Ok(false);
+        }
+        let before = scene
+            .nodes()
+            .get(node_id as usize)
+            .ok_or(SceneError::NodeNotFound(node_id))?
+            .local_transform;
+        let mut after = before;
+        match self.gizmo_mode {
+            GizmoMode::Select => return Ok(false),
+            GizmoMode::Translate => {
+                after.position += Vec3::new(delta, 0.0, 0.0);
+            }
+            GizmoMode::Rotate => {
+                after.rotation = (after.rotation * Quat::from_rotation_y(delta)).normalize();
+            }
+            GizmoMode::Scale => {
+                let factor = (1.0 + delta).max(0.1);
+                after.scale = (after.scale * factor).max(Vec3::splat(0.1));
+            }
+        }
+        self.commands.execute(
+            EditorCommand::SetLocalTransform {
+                node_id,
+                before,
+                after,
+            },
+            scene,
+            world,
+        )?;
+        Ok(true)
+    }
+
+    /// Saves `scene` in deterministic diffable `.mrks` text format (`TOOL-003`, `AST-002`).
+    ///
+    /// # Errors
+    /// Returns [`std::io::Error`] if writing `path` fails.
+    pub fn save_scene_to_mrks_file(&self, scene: &Scene, path: &Path) -> std::io::Result<usize> {
+        let text = serialize_scene_to_mrks(scene);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, text.as_bytes())?;
+        Ok(text.len())
     }
 
     fn format_builtin_field(
@@ -248,6 +321,7 @@ impl StudioEditor {
 
     /// Builds the docked Studio retained Flexbox [`UiTree`] with `AccessKit` semantics (`TOOL-003`, `TOOL-005`).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn build_dock_ui(
         &self,
         scene: &Scene,
@@ -286,6 +360,20 @@ impl StudioEditor {
             toolbar,
             AccessRole::Button,
             pie_label,
+            UiStyle {
+                fixed_width: Some(180.0),
+                ..UiStyle::default()
+            },
+            true,
+        );
+        let _ = ui.add_child(
+            toolbar,
+            AccessRole::Button,
+            format!(
+                "Gizmo:{:?} Undo:{}",
+                self.gizmo_mode,
+                self.commands.undo_depth()
+            ),
             UiStyle {
                 fixed_width: Some(180.0),
                 ..UiStyle::default()
@@ -365,6 +453,7 @@ mod tests {
     use monorok_scene::SceneId;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn studio_ray_picks_undo_redoes_inspects_reflection_and_restores_pie_bit_identically() {
         let mut world = World::new();
         let ent = world.spawn();
@@ -463,5 +552,23 @@ mod tests {
         let prof = Profiler::new(true, 8);
         let ui = studio.build_dock_ui(&scene, &prof, None, 1920.0, 1080.0, 1.0);
         assert!(ui.export_accessibility_tree().len() >= 7);
+
+        // 6. Interactive `Rotate` & `Scale` gizmo manipulation + `.mrks` save (`TOOL-003`).
+        assert_eq!(studio.cycle_gizmo_mode(), GizmoMode::Translate);
+        assert_eq!(studio.cycle_gizmo_mode(), GizmoMode::Rotate);
+        assert!(studio
+            .apply_gizmo_delta(&mut scene, Some(&mut world), 0.5)
+            .unwrap());
+        assert_eq!(studio.cycle_gizmo_mode(), GizmoMode::Scale);
+        assert!(studio
+            .apply_gizmo_delta(&mut scene, Some(&mut world), 0.25)
+            .unwrap());
+        assert!((world.transforms.get(ent).unwrap().scale.x - 1.25).abs() < 1e-4);
+        studio.commands.undo(&mut scene, Some(&mut world)).unwrap();
+        assert!((world.transforms.get(ent).unwrap().scale.x - 1.0).abs() < 1e-4);
+
+        let mrks_out = std::env::temp_dir().join("monorok_studio_saved.mrks");
+        assert!(studio.save_scene_to_mrks_file(&scene, &mrks_out).unwrap() > 20);
+        let _ = std::fs::remove_file(&mrks_out);
     }
 }

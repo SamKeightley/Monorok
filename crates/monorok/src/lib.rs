@@ -156,6 +156,97 @@ pub struct SpawnedGlbBundle {
     pub triangle_count: usize,
 }
 
+/// Summary returned by [`EngineContext::spawn_glb_scene_hierarchy`] (`ENT-010`, `AST-001`, `ANIM-001`).
+#[cfg(feature = "assets")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnedGlbSceneHierarchy {
+    pub entities: Vec<Entity>,
+    pub scene_node_ids: Vec<u32>,
+    pub material_count: usize,
+    pub skeleton_joint_count: usize,
+    pub animation_clip_count: usize,
+}
+
+/// Converts a glTF 2.0 `.glb` skin + keyframe animations into [`monorok_anim::Skeleton`] and
+/// [`monorok_anim::AnimationClip`]s (`AST-001`, `ANIM-001`).
+#[cfg(all(feature = "assets", feature = "animation"))]
+#[must_use]
+pub fn convert_glb_skin_and_animations(
+    glb_scene: &monorok_assets::ExtractedGlbScene,
+) -> Option<(monorok_anim::Skeleton, Vec<monorok_anim::AnimationClip>)> {
+    let skin = glb_scene.skins.first()?;
+    let mut skel = monorok_anim::Skeleton::new();
+    let mut node_to_bone = std::collections::BTreeMap::new();
+    let mut parent_of_node = std::collections::BTreeMap::new();
+    for (p_idx, n) in glb_scene.nodes.iter().enumerate() {
+        for &c_idx in &n.children {
+            parent_of_node.insert(c_idx, p_idx);
+        }
+    }
+
+    for (j_ord, &node_idx) in skin.joints.iter().enumerate() {
+        let node = glb_scene.nodes.get(node_idx)?;
+        let parent_bone = parent_of_node
+            .get(&node_idx)
+            .and_then(|p_node| node_to_bone.get(p_node).copied());
+        let rest_local = Transform {
+            position: node.translation,
+            rotation: node.rotation,
+            scale: node.scale,
+        };
+        let ibm = skin
+            .inverse_bind_matrices
+            .get(j_ord)
+            .copied()
+            .unwrap_or(monorok_core::Mat4::IDENTITY);
+        let bone_id = skel
+            .add_joint(node.name.clone(), parent_bone, rest_local, ibm)
+            .ok()?;
+        node_to_bone.insert(node_idx, bone_id);
+    }
+
+    let mut clips = Vec::with_capacity(glb_scene.animations.len());
+    for anim in &glb_scene.animations {
+        let mut clip = monorok_anim::AnimationClip::new(anim.name.clone(), anim.duration_sec);
+        let mut by_bone: std::collections::BTreeMap<monorok_anim::BoneId, monorok_anim::BoneTrack> =
+            std::collections::BTreeMap::new();
+        for ch in &anim.channels {
+            let Some(&bone) = node_to_bone.get(&ch.target_node) else {
+                continue;
+            };
+            let track = by_bone
+                .entry(bone)
+                .or_insert_with(|| monorok_anim::BoneTrack {
+                    bone,
+                    translations: Vec::new(),
+                    rotations: Vec::new(),
+                });
+            match ch.path {
+                monorok_assets::GlbAnimPath::Translation => {
+                    for (&t, &v) in ch.timestamps.iter().zip(&ch.translations) {
+                        track.translations.push(monorok_anim::Keyframe {
+                            time_sec: t,
+                            value: v,
+                        });
+                    }
+                }
+                monorok_assets::GlbAnimPath::Rotation => {
+                    for (&t, &q) in ch.timestamps.iter().zip(&ch.rotations) {
+                        track.rotations.push(monorok_anim::Keyframe {
+                            time_sec: t,
+                            value: q,
+                        });
+                    }
+                }
+                monorok_assets::GlbAnimPath::Scale => {}
+            }
+        }
+        clip.tracks.extend(by_bone.into_values());
+        clips.push(clip);
+    }
+    Some((skel, clips))
+}
+
 impl EngineContext {
     /// Spawns a visible, shadow-casting mesh entity at `position` (`API-004`).
     ///
@@ -227,6 +318,95 @@ impl EngineContext {
             scene_node_id,
             meshlet_count: clusters.len(),
             triangle_count: mesh.indices.len() / 3,
+        })
+    }
+
+    /// Spawns a full multi-node glTF 2.0 `.glb` hierarchy into the ECS `World` and optional
+    /// [`monorok_scene::Scene`], preserving parent-child transforms, material slots, and skeletal/clip
+    /// metadata (`ENT-010`, `AST-001`, `ANIM-001`).
+    ///
+    /// # Errors
+    /// Returns [`monorok_assets::AssetError`] if `.glb` scene extraction or meshlet clusterization fails.
+    #[cfg(feature = "assets")]
+    pub fn spawn_glb_scene_hierarchy(
+        &mut self,
+        glb_bytes: &[u8],
+        root_transform: Transform,
+        base_meshlet_asset_id: u32,
+        mut scene: Option<&mut monorok_scene::Scene>,
+    ) -> Result<SpawnedGlbSceneHierarchy, monorok_assets::AssetError> {
+        let extracted = monorok_assets::extract_glb_scene(glb_bytes)?;
+        for m in &extracted.meshes {
+            let _ = monorok_assets::build_meshlets(&m.positions, &m.indices)?;
+        }
+
+        let mut entities = Vec::with_capacity(extracted.nodes.len());
+        let mut scene_node_ids = Vec::new();
+        let mut stack: Vec<(usize, Transform, u32)> = extracted
+            .root_nodes
+            .iter()
+            .rev()
+            .map(|&r| (r, root_transform, 0u32))
+            .collect();
+
+        while let Some((n_idx, parent_world_tr, parent_scene_id)) = stack.pop() {
+            let Some(node) = extracted.nodes.get(n_idx) else {
+                continue;
+            };
+            let local_tr = Transform {
+                position: node.translation,
+                rotation: node.rotation,
+                scale: node.scale,
+            };
+            let world_tr = parent_world_tr.mul_transform(&local_tr);
+            let e = self.world.spawn();
+            let tick = self.world.tick;
+            self.world.transforms.insert_tracked(e, world_tr, tick);
+            if let Some(m_idx) = node.mesh_index {
+                self.world.renderables.insert_tracked(
+                    e,
+                    Renderable {
+                        meshlet_asset_id: base_meshlet_asset_id + (m_idx as u32),
+                        material_slot: node.material_index.unwrap_or(0) as u32,
+                        cast_shadows: true,
+                        visible: true,
+                        culled: false,
+                    },
+                    tick,
+                );
+            }
+            entities.push(e);
+
+            let this_scene_id = if let Some(sc) = scene.as_deref_mut() {
+                let effective_local = if parent_scene_id == 0 {
+                    world_tr
+                } else {
+                    local_tr
+                };
+                let sid = sc
+                    .add_child_node(parent_scene_id, node.name.clone(), effective_local, Some(e))
+                    .unwrap_or(0);
+                scene_node_ids.push(sid);
+                sid
+            } else {
+                0
+            };
+
+            for &child_idx in node.children.iter().rev() {
+                stack.push((child_idx, world_tr, this_scene_id));
+            }
+        }
+        if let Some(sc) = scene {
+            sc.propagate_transforms(Some(&mut self.world));
+        }
+
+        let skeleton_joint_count = extracted.skins.first().map_or(0, |s| s.joints.len());
+        Ok(SpawnedGlbSceneHierarchy {
+            entities,
+            scene_node_ids,
+            material_count: extracted.materials.len(),
+            skeleton_joint_count,
+            animation_clip_count: extracted.animations.len(),
         })
     }
 
@@ -400,6 +580,27 @@ impl Engine {
             dev
         };
 
+        #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+        let rt_spirv = if monorok_rhi::GraphicsDevice::capabilities(&vk_gpu).hardware_ray_tracing {
+            let mut sc = monorok_shader::SlangCompiler::discover();
+            let sh_path = std::path::Path::new("shaders/solari_fullscreen_rt.slang");
+            if sc.is_available() && sh_path.is_file() {
+                sc.compile_file(
+                    sh_path,
+                    sh_path.parent(),
+                    "csSolariFullscreenRt",
+                    monorok_shader::ShaderStage::Compute,
+                    monorok_shader::ShaderTarget::Spirv1_5,
+                )
+                .ok()
+                .map(|c| c.bytecode)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         #[cfg(feature = "render")]
         let mut extract_packet = monorok_render::RenderExtractPacket::default();
 
@@ -451,14 +652,70 @@ impl Engine {
                 let hud = [monorok_render::UiOverlayQuad {
                     x: 8,
                     y: 8,
-                    width: 210,
+                    width: 240,
                     height: 20,
                     fill_rgba: [18, 24, 34, 210],
                     border_rgba: [70, 140, 220, 255],
-                    label: format!("MONOROK V1.0 TICK:{fixed_ticks_run}"),
+                    label: format!("MONOROK RT TICK:{fixed_ticks_run}"),
                 }];
-                let rgba = monorok_render::render_world_rgba8_frame(&ctx.world, &view, &hud);
-                let _ = vk_gpu.present_rgba8_frame(view.width, view.height, &rgba);
+                let mut rgba = None;
+                #[cfg(all(feature = "shaders", target_os = "windows"))]
+                if let Some(spv) = rt_spirv.as_deref() {
+                    let fwd = (view.camera_target - view.camera_eye).normalize_or_zero();
+                    let right = fwd.cross(Vec3::Y).normalize_or_zero();
+                    let up = right.cross(fwd).normalize_or_zero();
+                    let to_sun = (-view.sun_direction).normalize_or_zero();
+                    let gpu_view = monorok_rhi_vk::GpuFullscreenRtView {
+                        width: view.width,
+                        height: view.height,
+                        selected_custom_index: 0,
+                        fov_tan_half: (60.0_f32.to_radians() * 0.5).tan(),
+                        camera_eye: [view.camera_eye.x, view.camera_eye.y, view.camera_eye.z],
+                        aspect: (view.width as f32) / (view.height as f32),
+                        camera_forward: [fwd.x, fwd.y, fwd.z],
+                        pad0: 0.0,
+                        camera_right: [right.x, right.y, right.z],
+                        pad1: 0.0,
+                        camera_up: [up.x, up.y, up.z],
+                        pad2: 0.0,
+                        to_sun: [to_sun.x, to_sun.y, to_sun.z],
+                        pad3: 0.0,
+                    };
+                    let mut rt_insts = Vec::new();
+                    for (e, r) in ctx.world.renderables.iter() {
+                        if r.visible && !r.culled {
+                            if let Some(tr) = ctx.world.transforms.get(e) {
+                                let m = tr.to_matrix();
+                                rt_insts.push(monorok_rhi_vk::GpuRtInstanceDesc {
+                                    transform_3x4: [
+                                        [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
+                                        [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
+                                        [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
+                                    ],
+                                    custom_index: (r.material_slot + 1).max(1),
+                                });
+                            }
+                        }
+                    }
+                    if let Ok(mut hw_px) = vk_gpu.render_hardware_rt_frame(
+                        spv,
+                        "csSolariFullscreenRt",
+                        &gpu_view,
+                        &rt_insts,
+                    ) {
+                        monorok_render::composite_ui_overlays_rgba8(
+                            &mut hw_px,
+                            view.width,
+                            view.height,
+                            &hud,
+                        );
+                        rgba = Some(hw_px);
+                    }
+                }
+                let final_rgba = rgba.unwrap_or_else(|| {
+                    monorok_render::render_world_rgba8_frame(&ctx.world, &view, &hud)
+                });
+                let _ = vk_gpu.present_rgba8_frame(view.width, view.height, &final_rgba);
             }
 
             frames_rendered += 1;
@@ -658,6 +915,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn bevy_plugin_state_machine_and_glb_bundle_spawning_work() {
         // Verify Bevy-parity Plugin + StateMachine + OnEnter/OnExit + RunIfInState (`ENT-009`).
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -739,6 +997,40 @@ mod tests {
             assert_eq!(spawned.triangle_count, 1);
             assert_eq!(spawned.scene_node_id, Some(1));
             assert!((ctx.position(spawned.entity).x - 3.0).abs() < 1e-5);
+
+            #[cfg(feature = "animation")]
+            {
+                let skinned_glb = monorok_assets::encode_glb_skinned_scene(
+                    &monorok_assets::ExtractedGlbMesh {
+                        positions: vec![
+                            Vec3::new(0.0, 0.0, 0.0),
+                            Vec3::new(1.0, 0.0, 0.0),
+                            Vec3::new(0.0, 1.0, 0.0),
+                        ],
+                        normals: vec![Vec3::Z; 3],
+                        uvs: vec![Vec2::ZERO; 3],
+                        joint_indices: Vec::new(),
+                        joint_weights: Vec::new(),
+                        indices: vec![0, 1, 2],
+                    },
+                    &monorok_assets::GlbPbrMaterial::default(),
+                );
+                let parsed = monorok_assets::extract_glb_scene(&skinned_glb).unwrap();
+                let (skel, clips) = convert_glb_skin_and_animations(&parsed).unwrap();
+                assert_eq!(skel.len(), 2);
+                assert_eq!(clips.len(), 1);
+                let hier = ctx
+                    .spawn_glb_scene_hierarchy(
+                        &skinned_glb,
+                        Transform::from_xyz(0.0, 0.0, -5.0),
+                        10,
+                        Some(&mut scene),
+                    )
+                    .unwrap();
+                assert_eq!(hier.entities.len(), 3);
+                assert_eq!(hier.skeleton_joint_count, 2);
+                assert_eq!(hier.animation_clip_count, 1);
+            }
         }
     }
 }

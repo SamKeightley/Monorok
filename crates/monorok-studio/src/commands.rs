@@ -11,6 +11,11 @@ pub enum EditorCommand {
         before: Transform,
         after: Transform,
     },
+    SetLocalTransform {
+        node_id: u32,
+        before: Transform,
+        after: Transform,
+    },
     SetNodeActive {
         node_id: u32,
         before: bool,
@@ -35,14 +40,14 @@ impl EditorCommand {
                 node_id,
                 before,
                 after,
+            }
+            | Self::SetLocalTransform {
+                node_id,
+                before,
+                after,
             } => {
                 let target = if forward { after } else { before };
-                let current = scene
-                    .nodes()
-                    .get(node_id as usize)
-                    .ok_or(SceneError::NodeNotFound(node_id))?
-                    .local_transform;
-                scene.translate_local(node_id, target.position - current.position)?;
+                scene.set_local_transform(node_id, target)?;
                 scene.propagate_transforms(world);
                 Ok(())
             }
