@@ -13,8 +13,10 @@ pub mod jobs;
 pub mod profiler;
 pub mod world_pos;
 
-pub use jobs::{JobPool, TaskGraph, TaskGraphError, TaskId};
-pub use profiler::{FrameTelemetrySummary, ProfileSpan, Profiler};
+pub use jobs::{ComponentAccess, JobPool, TaskGraph, TaskGraphError, TaskId};
+pub use profiler::{
+    FrameTelemetrySummary, MemoryBudgetTracker, ProfileSpan, Profiler, SubsystemMemoryStats,
+};
 pub use world_pos::{det_cos, det_sin, WorldPos64};
 
 use std::cmp::Reverse;
@@ -1586,5 +1588,25 @@ mod tests {
         assert_eq!(summary.frame_count, 1);
         assert!((summary.avg_frame_ms - 2.0).abs() < 1e-3);
         assert!(prof.export_chrome_trace_json().contains("PhysicsStep"));
+        prof.record_gpu_pass("VisibilityBufferRaster", 500_000, 310_000);
+        assert!(prof.export_tracy_csv().contains("VisibilityBufferRaster"));
+
+        // Verify per-subsystem MemoryBudgetTracker (`MEM-004`).
+        let mut mem = MemoryBudgetTracker::new();
+        mem.record_alloc(SubsystemTag::Render, 64 * 1024);
+        mem.record_alloc(SubsystemTag::Render, 32 * 1024);
+        mem.record_free(SubsystemTag::Render, 64 * 1024);
+        let st = mem.stats(SubsystemTag::Render);
+        assert_eq!(st.current_bytes, 32 * 1024);
+        assert_eq!(st.high_water_bytes, 96 * 1024);
+
+        // Verify read-shared vs write-exclusive component wave synthesis (`JOB-002`).
+        let mut rw_dag = TaskGraph::new();
+        let r1 = rw_dag.add_task_with_access("ReadTransformsA", &[ComponentAccess::read(1)]);
+        let r2 = rw_dag.add_task_with_access("ReadTransformsB", &[ComponentAccess::read(1)]);
+        let w1 = rw_dag.add_task_with_access("WriteTransforms", &[ComponentAccess::write(1)]);
+        let r3 = rw_dag.add_task_with_access("ReadTransformsAfter", &[ComponentAccess::read(1)]);
+        let waves = rw_dag.compile_waves().unwrap();
+        assert_eq!(waves, vec![vec![r1, r2], vec![w1], vec![r3]]);
     }
 }

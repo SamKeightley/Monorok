@@ -3,10 +3,12 @@
 //! hardware Win32 `QueryPerformanceCounter` monotonic clock (`PLAT-005`), lock-free SPSC audio
 //! ring buffer (`AUD-005`), and WASAPI endpoint hot-swap monitor (`AUD-008`).
 
+pub mod io;
 pub mod wasapi;
 pub mod watcher;
 pub mod win32_window;
 
+pub use io::{mmap_readonly_file, MemoryMappedFile, OverlappedFileReader, PendingAsyncRead};
 pub use wasapi::WasapiAudioStream;
 pub use watcher::{DirectoryWatcher, FileChangeEvent, WatchedFileKind};
 pub use win32_window::Win32Window;
@@ -415,5 +417,25 @@ mod tests {
         }
         assert!(stream.frames_rendered() > 0);
         assert!(stream.endpoint_snapshot().is_healthy());
+    }
+
+    #[test]
+    fn win32_mmap_and_overlapped_async_file_io_read_zero_copy_slices() {
+        let temp_file = std::env::temp_dir().join("monorok_plat_mmap_overlapped.mrk");
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&temp_file, &payload).unwrap();
+
+        let mapped = mmap_readonly_file(&temp_file).unwrap();
+        assert_eq!(mapped.len(), 4096);
+        assert_eq!(mapped.as_bytes(), payload.as_slice());
+
+        let async_reader = OverlappedFileReader::open(&temp_file).unwrap();
+        let pending = async_reader.read_at_async(512, 1024).unwrap();
+        let chunk = pending.wait().unwrap();
+        assert_eq!(chunk.as_slice(), &payload[512..1536]);
+
+        drop(async_reader);
+        drop(mapped);
+        let _ = std::fs::remove_file(&temp_file);
     }
 }
