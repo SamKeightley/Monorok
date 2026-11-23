@@ -13,6 +13,7 @@ monorok-rhi = { workspace = true }
 [dev-dependencies]
 monorok-input = { workspace = true }
 monorok-platform = { workspace = true }
+monorok-shader = { workspace = true }
 
 [lints]
 workspace = true

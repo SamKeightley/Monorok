@@ -22,6 +22,16 @@ pub struct Dx12RtSceneStats {
     pub tlas_compacted_bytes: u64,
 }
 
+/// 32-byte `#[repr(C, align(16))]` ray probe matching `struct Dx12RayProbe` in `shaders/dx12_dxr_rayquery.slang`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuDx12RayProbe {
+    pub origin: [f32; 3],
+    pub t_min: f32,
+    pub direction: [f32; 3],
+    pub t_max: f32,
+}
+
 use dx12_hal::Dx12HardwareRuntime;
 use monorok_core::TypedArena;
 use monorok_rhi::{
@@ -281,6 +291,39 @@ impl Dx12Device {
         guard.build_hardware_dxr_scene(vertices_xyz, indices, instances_3x4, self.fence_counter)
     }
 
+    /// Compiles a DirectX 12 `ID3D12RootSignature` + `ID3D12PipelineState` from Slang SM 6.5/6.6
+    /// `DXIL` bytecode, builds hardware DXR 1.1 `BLAS` + `TLAS`, dispatches inline `TraceRayInline`
+    /// on RT Cores via `ID3D12GraphicsCommandList::Dispatch`, and reads back visibility flags (`GPU-002`, `REN-H06`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if DXR 1.1 is unavailable, PSO creation fails, or GPU submission fails.
+    #[cfg(target_os = "windows")]
+    pub fn execute_hardware_dxr_ray_query_pass(
+        &mut self,
+        dxil_bytes: &[u8],
+        vertices_xyz: &[[f32; 3]],
+        indices: &[u32],
+        probes: &[GpuDx12RayProbe],
+    ) -> Result<Vec<u32>, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.fence_counter += 1;
+        self.breadcrumbs.record(
+            self.fence_counter,
+            "Dx12DxilComputeInlineRayQuery",
+            HardwareQueue::AsyncCompute,
+        );
+        let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        guard.execute_hardware_dxr_ray_query_pass(
+            dxil_bytes,
+            vertices_xyz,
+            indices,
+            probes,
+            self.fence_counter,
+        )
+    }
+
     /// Uploads an sRGB `rgba8` (`width * height * 4`) framebuffer into a 256B-aligned
     /// `D3D12_HEAP_TYPE_UPLOAD` buffer, copies it into the current `IDXGISwapChain3` backbuffer via
     /// `ID3D12GraphicsCommandList::CopyTextureRegion`, and presents (`GPU-002`, `GPU-010`).
@@ -404,6 +447,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn live_dx12_ultimate_gpu_discovers_capabilities_and_presents_dxgi_swapchain() {
         let Some(mut dx12) = Dx12Device::try_new_hardware(false) else {
             return;
@@ -482,6 +526,52 @@ mod tests {
                 assert!(dxr_stats.tlas_prebuild_bytes >= 256);
                 assert!(dxr_stats.blas_compacted_bytes > 0);
                 assert!(dxr_stats.tlas_compacted_bytes > 0);
+
+                // Live DirectX 12 SM 6.5 DXIL Compute PSO + DXR 1.1 Inline `TraceRayInline` execution!
+                let mut compiler = monorok_shader::SlangCompiler::discover();
+                if compiler.is_available() {
+                    let shaders_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .join("shaders");
+                    let dxil = compiler
+                        .compile_file(
+                            &shaders_dir.join("dx12_dxr_rayquery.slang"),
+                            Some(&shaders_dir),
+                            "csDx12RayQuery",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::DxilSm6_6,
+                        )
+                        .unwrap();
+                    let tri_verts = [[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [0.0, 2.0, 0.0]];
+                    let tri_indices = [0u32, 1, 2];
+                    let probes = [
+                        GpuDx12RayProbe {
+                            origin: [0.0, 0.0, 3.0],
+                            t_min: 0.01,
+                            direction: [0.0, 0.0, -1.0],
+                            t_max: 10.0,
+                        },
+                        GpuDx12RayProbe {
+                            origin: [5.0, 5.0, 3.0],
+                            t_min: 0.01,
+                            direction: [0.0, 0.0, -1.0],
+                            t_max: 10.0,
+                        },
+                    ];
+                    let vis = dx12
+                        .execute_hardware_dxr_ray_query_pass(
+                            &dxil.bytecode,
+                            &tri_verts,
+                            &tri_indices,
+                            &probes,
+                        )
+                        .unwrap();
+                    println!("Executed live DX12 DXIL + DXR 1.1 TraceRayInline: vis={vis:?}");
+                    assert_eq!(vis, vec![0, 1]);
+                }
             }
             assert_eq!(dx12.device_removed_hresult(), 0);
         }

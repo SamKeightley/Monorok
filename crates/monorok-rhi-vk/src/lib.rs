@@ -4,7 +4,14 @@
 
 mod vk_hal;
 #[cfg(target_os = "windows")]
+mod vk_persistent_rt;
+#[cfg(target_os = "windows")]
 mod vk_rt;
+
+#[cfg(target_os = "windows")]
+pub use vk_persistent_rt::{
+    build_default_pbr_atlas_rgba8, GpuRtTexturedMaterial, VulkanPersistentRtScene,
+};
 
 use std::sync::{Arc, Mutex};
 
@@ -465,6 +472,74 @@ impl Vulkan13Device {
         )
     }
 
+    /// Returns whether the live driver resolved `vkCmdDrawMeshTasksEXT` (`VK_EXT_mesh_shader`, `REN-H01`).
+    #[must_use]
+    pub fn hardware_mesh_shader_dispatch_ready(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.hardware
+                .as_ref()
+                .and_then(|h| {
+                    h.lock()
+                        .ok()
+                        .map(|g| g.dev_fns.cmd_draw_mesh_tasks_ext.is_some())
+                })
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// Creates a [`VulkanPersistentRtScene`] uploading persistent static/deformable `BLAS`es, a
+    /// hardware-sampled `RGBA8` `VkImage` PBR texture atlas, and cached multi-pass compute PSOs (`GPU-011`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if hardware ray tracing is unavailable or shader/buffer creation fails.
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_persistent_rt_scene(
+        &mut self,
+        rt_spirv: &[u8],
+        rt_entry: &str,
+        post_spirv: &[u8],
+        post_entry: &str,
+        width: u32,
+        height: u32,
+        meshes: &[GpuRtMeshAsset],
+        deformable_flags: &[bool],
+        materials: &[GpuRtTexturedMaterial],
+        atlas_w: u32,
+        atlas_h: u32,
+        atlas_rgba8: &[u8],
+    ) -> Result<VulkanPersistentRtScene, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "CreatePersistentRtSceneAndPsoCache",
+            HardwareQueue::AsyncCompute,
+        );
+        VulkanPersistentRtScene::create(
+            Arc::clone(hw),
+            rt_spirv,
+            rt_entry,
+            post_spirv,
+            post_entry,
+            width,
+            height,
+            meshes,
+            deformable_flags,
+            materials,
+            atlas_w,
+            atlas_h,
+            atlas_rgba8,
+        )
+    }
+
     /// Uploads an sRGB `rgba8` (`width * height * 4`) framebuffer into the acquired `VkSwapchainKHR`
     /// image via `vkCmdCopyBufferToImage` (swizzling `RGBA -> BGRA` automatically when needed) and
     /// presents it (`PLAT-001`, `GPU-001`).
@@ -563,6 +638,45 @@ mod tests {
         unsafe { std::slice::from_raw_parts(std::ptr::addr_of!(*val).cast::<u8>(), size_of::<T>()) }
     }
 
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct TestSkinPal {
+        curr: [Mat4; 16],
+        prev: [Mat4; 16],
+    }
+
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct TestSkinVtx {
+        pos: [f32; 3],
+        pad: f32,
+        idx: [u32; 4],
+        w: [f32; 4],
+    }
+
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct TestVfxUni {
+        grav: [f32; 3],
+        dt: f32,
+        orig: [f32; 3],
+        drag: f32,
+        curl_s: f32,
+        curl_f: f32,
+        floor_y: f32,
+        rest: f32,
+    }
+
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct TestVfxPt {
+        pos: [f32; 3],
+        age: f32,
+        vel: [f32; 3],
+        life: f32,
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn verify_live_m4_dag_and_restir(
         gpu: &mut Vulkan13Device,
         compiler: &mut SlangCompiler,
@@ -642,6 +756,89 @@ mod tests {
             assert_ne!(did, 0);
             let _ticks = gpu.last_compute_gpu_ticks();
         }
+
+        // Live GPU Dual-Buffer Skinning (`gpu_skinning.slang`) & Curl-Noise VFX (`vfx_particles.slang`)!
+        let skin_spv = compiler
+            .compile_file(
+                &shaders_dir.join("gpu_skinning.slang"),
+                Some(shaders_dir),
+                "csDualBufferSkinning",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        let mut curr_bones = [Mat4::IDENTITY; 16];
+        curr_bones[1] = Mat4::from_scale_rotation_translation(
+            Vec3::ONE,
+            monorok_core::Quat::IDENTITY,
+            Vec3::new(1.5, 0.0, 0.0),
+        );
+        let prev_bones = [Mat4::IDENTITY; 16];
+        let pal = TestSkinPal {
+            curr: curr_bones,
+            prev: prev_bones,
+        };
+        let skin_verts = [TestSkinVtx {
+            pos: [0.0, 1.0, 0.0],
+            pad: 0.0,
+            idx: [1, 0, 0, 0],
+            w: [1.0, 0.0, 0.0, 0.0],
+        }];
+        let motion_mm = gpu
+            .execute_spirv_cull_pass(
+                &skin_spv.bytecode,
+                "csDualBufferSkinning",
+                as_byte_slice(&pal),
+                as_byte_slice(&skin_verts),
+                1,
+            )
+            .unwrap();
+        assert_eq!(motion_mm, vec![1500]); // 1.500 m motion delta = 1500 mm!
+
+        let vfx_spv = compiler
+            .compile_file(
+                &shaders_dir.join("vfx_particles.slang"),
+                Some(shaders_dir),
+                "csSimulateVfxParticles",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        let vfx_u = TestVfxUni {
+            grav: [0.0, -9.81, 0.0],
+            dt: 0.05,
+            orig: [0.0; 3],
+            drag: 0.1,
+            curl_s: 1.5,
+            curl_f: 1.0,
+            floor_y: 0.0,
+            rest: 0.5,
+        };
+        let vfx_pts = [
+            TestVfxPt {
+                pos: [0.0, 0.5, 0.0],
+                age: 0.1,
+                vel: [2.0, 1.0, 0.0],
+                life: 2.0,
+            },
+            TestVfxPt {
+                pos: [0.0, 0.5, 0.0],
+                age: 1.98,
+                vel: [1.0, 0.0, 0.0],
+                life: 2.0,
+            },
+        ];
+        let vfx_out = gpu
+            .execute_spirv_cull_pass(
+                &vfx_spv.bytecode,
+                "csSimulateVfxParticles",
+                as_byte_slice(&vfx_u),
+                as_byte_slice(&vfx_pts),
+                2,
+            )
+            .unwrap();
+        assert_ne!(vfx_out[0] & 0x8000_0000, 0); // Particle 0 alive with non-zero speed!
+        assert_eq!(vfx_out[1], 0); // Particle 1 expired cleanly (`1.98 + 0.05 >= 2.0`)!
     }
 
     #[allow(clippy::too_many_lines)]
@@ -838,6 +1035,119 @@ mod tests {
                 .unwrap();
             assert_eq!(multi_rgba.len(), 32 * 18 * 4);
             assert!(multi_rgba[center_off] > multi_rgba[center_off + 2]);
+
+            // Persistent GPU RT Scene (`VulkanPersistentRtScene`): VkImage + VkSampler PBR atlas,
+            // deformable BLAS `ALLOW_UPDATE` refits, cached PSOs, and chained SVGF + YCoCg + AgX!
+            if gpu.capabilities().mesh_shaders {
+                assert!(gpu.hardware_mesh_shader_dispatch_ready());
+            }
+            let chain_rt_spv = compiler
+                .compile_file(
+                    &shaders_dir.join("solari_pbr_post_chain.slang"),
+                    Some(shaders_dir),
+                    "csSolariPersistentPbrRt",
+                    ShaderStage::Compute,
+                    ShaderTarget::Spirv1_5,
+                )
+                .unwrap();
+            let chain_post_spv = compiler
+                .compile_file(
+                    &shaders_dir.join("solari_pbr_post_chain.slang"),
+                    Some(shaders_dir),
+                    "csChainedSvgfAndAgxPost",
+                    ShaderStage::Compute,
+                    ShaderTarget::Spirv1_5,
+                )
+                .unwrap();
+            let (atlas_w, atlas_h, atlas_rgba8) = build_default_pbr_atlas_rgba8();
+            let deformable_prism = GpuRtMeshAsset {
+                positions: vec![
+                    [-1.3, 0.0, 1.3],
+                    [1.3, 0.0, 1.3],
+                    [1.3, 0.0, -1.3],
+                    [-1.3, 0.0, -1.3],
+                    [0.0, 2.0, 0.0],
+                ],
+                normals: vec![
+                    [-0.5, 0.7, 0.5],
+                    [0.5, 0.7, 0.5],
+                    [0.5, 0.7, -0.5],
+                    [-0.5, 0.7, -0.5],
+                    [0.0, 1.0, 0.0],
+                ],
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.5, 0.5]],
+                indices: vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4],
+            };
+            let tex_mat = GpuRtTexturedMaterial {
+                base_color: [1.0, 0.84, 0.42, 1.0],
+                emissive: [0.06, 0.04, 0.01],
+                metallic: 0.75,
+                roughness: 0.28,
+                uv_scale: 2.0,
+                albedo_tile: 3,
+                normal_tile: 1,
+                mr_tile: 2,
+                pad0: [0; 3],
+            };
+            let mut persistent_scene = gpu
+                .create_persistent_rt_scene(
+                    &chain_rt_spv.bytecode,
+                    "csSolariPersistentPbrRt",
+                    &chain_post_spv.bytecode,
+                    "csChainedSvgfAndAgxPost",
+                    32,
+                    18,
+                    &[deformable_prism],
+                    &[true],
+                    &[tex_mat],
+                    atlas_w,
+                    atlas_h,
+                    &atlas_rgba8,
+                )
+                .unwrap();
+            assert_eq!(persistent_scene.persistent_blas_count(), 1);
+            let inst_arr = [GpuRtMeshInstance {
+                mesh_index: 0,
+                material_index: 0,
+                custom_id: 1,
+                transform_3x4: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+            }];
+            let frame0 = persistent_scene
+                .render_chained_frame(&fs_view, &inst_arr)
+                .unwrap();
+            assert_eq!(frame0.len(), 32 * 18 * 4);
+            assert!(frame0[center_off] > frame0[center_off + 2]);
+
+            // Refit deformable BLAS in place (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`) & render temporal frame 1!
+            let refits = persistent_scene
+                .refit_deformable_blas(
+                    0,
+                    &[
+                        [-1.4, 0.0, 1.4],
+                        [1.4, 0.0, 1.4],
+                        [1.4, 0.0, -1.4],
+                        [-1.4, 0.0, -1.4],
+                        [0.0, 2.4, 0.0],
+                    ],
+                    &[
+                        [-0.5, 0.7, 0.5],
+                        [0.5, 0.7, 0.5],
+                        [0.5, 0.7, -0.5],
+                        [-0.5, 0.7, -0.5],
+                        [0.0, 1.0, 0.0],
+                    ],
+                )
+                .unwrap();
+            assert_eq!(refits, 1);
+            let frame1 = persistent_scene
+                .render_chained_frame(&fs_view, &inst_arr)
+                .unwrap();
+            assert_eq!(frame1.len(), 32 * 18 * 4);
+            assert_eq!(persistent_scene.frames_rendered(), 2);
         }
     }
 
