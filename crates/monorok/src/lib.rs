@@ -21,6 +21,8 @@
 //! assert_eq!(summary.fixed_ticks_run, 10);
 //! ```
 
+#[cfg(feature = "audio")]
+pub mod audio_bridge;
 pub mod plugins;
 
 pub use monorok_core as core;
@@ -547,12 +549,14 @@ impl Engine {
     ) -> Result<EngineRunSummary, String> {
         let mut window = Win32Window::create(&self.window, visible)?;
         let audio_ring =
-            std::sync::Arc::new(monorok_platform::SpscSampleRing::with_power_of_two_capacity(4096));
+            std::sync::Arc::new(monorok_platform::SpscSampleRing::with_power_of_two_capacity(8192));
         let _wasapi = monorok_platform::WasapiAudioStream::start(
             AudioStreamConfig::default(),
-            audio_ring,
+            std::sync::Arc::clone(&audio_ring),
             !visible,
         );
+        #[cfg(feature = "audio")]
+        let mut live_audio = audio_bridge::LiveAudioBridge::default();
         let hw_clock = HardwareClock::new();
         let mut last_nanos = hw_clock.elapsed_nanos();
         let mut clock = FixedClock::new(self.fixed_dt_nanos);
@@ -635,6 +639,19 @@ impl Engine {
 
             game.update(&mut ctx, frame_dt);
             game.late_update(&mut ctx, frame_dt);
+
+            #[cfg(feature = "audio")]
+            {
+                let _ = live_audio.step_and_push_to_ring(
+                    &mut ctx.world,
+                    ctx.environment.camera_eye,
+                    ctx.environment.camera_target,
+                    frame_dt,
+                    &audio_ring,
+                );
+            }
+            #[cfg(not(feature = "audio"))]
+            let _ = &audio_ring;
 
             #[cfg(feature = "render")]
             extract_packet.extract_from_world(&ctx.world, clock.alpha());

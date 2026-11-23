@@ -5,8 +5,14 @@
 //! circular sample delay line, 4-line Hadamard FDN reverb, 3D listener spatialization,
 //! multi-bus submixing, and true-peak limiting.
 
+pub mod spatial_graph;
 pub mod voices;
 
+pub use spatial_graph::{
+    compute_doppler_pitch_ratio, compute_multi_ray_obstruction, sample_hermite_4pt,
+    synthesize_builtin_sfx_bank, AudioListener3d, LookaheadTruePeakLimiter, SidechainCompressor,
+    SpatialAudioGraph, SpatialVoiceDesc, SPEED_OF_SOUND_MPS,
+};
 pub use voices::{AudioCommand, AudioCommandQueue, PlayVoiceDesc, VoicePool, MAX_HARDWARE_VOICES};
 
 use std::f32::consts::PI;
@@ -394,5 +400,114 @@ mod tests {
         let mut out = [0.0f32; 32];
         pool.mix_clip_bank(&[&clip], &mut out);
         assert!(out.iter().any(|&s| s.abs() > 0.01));
+    }
+
+    #[test]
+    fn hermite_resampler_3d_doppler_multi_ray_occlusion_sidechain_ducking_and_limiter_work() {
+        // 1. 4-point Hermite spline hits exact knots and smoothly interpolates midpoints.
+        let wave = [
+            0.0_f32,
+            0.707_106_77,
+            1.0,
+            0.707_106_77,
+            0.0,
+            -0.707_106_77,
+            -1.0,
+            -0.707_106_77,
+        ];
+        assert!((sample_hermite_4pt(&wave, 2.0, true).unwrap() - 1.0).abs() < 1e-5);
+        let mid = sample_hermite_4pt(&wave, 1.5, true).unwrap();
+        assert!((0.85..=1.05).contains(&mid));
+
+        // 2. 3D Doppler shift: emitter approaching at 68.6 m/s (-X toward origin from +10X) shifts pitch UP (~1.25x)!
+        let pitch_approaching = compute_doppler_pitch_ratio(
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(-68.6, 0.0, 0.0),
+            1.0,
+        );
+        let pitch_receding = compute_doppler_pitch_ratio(
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(68.6, 0.0, 0.0),
+            1.0,
+        );
+        assert!((1.20..=2.0).contains(&pitch_approaching));
+        assert!((0.5..0.85).contains(&pitch_receding));
+
+        // 3. 5-ray acoustic obstruction: partial portal occlusion yields intermediate cutoff between clear & blocked!
+        let (obs_clear, fc_clear) = compute_multi_ray_obstruction(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, 0.0, -8.0),
+            |_, _| false,
+        );
+        let (obs_half, fc_half) = compute_multi_ray_obstruction(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, 0.0, -8.0),
+            |orig, dst| orig.y < 0.1 && dst.y < 0.1,
+        );
+        let (obs_full, fc_full) = compute_multi_ray_obstruction(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, 0.0, -8.0),
+            |_, _| true,
+        );
+        assert_eq!(obs_clear, 0.0);
+        assert!(obs_half > 0.5 && obs_half < 1.0);
+        assert!((obs_full - 1.0).abs() < 1e-5);
+        assert!(fc_clear > fc_half && fc_half > fc_full);
+
+        // 4. Full SpatialAudioGraph: Music alone vs Music ducked by loud Voice + brickwall limiter ceiling!
+        let bank = synthesize_builtin_sfx_bank(DEFAULT_SAMPLE_RATE);
+        let clip_refs: Vec<&[f32]> = bank.iter().map(Vec::as_slice).collect();
+
+        let mut graph_music_only = SpatialAudioGraph::new(DEFAULT_SAMPLE_RATE);
+        graph_music_only.spawn_voice(SpatialVoiceDesc {
+            clip_id: 2,
+            bus: AudioBus::Music,
+            gain_db: -3.0,
+            spatialized: false,
+            looping: true,
+            reverb_send: 0.0,
+            ..SpatialVoiceDesc::default()
+        });
+        let mut out_music = vec![0.0_f32; 512];
+        graph_music_only.render_stereo_block(&clip_refs, &mut out_music);
+        let music_rms: f32 =
+            out_music.iter().map(|s| s * s).sum::<f32>() / (out_music.len() as f32);
+
+        let mut graph_ducked = SpatialAudioGraph::new(DEFAULT_SAMPLE_RATE);
+        graph_ducked.spawn_voice(SpatialVoiceDesc {
+            clip_id: 2,
+            bus: AudioBus::Music,
+            gain_db: -3.0,
+            spatialized: false,
+            looping: true,
+            reverb_send: 0.0,
+            ..SpatialVoiceDesc::default()
+        });
+        // Add loud hot Voice signal (+12 dB) to verify sidechain ducking AND brickwall -0.3 dBFS peak limiting!
+        let hot_dc = vec![1.0_f32; 512];
+        let mut refs_with_hot = clip_refs.clone();
+        refs_with_hot.push(&hot_dc);
+        graph_ducked.spawn_voice(SpatialVoiceDesc {
+            clip_id: (refs_with_hot.len() - 1) as u16,
+            bus: AudioBus::Voice,
+            gain_db: 12.0,
+            spatialized: false,
+            looping: true,
+            reverb_send: 0.0,
+            ..SpatialVoiceDesc::default()
+        });
+        let mut out_combined = vec![0.0_f32; 512];
+        graph_ducked.render_stereo_block(&refs_with_hot, &mut out_combined);
+        assert!(music_rms > 1e-4);
+        assert!(graph_ducked.music_ducker.current_envelope() > 0.5);
+        let max_peak = out_combined.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(max_peak <= db_to_linear(-0.3) + 1e-3);
     }
 }
