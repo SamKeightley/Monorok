@@ -148,19 +148,23 @@ Performance and friendliness only fight each other when an engine forces one lev
 |---|---|---|---|
 | D-001 | Engine written in Safe Rust (`#![forbid(unsafe_code)]` above HAL) | Decided | Memory safety, fearless concurrency, timeless maintainability |
 | D-002 | First-class scripted gameplay alongside lifetime-free Rust facade | Decided | Sub-second iteration without sacrificing native Rust escape hatches |
-| D-003 | Schema-defined script API (`api/engine.schema.toml`), Luau recommended first, WASM/WIT long-term | Proposed | Write API once; generate `.d.luau`, docs, and host bindings |
+| D-003 | Schema-defined script API (`api/engine.schema.toml`), Luau first, C# `extern "C"` + WASM/WIT polyglot | Decided | Write API once; generate `.d.luau`, `.cs`, `.wit`, and Markdown docs |
 | D-004 | Renderer scales to UE5 / O3DE Atom / Cyberpunk class | Decided | Goal G5 |
 | D-005 | Thin custom RHI (`monorok-rhi`) over DX12, Vulkan 1.3, and Metal 3 | Decided | Direct access to mesh shaders, Enhanced Barriers, bindless heaps, and ray queries |
-| D-006 | Slang as the unified shader authoring language | Proposed | Single modular shader source targeting DXIL, SPIR-V, and MSL |
+| D-006 | Slang as the unified shader authoring language | Decided | Single modular shader source targeting DXIL, SPIR-V, and MSL |
 | D-007 | Build hot-path core from first principles; borrow codecs/shapers/VMs behind engine traits | Decided | Owns performance & determinism without reinventing font shaping or PNG parsers |
 | D-008 | Strict clean-room & permissive-only dependency policy (`deny.toml`) | Decided | Keeps Monorok releasable under MIT/Apache-2.0 or commercial terms |
-| D-009 | Windows x64 leads v1 shipping; portable HAL keeps Linux/macOS unblocked | Proposed | Focuses engineering effort while preserving clean OS isolation |
+| D-009 | Windows x64 leads v1 shipping; portable HAL keeps Linux/macOS unblocked | Decided | Focuses engineering effort while preserving symmetric `Vulkan13`/`Dx12`/`Metal3` APIs |
 | D-010 | Compile-time + capability-resolved `RenderTier`s (`Lite`, `Modern`, `HighEnd`) | Decided | Reconciles tiny 2D binary budgets (`G2`) with AAA ray tracing (`G5`) |
 | D-011 | Typed `Handle<T>` in Rust, tagged `RawHandle` in scripts, 128-bit `StableId` on disk | Decided | Eliminates lifetimes in user code, ABA bugs, and save-game handle drift |
 | D-012 | Hybrid data-oriented `SparseSet` columns + `EntityView` object surface | Decided | Cache-friendly linear sweeps with intuitive `entity.position()` ergonomics |
 | D-013 | Engine named **Monorok** (`monorok-*`); right-handed Y-up metres + Reverse-Z standardized; `rustfmt` + pedantic `clippy` enforced workspace-wide | Decided | Resolves `Q-07` & `Q-11`; establishes strict code-quality baseline |
 | D-014 | First-party replacement for **Bevy + Bevy Solari + Avian** across Sam's active Rust games | Decided | Resolves `Q-01`: prioritizes native Rust `Plugin`/`State`/`Event`/`Resource` ergonomics (`monorok-ecs`), live hardware ray-traced ReSTIR DI/GI + SVGF (`monorok-render` replacing Solari), and full 6-DOF rotational/sensor/layer/joint physics (`monorok-jolt` replacing Avian) with zero third-party crate churn |
 | D-015 | Multi-ecosystem onboarding targeting **Bevy**, **Unreal**, **Unity**, and **Godot** developers | Decided | Resolves `Q-02`: combines UE5-grade GPU-driven rendering (`MeshletLodDag`, `ReSTIR`, `MaterialGraph`) without EULA lock-in, Unity-familiar Inspector/`Prefab`/`EntityView` ergonomics + schema-generated C# (`SCR-013`), and Godot-like sub-megabyte binary speed, Git-friendly `.mrks` text scenes, and approachable `Luau` scripting under clean independent governance |
+| D-016 | Dual `MIT OR Apache-2.0` engine licence enforced via `deny.toml` | Decided | Resolves `Q-05`: standard Rust ecosystem permissive dual-licensing with zero runtime royalties or copyleft obligations |
+| D-017 | Embedded sandboxed `LuauVm` primary script runtime + `#![forbid(unsafe_code)]` `extern "C"` `CSharpNativeApiTable` & `WIT` bindings | Decided | Resolves `Q-08`: combines sub-microsecond typed Luau hot-reload with zero-unsafe blittable C# P/Invoke / NativeAOT and WebAssembly mod interfaces |
+| D-018 | `WorldPos64` 1024 m sector camera-relative `RenderExtract` (`MATH-003`) + retained Flexbox `UiTree` with 3-channel `MSDF` text (`UI-001`, `TXT-002`) | Decided | Resolves `Q-09` & `Q-10`: eliminates `f32` jitter beyond `1,000 km` while keeping GPU shaders fast `f32`, and unifies accessible game HUDs with `monorok-studio` panels |
+| D-019 | Reference desktop benchmark target locked on Windows 11 x64 + **NVIDIA GeForce RTX 5070 Ti** (16 GiB VRAM, Vulkan 1.3 + DX12 Ultimate) | Decided | Resolves `Q-12`: anchors `BUD-001`..`BUD-009` and live hardware RT validation (`VK_KHR_ray_query` multi-mesh PBR + DXR 1.1 `BLAS`/`TLAS`) to concrete measured telemetry |
 
 ---
 
@@ -184,11 +188,11 @@ Performance and friendliness only fight each other when an engine forces one lev
 | Q-02 | Primary early audience (indie/modders vs Unity C# migrants)? | **Resolved (`D-015`)**: Developers seeking a modern, independent alternative to **Bevy** (zero crate-churn Rust), **Unreal** (AAA meshlet/RTGI fidelity without EULA/C++ weight), **Unity** (clean Inspector/Prefab workflow + schema-generated C# bindings `SCR-013`), and **Godot** (tiny single-binary workflow + `.mrks` text scenes + fast typed `Luau` scaling to high-end 3D) |
 | Q-03 | Minimum supported GPU for v1 games? | **Mitigated by `D-010`/`D-013`**: `HighEnd` targets DX12U/VK1.3 RT, while `Modern`/`Lite` support older GPUs automatically |
 | Q-04 | Which native FFI backend wires real OS swapchain first in M0: DX12 or Vulkan 1.3? | **Resolved (`v0.4`)**: **Both Vulkan 1.3 (`vulkan-1.dll`) and DirectX 12 Ultimate (`dxgi.dll` + `d3d12.dll`)** dynamically bind physical GPUs, query RT/MeshShader/VRS tiers, and present live Win32 `HWND` swapchains with zero SDK link-time dependencies |
-| Q-05 | Final engine distribution licence? | Currently `MIT OR Apache-2.0` in `Cargo.toml`; `deny.toml` preserves full flexibility |
-| Q-06 | Team size & weekly engineering budget? | Open — calibrates calendar dates for M1–M4 |
+| Q-05 | Final engine distribution licence? | **Resolved (`D-016`)**: Dual permissive `MIT OR Apache-2.0` across all 22 workspace crates, verified by `deny.toml` |
+| Q-06 | Team size & weekly engineering budget? | Open — solo-founder friendly architecture with milestone-gated scope |
 | Q-07 | Engine name? | **Resolved (`D-013`)**: **Monorok** (`monorok-*`) |
-| Q-08 | Lua 5.4, LuaJIT, or Luau? | **Recommended**: **Luau** (gradual types, `.d.luau` LSP, built-in sandboxing, MIT) |
-| Q-09 | Are planetary / >10 km worlds needed (`MATH-003`)? | Open — camera-relative rendering can be added cleanly in `RenderExtract` |
-| Q-10 | UI architecture (`UI-001`): immediate vs retained? | **Recommended**: Retained Flexbox tree with declarative reactive Rust/Luau builders |
+| Q-08 | Lua 5.4, LuaJIT, or Luau? | **Resolved (`D-017`)**: **Luau** (`LuauVm` + `.d.luau` codegen) paired with schema-generated C# `extern "C"` (`CSharpNativeApiTable`) and `WIT` bindings |
+| Q-09 | Are planetary / >10 km worlds needed (`MATH-003`)? | **Resolved (`D-018`)**: Supported via `World::world_positions_64` (`WorldPos64`) + `RenderExtractPacket::extract_camera_relative` (`< 0.1 mm` precision at `1,000 km`) |
+| Q-10 | UI architecture (`UI-001`): immediate vs retained? | **Resolved (`D-018`)**: Retained Flexbox `UiTree` with `AccessKit`-compatible semantics and 3-channel Chlumsky `MSDF` text |
 | Q-11 | Coordinate convention? | **Resolved (`D-013`)**: Right-handed, +Y up, -Z forward, metres, Reverse-Z `[1, 0]` |
-| Q-12 | Reference benchmark hardware specification? | Open — choose one baseline midrange desktop GPU/CPU to lock `BUD-001`..`BUD-009` |
+| Q-12 | Reference benchmark hardware specification? | **Resolved (`D-019`)**: Windows 11 x64 + **NVIDIA GeForce RTX 5070 Ti** (16 GiB VRAM) validating `BUD-001`..`BUD-009`, Vulkan 1.3 RT, and DXR 1.1 |
