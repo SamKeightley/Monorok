@@ -36,7 +36,10 @@ use monorok_scene::{deserialize_scene_from_mrks, serialize_scene_to_mrks};
 use monorok_script::{EngineApiSchema, LuauValue, LuauVm, SandboxPolicy};
 use monorok_shader::{ShaderStage, ShaderTarget, SlangCompiler};
 use monorok_studio::StudioEditor;
-use monorok_ui::AccessRole;
+use monorok_ui::{
+    build_default_msdf_atlas, build_ui_gpu_batches, encode_msdf_glyphs_bytes,
+    encode_ui_quads_bytes, AccessRole, GpuUiPassUniforms,
+};
 
 /// Actionable CLI error (`GEN-010`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +244,16 @@ fn cook_single_asset(
                 "csFsrAndPostProcess"
             } else if key_path.contains("fullscreen_rt") {
                 "csSolariFullscreenRt"
+            } else if key_path.contains("pbr_post_chain") {
+                "csSolariPersistentPbrRt"
+            } else if key_path.contains("gpu_skinning") {
+                "csDualBufferSkinning"
+            } else if key_path.contains("vfx_particles") {
+                "csSimulateVfxParticles"
+            } else if key_path.contains("ui_msdf") {
+                "csCompositeUiAndMsdf"
+            } else if key_path.contains("terrain_foliage") {
+                "csEvaluateTerrainAndFoliage"
             } else if key_path.contains("rayquery") {
                 "csSolariRayQuery"
             } else if key_path.contains("sky") {
@@ -522,6 +535,27 @@ pub fn run_studio_window(
     } else {
         None
     };
+    let ui_msdf_spirv = if gpu.is_hardware_backed() {
+        let mut sc = SlangCompiler::discover();
+        let sh = Path::new("shaders/ui_msdf_composite.slang");
+        if sc.is_available() && sh.is_file() {
+            sc.compile_file(
+                sh,
+                sh.parent(),
+                "csCompositeUiAndMsdf",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .ok()
+            .map(|c| c.bytecode)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let msdf_atlas = build_default_msdf_atlas(24, 4.0);
+    let msdf_atlas_rgba = msdf_atlas.to_rgba8_bytes();
 
     let mut actions = ActionMap::new();
     actions.register_action(ActionId(1), "OrbitYaw", ActionKind::Axis, 0.1);
@@ -691,7 +725,34 @@ pub fn run_studio_window(
                         composite_3d_gizmo_axes_rgba8(&mut hw_px, &view, tr.position, 1.35);
                     }
                 }
-                composite_ui_overlays_rgba8(&mut hw_px, fb_w, fb_h, &overlays);
+                let mut gpu_ui_ok = false;
+                if let Some(ui_spv) = ui_msdf_spirv.as_deref() {
+                    let (quads, glyphs) = build_ui_gpu_batches(&ui, &msdf_atlas, None);
+                    let uni = GpuUiPassUniforms {
+                        width: fb_w,
+                        height: fb_h,
+                        quad_count: quads.len() as u32,
+                        glyph_count: glyphs.len() as u32,
+                    };
+                    gpu_ui_ok = gpu
+                        .execute_gpu_ui_msdf_pass(
+                            ui_spv,
+                            "csCompositeUiAndMsdf",
+                            fb_w,
+                            fb_h,
+                            msdf_atlas.width,
+                            msdf_atlas.height,
+                            &msdf_atlas_rgba,
+                            &uni.to_le_bytes(),
+                            &encode_ui_quads_bytes(&quads),
+                            &encode_msdf_glyphs_bytes(&glyphs),
+                            &mut hw_px,
+                        )
+                        .is_ok();
+                }
+                if !gpu_ui_ok {
+                    composite_ui_overlays_rgba8(&mut hw_px, fb_w, fb_h, &overlays);
+                }
                 rgba = Some(hw_px);
             }
         }

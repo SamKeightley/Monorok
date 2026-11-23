@@ -3,9 +3,14 @@
 //! (`TXT-002`), hot-reloadable localization `StringTable` (`A11Y-001`), and resolution-independent
 //! retained Flexbox UI layout + `AccessRole` semantic accessibility tree (`UI-001`, `A11Y-002`).
 
+pub mod gpu_batch;
 pub mod msdf;
 pub mod text_bidi;
 
+pub use gpu_batch::{
+    build_ui_gpu_batches, encode_msdf_glyphs_bytes, encode_ui_quads_bytes, GpuMsdfGlyphCmd,
+    GpuUiPassUniforms, GpuUiQuadCmd,
+};
 pub use msdf::{
     build_default_msdf_atlas, color_contour_edges, sample_msdf_median, MsdfContour, MsdfGlyphAtlas,
     MsdfSegment,

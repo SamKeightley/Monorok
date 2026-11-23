@@ -540,6 +540,52 @@ impl Vulkan13Device {
         )
     }
 
+    /// Executes `shaders/ui_msdf_composite.slang` on the physical Vulkan 1.3 GPU, compositing
+    /// rounded UI quads and 3-channel MSDF vector glyphs directly onto `target_rgba8` (`UI-001`, `TXT-002`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if no hardware GPU is connected or compute execution fails.
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_gpu_ui_msdf_pass(
+        &mut self,
+        spirv_bytes: &[u8],
+        entry_point: &str,
+        width: u32,
+        height: u32,
+        atlas_w: u32,
+        atlas_h: u32,
+        atlas_rgba8: &[u8],
+        uniforms_bytes: &[u8],
+        quads_bytes: &[u8],
+        glyphs_bytes: &[u8],
+        target_rgba8: &mut [u8],
+    ) -> Result<(), RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "GpuUiAndMsdfCompositePass",
+            HardwareQueue::Graphics,
+        );
+        vk_persistent_rt::execute_gpu_ui_msdf_pass_impl(
+            hw,
+            spirv_bytes,
+            entry_point,
+            width,
+            height,
+            atlas_w,
+            atlas_h,
+            atlas_rgba8,
+            uniforms_bytes,
+            quads_bytes,
+            glyphs_bytes,
+            target_rgba8,
+        )
+    }
+
     /// Uploads an sRGB `rgba8` (`width * height * 4`) framebuffer into the acquired `VkSwapchainKHR`
     /// image via `vkCmdCopyBufferToImage` (swizzling `RGBA -> BGRA` automatically when needed) and
     /// presents it (`PLAT-001`, `GPU-001`).
@@ -839,6 +885,91 @@ mod tests {
             .unwrap();
         assert_ne!(vfx_out[0] & 0x8000_0000, 0); // Particle 0 alive with non-zero speed!
         assert_eq!(vfx_out[1], 0); // Particle 1 expired cleanly (`1.98 + 0.05 >= 2.0`)!
+
+        // Live GPU UI Quad & 3-Channel MSDF Vector Text Compositor (`ui_msdf_composite.slang`)!
+        let ui_spv = compiler
+            .compile_file(
+                &shaders_dir.join("ui_msdf_composite.slang"),
+                Some(shaders_dir),
+                "csCompositeUiAndMsdf",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        let ui_uni: [u32; 4] = [32, 32, 1, 1];
+        let ui_quad: [f32; 16] = [
+            2.0, 2.0, 28.0, 28.0, // rectPx
+            0.12, 0.24, 0.48, 0.90, // fillRgba
+            0.90, 0.40, 0.15, 1.00, // borderRgba
+            3.0, 1.5, 0.0, 0.0, // corner + border
+        ];
+        let ui_glyph: [f32; 12] = [
+            8.0, 8.0, 16.0, 16.0, // rectPx
+            0.0, 0.0, 1.0, 1.0, // uvRect
+            1.0, 1.0, 1.0, 1.0, // white glyph
+        ];
+        let mut msdf_atlas = vec![64u8; 16 * 16 * 4]; // Outside (< 128)
+        for y in 4..12 {
+            for x in 4..12 {
+                let off = (y * 16 + x) * 4;
+                msdf_atlas[off..off + 4].copy_from_slice(&[220, 220, 220, 255]);
+                // Inside (> 128)
+            }
+        }
+        let mut target_rgba = vec![10u8; 32 * 32 * 4];
+        gpu.execute_gpu_ui_msdf_pass(
+            &ui_spv.bytecode,
+            "csCompositeUiAndMsdf",
+            32,
+            32,
+            16,
+            16,
+            &msdf_atlas,
+            as_byte_slice(&ui_uni),
+            as_byte_slice(&ui_quad),
+            as_byte_slice(&ui_glyph),
+            &mut target_rgba,
+        )
+        .unwrap();
+        // Center pixel `(16, 16)` receives bright white MSDF glyph over blue button!
+        let center_off = (16 * 32 + 16) * 4;
+        assert!(target_rgba[center_off] > 200 && target_rgba[center_off + 2] > 200);
+        // Panel interior pixel `(5, 16)` receives blue fill!
+        let panel_off = (16 * 32 + 5) * 4;
+        assert!(target_rgba[panel_off + 2] > target_rgba[panel_off]);
+
+        // Live GPU Clipmap Terrain Splatting & Wind Foliage (`terrain_foliage.slang`)!
+        let ter_spv = compiler
+            .compile_file(
+                &shaders_dir.join("terrain_foliage.slang"),
+                Some(shaders_dir),
+                "csEvaluateTerrainAndFoliage",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        let ter_uni: [f32; 12] = [
+            0.0, 2.0, 0.0, 100.0, // cameraPos + maxDrawDist
+            1.0, 0.0, 1.5, 12.0, // windDir + timeSecs + snowLineMeters
+            40.0, 0.0, 0.0, 0.0, // outerRingRadius + pad
+        ];
+        let ter_samples: [f32; 16] = [
+            0.0, 1.0, -10.0, 1.0, 0.0, 1.0, 0.0,
+            0.5, // Near flat grass sample (`dist ~ 10 <= 100`)
+            0.0, 1.0, -250.0, 1.0, 0.0, 1.0, 0.0,
+            0.5, // Beyond maxDrawDist (`dist ~ 250 > 100`)
+        ];
+        let ter_out = gpu
+            .execute_spirv_cull_pass(
+                &ter_spv.bytecode,
+                "csEvaluateTerrainAndFoliage",
+                as_byte_slice(&ter_uni),
+                as_byte_slice(&ter_samples),
+                2,
+            )
+            .unwrap();
+        assert_ne!(ter_out[0] & 0x8000_0000, 0); // Sample 0 visible with grass splat + wind sway!
+        assert_eq!(ter_out[1], 0); // Sample 1 culled beyond draw distance!
     }
 
     #[allow(clippy::too_many_lines)]

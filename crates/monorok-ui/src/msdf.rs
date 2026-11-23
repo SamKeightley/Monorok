@@ -357,6 +357,43 @@ pub fn build_default_msdf_atlas(cell_px: u32, px_range: f32) -> MsdfGlyphAtlas {
             }],
             0.68,
         ),
+        (
+            'O',
+            vec![MsdfContour {
+                vertices: vec![v(0.18, 0.15), v(0.82, 0.15), v(0.82, 0.85), v(0.18, 0.85)],
+            }],
+            0.70,
+        ),
+        (
+            'P',
+            vec![MsdfContour {
+                vertices: vec![
+                    v(0.18, 0.15),
+                    v(0.38, 0.15),
+                    v(0.38, 0.48),
+                    v(0.78, 0.48),
+                    v(0.78, 0.85),
+                    v(0.18, 0.85),
+                ],
+            }],
+            0.66,
+        ),
+        (
+            'E',
+            vec![MsdfContour {
+                vertices: vec![
+                    v(0.18, 0.15),
+                    v(0.80, 0.15),
+                    v(0.80, 0.32),
+                    v(0.38, 0.32),
+                    v(0.38, 0.68),
+                    v(0.80, 0.68),
+                    v(0.80, 0.85),
+                    v(0.18, 0.85),
+                ],
+            }],
+            0.66,
+        ),
     ];
     MsdfGlyphAtlas::build_from_contours(&glyphs, cell_px, px_range)
 }

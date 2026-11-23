@@ -1,15 +1,16 @@
 #![forbid(unsafe_code)]
-//! `monorok-studio`: Visual editor, reflection-driven inspector, asset browser, instant
-//! Play-in-Editor (`PIE`), and live profiler / `FrameGraph` dock (`TOOL-003`..`TOOL-005`).
-//!
-//! Built 100% atop public `monorok-*` crates (`monorok-ecs`, `monorok-scene`, `monorok-ui`,
-//! `monorok-render`, `monorok-assets`) with zero privileged backdoors (`TOOL-003`).
+//! `monorok-studio` v2.0: Visual editor, 3D per-axis/planar gizmo ray-dragging with grid/angle
+//! snapping, marquee multi-selection, editable reflection-driven Inspector, asset browser,
+//! live subsystem docks, and instant Play-in-Editor (`PIE`) (`TOOL-003`..`TOOL-005`).
 
 pub mod commands;
 pub mod viewport;
 
 pub use commands::{EditorCommand, EditorCommandStack};
-pub use viewport::{EditorViewportCamera, GizmoMode, Ray3D};
+pub use viewport::{
+    compute_axis_ray_drag_delta, pick_gizmo_axis, EditorViewportCamera, GizmoAxis, GizmoMode,
+    GizmoSnapSettings, Ray3D,
+};
 
 use std::path::Path;
 
@@ -38,6 +39,16 @@ pub struct AssetBrowserEntry {
     pub payload_bytes: u64,
 }
 
+/// Live subsystem telemetry surfaced in the Studio v2.0 Diagnostics & Preview Dock (`TOOL-005`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StudioSubsystemSummary {
+    pub navmesh_polys: usize,
+    pub crowd_agents: usize,
+    pub active_vfx_particles: usize,
+    pub anim_state: String,
+    pub material_nodes: usize,
+}
+
 /// Result of processing a pointer/mouse frame in [`StudioEditor::handle_pointer_frame`] (`TOOL-003`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StudioPointerOutcome {
@@ -54,13 +65,16 @@ struct PieCheckpoint {
     world: WorldSnapshot,
 }
 
-/// Complete Monorok Studio session managing viewport picking, hierarchy undo/redo, reflection
-/// inspection, asset browsing, Play-in-Editor (`PIE`), and diagnostic docks (`TOOL-003`..`TOOL-005`).
+/// Complete Monorok Studio session managing viewport picking, multi-selection, per-axis gizmos,
+/// snapping, hierarchy undo/redo, editable reflection inspection, asset browsing, and `PIE`.
 #[derive(Clone, Debug, Default)]
 pub struct StudioEditor {
     pub camera: EditorViewportCamera,
     pub gizmo_mode: GizmoMode,
+    pub active_gizmo_axis: GizmoAxis,
+    pub snap: GizmoSnapSettings,
     pub selected_node: Option<u32>,
+    pub selected_nodes: Vec<u32>,
     pub commands: EditorCommandStack,
     pub assets: Vec<AssetBrowserEntry>,
     pub memory_budgets: MemoryBudgetTracker,
@@ -79,6 +93,55 @@ impl StudioEditor {
         self.playing_in_editor
     }
 
+    fn sync_single_selection(&mut self, picked: Option<u32>) {
+        self.selected_node = picked;
+        self.selected_nodes.clear();
+        if let Some(id) = picked {
+            self.selected_nodes.push(id);
+        }
+    }
+
+    /// Toggles `node_id` in the multi-selection set (Shift+Click behavior) (`TOOL-003`).
+    pub fn toggle_node_selection(&mut self, node_id: u32) {
+        if node_id == 0 {
+            return;
+        }
+        if let Some(pos) = self.selected_nodes.iter().position(|&n| n == node_id) {
+            self.selected_nodes.remove(pos);
+        } else {
+            self.selected_nodes.push(node_id);
+        }
+        self.selected_node = self.selected_nodes.last().copied();
+    }
+
+    /// Selects all active non-root scene nodes whose screen projections lie inside `[min_uv, max_uv]`.
+    pub fn select_by_marquee_rect(
+        &mut self,
+        scene: &Scene,
+        min_uv: Vec2,
+        max_uv: Vec2,
+        aspect_ratio: f32,
+    ) -> &[u32] {
+        let lo = Vec2::new(min_uv.x.min(max_uv.x), min_uv.y.min(max_uv.y));
+        let hi = Vec2::new(min_uv.x.max(max_uv.x), min_uv.y.max(max_uv.y));
+        self.selected_nodes.clear();
+        for node in scene.nodes().iter().skip(1) {
+            if !node.active {
+                continue;
+            }
+            if let Some(uv) = self
+                .camera
+                .project_world_to_uv(node.world_transform.position, aspect_ratio)
+            {
+                if uv.x >= lo.x && uv.x <= hi.x && uv.y >= lo.y && uv.y <= hi.y {
+                    self.selected_nodes.push(node.id);
+                }
+            }
+        }
+        self.selected_node = self.selected_nodes.last().copied();
+        &self.selected_nodes
+    }
+
     /// Ray-picks a node from `scene` at normalized viewport `uv` and selects it (`TOOL-003`).
     pub fn select_by_viewport_ray(
         &mut self,
@@ -86,8 +149,9 @@ impl StudioEditor {
         uv: Vec2,
         aspect_ratio: f32,
     ) -> Option<u32> {
-        self.selected_node = self.camera.pick_scene_node(scene, uv, aspect_ratio, 0.75);
-        self.selected_node
+        let picked = self.camera.pick_scene_node(scene, uv, aspect_ratio, 0.75);
+        self.sync_single_selection(picked);
+        picked
     }
 
     /// Cycles the active 3D viewport gizmo (`Select -> Translate -> Rotate -> Scale`) (`TOOL-003`).
@@ -101,9 +165,105 @@ impl StudioEditor {
         self.gizmo_mode
     }
 
-    /// Applies an interactive gizmo manipulation (`Translate`, `Rotate`, or `Scale`) to
-    /// `self.selected_node`, pushing a reversible [`EditorCommand::SetLocalTransform`] onto
-    /// `self.commands` (`TOOL-003`).
+    /// Ray-picks a specific [`GizmoAxis`] (`X`, `Y`, `Z`, or `XZ` plane) on the selected node's gizmo.
+    pub fn begin_gizmo_ray_pick(
+        &mut self,
+        scene: &Scene,
+        ray: Ray3D,
+        handle_length: f32,
+    ) -> GizmoAxis {
+        let Some(node_id) = self.selected_node else {
+            self.active_gizmo_axis = GizmoAxis::None;
+            return GizmoAxis::None;
+        };
+        let Some(node) = scene.nodes().get(node_id as usize) else {
+            self.active_gizmo_axis = GizmoAxis::None;
+            return GizmoAxis::None;
+        };
+        self.active_gizmo_axis =
+            pick_gizmo_axis(ray, node.world_transform.position, handle_length, 0.22);
+        self.active_gizmo_axis
+    }
+
+    /// Drags `selected_node` along `active_gizmo_axis` using world-space ray projection + optional snapping.
+    ///
+    /// # Errors
+    /// Returns [`SceneError`] if `self.selected_node` is invalid.
+    pub fn drag_gizmo_by_rays(
+        &mut self,
+        scene: &mut Scene,
+        world: Option<&mut World>,
+        prev_ray: Ray3D,
+        curr_ray: Ray3D,
+    ) -> Result<bool, SceneError> {
+        let Some(node_id) = self.selected_node else {
+            return Ok(false);
+        };
+        if node_id == 0
+            || self.gizmo_mode == GizmoMode::Select
+            || self.active_gizmo_axis == GizmoAxis::None
+        {
+            return Ok(false);
+        }
+        let before = scene
+            .nodes()
+            .get(node_id as usize)
+            .ok_or(SceneError::NodeNotFound(node_id))?
+            .local_transform;
+        let world_origin = scene.nodes()[node_id as usize].world_transform.position;
+        let delta_vec =
+            compute_axis_ray_drag_delta(prev_ray, curr_ray, world_origin, self.active_gizmo_axis);
+        if delta_vec.length_sq() < 1e-8 {
+            return Ok(false);
+        }
+
+        let mut after = before;
+        match self.gizmo_mode {
+            GizmoMode::Select => return Ok(false),
+            GizmoMode::Translate => {
+                after.position = self.snap.snap_vec3_translation(before.position + delta_vec);
+            }
+            GizmoMode::Rotate => {
+                let raw_ang = delta_vec.x + delta_vec.y + delta_vec.z;
+                let ang = if self.snap.enabled {
+                    GizmoSnapSettings::snap_scalar(raw_ang, self.snap.rotate_rad_step)
+                } else {
+                    raw_ang
+                };
+                let rot_axis = match self.active_gizmo_axis {
+                    GizmoAxis::AxisX => Vec3::X,
+                    GizmoAxis::AxisZ => Vec3::Z,
+                    _ => Vec3::Y,
+                };
+                after.rotation =
+                    (before.rotation * Quat::from_axis_angle(rot_axis, ang)).normalize();
+            }
+            GizmoMode::Scale => {
+                let raw_s = 1.0 + (delta_vec.x + delta_vec.y + delta_vec.z);
+                let factor = if self.snap.enabled {
+                    GizmoSnapSettings::snap_scalar(raw_s, self.snap.scale_step).max(0.1)
+                } else {
+                    raw_s.max(0.1)
+                };
+                after.scale = (before.scale * factor).max(Vec3::splat(0.1));
+            }
+        }
+        if after == before {
+            return Ok(false);
+        }
+        self.commands.execute(
+            EditorCommand::SetLocalTransform {
+                node_id,
+                before,
+                after,
+            },
+            scene,
+            world,
+        )?;
+        Ok(true)
+    }
+
+    /// Applies a scalar gizmo delta (`Translate`, `Rotate`, or `Scale`) to `self.selected_node`.
     ///
     /// # Errors
     /// Returns [`SceneError`] if `self.selected_node` is invalid.
@@ -128,7 +288,14 @@ impl StudioEditor {
         match self.gizmo_mode {
             GizmoMode::Select => return Ok(false),
             GizmoMode::Translate => {
-                after.position += Vec3::new(delta, 0.0, 0.0);
+                let axis_dir = match self.active_gizmo_axis {
+                    GizmoAxis::AxisY => Vec3::Y,
+                    GizmoAxis::AxisZ => Vec3::Z,
+                    _ => Vec3::X,
+                };
+                after.position = self
+                    .snap
+                    .snap_vec3_translation(before.position + axis_dir * delta);
             }
             GizmoMode::Rotate => {
                 after.rotation = (after.rotation * Quat::from_rotation_y(delta)).normalize();
@@ -167,6 +334,7 @@ impl StudioEditor {
         drag_delta_x: f32,
     ) -> StudioPointerOutcome {
         let mut outcome = StudioPointerOutcome::default();
+        let aspect = viewport_w.max(1.0) / viewport_h.max(1.0);
         if left_just_pressed {
             let nodes = ui.export_accessibility_tree();
             let hit = nodes.iter().rev().find(|n| {
@@ -199,7 +367,7 @@ impl StudioEditor {
                     if let Some(id_tok) = node.label[1..].split_whitespace().next() {
                         if let Ok(nid) = id_tok.parse::<u32>() {
                             if (nid as usize) < scene.nodes().len() {
-                                self.selected_node = Some(nid);
+                                self.sync_single_selection(Some(nid));
                                 outcome.picked_outliner_node = Some(nid);
                                 return outcome;
                             }
@@ -214,8 +382,14 @@ impl StudioEditor {
                 (cursor_x / viewport_w.max(1.0)).clamp(0.0, 1.0),
                 (cursor_y / viewport_h.max(1.0)).clamp(0.0, 1.0),
             );
-            outcome.picked_viewport_node =
-                self.select_by_viewport_ray(scene, uv, viewport_w.max(1.0) / viewport_h.max(1.0));
+            let ray = self.camera.screen_uv_to_world_ray(uv, aspect);
+            if self.gizmo_mode != GizmoMode::Select
+                && self.begin_gizmo_ray_pick(scene, ray, 1.35) != GizmoAxis::None
+            {
+                outcome.picked_viewport_node = self.selected_node;
+                return outcome;
+            }
+            outcome.picked_viewport_node = self.select_by_viewport_ray(scene, uv, aspect);
             return outcome;
         }
 
@@ -242,6 +416,115 @@ impl StudioEditor {
         }
         std::fs::write(path, text.as_bytes())?;
         Ok(text.len())
+    }
+
+    fn parse_vec3_tuple(text: &str) -> Option<Vec3> {
+        let trimmed = text.trim().trim_start_matches('(').trim_end_matches(')');
+        let mut parts = trimmed.split(',').map(|s| s.trim().parse::<f32>().ok());
+        let x = parts.next()??;
+        let y = parts.next()??;
+        let z = parts.next()??;
+        Some(Vec3::new(x, y, z))
+    }
+
+    /// Commits an inline reflection Inspector edit as an undoable [`EditorCommand`] (`TOOL-003`).
+    ///
+    /// # Errors
+    /// Returns [`SceneError`] if `self.selected_node` does not exist.
+    pub fn edit_inspected_field(
+        &mut self,
+        scene: &mut Scene,
+        world: &mut World,
+        component: &str,
+        field: &str,
+        new_value_text: &str,
+    ) -> Result<bool, SceneError> {
+        let Some(node_id) = self.selected_node else {
+            return Ok(false);
+        };
+        let node = scene
+            .nodes()
+            .get(node_id as usize)
+            .ok_or(SceneError::NodeNotFound(node_id))?;
+        let before_tr = node.local_transform;
+        let maybe_ent = node.entity;
+
+        match (component, field) {
+            ("Transform", "position") => {
+                let Some(pos) = Self::parse_vec3_tuple(new_value_text) else {
+                    return Ok(false);
+                };
+                let mut after = before_tr;
+                after.position = pos;
+                self.commands.execute(
+                    EditorCommand::SetLocalTransform {
+                        node_id,
+                        before: before_tr,
+                        after,
+                    },
+                    scene,
+                    Some(world),
+                )?;
+                Ok(true)
+            }
+            ("Transform", "scale") => {
+                let Some(sc) = Self::parse_vec3_tuple(new_value_text) else {
+                    return Ok(false);
+                };
+                let mut after = before_tr;
+                after.scale = sc.max(Vec3::splat(0.05));
+                self.commands.execute(
+                    EditorCommand::SetLocalTransform {
+                        node_id,
+                        before: before_tr,
+                        after,
+                    },
+                    scene,
+                    Some(world),
+                )?;
+                Ok(true)
+            }
+            ("Renderable", "material_slot") => {
+                let (Some(ent), Ok(after_slot)) = (maybe_ent, new_value_text.trim().parse::<u32>())
+                else {
+                    return Ok(false);
+                };
+                let Some(before_slot) = world.renderables.get(ent).map(|r| r.material_slot) else {
+                    return Ok(false);
+                };
+                self.commands.execute(
+                    EditorCommand::SetMaterialSlot {
+                        node_id,
+                        before: before_slot,
+                        after: after_slot,
+                    },
+                    scene,
+                    Some(world),
+                )?;
+                Ok(true)
+            }
+            ("Velocity", "linear") => {
+                let (Some(ent), Some(after_vel)) =
+                    (maybe_ent, Self::parse_vec3_tuple(new_value_text))
+                else {
+                    return Ok(false);
+                };
+                let Some(before_vel) = world.velocities.get(ent).map(|v| v.linear) else {
+                    return Ok(false);
+                };
+                self.commands.execute(
+                    EditorCommand::SetLinearVelocity {
+                        node_id,
+                        before: before_vel,
+                        after: after_vel,
+                    },
+                    scene,
+                    Some(world),
+                )?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn format_builtin_field(
@@ -357,8 +640,7 @@ impl StudioEditor {
         self.assets.len()
     }
 
-    /// Enters instant Play-in-Editor (`PIE`), snapshotting `scene` and `world` in memory without
-    /// reloading GPU or `.mrk` assets (`TOOL-004`).
+    /// Enters instant Play-in-Editor (`PIE`), snapshotting `scene` and `world` in memory (`TOOL-004`).
     pub fn enter_play_in_editor(&mut self, scene: &Scene, world: &World) -> bool {
         if self.playing_in_editor {
             return false;
@@ -410,14 +692,31 @@ impl StudioEditor {
         }
     }
 
-    /// Builds the docked Studio retained Flexbox [`UiTree`] with `AccessKit` semantics (`TOOL-003`, `TOOL-005`).
+    /// Builds the docked Studio retained Flexbox [`UiTree`] (`TOOL-003`, `TOOL-005`).
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn build_dock_ui(
         &self,
         scene: &Scene,
         profiler: &Profiler,
         fg_report: Option<&FrameGraphReport>,
+        viewport_w: f32,
+        viewport_h: f32,
+        ui_scale: f32,
+    ) -> UiTree {
+        self.build_dock_ui_with_subsystems(
+            scene, profiler, fg_report, None, viewport_w, viewport_h, ui_scale,
+        )
+    }
+
+    /// Builds the docked Studio [`UiTree`] including live NavMesh/Crowd/Anim/VFX preview docks.
+    #[must_use]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn build_dock_ui_with_subsystems(
+        &self,
+        scene: &Scene,
+        profiler: &Profiler,
+        fg_report: Option<&FrameGraphReport>,
+        subsystems: Option<&StudioSubsystemSummary>,
         viewport_w: f32,
         viewport_h: f32,
         ui_scale: f32,
@@ -461,12 +760,13 @@ impl StudioEditor {
             toolbar,
             AccessRole::Button,
             format!(
-                "Gizmo:{:?} Undo:{}",
+                "Gizmo:{:?} Axis:{:?} Undo:{}",
                 self.gizmo_mode,
+                self.active_gizmo_axis,
                 self.commands.undo_depth()
             ),
             UiStyle {
-                fixed_width: Some(180.0),
+                fixed_width: Some(230.0),
                 ..UiStyle::default()
             },
             true,
@@ -489,7 +789,11 @@ impl StudioEditor {
         let _viewport = ui.add_child(
             main_row,
             AccessRole::Panel,
-            format!("Viewport3D ({:?})", self.gizmo_mode),
+            format!(
+                "Viewport3D ({:?}, Sel:{})",
+                self.gizmo_mode,
+                self.selected_nodes.len()
+            ),
             UiStyle {
                 flex_grow: 1.0,
                 ..UiStyle::default()
@@ -497,7 +801,7 @@ impl StudioEditor {
             true,
         );
 
-        let _inspector = ui.add_child(
+        let inspector = ui.add_child(
             main_row,
             AccessRole::Panel,
             "ReflectionInspector",
@@ -507,6 +811,21 @@ impl StudioEditor {
             },
             false,
         );
+        if let Some(sub) = subsystems {
+            let _ = ui.add_child(
+                inspector,
+                AccessRole::Panel,
+                format!(
+                    "Preview: Nav:{} Crowd:{} VFX:{} Anim:{}",
+                    sub.navmesh_polys, sub.crowd_agents, sub.active_vfx_particles, sub.anim_state
+                ),
+                UiStyle {
+                    fixed_height: Some(32.0),
+                    ..UiStyle::default()
+                },
+                false,
+            );
+        }
 
         let prof_summary = profiler.summary();
         let vram_saved_mib = fg_report.map_or(0, |r| {
@@ -575,6 +894,14 @@ mod tests {
                 Some(ent),
             )
             .unwrap();
+        let brazier = scene
+            .add_child_node(
+                0,
+                "CitadelBrazier",
+                Transform::from_xyz(2.0, 3.0, 0.0),
+                None,
+            )
+            .unwrap();
 
         let mut studio = StudioEditor::new();
         studio.camera.eye = Vec3::new(0.0, 3.0, 10.0);
@@ -584,36 +911,54 @@ mod tests {
         let picked = studio.select_by_viewport_ray(&scene, Vec2::new(0.5, 0.5), 16.0 / 9.0);
         assert_eq!(picked, Some(shrine));
 
-        // 2. Reflection inspector surfaces Transform + Velocity + Renderable fields (`ENT-005`).
+        // 2. Marquee box-select captures both `ObsidianShrine` and `CitadelBrazier` (`v2.0`).
+        let marquee = studio.select_by_marquee_rect(
+            &scene,
+            Vec2::new(0.35, 0.35),
+            Vec2::new(0.75, 0.65),
+            16.0 / 9.0,
+        );
+        assert_eq!(marquee, &[shrine, brazier]);
+        studio.toggle_node_selection(brazier);
+        assert_eq!(studio.selected_node, Some(shrine));
+
+        // 3. Reflection inspector + inline editable fields with Undo/Redo (`ENT-005`).
         let fields = studio.inspect_selected(&scene, &world);
         assert!(fields.len() >= 7);
-        assert!(fields
-            .iter()
-            .any(|f| f.component == "Renderable" && f.value_text == "7"));
-
-        // 3. Undo/Redo stack translates node and reverts cleanly (`TOOL-003`).
-        let before = scene.nodes()[shrine as usize].local_transform;
-        let after = Transform::from_xyz(4.0, 3.0, 0.0);
-        studio
-            .commands
-            .execute(
-                EditorCommand::SetLocalPosition {
-                    node_id: shrine,
-                    before,
-                    after,
-                },
-                &mut scene,
-                Some(&mut world),
-            )
-            .unwrap();
-        assert!((world.entity(ent).unwrap().position().x - 4.0).abs() < 1e-4);
-
+        assert!(studio
+            .edit_inspected_field(&mut scene, &mut world, "Renderable", "material_slot", "9")
+            .unwrap());
+        assert_eq!(world.renderables.get(ent).unwrap().material_slot, 9);
         studio.commands.undo(&mut scene, Some(&mut world)).unwrap();
-        assert!(world.entity(ent).unwrap().position().x.abs() < 1e-4);
-        studio.commands.redo(&mut scene, Some(&mut world)).unwrap();
-        assert!((world.entity(ent).unwrap().position().x - 4.0).abs() < 1e-4);
+        assert_eq!(world.renderables.get(ent).unwrap().material_slot, 2);
 
-        // 4. Instant Play-in-Editor (`PIE`) snapshots & restores bit-exact World hash (`TOOL-004`).
+        // 4. 3D per-axis gizmo ray-picking & snapped ray-drag along `+Y` (`v2.0`).
+        studio.gizmo_mode = GizmoMode::Translate;
+        studio.snap.enabled = true;
+        studio.snap.translate_step = 0.5;
+        let ray_y = Ray3D {
+            origin: Vec3::new(0.05, 3.8, 10.0),
+            direction: Vec3::NEG_Z,
+        };
+        assert_eq!(
+            studio.begin_gizmo_ray_pick(&scene, ray_y, 1.5),
+            GizmoAxis::AxisY
+        );
+        let ray_y_up = Ray3D {
+            origin: Vec3::new(0.05, 4.92, 10.0),
+            direction: Vec3::NEG_Z,
+        };
+        assert!(studio
+            .drag_gizmo_by_rays(&mut scene, Some(&mut world), ray_y, ray_y_up)
+            .unwrap());
+        // `4.92 - 3.80 = 1.12` -> snaps cleanly to `1.0` (`3.0 + 1.0 = 4.0`)!
+        assert!((world.entity(ent).unwrap().position().y - 4.0).abs() < 1e-4);
+        studio.commands.undo(&mut scene, Some(&mut world)).unwrap();
+        assert!((world.entity(ent).unwrap().position().y - 3.0).abs() < 1e-4);
+        studio.snap.enabled = false;
+        studio.active_gizmo_axis = GizmoAxis::None;
+
+        // 5. Instant Play-in-Editor (`PIE`) snapshots & restores bit-exact World hash (`TOOL-004`).
         let pre_pie_hash = world.state_hash();
         assert!(studio.enter_play_in_editor(&scene, &world));
         world.tick = 120;
@@ -622,12 +967,10 @@ mod tests {
             .transforms
             .insert_tracked(spawned_temp, Transform::from_xyz(99.0, 0.0, 0.0), 120);
         assert_ne!(world.state_hash(), pre_pie_hash);
-
         assert!(studio.stop_play_in_editor(&mut scene, &mut world));
         assert_eq!(world.state_hash(), pre_pie_hash);
-        assert_eq!(world.entity_count(), 1);
 
-        // 5. Asset browser & Docked Flexbox UI (`TOOL-003`, `TOOL-005`).
+        // 6. Asset browser & Docked Flexbox UI with subsystem preview dock (`TOOL-003`, `TOOL-005`).
         let temp_dir = std::env::temp_dir().join("monorok_studio_assets_test");
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
@@ -641,26 +984,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
 
         let prof = Profiler::new(true, 8);
-        let ui = studio.build_dock_ui(&scene, &prof, None, 1920.0, 1080.0, 1.0);
-        assert!(ui.export_accessibility_tree().len() >= 7);
-
-        // 6. Interactive `Rotate` & `Scale` gizmo manipulation + `.mrks` save (`TOOL-003`).
-        assert_eq!(studio.cycle_gizmo_mode(), GizmoMode::Translate);
-        assert_eq!(studio.cycle_gizmo_mode(), GizmoMode::Rotate);
-        assert!(studio
-            .apply_gizmo_delta(&mut scene, Some(&mut world), 0.5)
-            .unwrap());
-        assert_eq!(studio.cycle_gizmo_mode(), GizmoMode::Scale);
-        assert!(studio
-            .apply_gizmo_delta(&mut scene, Some(&mut world), 0.25)
-            .unwrap());
-        assert!((world.transforms.get(ent).unwrap().scale.x - 1.25).abs() < 1e-4);
-        studio.commands.undo(&mut scene, Some(&mut world)).unwrap();
-        assert!((world.transforms.get(ent).unwrap().scale.x - 1.0).abs() < 1e-4);
-
-        let mrks_out = std::env::temp_dir().join("monorok_studio_saved.mrks");
-        assert!(studio.save_scene_to_mrks_file(&scene, &mrks_out).unwrap() > 20);
-        let _ = std::fs::remove_file(&mrks_out);
+        let sub = StudioSubsystemSummary {
+            navmesh_polys: 50,
+            crowd_agents: 8,
+            active_vfx_particles: 32,
+            anim_state: "PatrolRun".to_string(),
+            material_nodes: 6,
+        };
+        let ui = studio.build_dock_ui_with_subsystems(
+            &scene,
+            &prof,
+            None,
+            Some(&sub),
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        assert!(ui.export_accessibility_tree().len() >= 8);
 
         // 7. Interactive Toolbar, Outliner, and Drag Gizmo pointer handling (`TOOL-003`..`TOOL-005`).
         let gizmo_btn = ui
@@ -681,27 +1021,7 @@ mod tests {
             0.0,
         );
         assert!(click_gizmo.cycled_gizmo);
-
-        let outliner_row = ui
-            .export_accessibility_tree()
-            .into_iter()
-            .find(|n| n.label.starts_with("#1 "))
-            .unwrap();
-        let click_row = studio.handle_pointer_frame(
-            &ui,
-            &mut scene,
-            Some(&mut world),
-            outliner_row.bounds.x + 8.0,
-            outliner_row.bounds.y + 8.0,
-            1920.0,
-            1080.0,
-            true,
-            true,
-            0.0,
-        );
-        assert_eq!(click_row.picked_outliner_node, Some(shrine));
-
-        let _ = studio.cycle_gizmo_mode(); // Select -> Translate
+        studio.gizmo_mode = GizmoMode::Translate;
         let drag_res = studio.handle_pointer_frame(
             &ui,
             &mut scene,

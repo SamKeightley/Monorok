@@ -1,0 +1,171 @@
+//! GPU command-buffer builders for `shaders/ui_msdf_composite.slang` (`SPEC.md UI-001`, `TXT-002`).
+
+use std::mem::size_of;
+
+use crate::{AccessRole, MsdfGlyphAtlas, UiNodeId, UiTree};
+
+/// 16-byte `#[repr(C, align(16))]` header matching `GpuUiPassUniforms` in `ui_msdf_composite.slang`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuUiPassUniforms {
+    pub width: u32,
+    pub height: u32,
+    pub quad_count: u32,
+    pub glyph_count: u32,
+}
+
+const _: () = assert!(size_of::<GpuUiPassUniforms>() == 16);
+
+/// 64-byte `#[repr(C, align(16))]` rounded/bordered UI quad matching `GpuUiQuadCmd` in Slang.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuUiQuadCmd {
+    pub rect_px: [f32; 4],
+    pub fill_rgba: [f32; 4],
+    pub border_rgba: [f32; 4],
+    pub corner_border_pad: [f32; 4],
+}
+
+const _: () = assert!(size_of::<GpuUiQuadCmd>() == 64);
+
+/// 48-byte `#[repr(C, align(16))]` MSDF glyph draw command matching `GpuMsdfGlyphCmd` in Slang.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuMsdfGlyphCmd {
+    pub rect_px: [f32; 4],
+    pub uv_rect: [f32; 4],
+    pub color_rgba: [f32; 4],
+}
+
+const _: () = assert!(size_of::<GpuMsdfGlyphCmd>() == 48);
+
+impl GpuUiPassUniforms {
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&self.width.to_le_bytes());
+        out[4..8].copy_from_slice(&self.height.to_le_bytes());
+        out[8..12].copy_from_slice(&self.quad_count.to_le_bytes());
+        out[12..16].copy_from_slice(&self.glyph_count.to_le_bytes());
+        out
+    }
+}
+
+/// Encodes `GpuUiQuadCmd` slices into packed little-endian bytes without `unsafe` (`SHD-004`).
+#[must_use]
+pub fn encode_ui_quads_bytes(quads: &[GpuUiQuadCmd]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(quads.len() * 64);
+    for q in quads {
+        for arr in [q.rect_px, q.fill_rgba, q.border_rgba, q.corner_border_pad] {
+            for f in arr {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Encodes `GpuMsdfGlyphCmd` slices into packed little-endian bytes without `unsafe` (`SHD-004`).
+#[must_use]
+pub fn encode_msdf_glyphs_bytes(glyphs: &[GpuMsdfGlyphCmd]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(glyphs.len() * 48);
+    for g in glyphs {
+        for arr in [g.rect_px, g.uv_rect, g.color_rgba] {
+            for f in arr {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+impl MsdfGlyphAtlas {
+    /// Expands the 3-channel `rgb8` MSDF atlas into 4-channel `RGBA8` bytes for GPU `VkImage` upload.
+    #[must_use]
+    pub fn to_rgba8_bytes(&self) -> Vec<u8> {
+        let px_count = (self.width * self.height) as usize;
+        let mut rgba = Vec::with_capacity(px_count * 4);
+        for chunk in self.rgb8.chunks_exact(3) {
+            rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+        }
+        rgba
+    }
+}
+
+/// Compiles a laid-out [`UiTree`] and [`MsdfGlyphAtlas`] into GPU quad and MSDF glyph batches.
+#[must_use]
+pub fn build_ui_gpu_batches(
+    ui: &UiTree,
+    atlas: &MsdfGlyphAtlas,
+    hovered_node: Option<UiNodeId>,
+) -> (Vec<GpuUiQuadCmd>, Vec<GpuMsdfGlyphCmd>) {
+    let mut quads = Vec::new();
+    let mut glyphs = Vec::new();
+
+    for node in ui.export_accessibility_tree() {
+        if node.id.0 == 0
+            || node.label.starts_with("Viewport3D")
+            || node.label.starts_with("StudioMainWorkspace")
+            || node.bounds.width < 1.0
+            || node.bounds.height < 1.0
+        {
+            continue;
+        }
+        let is_hovered = hovered_node == Some(node.id);
+        let fill_rgba = match (node.role, is_hovered) {
+            (AccessRole::Button, true) => [0.22, 0.36, 0.56, 0.94],
+            (AccessRole::Button, false) => [0.13, 0.20, 0.31, 0.88],
+            _ => [0.06, 0.08, 0.11, 0.82],
+        };
+        let border_rgba = if is_hovered {
+            [0.91, 0.36, 0.16, 1.0]
+        } else {
+            [0.28, 0.46, 0.70, 0.95]
+        };
+        quads.push(GpuUiQuadCmd {
+            rect_px: [
+                node.bounds.x,
+                node.bounds.y,
+                node.bounds.width,
+                node.bounds.height,
+            ],
+            fill_rgba,
+            border_rgba,
+            corner_border_pad: [4.0, 1.25, 0.0, 0.0],
+        });
+
+        let glyph_h = (node.bounds.height - 8.0).clamp(10.0, 18.0);
+        let mut cursor_x = node.bounds.x + 8.0;
+        let glyph_y = node.bounds.y + (node.bounds.height - glyph_h) * 0.5;
+        let max_x = node.bounds.x + node.bounds.width - 6.0;
+
+        for ch in node.label.chars() {
+            if cursor_x + glyph_h * 0.6 > max_x {
+                break;
+            }
+            if ch == ' ' {
+                cursor_x += glyph_h * 0.35;
+                continue;
+            }
+            let upper = ch.to_ascii_uppercase();
+            if let Some(metric) = atlas.metrics.get(&upper).or_else(|| atlas.metrics.get(&ch)) {
+                let gw = glyph_h * metric.width_em;
+                glyphs.push(GpuMsdfGlyphCmd {
+                    rect_px: [cursor_x, glyph_y, gw, glyph_h],
+                    uv_rect: [
+                        metric.uv_min.x,
+                        metric.uv_min.y,
+                        metric.uv_max.x,
+                        metric.uv_max.y,
+                    ],
+                    color_rgba: [0.95, 0.96, 0.98, 1.0],
+                });
+                cursor_x += glyph_h * metric.advance_em;
+            } else {
+                cursor_x += glyph_h * 0.48;
+            }
+        }
+    }
+
+    (quads, glyphs)
+}
