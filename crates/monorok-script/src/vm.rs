@@ -1,33 +1,38 @@
-//! Luau-subset parser and deterministic instruction-budgeted gameplay interpreter (`SCR-001`..`SCR-007`).
+//! Luau gameplay parser and deterministic instruction-budgeted interpreter supporting strings,
+//! deterministic `BTreeMap` tables/arrays, `#` length, `..` concatenation, `for .. in` iteration,
+//! `elseif`, DAP breakpoints, and world/input/physics/audio host calls (`SCR-001`..`SCR-008`).
 
 use std::collections::BTreeMap;
 
 use monorok_core::{RawHandle, Vec3};
-use monorok_ecs::{Transform, World};
+use monorok_ecs::{Transform, Velocity, World};
 use monorok_input::{ActionId, DeterministicInputFrame};
+use monorok_jolt::{Aabb, JoltWorld, PhysicsSyncBridge};
 
 use crate::dap::DapDebugSession;
 use crate::lexer::{tokenize_luau, Token, TokenKind};
-use crate::{SandboxPolicy, ScriptError, ScriptRuntime};
+use crate::{SandboxPolicy, ScriptError, ScriptRuntime, ScriptSfxEvent};
 
-/// Runtime value inside the sandboxed Luau gameplay interpreter (`SCR-003`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Runtime value inside the sandboxed Luau gameplay interpreter (`SCR-001`, `SCR-003`).
+#[derive(Clone, Debug, PartialEq)]
 pub enum LuauValue {
     Nil,
     Bool(bool),
     Number(f64),
+    Str(String),
     Vec3(Vec3),
     Entity(RawHandle),
+    Table(BTreeMap<String, LuauValue>),
 }
 
 impl LuauValue {
     #[must_use]
-    pub const fn is_truthy(self) -> bool {
+    pub const fn is_truthy(&self) -> bool {
         !matches!(self, Self::Nil | Self::Bool(false))
     }
 
-    fn as_f32(self, file: &str, line: u32) -> Result<f32, ScriptError> {
-        match self {
+    fn as_f32(&self, file: &str, line: u32) -> Result<f32, ScriptError> {
+        match *self {
             Self::Number(n) => Ok(n as f32),
             _ => Err(make_err(
                 file,
@@ -37,15 +42,15 @@ impl LuauValue {
         }
     }
 
-    fn as_vec3(self, file: &str, line: u32) -> Result<Vec3, ScriptError> {
-        match self {
+    fn as_vec3(&self, file: &str, line: u32) -> Result<Vec3, ScriptError> {
+        match *self {
             Self::Vec3(v) => Ok(v),
             _ => Err(make_err(file, line, format!("expected Vec3, got {self:?}"))),
         }
     }
 
-    fn as_handle(self, file: &str, line: u32) -> Result<RawHandle, ScriptError> {
-        match self {
+    fn as_handle(&self, file: &str, line: u32) -> Result<RawHandle, ScriptError> {
+        match *self {
             Self::Entity(h) => Ok(h),
             _ => Err(make_err(
                 file,
@@ -53,6 +58,33 @@ impl LuauValue {
                 format!("expected Entity handle, got {self:?}"),
             )),
         }
+    }
+
+    #[must_use]
+    pub fn display_string(&self) -> String {
+        match self {
+            Self::Nil => "nil".to_string(),
+            Self::Bool(b) => b.to_string(),
+            Self::Number(n) => {
+                if (n.fract()).abs() < 1e-9 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{n}")
+                }
+            }
+            Self::Str(s) => s.clone(),
+            Self::Vec3(v) => format!("vec3({}, {}, {})", v.x, v.y, v.z),
+            Self::Entity(h) => format!("entity(0x{:x})", h.packed),
+            Self::Table(m) => format!("table({} entries)", m.len()),
+        }
+    }
+}
+
+fn index_key_from_value(val: &LuauValue, file: &str, line: u32) -> Result<String, ScriptError> {
+    match val {
+        LuauValue::Str(s) => Ok(s.clone()),
+        LuauValue::Number(n) => Ok(format!("{}", *n as i64)),
+        other => Err(make_err(file, line, format!("invalid table key {other:?}"))),
     }
 }
 
@@ -62,6 +94,7 @@ enum BinOp {
     Sub,
     Mul,
     Div,
+    Concat,
     Eq,
     NotEq,
     Lt,
@@ -82,9 +115,21 @@ enum Expr {
     StateField {
         field: String,
     },
-    VecField {
+    TableLit {
+        entries: Vec<(Option<String>, Expr)>,
+    },
+    Member {
         base: Box<Expr>,
-        axis: char,
+        field: String,
+        line: u32,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+        line: u32,
+    },
+    Len {
+        inner: Box<Expr>,
         line: u32,
     },
     Neg {
@@ -124,6 +169,13 @@ enum Stmt {
         expr: Expr,
         line: u32,
     },
+    AssignTableField {
+        var_name: String,
+        is_state: bool,
+        key_expr: Expr,
+        val_expr: Expr,
+        line: u32,
+    },
     If {
         branches: Vec<(Expr, Vec<Stmt>)>,
         else_body: Vec<Stmt>,
@@ -142,6 +194,13 @@ enum Stmt {
         body: Vec<Stmt>,
         line: u32,
     },
+    ForIn {
+        key_var: String,
+        val_var: String,
+        iter_expr: Expr,
+        body: Vec<Stmt>,
+        line: u32,
+    },
     Break {
         line: u32,
     },
@@ -155,7 +214,25 @@ enum Stmt {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+impl Stmt {
+    const fn line(&self) -> u32 {
+        match self {
+            Self::Local { line, .. }
+            | Self::AssignVar { line, .. }
+            | Self::AssignState { line, .. }
+            | Self::AssignTableField { line, .. }
+            | Self::If { line, .. }
+            | Self::While { line, .. }
+            | Self::ForNumeric { line, .. }
+            | Self::ForIn { line, .. }
+            | Self::Break { line }
+            | Self::Return { line, .. }
+            | Self::Evaluate { line, .. } => *line,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum BlockFlow {
     Normal,
     Break,
@@ -235,6 +312,14 @@ impl Parser {
         if self.peek().kind == TokenKind::Colon {
             self.bump();
             let _type_name = self.expect_ident()?;
+            if self.peek().kind == TokenKind::LBrace {
+                while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+                    self.bump();
+                }
+                if self.peek().kind == TokenKind::RBrace {
+                    self.bump();
+                }
+            }
         }
         Ok(())
     }
@@ -288,6 +373,55 @@ impl Parser {
         Ok(stmts)
     }
 
+    fn parse_for_stmt(&mut self, line: u32) -> Result<Stmt, ScriptError> {
+        self.bump();
+        let first_var = self.expect_ident()?;
+        self.skip_optional_type_annotation()?;
+        if self.peek().kind == TokenKind::Comma || self.peek().kind == TokenKind::KwIn {
+            let val_var = if self.peek().kind == TokenKind::Comma {
+                self.bump();
+                let v = self.expect_ident()?;
+                self.skip_optional_type_annotation()?;
+                v
+            } else {
+                "_".to_string()
+            };
+            self.expect(&TokenKind::KwIn)?;
+            let iter_expr = self.parse_expr(0)?;
+            self.expect(&TokenKind::KwDo)?;
+            let body = self.parse_block(&[TokenKind::KwEnd])?;
+            self.expect(&TokenKind::KwEnd)?;
+            return Ok(Stmt::ForIn {
+                key_var: first_var,
+                val_var,
+                iter_expr,
+                body,
+                line,
+            });
+        }
+        self.expect(&TokenKind::Assign)?;
+        let start = self.parse_expr(0)?;
+        self.expect(&TokenKind::Comma)?;
+        let limit = self.parse_expr(0)?;
+        let step = if self.peek().kind == TokenKind::Comma {
+            self.bump();
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::KwDo)?;
+        let body = self.parse_block(&[TokenKind::KwEnd])?;
+        self.expect(&TokenKind::KwEnd)?;
+        Ok(Stmt::ForNumeric {
+            var: first_var,
+            start,
+            limit,
+            step,
+            body,
+            line,
+        })
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, ScriptError> {
         let line = self.peek().line;
         match &self.peek().kind {
@@ -308,32 +442,7 @@ impl Parser {
                 self.expect(&TokenKind::KwEnd)?;
                 Ok(Stmt::While { cond, body, line })
             }
-            TokenKind::KwFor => {
-                self.bump();
-                let var = self.expect_ident()?;
-                self.skip_optional_type_annotation()?;
-                self.expect(&TokenKind::Assign)?;
-                let start = self.parse_expr(0)?;
-                self.expect(&TokenKind::Comma)?;
-                let limit = self.parse_expr(0)?;
-                let step = if self.peek().kind == TokenKind::Comma {
-                    self.bump();
-                    Some(self.parse_expr(0)?)
-                } else {
-                    None
-                };
-                self.expect(&TokenKind::KwDo)?;
-                let body = self.parse_block(&[TokenKind::KwEnd])?;
-                self.expect(&TokenKind::KwEnd)?;
-                Ok(Stmt::ForNumeric {
-                    var,
-                    start,
-                    limit,
-                    step,
-                    body,
-                    line,
-                })
-            }
+            TokenKind::KwFor => self.parse_for_stmt(line),
             TokenKind::KwBreak => {
                 self.bump();
                 Ok(Stmt::Break { line })
@@ -401,13 +510,56 @@ impl Parser {
                 line,
             });
         }
-        if first == "state" && self.peek().kind == TokenKind::Dot {
+        if self.peek().kind == TokenKind::LBracket {
+            self.bump();
+            let key_expr = self.parse_expr(0)?;
+            self.expect(&TokenKind::RBracket)?;
+            if self.peek().kind == TokenKind::Assign {
+                self.bump();
+                let val_expr = self.parse_expr(0)?;
+                return Ok(Stmt::AssignTableField {
+                    var_name: first,
+                    is_state: false,
+                    key_expr,
+                    val_expr,
+                    line,
+                });
+            }
+        }
+        if self.peek().kind == TokenKind::Dot {
             self.bump();
             let field = self.expect_ident()?;
-            if self.peek().kind == TokenKind::Assign {
+            if first == "state" && self.peek().kind == TokenKind::Assign {
                 self.bump();
                 let expr = self.parse_expr(0)?;
                 return Ok(Stmt::AssignState { field, expr, line });
+            }
+            if first == "state" && self.peek().kind == TokenKind::LBracket {
+                self.bump();
+                let key_expr = self.parse_expr(0)?;
+                self.expect(&TokenKind::RBracket)?;
+                if self.peek().kind == TokenKind::Assign {
+                    self.bump();
+                    let val_expr = self.parse_expr(0)?;
+                    return Ok(Stmt::AssignTableField {
+                        var_name: field,
+                        is_state: true,
+                        key_expr,
+                        val_expr,
+                        line,
+                    });
+                }
+            }
+            if self.peek().kind == TokenKind::Assign {
+                self.bump();
+                let val_expr = self.parse_expr(0)?;
+                return Ok(Stmt::AssignTableField {
+                    var_name: first,
+                    is_state: false,
+                    key_expr: Expr::Literal(LuauValue::Str(field)),
+                    val_expr,
+                    line,
+                });
             }
         }
         self.pos = saved;
@@ -425,10 +577,11 @@ impl Parser {
             TokenKind::Le => Some((5, 6, BinOp::Le)),
             TokenKind::Gt => Some((5, 6, BinOp::Gt)),
             TokenKind::Ge => Some((5, 6, BinOp::Ge)),
-            TokenKind::Plus => Some((7, 8, BinOp::Add)),
-            TokenKind::Minus => Some((7, 8, BinOp::Sub)),
-            TokenKind::Star => Some((9, 10, BinOp::Mul)),
-            TokenKind::Slash => Some((9, 10, BinOp::Div)),
+            TokenKind::Concat => Some((7, 6, BinOp::Concat)),
+            TokenKind::Plus => Some((8, 9, BinOp::Add)),
+            TokenKind::Minus => Some((8, 9, BinOp::Sub)),
+            TokenKind::Star => Some((10, 11, BinOp::Mul)),
+            TokenKind::Slash => Some((10, 11, BinOp::Div)),
             _ => None,
         }
     }
@@ -440,10 +593,20 @@ impl Parser {
             if self.peek().kind == TokenKind::Dot {
                 self.bump();
                 let field = self.expect_ident()?;
-                let axis = field.chars().next().unwrap_or('x');
-                lhs = Expr::VecField {
+                lhs = Expr::Member {
                     base: Box::new(lhs),
-                    axis,
+                    field,
+                    line,
+                };
+                continue;
+            }
+            if self.peek().kind == TokenKind::LBracket {
+                self.bump();
+                let idx = self.parse_expr(0)?;
+                self.expect(&TokenKind::RBracket)?;
+                lhs = Expr::Index {
+                    base: Box::new(lhs),
+                    index: Box::new(idx),
                     line,
                 };
                 continue;
@@ -466,19 +629,52 @@ impl Parser {
         Ok(lhs)
     }
 
+    fn parse_table_literal(&mut self) -> Result<Expr, ScriptError> {
+        let mut entries = Vec::new();
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            let saved = self.pos;
+            if let TokenKind::Ident(k) = self.peek().kind.clone() {
+                self.bump();
+                if self.peek().kind == TokenKind::Assign {
+                    self.bump();
+                    let val = self.parse_expr(0)?;
+                    entries.push((Some(k), val));
+                } else {
+                    self.pos = saved;
+                    entries.push((None, self.parse_expr(0)?));
+                }
+            } else {
+                entries.push((None, self.parse_expr(0)?));
+            }
+            if self.peek().kind == TokenKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(Expr::TableLit { entries })
+    }
+
     fn parse_prefix(&mut self) -> Result<Expr, ScriptError> {
         let tok = self.bump();
         match tok.kind {
             TokenKind::Number(n) => Ok(Expr::Literal(LuauValue::Number(n))),
+            TokenKind::Str(s) => Ok(Expr::Literal(LuauValue::Str(s))),
             TokenKind::KwNil => Ok(Expr::Literal(LuauValue::Nil)),
             TokenKind::KwTrue => Ok(Expr::Literal(LuauValue::Bool(true))),
             TokenKind::KwFalse => Ok(Expr::Literal(LuauValue::Bool(false))),
+            TokenKind::LBrace => self.parse_table_literal(),
+            TokenKind::Hash => Ok(Expr::Len {
+                inner: Box::new(self.parse_expr(12)?),
+                line: tok.line,
+            }),
             TokenKind::Minus => Ok(Expr::Neg {
-                inner: Box::new(self.parse_expr(11)?),
+                inner: Box::new(self.parse_expr(12)?),
                 line: tok.line,
             }),
             TokenKind::KwNot => Ok(Expr::Not {
-                inner: Box::new(self.parse_expr(11)?),
+                inner: Box::new(self.parse_expr(12)?),
             }),
             TokenKind::LParen => {
                 let inner = self.parse_expr(0)?;
@@ -496,21 +692,17 @@ impl Parser {
 
     fn parse_ident_expr(&mut self, name: String, line: u32) -> Result<Expr, ScriptError> {
         if self.peek().kind == TokenKind::Dot {
+            let saved_dot = self.pos;
             self.bump();
             let member = self.expect_ident()?;
             if name == "state" && self.peek().kind != TokenKind::LParen {
                 return Ok(Expr::StateField { field: member });
             }
-            let full_target = format!("{name}.{member}");
             if self.peek().kind == TokenKind::LParen {
+                let full_target = format!("{name}.{member}");
                 return self.parse_call_args(full_target, line);
             }
-            let axis = member.chars().next().unwrap_or('x');
-            return Ok(Expr::VecField {
-                base: Box::new(Expr::Var { name, line }),
-                axis,
-                line,
-            });
+            self.pos = saved_dot;
         }
         if self.peek().kind == TokenKind::LParen {
             return self.parse_call_args(name, line);
@@ -553,10 +745,6 @@ pub fn compile_luau_script(
     parser.parse_module()
 }
 
-// ============================================================================
-// Sandboxed Luau VM Execution Context (`SCR-003`..`SCR-007`)
-// ============================================================================
-
 /// Live Luau VM hosting hot-reloadable modules and persistent `state.*` variables (`SCR-005`).
 #[derive(Clone, Debug, Default)]
 pub struct LuauVm {
@@ -584,7 +772,7 @@ impl LuauVm {
 
     #[must_use]
     pub fn state_var(&self, key: &str) -> LuauValue {
-        self.state_vars.get(key).copied().unwrap_or(LuauValue::Nil)
+        self.state_vars.get(key).cloned().unwrap_or(LuauValue::Nil)
     }
 
     /// Compiles and hot-swaps `.luau` code while preserving all `state.*` variables (`SCR-005`).
@@ -609,7 +797,7 @@ impl LuauVm {
         Ok(self.reload_count)
     }
 
-    /// Invokes a named Luau function (such as `"on_setup"` or `"on_fixed_update"`) safely.
+    /// Invokes a named Luau function safely.
     ///
     /// # Errors
     /// Returns [`ScriptError`] if the function is missing, a handle is stale, or instruction budget expires.
@@ -650,7 +838,7 @@ impl LuauVm {
         for (idx, param) in func.params.iter().enumerate() {
             locals.insert(
                 param.clone(),
-                args.get(idx).copied().unwrap_or(LuauValue::Nil),
+                args.get(idx).cloned().unwrap_or(LuauValue::Nil),
             );
         }
         if let Some(dbg) = debugger.as_deref_mut() {
@@ -710,17 +898,7 @@ impl LuauVm {
             .to_string();
 
         for stmt in stmts {
-            let stmt_line = match stmt {
-                Stmt::Local { line, .. }
-                | Stmt::AssignVar { line, .. }
-                | Stmt::AssignState { line, .. }
-                | Stmt::If { line, .. }
-                | Stmt::While { line, .. }
-                | Stmt::ForNumeric { line, .. }
-                | Stmt::Break { line }
-                | Stmt::Return { line, .. }
-                | Stmt::Evaluate { line, .. } => *line,
-            };
+            let stmt_line = stmt.line();
             if let Some(dbg) = debugger.as_deref_mut() {
                 if dbg.check_statement_trap(&file, stmt_line, locals, &self.state_vars) {
                     return Ok(BlockFlow::Paused);
@@ -737,6 +915,35 @@ impl LuauVm {
                     self.charge_op(*line, ops)?;
                     let val = self.eval_expr(expr, locals, world, input, ops)?;
                     self.state_vars.insert(field.clone(), val);
+                }
+                Stmt::AssignTableField {
+                    var_name,
+                    is_state,
+                    key_expr,
+                    val_expr,
+                    line,
+                } => {
+                    self.charge_op(*line, ops)?;
+                    let k_val = self.eval_expr(key_expr, locals, world, input, ops)?;
+                    let key = index_key_from_value(&k_val, &file, *line)?;
+                    let v = self.eval_expr(val_expr, locals, world, input, ops)?;
+                    let target_slot = if *is_state {
+                        self.state_vars.get_mut(var_name)
+                    } else {
+                        locals.get_mut(var_name)
+                    };
+                    let Some(LuauValue::Table(map)) = target_slot else {
+                        return Err(make_err(
+                            &file,
+                            *line,
+                            format!("'{var_name}' is not a table"),
+                        ));
+                    };
+                    if v == LuauValue::Nil {
+                        map.remove(&key);
+                    } else {
+                        map.insert(key, v);
+                    }
                 }
                 Stmt::If {
                     branches,
@@ -839,6 +1046,40 @@ impl LuauVm {
                         }
                     }
                 }
+                Stmt::ForIn {
+                    key_var,
+                    val_var,
+                    iter_expr,
+                    body,
+                    line,
+                } => {
+                    let LuauValue::Table(pairs) =
+                        self.eval_expr(iter_expr, locals, world, input, ops)?
+                    else {
+                        return Err(make_err(&file, *line, "for..in requires a table value"));
+                    };
+                    for (k, v) in pairs {
+                        self.charge_op(*line, ops)?;
+                        let k_luau = k
+                            .parse::<i64>()
+                            .map_or_else(|_| LuauValue::Str(k), |n| LuauValue::Number(n as f64));
+                        locals.insert(key_var.clone(), k_luau);
+                        locals.insert(val_var.clone(), v);
+                        let flow = self.exec_block(
+                            body,
+                            locals,
+                            world,
+                            input,
+                            ops,
+                            debugger.as_deref_mut(),
+                        )?;
+                        match flow {
+                            BlockFlow::Normal => {}
+                            BlockFlow::Break => break,
+                            BlockFlow::Return(_) | BlockFlow::Paused => return Ok(flow),
+                        }
+                    }
+                }
                 Stmt::Break { line } => {
                     self.charge_op(*line, ops)?;
                     return Ok(BlockFlow::Break);
@@ -860,6 +1101,7 @@ impl LuauVm {
         Ok(BlockFlow::Normal)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn eval_expr(
         &mut self,
         expr: &Expr,
@@ -874,30 +1116,71 @@ impl LuauVm {
             .map_or("<luau>", |m| m.source_name.as_str())
             .to_string();
         match expr {
-            Expr::Literal(v) => Ok(*v),
+            Expr::Literal(v) => Ok(v.clone()),
             Expr::Var { name, line } => locals
                 .get(name)
-                .copied()
+                .cloned()
                 .ok_or_else(|| make_err(&file, *line, format!("undefined variable '{name}'"))),
             Expr::StateField { field } => Ok(self.state_var(field)),
-            Expr::VecField { base, axis, line } => {
-                let v = self
-                    .eval_expr(base, locals, world, input, ops)?
-                    .as_vec3(&file, *line)?;
-                let comp = match axis {
-                    'x' => v.x,
-                    'y' => v.y,
-                    'z' => v.z,
-                    _ => {
-                        return Err(make_err(
+            Expr::TableLit { entries } => {
+                let mut map = BTreeMap::new();
+                let mut seq_idx = 1i64;
+                for (opt_k, val_expr) in entries {
+                    let v = self.eval_expr(val_expr, locals, world, input, ops)?;
+                    if let Some(k) = opt_k {
+                        map.insert(k.clone(), v);
+                    } else {
+                        map.insert(seq_idx.to_string(), v);
+                        seq_idx += 1;
+                    }
+                }
+                Ok(LuauValue::Table(map))
+            }
+            Expr::Member { base, field, line } => {
+                let b = self.eval_expr(base, locals, world, input, ops)?;
+                match b {
+                    LuauValue::Vec3(v) => match field.as_str() {
+                        "x" => Ok(LuauValue::Number(f64::from(v.x))),
+                        "y" => Ok(LuauValue::Number(f64::from(v.y))),
+                        "z" => Ok(LuauValue::Number(f64::from(v.z))),
+                        _ => Err(make_err(
                             &file,
                             *line,
-                            format!("invalid Vec3 component '{axis}'"),
-                        ))
-                    }
-                };
-                Ok(LuauValue::Number(f64::from(comp)))
+                            format!("invalid Vec3 field '{field}'"),
+                        )),
+                    },
+                    LuauValue::Table(map) => Ok(map.get(field).cloned().unwrap_or(LuauValue::Nil)),
+                    other => Err(make_err(
+                        &file,
+                        *line,
+                        format!("cannot index field '{field}' on {other:?}"),
+                    )),
+                }
             }
+            Expr::Index { base, index, line } => {
+                let b = self.eval_expr(base, locals, world, input, ops)?;
+                let idx_v = self.eval_expr(index, locals, world, input, ops)?;
+                let key = index_key_from_value(&idx_v, &file, *line)?;
+                let LuauValue::Table(map) = b else {
+                    return Err(make_err(&file, *line, "bracket indexing requires a table"));
+                };
+                Ok(map.get(&key).cloned().unwrap_or(LuauValue::Nil))
+            }
+            Expr::Len { inner, line } => match self.eval_expr(inner, locals, world, input, ops)? {
+                LuauValue::Str(s) => Ok(LuauValue::Number(s.len() as f64)),
+                LuauValue::Table(map) => {
+                    let mut n = 0i64;
+                    while map.contains_key(&(n + 1).to_string()) {
+                        n += 1;
+                    }
+                    Ok(LuauValue::Number(n as f64))
+                }
+                other => Err(make_err(
+                    &file,
+                    *line,
+                    format!("cannot take length '#' of {other:?}"),
+                )),
+            },
             Expr::Neg { inner, line } => match self.eval_expr(inner, locals, world, input, ops)? {
                 LuauValue::Number(n) => Ok(LuauValue::Number(-n)),
                 LuauValue::Vec3(v) => Ok(LuauValue::Vec3(-v)),
@@ -964,7 +1247,7 @@ impl LuauVm {
         };
         let mut child_locals = BTreeMap::new();
         for (i, p) in func.params.iter().enumerate() {
-            child_locals.insert(p.clone(), args.get(i).copied().unwrap_or(LuauValue::Nil));
+            child_locals.insert(p.clone(), args.get(i).cloned().unwrap_or(LuauValue::Nil));
         }
         Ok(
             match self.exec_block(&func.body, &mut child_locals, world, input, ops, None)? {
@@ -975,6 +1258,38 @@ impl LuauVm {
     }
 }
 
+pub(crate) fn cast_world_ray_distance(
+    world: &World,
+    origin: Vec3,
+    dir: Vec3,
+    max_d: f32,
+) -> Option<f32> {
+    if let Some(jolt) = world.resource::<JoltWorld>() {
+        return jolt.cast_ray(origin, dir, max_d).map(|h| h.distance);
+    }
+    if let Some(bridge) = world.resource::<PhysicsSyncBridge>() {
+        return bridge.jolt.cast_ray(origin, dir, max_d).map(|h| h.distance);
+    }
+    let unit = dir.normalize_or_zero();
+    if unit == Vec3::ZERO || max_d <= 0.0 {
+        return None;
+    }
+    let mut best: Option<f32> = None;
+    let mut limit = max_d;
+    for (e, _) in world.physics_bodies.iter() {
+        let Some(tr) = world.transforms.get(e) else {
+            continue;
+        };
+        let aabb = Aabb::from_center_extents(tr.position, tr.scale * 0.5);
+        if let Some((t, _)) = aabb.cast_ray(origin, unit, limit) {
+            limit = t;
+            best = Some(t);
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_lines)]
 fn dispatch_host_builtin(
     file: &str,
     line: u32,
@@ -983,8 +1298,9 @@ fn dispatch_host_builtin(
     world: &mut World,
     input: &DeterministicInputFrame,
 ) -> Option<Result<LuauValue, ScriptError>> {
-    let first = args.first().copied().unwrap_or(LuauValue::Nil);
+    let first = args.first().cloned().unwrap_or(LuauValue::Nil);
     match target {
+        "tostring" => Some(Ok(LuauValue::Str(first.display_string()))),
         "vec3" => Some(if args.len() == 3 {
             Ok(LuauValue::Vec3(Vec3::new(
                 match args[0].as_f32(file, line) {
@@ -1035,12 +1351,31 @@ fn dispatch_host_builtin(
             let e = ScriptRuntime::validate_entity_handle(args[0].as_handle(file, line)?)
                 .map_err(|err| make_err(file, line, err.to_string()))?;
             let delta = args[1].as_vec3(file, line)?;
+            if let Some(tr) = world.transforms.get_mut_tracked(e, world.tick) {
+                tr.position += delta;
+                Ok(LuauValue::Bool(true))
+            } else {
+                Err(make_err(file, line, "cannot translate destroyed entity"))
+            }
+        })()),
+        "world.set_velocity" => Some((|| {
+            if args.len() != 2 {
+                return Err(make_err(
+                    file,
+                    line,
+                    "world.set_velocity(entity, vel) requires 2 arguments",
+                ));
+            }
+            let e = ScriptRuntime::validate_entity_handle(args[0].as_handle(file, line)?)
+                .map_err(|err| make_err(file, line, err.to_string()))?;
+            let vel = args[1].as_vec3(file, line)?;
+            if !world.is_alive(e) {
+                return Ok(LuauValue::Bool(false));
+            }
             world
-                .transforms
-                .get_mut_tracked(e, world.tick)
-                .ok_or_else(|| make_err(file, line, "cannot translate destroyed entity"))?
-                .position += delta;
-            Ok(LuauValue::Nil)
+                .velocities
+                .insert_tracked(e, Velocity::from_linear(vel), world.tick);
+            Ok(LuauValue::Bool(true))
         })()),
         "world.integrate_velocities_batch" => Some(first.as_f32(file, line).map(|dt| {
             let tick = world.tick;
@@ -1065,6 +1400,36 @@ fn dispatch_host_builtin(
                 .as_f32(file, line)
                 .map(|id| LuauValue::Bool(input.just_pressed(ActionId(id as u16)))),
         ),
+        "physics.cast_ray" => Some((|| {
+            if args.len() != 3 {
+                return Err(make_err(
+                    file,
+                    line,
+                    "physics.cast_ray(origin, dir, max_dist) requires 3 arguments",
+                ));
+            }
+            let o = args[0].as_vec3(file, line)?;
+            let d = args[1].as_vec3(file, line)?;
+            let max_d = args[2].as_f32(file, line)?;
+            Ok(cast_world_ray_distance(world, o, d, max_d)
+                .map_or(LuauValue::Nil, |dist| LuauValue::Number(f64::from(dist))))
+        })()),
+        "audio.play_sfx" => Some((|| {
+            if args.len() != 2 {
+                return Err(make_err(
+                    file,
+                    line,
+                    "audio.play_sfx(bus_id, gain_db) requires 2 arguments",
+                ));
+            }
+            let bus = args[0].as_f32(file, line)? as u16;
+            let gain_db = args[1].as_f32(file, line)?;
+            world.send_event(ScriptSfxEvent {
+                bus_id: bus,
+                gain_db,
+            });
+            Ok(LuauValue::Bool(true))
+        })()),
         _ => None,
     }
 }
@@ -1077,6 +1442,11 @@ fn eval_binary_values(
     right: LuauValue,
 ) -> Result<LuauValue, ScriptError> {
     match (op, left, right) {
+        (BinOp::Concat, a, b) => Ok(LuauValue::Str(format!(
+            "{}{}",
+            a.display_string(),
+            b.display_string()
+        ))),
         (BinOp::Add, LuauValue::Number(a), LuauValue::Number(b)) => Ok(LuauValue::Number(a + b)),
         (BinOp::Sub, LuauValue::Number(a), LuauValue::Number(b)) => Ok(LuauValue::Number(a - b)),
         (BinOp::Mul, LuauValue::Number(a), LuauValue::Number(b)) => Ok(LuauValue::Number(a * b)),
@@ -1092,10 +1462,10 @@ fn eval_binary_values(
         (BinOp::Le, LuauValue::Number(a), LuauValue::Number(b)) => Ok(LuauValue::Bool(a <= b)),
         (BinOp::Gt, LuauValue::Number(a), LuauValue::Number(b)) => Ok(LuauValue::Bool(a > b)),
         (BinOp::Ge, LuauValue::Number(a), LuauValue::Number(b)) => Ok(LuauValue::Bool(a >= b)),
-        _ => Err(make_err(
+        (op_other, l, r) => Err(make_err(
             file,
             line,
-            format!("unsupported operand types for {op:?}: {left:?} and {right:?}"),
+            format!("unsupported operand types for {op_other:?}: {l:?} and {r:?}"),
         )),
     }
 }

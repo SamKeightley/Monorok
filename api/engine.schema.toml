@@ -1,8 +1,8 @@
 # Monorok Engine Script & Public API Schema (SPEC.md SCR-002 / API-005)
-# Single source of truth for generated script bindings, editor autocomplete (.d.luau),
-# and Rust/Script parity verification.
+# Single source of truth parsed directly by `monorok-script` to generate `.d.luau`,
+# C# P/Invoke (`monorok_bindings.cs`), WebAssembly `WIT` (`monorok.wit`), and `SCRIPT_API.md`.
 
-schema_version = "0.2.0"
+schema_version = "1.0.0"
 namespace = "monorok"
 
 [[types]]
@@ -35,52 +35,76 @@ name = "spawn"
 params = ["position: Vec3"]
 returns = "Entity"
 bulk = false
-doc = "Spawns a new entity at the given position via the deferred command buffer."
+doc = "Spawns a new entity at the given position."
 
 [[functions]]
 module = "world"
 name = "despawn"
 params = ["entity: Entity"]
-returns = "bool"
+returns = "boolean"
 bulk = false
-doc = "Queues an entity for safe removal at the next frame synchronization point."
+doc = "Removes an alive entity safely from the world."
+
+[[functions]]
+module = "world"
+name = "position"
+params = ["entity: Entity"]
+returns = "Vec3"
+bulk = false
+doc = "Reads the world-space position of an alive entity."
 
 [[functions]]
 module = "world"
 name = "translate"
 params = ["entity: Entity", "delta: Vec3"]
-returns = "bool"
+returns = "boolean"
 bulk = false
-doc = "Translates an alive entity's local/world position by delta."
+doc = "Translates an alive entity's position by delta."
+
+[[functions]]
+module = "world"
+name = "set_velocity"
+params = ["entity: Entity", "velocity: Vec3"]
+returns = "boolean"
+bulk = false
+doc = "Assigns linear 3D velocity to an alive entity."
 
 [[functions]]
 module = "world"
 name = "integrate_velocities_batch"
-params = ["dt: f32"]
-returns = "u32"
+params = ["dt: number"]
+returns = "number"
 bulk = true
-doc = "Chunky bulk operation integrating linear velocities across all matching entities in Rust."
+doc = "Bulk Rust loop integrating velocities across all dynamic entities."
 
 [[functions]]
 module = "input"
 name = "axis"
-params = ["action_id: u16"]
-returns = "f32"
+params = ["action_id: number"]
+returns = "number"
 bulk = false
-doc = "Reads the deterministic quantized axis value in [-1.0, 1.0] for the current tick."
+doc = "Reads the deterministic quantized axis value in [-1.0, 1.0]."
 
 [[functions]]
 module = "input"
 name = "just_pressed"
-params = ["action_id: u16"]
-returns = "bool"
+params = ["action_id: number"]
+returns = "boolean"
 bulk = false
-doc = "Returns true only on the tick an action transitions from released to pressed."
+doc = "Returns true only on the tick an action transitions to pressed."
 
 [[functions]]
 module = "physics"
 name = "cast_ray"
-params = ["origin: Vec3", "direction: Vec3", "max_distance: f32"]
-returns = "Option<f32>"
+params = ["origin: Vec3", "direction: Vec3", "max_distance: number"]
+returns = "number?"
 bulk = false
-doc = "Casts a ray against world colliders and returns the closest hit distance."
+doc = "Casts a 3D ray against world colliders and returns hit distance or nil."
+
+[[functions]]
+module = "audio"
+name = "play_sfx"
+params = ["bus_id: number", "gain_db: number"]
+returns = "boolean"
+bulk = false
+doc = "Enqueues a spatial or UI sound effect trigger on the target mixer bus."
