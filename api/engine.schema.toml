@@ -2,7 +2,7 @@
 # Single source of truth parsed directly by `monorok-script` to generate `.d.luau`,
 # C# P/Invoke (`monorok_bindings.cs`), WebAssembly `WIT` (`monorok.wit`), and `SCRIPT_API.md`.
 
-schema_version = "1.0.0"
+schema_version = "2.0.0"
 namespace = "monorok"
 
 [[types]]
@@ -102,9 +102,73 @@ bulk = false
 doc = "Casts a 3D ray against world colliders and returns hit distance or nil."
 
 [[functions]]
+module = "physics"
+name = "cast_sphere"
+params = ["origin: Vec3", "radius: number", "direction: Vec3", "max_distance: number"]
+returns = "number?"
+bulk = false
+doc = "Sweeps a sphere collider along direction and returns time-of-impact distance or nil."
+
+[[functions]]
+module = "physics"
+name = "apply_impulse"
+params = ["entity: Entity", "impulse: Vec3"]
+returns = "boolean"
+bulk = false
+doc = "Applies an instantaneous 3D linear impulse to an alive entity."
+
+[[functions]]
+module = "physics"
+name = "apply_torque_impulse"
+params = ["entity: Entity", "torque: Vec3"]
+returns = "boolean"
+bulk = false
+doc = "Applies an instantaneous 3D angular torque impulse to an alive entity."
+
+[[functions]]
 module = "audio"
 name = "play_sfx"
 params = ["bus_id: number", "gain_db: number"]
 returns = "boolean"
 bulk = false
 doc = "Enqueues a spatial or UI sound effect trigger on the target mixer bus."
+
+[[functions]]
+module = "audio"
+name = "set_emitter"
+params = ["entity: Entity", "bus_id: number", "gain_db: number", "max_distance: number"]
+returns = "boolean"
+bulk = false
+doc = "Configures or attaches a 3D spatial AudioEmitter component on an alive entity."
+
+[[functions]]
+module = "anim"
+name = "set_param"
+params = ["entity: Entity", "param_id: number", "value: number"]
+returns = "boolean"
+bulk = false
+doc = "Updates a float parameter on an entity's AnimStateMachine."
+
+[[functions]]
+module = "vfx"
+name = "spawn_burst"
+params = ["position: Vec3", "count: number", "speed: number"]
+returns = "number"
+bulk = false
+doc = "Emits a deterministic GPU/CPU VFX particle burst event at position."
+
+[[functions]]
+module = "ai"
+name = "find_path_next"
+params = ["start: Vec3", "goal: Vec3"]
+returns = "Vec3"
+bulk = false
+doc = "Queries the world NavMesh for the next string-pulled 3D waypoint from start toward goal."
+
+[[functions]]
+module = "ui"
+name = "push_caption"
+params = ["speaker_id: number", "duration: number"]
+returns = "boolean"
+bulk = false
+doc = "Pushes a timed closed-caption event into the HUD accessibility queue."

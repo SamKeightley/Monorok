@@ -10,17 +10,22 @@ pub mod dap;
 pub mod lexer;
 pub mod polyglot;
 pub mod schema_toml;
+pub mod timers;
 pub mod vm;
 
 pub use csharp_abi::{
-    monorok_audio_play_sfx, monorok_input_axis, monorok_input_just_pressed,
-    monorok_physics_cast_ray, monorok_world_despawn, monorok_world_integrate_velocities_batch,
-    monorok_world_position, monorok_world_set_velocity, monorok_world_spawn,
-    monorok_world_translate, with_csharp_host_context, CSharpNativeApiTable,
+    monorok_ai_find_path_next, monorok_anim_set_param, monorok_audio_play_sfx,
+    monorok_audio_set_emitter, monorok_input_axis, monorok_input_just_pressed,
+    monorok_physics_apply_impulse, monorok_physics_apply_torque_impulse, monorok_physics_cast_ray,
+    monorok_physics_cast_sphere, monorok_ui_push_caption, monorok_vfx_spawn_burst,
+    monorok_world_despawn, monorok_world_integrate_velocities_batch, monorok_world_position,
+    monorok_world_set_velocity, monorok_world_spawn, monorok_world_translate,
+    with_csharp_host_context, CSharpNativeApiTable,
 };
-pub use dap::{DapDebugSession, DapPauseSnapshot, DapStackFrame, DapStepMode};
+pub use dap::{DapDebugSession, DapPauseSnapshot, DapStackFrame, DapStepMode, DapTcpServer};
 pub use polyglot::{CSharpHostBridge, FfiEntity, FfiVec3};
 pub use schema_toml::parse_engine_schema_toml;
+pub use timers::{ScheduledScriptTimer, ScriptTimerScheduler};
 pub use vm::{compile_luau_script, CompiledLuauScript, LuauValue, LuauVm};
 
 use std::collections::BTreeMap;
@@ -40,6 +45,29 @@ const ENGINE_SCHEMA_TOML: &str = include_str!("../../../api/engine.schema.toml")
 pub struct ScriptSfxEvent {
     pub bus_id: u16,
     pub gain_db: f32,
+}
+
+/// Animation parameter update emitted by `anim.set_param` (`SCR-002`, `ANIM-002`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScriptAnimParamEvent {
+    pub entity: Entity,
+    pub param_id: u16,
+    pub value: f32,
+}
+
+/// GPU/CPU particle burst request emitted by `vfx.spawn_burst` (`SCR-002`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScriptVfxBurstEvent {
+    pub position: Vec3,
+    pub count: u32,
+    pub speed: f32,
+}
+
+/// Accessibility closed-caption push emitted by `ui.push_caption` (`SCR-002`, `A11Y-002`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScriptCaptionEvent {
+    pub speaker_id: u16,
+    pub duration_sec: f32,
 }
 
 // ============================================================================
@@ -419,9 +447,11 @@ mod tests {
         assert!(csharp.contains("namespace Monorok;"));
         assert!(csharp.contains("EntryPoint = \"monorok_world_spawn\""));
         assert!(csharp.contains("EntryPoint = \"monorok_physics_cast_ray\""));
-        assert!(wit.contains("package monorok:engine@1.0.0;"));
+        assert!(csharp.contains("EntryPoint = \"monorok_ai_find_path_next\""));
+        assert!(wit.contains("package monorok:engine@2.0.0;"));
         assert!(wit.contains("world gameplay-mod"));
         assert!(docs.contains("physics.cast_ray"));
+        assert!(docs.contains("ai.find_path_next"));
 
         let mut world = World::new();
         let e = CSharpHostBridge::world_spawn(
@@ -660,5 +690,76 @@ end";
             LuauValue::Str("Warden:3".to_string())
         );
         assert_eq!(world.read_events::<ScriptSfxEvent>().len(), 1);
+    }
+
+    #[test]
+    fn script_v2_pillars_timers_and_live_tcp_dap_server_work_cleanly() {
+        use monorok_ai::{NavMesh, NavMeshBuildConfig};
+        use monorok_input::{ActionMap, RawInputState};
+        use monorok_jolt::HeightFieldCollider;
+        use std::io::{Read, Write};
+
+        let mut world = World::new();
+        let hf = HeightFieldCollider::new(4, 4, 2.0, &[0.0; 16]);
+        let nav = NavMesh::build_from_heightfield(&hf, &NavMeshBuildConfig::default());
+        world.insert_resource(nav);
+
+        let input = ActionMap::new().sample_frame(&RawInputState::new(), 0);
+        let mut vm = LuauVm::new(SandboxPolicy::default());
+        let src = r"
+            function tick_pillars()
+                local hero = world.spawn(vec3(-2.0, 0.0, -2.0))
+                physics.apply_impulse(hero, vec3(3.0, 0.0, 0.0))
+                audio.set_emitter(hero, 2, -4.0, 25.0)
+                anim.set_param(hero, 1, 0.85)
+                local burst = vfx.spawn_burst(vec3(0.0, 1.0, 0.0), 16, 5.0)
+                ui.push_caption(7, 2.5)
+                local wp = ai.find_path_next(vec3(-2.0, 0.0, -2.0), vec3(2.0, 0.0, 2.0))
+                return burst + wp.x
+            end
+        ";
+        vm.load_or_reload("pillars.luau", src, &mut world, &input)
+            .unwrap();
+        let out = vm.call("tick_pillars", &[], &mut world, &input).unwrap();
+        assert_eq!(out, LuauValue::Number(17.0)); // 16 particles + next NavMesh waypoint x=1.0!
+        assert_eq!(world.read_events::<ScriptAnimParamEvent>().len(), 1);
+        assert_eq!(world.read_events::<ScriptVfxBurstEvent>().len(), 1);
+        assert_eq!(world.read_events::<ScriptCaptionEvent>().len(), 1);
+        assert_eq!(world.audio_emitters.len(), 1);
+
+        // Verify deterministic `ScriptTimerScheduler` (`once` + `repeating`).
+        let mut timers = ScriptTimerScheduler::new();
+        let _ = timers.schedule_once(0.5, "on_explosion");
+        let rep = timers.schedule_repeating(0.25, "on_pulse");
+        assert_eq!(timers.tick_and_collect_due(0.30), vec!["on_pulse"]);
+        assert_eq!(
+            timers.tick_and_collect_due(0.25),
+            vec!["on_explosion", "on_pulse"]
+        );
+        assert!(timers.cancel(rep));
+        assert_eq!(timers.active_count(), 0);
+
+        // Verify live local TCP `DapTcpServer` (`127.0.0.1:0`) framing `setBreakpoints` + `continue`!
+        let mut server = DapTcpServer::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut session = DapDebugSession::new();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let bp_cmd = DapTcpServer::encode_dap_frame(
+            "{\"seq\":1,\"type\":\"request\",\"command\":\"setBreakpoints\",\"path\":\"pillars.luau\",\"line\":4}",
+        );
+        client.write_all(&bp_cmd).unwrap();
+        let mut handled = 0;
+        for _ in 0..20 {
+            handled += server.poll_and_service(&mut session);
+            if handled > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(handled, 1);
+        let mut resp_buf = [0u8; 512];
+        let n = client.read(&mut resp_buf).unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_str.contains("\"verified\":true"));
     }
 }

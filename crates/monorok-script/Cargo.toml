@@ -11,6 +11,7 @@ monorok-core = { workspace = true }
 monorok-ecs = { workspace = true }
 monorok-input = { workspace = true }
 monorok-jolt = { workspace = true }
+monorok-ai = { workspace = true }
 
 [lints]
 workspace = true

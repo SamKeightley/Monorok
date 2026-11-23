@@ -7,7 +7,10 @@ use monorok_core::{RawHandle, Vec3};
 use monorok_ecs::{Velocity, World};
 use monorok_input::DeterministicInputFrame;
 
-use crate::{CSharpHostBridge, FfiEntity, FfiVec3, ScriptRuntime, ScriptSfxEvent};
+use crate::{
+    CSharpHostBridge, FfiEntity, FfiVec3, ScriptAnimParamEvent, ScriptCaptionEvent, ScriptRuntime,
+    ScriptSfxEvent, ScriptVfxBurstEvent,
+};
 
 thread_local! {
     static ACTIVE_HOST_CTX: RefCell<Option<(World, DeterministicInputFrame)>> = const { RefCell::new(None) };
@@ -42,14 +45,22 @@ pub fn with_csharp_host_context<R>(
     f()
 }
 
-/// Blittable `#[repr(C)]` vtable of all 10 `extern "C"` host functions matching `api/monorok_bindings.cs`.
+/// Blittable `#[repr(C)]` vtable of all 18 `extern "C"` host functions matching `api/monorok_bindings.cs`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CSharpNativeApiTable {
+    pub ai_find_path_next: extern "C" fn(FfiVec3, FfiVec3) -> FfiVec3,
+    pub anim_set_param: extern "C" fn(FfiEntity, f32, f32) -> bool,
     pub audio_play_sfx: extern "C" fn(f32, f32) -> bool,
+    pub audio_set_emitter: extern "C" fn(FfiEntity, f32, f32, f32) -> bool,
     pub input_axis: extern "C" fn(f32) -> f32,
     pub input_just_pressed: extern "C" fn(f32) -> bool,
     pub physics_cast_ray: extern "C" fn(FfiVec3, FfiVec3, f32) -> f32,
+    pub physics_cast_sphere: extern "C" fn(FfiVec3, f32, FfiVec3, f32) -> f32,
+    pub physics_apply_impulse: extern "C" fn(FfiEntity, FfiVec3) -> bool,
+    pub physics_apply_torque_impulse: extern "C" fn(FfiEntity, FfiVec3) -> bool,
+    pub ui_push_caption: extern "C" fn(f32, f32) -> bool,
+    pub vfx_spawn_burst: extern "C" fn(FfiVec3, f32, f32) -> f32,
     pub world_spawn: extern "C" fn(FfiVec3) -> FfiEntity,
     pub world_despawn: extern "C" fn(FfiEntity) -> bool,
     pub world_position: extern "C" fn(FfiEntity) -> FfiVec3,
@@ -68,10 +79,18 @@ impl CSharpNativeApiTable {
     #[must_use]
     pub const fn canonical() -> Self {
         Self {
+            ai_find_path_next: monorok_ai_find_path_next,
+            anim_set_param: monorok_anim_set_param,
             audio_play_sfx: monorok_audio_play_sfx,
+            audio_set_emitter: monorok_audio_set_emitter,
             input_axis: monorok_input_axis,
             input_just_pressed: monorok_input_just_pressed,
             physics_cast_ray: monorok_physics_cast_ray,
+            physics_cast_sphere: monorok_physics_cast_sphere,
+            physics_apply_impulse: monorok_physics_apply_impulse,
+            physics_apply_torque_impulse: monorok_physics_apply_torque_impulse,
+            ui_push_caption: monorok_ui_push_caption,
+            vfx_spawn_burst: monorok_vfx_spawn_burst,
             world_spawn: monorok_world_spawn,
             world_despawn: monorok_world_despawn,
             world_position: monorok_world_position,
@@ -240,6 +259,164 @@ pub extern "C" fn monorok_world_integrate_velocities_batch(dt: f32) -> f32 {
             return 0.0;
         };
         CSharpHostBridge::world_integrate_velocities_batch(world, dt) as f32
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_physics_cast_sphere(
+    origin: FfiVec3,
+    radius: f32,
+    direction: FfiVec3,
+    max_distance: f32,
+) -> f32 {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some((world, _)) = borrow.as_ref() else {
+            return -1.0;
+        };
+        crate::vm::cast_world_sphere_distance(
+            world,
+            origin.into_vec3(),
+            radius,
+            direction.into_vec3(),
+            max_distance,
+        )
+        .unwrap_or(-1.0)
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_physics_apply_impulse(entity: FfiEntity, impulse: FfiVec3) -> bool {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return false;
+        };
+        let Ok(validated) = ScriptRuntime::validate_entity_handle(RawHandle {
+            packed: entity.packed,
+            type_tag: entity.type_tag,
+        }) else {
+            return false;
+        };
+        crate::vm::apply_entity_linear_impulse(world, validated, impulse.into_vec3())
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_physics_apply_torque_impulse(entity: FfiEntity, torque: FfiVec3) -> bool {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return false;
+        };
+        let Ok(validated) = ScriptRuntime::validate_entity_handle(RawHandle {
+            packed: entity.packed,
+            type_tag: entity.type_tag,
+        }) else {
+            return false;
+        };
+        crate::vm::apply_entity_torque_impulse(world, validated, torque.into_vec3())
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_audio_set_emitter(
+    entity: FfiEntity,
+    bus_id: f32,
+    gain_db: f32,
+    max_distance: f32,
+) -> bool {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return false;
+        };
+        let Ok(validated) = ScriptRuntime::validate_entity_handle(RawHandle {
+            packed: entity.packed,
+            type_tag: entity.type_tag,
+        }) else {
+            return false;
+        };
+        crate::vm::set_entity_audio_emitter(
+            world,
+            validated,
+            bus_id.clamp(0.0, f32::from(u16::MAX)) as u16,
+            gain_db,
+            max_distance,
+        )
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_anim_set_param(entity: FfiEntity, param_id: f32, value: f32) -> bool {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return false;
+        };
+        let Ok(validated) = ScriptRuntime::validate_entity_handle(RawHandle {
+            packed: entity.packed,
+            type_tag: entity.type_tag,
+        }) else {
+            return false;
+        };
+        if !world.is_alive(validated) {
+            return false;
+        }
+        world.send_event(ScriptAnimParamEvent {
+            entity: validated,
+            param_id: param_id.clamp(0.0, f32::from(u16::MAX)) as u16,
+            value,
+        });
+        true
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_vfx_spawn_burst(position: FfiVec3, count: f32, speed: f32) -> f32 {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return 0.0;
+        };
+        let c = count.max(0.0) as u32;
+        world.send_event(ScriptVfxBurstEvent {
+            position: position.into_vec3(),
+            count: c,
+            speed: speed.max(0.0),
+        });
+        c as f32
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_ai_find_path_next(start: FfiVec3, goal: FfiVec3) -> FfiVec3 {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some((world, _)) = borrow.as_ref() else {
+            return goal;
+        };
+        let next = crate::vm::query_world_navmesh_next(world, start.into_vec3(), goal.into_vec3());
+        FfiVec3 {
+            x: next.x,
+            y: next.y,
+            z: next.z,
+        }
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_ui_push_caption(speaker_id: f32, duration: f32) -> bool {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return false;
+        };
+        world.send_event(ScriptCaptionEvent {
+            speaker_id: speaker_id.clamp(0.0, f32::from(u16::MAX)) as u16,
+            duration_sec: duration,
+        });
+        true
     })
 }
 
