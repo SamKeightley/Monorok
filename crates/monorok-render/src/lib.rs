@@ -17,9 +17,14 @@ pub mod lighting;
 pub mod modern;
 pub mod software_presenter;
 pub mod svgf;
+pub mod terrain;
 pub mod upscaler_post;
 pub mod vfx;
 
+pub use terrain::{
+    evaluate_terrain_splat_weights, ClipmapRingVertex, ClipmapTerrain, FoliageScatterField,
+    GpuFoliageInstance,
+};
 pub use vfx::{
     eval_curl_noise_3d, GpuVfxParticle, GpuVfxSimUniforms, ParticleEmitterDesc, VfxBillboardVertex,
     VfxSimulation,

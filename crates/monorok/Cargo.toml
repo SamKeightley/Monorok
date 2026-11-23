@@ -9,6 +9,7 @@ repository.workspace = true
 [features]
 default = [
   "physics",
+  "ai",
   "audio",
   "render",
   "shaders",
@@ -17,11 +18,13 @@ default = [
   "assets",
   "scripting",
   "replay",
+  "net",
   "backend-vulkan",
   "backend-dx12",
   "backend-metal",
 ]
 physics = ["dep:monorok-jolt"]
+ai = ["physics", "dep:monorok-ai"]
 audio = ["dep:monorok-audio"]
 render = ["dep:monorok-rhi", "dep:monorok-render"]
 shaders = ["dep:monorok-shader"]
@@ -30,6 +33,7 @@ ui = ["dep:monorok-ui"]
 assets = ["dep:monorok-assets"]
 scripting = ["dep:monorok-script"]
 replay = ["dep:monorok-replay"]
+net = ["physics", "replay", "dep:monorok-net"]
 backend-dx12 = ["render", "dep:monorok-rhi-dx12"]
 backend-vulkan = ["render", "dep:monorok-rhi-vk"]
 backend-metal = ["render", "dep:monorok-rhi-metal"]
@@ -41,6 +45,7 @@ monorok-scene = { workspace = true }
 monorok-input = { workspace = true }
 monorok-platform = { workspace = true }
 monorok-jolt = { workspace = true, optional = true }
+monorok-ai = { workspace = true, optional = true }
 monorok-audio = { workspace = true, optional = true }
 monorok-assets = { workspace = true, optional = true }
 monorok-shader = { workspace = true, optional = true }
@@ -53,6 +58,7 @@ monorok-rhi-dx12 = { workspace = true, optional = true }
 monorok-rhi-vk = { workspace = true, optional = true }
 monorok-rhi-metal = { workspace = true, optional = true }
 monorok-replay = { workspace = true, optional = true }
+monorok-net = { workspace = true, optional = true }
 
 [lints]
 workspace = true

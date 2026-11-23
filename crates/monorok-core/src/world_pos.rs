@@ -54,6 +54,21 @@ impl WorldPos64 {
         self.rebalance();
     }
 
+    #[must_use]
+    pub fn x_f64(self) -> f64 {
+        (self.sector_x as f64) * f64::from(Self::SECTOR_SIZE_METRES) + f64::from(self.local.x)
+    }
+
+    #[must_use]
+    pub fn y_f64(self) -> f64 {
+        (self.sector_y as f64) * f64::from(Self::SECTOR_SIZE_METRES) + f64::from(self.local.y)
+    }
+
+    #[must_use]
+    pub fn z_f64(self) -> f64 {
+        (self.sector_z as f64) * f64::from(Self::SECTOR_SIZE_METRES) + f64::from(self.local.z)
+    }
+
     fn rebalance_axis(sector: &mut i64, offset: &mut f32) {
         while *offset >= Self::HALF_SECTOR {
             *offset -= Self::SECTOR_SIZE_METRES;

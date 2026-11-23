@@ -4,12 +4,14 @@
 //! full 3D TRS (`position + rotation + scale`) breadth-first world-transform propagation.
 
 pub mod serialization;
+pub mod streaming;
 
 pub use serialization::{
     decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload,
     instantiate_prefab_with_overrides, serialize_scene_to_mrks, PrefabPropertyOverride,
     SaveGameData, SaveMigrationRegistry,
 };
+pub use streaming::{SectorCoord, SectorResidency, SectorStreamEvent, WorldSectorStreamer};
 
 use std::error::Error;
 use std::fmt;

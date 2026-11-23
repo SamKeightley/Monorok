@@ -31,6 +31,7 @@ dependencies = [
 name = "monorok"
 version = "0.2.0"
 dependencies = [
+ "monorok-ai",
  "monorok-anim",
  "monorok-assets",
  "monorok-audio",
@@ -38,6 +39,7 @@ dependencies = [
  "monorok-ecs",
  "monorok-input",
  "monorok-jolt",
+ "monorok-net",
  "monorok-platform",
  "monorok-render",
  "monorok-replay",
@@ -49,6 +51,15 @@ dependencies = [
  "monorok-script",
  "monorok-shader",
  "monorok-ui",
+]
+
+[[package]]
+name = "monorok-ai"
+version = "0.2.0"
+dependencies = [
+ "monorok-core",
+ "monorok-ecs",
+ "monorok-jolt",
 ]
 
 [[package]]
@@ -117,6 +128,17 @@ version = "0.2.0"
 dependencies = [
  "monorok-core",
  "monorok-ecs",
+]
+
+[[package]]
+name = "monorok-net"
+version = "0.2.0"
+dependencies = [
+ "monorok-core",
+ "monorok-ecs",
+ "monorok-input",
+ "monorok-jolt",
+ "monorok-replay",
 ]
 
 [[package]]
@@ -194,6 +216,7 @@ dependencies = [
 name = "monorok-script"
 version = "0.2.0"
 dependencies = [
+ "monorok-ai",
  "monorok-core",
  "monorok-ecs",
  "monorok-input",
