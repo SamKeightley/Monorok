@@ -1,9 +1,69 @@
-//! Zero-overhead CPU/GPU profiling zones, frame-time statistics, and Chrome/Perfetto JSON
-//! trace exporter (`PROF-001`..`PROF-004`).
+//! Zero-overhead CPU/GPU profiling zones, per-subsystem memory budget telemetry (`MEM-004`),
+//! frame-time statistics, and Chrome/Perfetto + Tracy timeline exporters (`PROF-001`..`PROF-004`).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::SubsystemTag;
+use crate::{FrameArena, SubsystemTag};
+
+/// Live and peak byte usage recorded for a single [`SubsystemTag`] (`MEM-004`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubsystemMemoryStats {
+    pub current_bytes: u64,
+    pub high_water_bytes: u64,
+}
+
+/// Per-subsystem current & high-water memory budget monitor (`MEM-004`, `TOOL-005`).
+#[derive(Clone, Debug, Default)]
+pub struct MemoryBudgetTracker {
+    subsystems: BTreeMap<SubsystemTag, SubsystemMemoryStats>,
+}
+
+impl MemoryBudgetTracker {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            subsystems: BTreeMap::new(),
+        }
+    }
+
+    pub fn record_alloc(&mut self, tag: SubsystemTag, bytes: u64) {
+        let entry = self.subsystems.entry(tag).or_default();
+        entry.current_bytes = entry.current_bytes.saturating_add(bytes);
+        entry.high_water_bytes = entry.high_water_bytes.max(entry.current_bytes);
+    }
+
+    pub fn record_free(&mut self, tag: SubsystemTag, bytes: u64) {
+        let entry = self.subsystems.entry(tag).or_default();
+        entry.current_bytes = entry.current_bytes.saturating_sub(bytes);
+    }
+
+    pub fn observe_arena(&mut self, arena: &FrameArena) {
+        let entry = self.subsystems.entry(arena.tag()).or_default();
+        entry.current_bytes = arena.used_bytes() as u64;
+        entry.high_water_bytes = entry.high_water_bytes.max(arena.high_water_bytes() as u64);
+    }
+
+    #[must_use]
+    pub fn stats(&self, tag: SubsystemTag) -> SubsystemMemoryStats {
+        self.subsystems.get(&tag).copied().unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn total_current_bytes(&self) -> u64 {
+        self.subsystems.values().map(|s| s.current_bytes).sum()
+    }
+
+    #[must_use]
+    pub fn total_high_water_bytes(&self) -> u64 {
+        self.subsystems.values().map(|s| s.high_water_bytes).sum()
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(SubsystemTag, SubsystemMemoryStats)> {
+        self.subsystems.iter().map(|(&k, &v)| (k, v)).collect()
+    }
+}
 
 /// Recorded CPU or GPU timing span in nanoseconds (`PROF-001`, `PROF-002`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +189,25 @@ impl Profiler {
             );
         }
         out.push_str("]}\n");
+        out
+    }
+
+    /// Records a hardware GPU timestamp pass span (`PROF-002`).
+    pub fn record_gpu_pass(&mut self, pass_name: &'static str, start_ns: u64, duration_ns: u64) {
+        self.record_span(pass_name, SubsystemTag::Render, 99, start_ns, duration_ns);
+    }
+
+    /// Exports CPU and GPU spans in Tracy-compatible CSV zone format (`PROF-003`).
+    #[must_use]
+    pub fn export_tracy_csv(&self) -> String {
+        let mut out = String::from("zone_name,subsystem,thread_id,start_ns,duration_ns\n");
+        for span in &self.spans {
+            let _ = writeln!(
+                out,
+                "{},{:?},{},{},{}",
+                span.name, span.subsystem, span.thread_index, span.start_ns, span.duration_ns
+            );
+        }
         out
     }
 }

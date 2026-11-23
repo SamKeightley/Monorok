@@ -134,10 +134,40 @@ impl JobPool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComponentAccess {
+    pub component_id: u64,
+    pub write: bool,
+}
+
+impl ComponentAccess {
+    #[must_use]
+    pub const fn read(component_id: u64) -> Self {
+        Self {
+            component_id,
+            write: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn write(component_id: u64) -> Self {
+        Self {
+            component_id,
+            write: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn conflicts_with(self, other: Self) -> bool {
+        self.component_id == other.component_id && (self.write || other.write)
+    }
+}
+
 #[derive(Debug)]
 struct TaskNode {
     name: &'static str,
     dependencies: Vec<TaskId>,
+    accesses: Vec<ComponentAccess>,
 }
 
 /// Directed acyclic per-frame task graph (`JOB-002`) computing parallel execution waves.
@@ -163,10 +193,35 @@ impl TaskGraph {
     }
 
     pub fn add_task(&mut self, name: &'static str) -> TaskId {
+        self.add_task_with_access(name, &[])
+    }
+
+    /// Registers a task declaring its read/write ECS component accesses (`JOB-002`).
+    ///
+    /// Automatically synthesizes hazard dependencies (`RAW`, `WAR`, `WAW`) against earlier tasks
+    /// touching overlapping components so conflicting writes never land in the same parallel wave.
+    pub fn add_task_with_access(
+        &mut self,
+        name: &'static str,
+        accesses: &[ComponentAccess],
+    ) -> TaskId {
         let id = TaskId(self.nodes.len());
+        let mut auto_deps = Vec::new();
+        for (prev_idx, prev_node) in self.nodes.iter().enumerate() {
+            let has_hazard = accesses.iter().any(|&a| {
+                prev_node
+                    .accesses
+                    .iter()
+                    .any(|&prev_a| a.conflicts_with(prev_a))
+            });
+            if has_hazard {
+                auto_deps.push(TaskId(prev_idx));
+            }
+        }
         self.nodes.push(TaskNode {
             name,
-            dependencies: Vec::new(),
+            dependencies: auto_deps,
+            accesses: accesses.to_vec(),
         });
         id
     }
