@@ -19,6 +19,21 @@ use monorok_core::{Fnv64Hasher, Mat4, StableId, Vec3, Vec4};
 /// SPIR-V little-endian magic word (`0x0723_0203`).
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 
+/// Resolves Monorok's built-in `.slang` shader directory: prefers `./shaders` in the current
+/// working directory when present, falling back to the engine's Cargo manifest checkout directory
+/// so external games pulling `monorok` as a Git dependency locate all built-in shaders automatically.
+#[must_use]
+pub fn builtin_shaders_dir() -> PathBuf {
+    let local = Path::new("shaders");
+    if local.join("common.slang").is_file() {
+        return local.to_path_buf();
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| local.to_path_buf(), |root| root.join("shaders"))
+}
+
 // ============================================================================
 // Shared CPU/GPU `#[repr(C)]` Constant & Structured Buffer Layouts (`SHD-004`)
 // ============================================================================

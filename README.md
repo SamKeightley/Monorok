@@ -3,9 +3,9 @@
 Desktop-first, deterministic **Safe Rust** game engine sitting directly above **DirectX 12 Ultimate**, **Vulkan 1.3**, and **Apple Metal 3**. Designed from first principles to be small, fast, approachable, and timeless—scaling from a 10-line Luau or Rust prototype up to massive open-world RPGs, rollback multiplayer, and AAA GPU-driven rendering (`MeshletLodDag` + `VisibilityId64` + `ReSTIR` GI/DI) with zero external crate bloat.
 
 - **Strict Memory Safety Boundary (`GEN-002`)**: All 20 core, ECS, scene, physics, AI, audio, asset, shader, animation, UI, scripting, networking, studio editor, CLI, and game crates enforce `#![forbid(unsafe_code)]`. Audited `unsafe` FFI calls are strictly isolated to 4 thin hardware/OS abstraction crates (`monorok-platform`, `monorok-rhi-dx12`, `monorok-rhi-vk`, `monorok-rhi-metal`) with `#![deny(unsafe_op_in_unsafe_fn)]` and `clippy::undocumented_unsafe_blocks = "deny"`.
-- **Live Hardware Backends with Zero External Crates (`GPU-001`..`GPU-011`, `PLAT-001`..`PLAT-007`)**: Dynamically connects to physical **Vulkan 1.3** (`vulkan-1.dll` + `VK_LAYER_KHRONOS_validation` + `VulkanPersistentRtScene` persistent `BLAS`es, deformable `ALLOW_UPDATE` refits, cached compute PSOs, hardware `VkImage` + `VkSampler` PBR & MSDF atlases, `VK_EXT_mesh_shader` `vkCmdDrawMeshTasksEXT`, and chained `RT -> SVGF -> YCoCg/Bloom/AgX` + `ui_msdf_composite.slang` GPU passes), **DirectX 12 Ultimate** (`dxgi.dll` + `d3d12.dll` + live **DXR 1.1** `BLAS`/`TLAS` construction and SM 6.5 `DXIL` `CreateComputePipelineState` + `TraceRayInline`), and symmetric **Apple Metal 3** (`Metal3Device`), paired with real **Win32** windows and live ECS-to-**WASAPI** 3D audio.
-- **Production 6-DOF Physics, 3D Binaural/Doppler Audio, State-Machine Animation & GPU VFX (`monorok-jolt`, `monorok-audio`, `monorok-anim`, `monorok-render`)**: `O(N log N)` `BvhAabbTree` broadphase, 15-axis `OBB` SAT + 4-point Sutherland-Hodgman manifold clipping, `GJK + EPA` convex hulls, BVH `TriMesh` & `HeightField` colliders, warm-started 2D Coulomb sequential impulses, swept `CCD`, and stair-stepping `CharacterController`; 4-point Hermite resampling, 3D Doppler pitch, 5-ray `JoltWorld` acoustic obstruction, sidechain bus ducking, and `LookaheadTruePeakLimiter`; declarative `AnimStateMachine` + `FABRIK` IK + GPU dual-buffer skinning (`gpu_skinning.slang`) + curl-noise particle/ribbon VFX (`vfx_particles.slang`).
-- **3D NavMesh, ORCA Crowd Steering, Rollback Netcode & Open-World Streaming (`monorok-ai`, `monorok-net`, `monorok-render`, `monorok-scene`)**: Walkable `TriMesh`/`HeightField` `NavMesh` generation with dynamic AABB obstacle carving, `OffMeshLink`s, A\* + Simple Stupid Funnel (`SSFA`) string-pulling, `ORCA` local crowd avoidance, Behavior Trees, and IAUS `UtilityBrain`; GGPO-style deterministic `RollbackSession` + FNV-64 `MRKN` binary UDP protocol + 32-bit sliding ack bitmasks + spatial interest deltas over `std::net::UdpSocket`; texel-snapped `ClipmapTerrain` + 4-layer PBR splatting + wind-animated `FoliageScatterField` (`terrain_foliage.slang`) + hysteresis-guarded `WorldPos64` `WorldSectorStreamer`.
+- **Live Hardware Backends with Zero External Crates (`GPU-001`..`GPU-011`, `PLAT-001`..`PLAT-007`)**: Dynamically connects to physical **Vulkan 1.3** (`vulkan-1.dll` + `VK_LAYER_KHRONOS_validation` + `VulkanPersistentRtScene` persistent `BLAS`es, non-opaque `RayQuery` **alpha-cutout** primary/shadow/GI traversal, deformable `ALLOW_UPDATE` refits, cached compute PSOs, hardware `VkImage` + `VkSampler` PBR & MSDF atlases, `VK_EXT_mesh_shader` `vkCmdDrawMeshTasksEXT`, and chained `RT -> SVGF -> YCoCg/Bloom/AgX` + `ui_msdf_composite.slang` GPU passes), **DirectX 12 Ultimate** (`dxgi.dll` + `d3d12.dll` + live **DXR 1.1** `BLAS`/`TLAS` construction and SM 6.5 `DXIL` `CreateComputePipelineState` + `TraceRayInline`), and symmetric **Apple Metal 3** (`Metal3Device`), paired with real **Win32** windows and live ECS-to-**WASAPI** 3D audio.
+- **Production 6-DOF Physics, Spaceflight, 3D Binaural/Doppler/Reverb Audio, Animation & GPU VFX (`monorok-jolt`, `monorok-audio`, `monorok-anim`, `monorok-render`)**: `O(N log N)` `BvhAabbTree` broadphase, 15-axis `OBB` SAT + 4-point Sutherland-Hodgman manifold clipping, `GJK + EPA` convex hulls, BVH `TriMesh` & `HeightField` colliders, warm-started 2D Coulomb sequential impulses, swept `CCD`, stair-stepping `CharacterController`, gimbal-lock-free `SpaceflightState6Dof` (Newtonian engine-kill drift + afterburners), and quadratic `compute_ballistic_lead_intercept`; 4-point Hermite resampling, 3D Doppler pitch, 5-ray `JoltWorld` acoustic obstruction, smooth 3D `ReverbZone3D` portal blending, sidechain bus ducking, and `LookaheadTruePeakLimiter`; declarative `AnimStateMachine` + `FABRIK` IK + GPU dual-buffer skinning (`gpu_skinning.slang`) + curl-noise particle/ribbon VFX (`vfx_particles.slang`).
+- **3D NavMesh, RTS Flow Fields, Fog of War, Rollback Netcode & Open-World Streaming (`monorok-ai`, `monorok-core`, `monorok-net`, `monorok-render`, `monorok-scene`, `monorok-ui`)**: Walkable `TriMesh`/`HeightField` `NavMesh` + dynamic AABB obstacle carving + `OffMeshLink`s + A\* + `SSFA` funnel string-pulling, spatial-hashed `ORCA` `CrowdSimulator`, multi-goal RTS `FlowField2D`, Bresenham LOS `FogOfWarGrid`, `SquadFormation`s, integer-only `Q16.16` `Fix32`/`FixVec2` lockstep math, Behavior Trees, and IAUS `UtilityBrain`; GGPO-style deterministic `RollbackSession` + FNV-64 `MRKN` binary UDP protocol; texel-snapped `ClipmapTerrain` + wind `FoliageScatterField` + cylindrical Y-locked 8-way `billboards` + `2:1` isometric destructible `TilemapLayer` + asymmetric temporal eye-adaptation + `WorldPos64` `WorldSectorStreamer`.
 - **Polyglot Scripting v2.0, Live TCP DAP & Studio v2.0 (`monorok-script`, `monorok-studio`, `monorok-ui`)**: Single-source [api/engine.schema.toml](api/engine.schema.toml) (`v2.0.0`, 18 functions) driving `.d.luau` ([api/monorok.d.luau](api/monorok.d.luau)), `#![forbid(unsafe_code)]` `extern "C"` C# bindings ([api/monorok_bindings.cs](api/monorok_bindings.cs)), and `WIT` ([api/monorok.wit](api/monorok.wit)) with `ScriptTimerScheduler` and live `DapTcpServer`; `StudioEditor` v2.0 with 3D per-axis/planar gizmo ray-dragging + grid/angle snapping, marquee multi-selection, undoable inline Inspector field editing, live subsystem docks, GPU UI/MSDF compositing, and `monorok-cli migrate-bevy` + guides for [Bevy](docs/MIGRATE_FROM_BEVY.md), [Unreal Engine](docs/MIGRATE_FROM_UNREAL.md), [Unity](docs/MIGRATE_FROM_UNITY.md), and [Godot](docs/MIGRATE_FROM_GODOT.md).
 
 ## Workspace Layout (24 Crates)
@@ -16,8 +16,8 @@ Monorok/
 ├── rust-toolchain.toml         # Pinned stable toolchain (rustfmt + clippy)
 ├── rustfmt.toml                # Canonical formatting rules
 ├── deny.toml                   # Permissive-only license & advisory policy (cargo-deny)
-├── SPEC.md                     # Numbered testable specification & measured budgets (v3.0)
-├── DESIGN.md                   # Architecture rationale, decisions & open questions (v3.0)
+├── SPEC.md                     # Numbered testable specification & measured budgets (v3.1)
+├── DESIGN.md                   # Architecture rationale, decisions & open questions (v3.1)
 ├── api/                        # engine.schema.toml (v2.0) + generated .d.luau, .cs & .wit bindings
 ├── docs/                       # Generated SCRIPT_API.md + Bevy/Unreal/Unity/Godot migration guides
 ├── shaders/                    # Slang shaders (RT/SVGF/AgX, DXR, skinning, VFX, UI MSDF, terrain)
@@ -46,7 +46,18 @@ Monorok/
 │   ├── monorok-replay/         # Deterministic input journal & bit-exact FNV-64 replay verifier
 │   └── monorok-net/            # GGPO deterministic rollback, MRKN UDP wire codec & interest deltas
 └── games/
-    └── game-bastion/           # Full M0–M4 + v3.0 reference slice (citadel.mrks + bastion_director.luau)
+    └── game-bastion/           # Full M0–M4 + v3.1 reference slice (citadel.mrks + bastion_director.luau)
+```
+
+## Using Monorok Directly from GitHub in External Games
+
+Any Rust game (immersive-sim FPS, planetary open-world RPG, 6-DOF spaceflight sim, isometric squad tactics, or lockstep RTS) can depend directly on `monorok` via Cargo Git with **zero external crates** and automatic built-in `.slang` shader discovery (`monorok::engine_shaders_dir()`):
+
+```toml
+[dependencies]
+monorok = { git = "https://github.com/OctoKeights/Monorok.git" }
+# Optional: include the embeddable 3D level/map editor (`monorok::studio`)
+# monorok = { git = "https://github.com/OctoKeights/Monorok.git", features = ["studio"] }
 ```
 
 ## Quick Start (Rust CLI)

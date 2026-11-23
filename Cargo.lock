@@ -50,6 +50,7 @@ dependencies = [
  "monorok-scene",
  "monorok-script",
  "monorok-shader",
+ "monorok-studio",
  "monorok-ui",
 ]
 

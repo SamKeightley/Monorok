@@ -516,13 +516,14 @@ pub fn run_studio_window(
     let fg_report = FrameGraph::build_tiered_pipeline(&mut gpu, RenderTier::HighEnd, 1280, 720, 64)
         .ok()
         .map(|(fg, _)| fg.compile_with_report().1);
+    let shaders_dir = monorok_shader::builtin_shaders_dir();
     let rt_spirv = if gpu.capabilities().hardware_ray_tracing {
         let mut sc = SlangCompiler::discover();
-        let sh = Path::new("shaders/solari_fullscreen_rt.slang");
+        let sh = shaders_dir.join("solari_fullscreen_rt.slang");
         if sc.is_available() && sh.is_file() {
             sc.compile_file(
-                sh,
-                sh.parent(),
+                &sh,
+                Some(&shaders_dir),
                 "csSolariFullscreenRt",
                 ShaderStage::Compute,
                 ShaderTarget::Spirv1_5,
@@ -537,11 +538,11 @@ pub fn run_studio_window(
     };
     let ui_msdf_spirv = if gpu.is_hardware_backed() {
         let mut sc = SlangCompiler::discover();
-        let sh = Path::new("shaders/ui_msdf_composite.slang");
+        let sh = shaders_dir.join("ui_msdf_composite.slang");
         if sc.is_available() && sh.is_file() {
             sc.compile_file(
-                sh,
-                sh.parent(),
+                &sh,
+                Some(&shaders_dir),
                 "csCompositeUiAndMsdf",
                 ShaderStage::Compute,
                 ShaderTarget::Spirv1_5,

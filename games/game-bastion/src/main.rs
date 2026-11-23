@@ -7,7 +7,11 @@
 //! `ReSTIR` GI/DI + `BLAS`/`TLAS`, Vulkan 1.3 + DirectX 12 Ultimate HALs, and FNV-1a Replay.
 
 use monorok::{
-    ai::{CrowdSimulator, NavMesh, NavMeshBuildConfig},
+    ai::{
+        compute_squad_formation_slots, CrowdSimulator, FlowField2D, FogOfWarGrid, NavMesh,
+        NavMeshBuildConfig, SquadFormation,
+    },
+    engine_shaders_dir,
     net::{NetPacket, NetPayload, RollbackConfig, RollbackSession},
     AppBuilder, Engine, EngineContext, Game, Plugin, SceneEnvironment,
 };
@@ -24,12 +28,13 @@ use monorok_assets::{
     GlbPbrMaterial, MrkPackArchive, MrkPackBuilder,
 };
 use monorok_audio::{
-    compute_multi_ray_obstruction, spatialize_emitter_3d, synthesize_builtin_sfx_bank, AudioBus,
-    AudioListener3d, SpatialAudioGraph, SpatialAudioMixer, SpatialVoiceDesc, DEFAULT_SAMPLE_RATE,
+    compute_multi_ray_obstruction, evaluate_reverb_zones, spatialize_emitter_3d,
+    synthesize_builtin_sfx_bank, AudioBus, AudioListener3d, ReverbZone3D, SpatialAudioGraph,
+    SpatialAudioMixer, SpatialVoiceDesc, DEFAULT_SAMPLE_RATE,
 };
 use monorok_core::{
-    DeterministicRng, FixedClock, Fnv64Hasher, Mat4, MemoryBudgetTracker, Quat, StableId,
-    SubsystemTag, Vec2, Vec3, WorldPos64,
+    DeterministicRng, Fix32, FixVec2, FixedClock, Fnv64Hasher, Mat4, MemoryBudgetTracker, Quat,
+    StableId, SubsystemTag, Vec2, Vec3, WorldPos64,
 };
 use monorok_ecs::{
     query_join_2, AcousticOcclusionSystem, AudioEmitter, CapturePreviousTransformSystem,
@@ -40,10 +45,15 @@ use monorok_input::{
     ActionId, ActionKind, ActionMap, CoyoteTimer, GamepadAxis, InputBuffer, InputSource, KeyCode,
     MouseButton, RawInputState,
 };
-use monorok_jolt::{BodyHandle, CharacterController, JoltWorld, PhysicsSyncBridge, RigidBodyDesc};
+use monorok_jolt::{
+    compute_ballistic_lead_intercept, BodyHandle, CharacterController, JoltWorld,
+    PhysicsSyncBridge, RigidBodyDesc, SpaceflightConfig6Dof, SpaceflightInput,
+    SpaceflightState6Dof,
+};
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
 use monorok_render::{
-    AccelStructureManager, ClipmapTerrain, ColorGradingLut3D, DiagnosticOverlay,
+    adapt_exposure_ev100_temporal, build_3d_billboard_quad, select_8way_sprite_angle,
+    AccelStructureManager, BillboardLockMode, ClipmapTerrain, ColorGradingLut3D, DiagnosticOverlay,
     FoliageScatterField, FrameGraph, FsrTemporalUpscaler, HiZPyramid, MeshletLodDag,
     OverlayTelemetry, ParticleEmitterDesc, PostProcessSettings, PostProcessStack,
     RenderExtractPacket, RenderQualitySettings, RenderTier, RestirReservoir, RestirSample,
@@ -66,8 +76,8 @@ use monorok_shader::{MaterialAsset, MaterialGraph, MaterialNode};
 use monorok_studio::{StudioEditor, StudioSubsystemSummary};
 use monorok_ui::{
     build_default_msdf_atlas, build_ui_gpu_batches, shape_bidi_runs, AccessRole,
-    AccessibilitySettings, CaptionQueue, ColorBlindMode, FontFallbackChain, TextDirection,
-    UiNodeId, UiStyle, UiTree,
+    AccessibilitySettings, CaptionQueue, ColorBlindMode, FontFallbackChain, SpriteBatcher,
+    TextDirection, TilemapLayer, TilemapProjection, UiNodeId, UiStyle, UiTree,
 };
 
 const BASTION_DIRECTOR_LUAU: &str = include_str!("../scripts/bastion_director.luau");
@@ -369,6 +379,86 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
         1.0,
     );
     let _ = build_ui_gpu_batches(&stub_ui, &msdf, None);
+
+    // Exercise v3.1 Genre-Spectrum Pillars: RTS Lockstep (`Fix32`/`FlowField2D`/`FogOfWarGrid`),
+    // 6-DOF Spaceflight + Lead Pip, Isometric Destructible `TilemapLayer`, 8-Way Y-Locked Billboards,
+    // Acoustic `ReverbZone3D`, Temporal Eye-Adaptation, and Git-Dependency Shader Discovery!
+    let _ = engine_shaders_dir();
+    let lockstep_v = FixVec2::new(Fix32::from_int(3), Fix32::from_int(4));
+    assert_eq!(lockstep_v.length(), Fix32::from_int(5));
+    let mut rts_flow = FlowField2D::new(8, 8, 2.0, Vec2::ZERO);
+    rts_flow.compute_for_goals(&[(7, 7)]);
+    let _ = rts_flow.sample_flow_world(2.0, 2.0);
+    let mut fow = FogOfWarGrid::new(8, 8);
+    fow.reveal_sight_radius((2, 2), 4, |x, _z| x == 5);
+    let _ = compute_squad_formation_slots(
+        Vec2::ZERO,
+        Vec2::new(0.0, 1.0),
+        6,
+        1.5,
+        SquadFormation::Wedge,
+    );
+
+    let mut ship = SpaceflightState6Dof::default();
+    ship.step(
+        &SpaceflightConfig6Dof::default(),
+        &SpaceflightInput {
+            throttle_xyz: Vec3::new(0.0, 0.0, 1.0),
+            pitch_yaw_roll: Vec3::new(0.15, -0.2, 0.0),
+            afterburner: true,
+            engine_kill_drift: false,
+        },
+        1.0 / 60.0,
+    );
+    let _ = compute_ballistic_lead_intercept(
+        ship.position,
+        ship.linear_velocity,
+        320.0,
+        Vec3::new(20.0, 4.0, -180.0),
+        Vec3::new(-18.0, 0.0, 12.0),
+    );
+
+    let mut iso_map = TilemapLayer::new(8, 8, 0, 1);
+    iso_map.set_tile(3, 3, 2, 10);
+    let _ = iso_map.apply_explosion_damage(3, 3, 1, 15);
+    let mut sprite_batch = SpriteBatcher::default();
+    let _ = iso_map.emit_visible_sprites(
+        TilemapProjection::IsometricDiamond,
+        Vec2::new(64.0, 32.0),
+        Vec2::new(-512.0, -512.0),
+        Vec2::new(512.0, 512.0),
+        0.25,
+        4,
+        4,
+        &mut sprite_batch,
+    );
+
+    let (_sec8, _sheet5, flip_u) = select_8way_sprite_angle(Vec3::Z, Vec3::X);
+    let _ = build_3d_billboard_quad(
+        Vec3::ZERO,
+        Vec2::new(1.2, 2.0),
+        true,
+        BillboardLockMode::CylindricalYAxis,
+        Vec3::new(0.0, 8.0, 6.0),
+        Vec3::Y,
+        Vec2::ZERO,
+        Vec2::ONE,
+        flip_u,
+    );
+    let _ = evaluate_reverb_zones(
+        &[ReverbZone3D {
+            center: Vec3::ZERO,
+            half_extents: Vec3::splat(6.0),
+            blend_margin_m: 2.0,
+            wet_mix: 0.65,
+            feedback: 0.86,
+            priority: 1,
+        }],
+        Vec3::new(2.0, 1.0, 0.0),
+        0.1,
+        0.4,
+    );
+    let _ = adapt_exposure_ev100_temporal(6.0, 12.0, 3.5, 1.1, 1.0 / 60.0);
 
     (clusters.len(), dag.nodes().len())
 }
