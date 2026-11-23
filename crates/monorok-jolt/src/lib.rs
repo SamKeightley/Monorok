@@ -79,6 +79,46 @@ impl Aabb {
     }
 }
 
+/// Analytical Möller–Trumbore ray vs triangle intersection returning `(distance, face_normal)` (`PHY-001`).
+#[must_use]
+pub fn ray_intersect_triangle(
+    origin: Vec3,
+    dir: Vec3,
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    max_t: f32,
+) -> Option<(f32, Vec3)> {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
+    if det.abs() < 1e-7 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = origin - v0;
+    let u = tvec.dot(pvec) * inv_det;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(e1);
+    let v = dir.dot(qvec) * inv_det;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(qvec) * inv_det;
+    if (0.0..=max_t).contains(&t) {
+        let mut n = e1.cross(e2).normalize_or_zero();
+        if n.dot(dir) > 0.0 {
+            n = -n;
+        }
+        Some((t, n))
+    } else {
+        None
+    }
+}
+
 /// Supported analytical collision primitives (`PHY-001`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ColliderShape {
@@ -300,6 +340,98 @@ impl JoltWorld {
             }
         }
         closest
+    }
+
+    /// Sweeps a sphere of `radius` from `origin` along `direction` up to `max_distance` using
+    /// Minkowski-expanded collider bounds (`PHY-001`).
+    #[must_use]
+    pub fn sweep_sphere(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        direction: Vec3,
+        max_distance: f32,
+    ) -> Option<RayHit> {
+        let dir = direction.normalize_or_zero();
+        let r = radius.max(0.0);
+        if dir == Vec3::ZERO || max_distance <= 0.0 {
+            return None;
+        }
+        let mut closest: Option<RayHit> = None;
+        let mut best_dist = max_distance;
+
+        for (handle, body) in self.bodies.iter() {
+            let candidate = match body.shape {
+                ColliderShape::Sphere { radius: br } => {
+                    let sum_r = br + r;
+                    let oc = origin - body.position;
+                    let b = oc.dot(dir);
+                    let c = oc.dot(oc) - sum_r * sum_r;
+                    let disc = b * b - c;
+                    if disc >= 0.0 {
+                        let t = -b - disc.sqrt();
+                        if (0.0..=best_dist).contains(&t) {
+                            let center_at_hit = origin + dir * t;
+                            Some((t, (center_at_hit - body.position).normalize_or_zero()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                ColliderShape::Box { .. } | ColliderShape::Capsule { .. } => {
+                    let expanded = Aabb::from_center_extents(
+                        body.position,
+                        body.shape.half_extents() + Vec3::splat(r),
+                    );
+                    expanded.cast_ray(origin, dir, best_dist)
+                }
+            };
+            if let Some((dist, normal)) = candidate {
+                if dist <= best_dist {
+                    best_dist = dist;
+                    closest = Some(RayHit {
+                        body: handle,
+                        distance: dist,
+                        point: origin + dir * dist - normal * r,
+                        normal,
+                    });
+                }
+            }
+        }
+        closest
+    }
+
+    /// Casts a ray against an indexed static triangle mesh (`PHY-001`).
+    #[must_use]
+    pub fn cast_ray_trimesh(
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        vertices: &[Vec3],
+        indices: &[u32],
+    ) -> Option<(f32, Vec3)> {
+        let dir = direction.normalize_or_zero();
+        if dir == Vec3::ZERO || max_distance <= 0.0 {
+            return None;
+        }
+        let mut best: Option<(f32, Vec3)> = None;
+        let mut limit = max_distance;
+        for tri in indices.chunks_exact(3) {
+            let (Some(&v0), Some(&v1), Some(&v2)) = (
+                vertices.get(tri[0] as usize),
+                vertices.get(tri[1] as usize),
+                vertices.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            if let Some((t, n)) = ray_intersect_triangle(origin, dir, v0, v1, v2, limit) {
+                limit = t;
+                best = Some((t, n));
+            }
+        }
+        best
     }
 
     fn narrowphase_contact(a: &RigidBodyState, b: &RigidBodyState) -> Option<(Vec3, f32)> {
@@ -636,5 +768,27 @@ mod tests {
             .position
             .distance(world.body(b).unwrap().position);
         assert!((dist - 2.0).abs() < 0.05);
+
+        // Verify analytical sphere sweep & Möller–Trumbore trimesh raycast (`PHY-001`).
+        let swept = world
+            .sweep_sphere(Vec3::new(8.0, 5.0, 0.0), 0.5, -Vec3::Y, 10.0)
+            .unwrap();
+        assert!((swept.distance - 4.5).abs() < 1e-3);
+
+        let verts = [
+            Vec3::new(-2.0, 0.0, -2.0),
+            Vec3::new(2.0, 0.0, -2.0),
+            Vec3::new(0.0, 0.0, 2.0),
+        ];
+        let tri_hit = JoltWorld::cast_ray_trimesh(
+            Vec3::new(0.0, 3.0, 0.0),
+            -Vec3::Y,
+            10.0,
+            &verts,
+            &[0, 1, 2],
+        )
+        .unwrap();
+        assert!((tri_hit.0 - 3.0).abs() < 1e-4);
+        assert_eq!(tri_hit.1, Vec3::Y);
     }
 }

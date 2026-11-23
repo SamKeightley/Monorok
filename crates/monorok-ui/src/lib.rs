@@ -3,6 +3,13 @@
 //! (`TXT-002`), hot-reloadable localization `StringTable` (`A11Y-001`), and resolution-independent
 //! retained Flexbox UI layout + `AccessRole` semantic accessibility tree (`UI-001`, `A11Y-002`).
 
+pub mod text_bidi;
+
+pub use text_bidi::{
+    expand_nine_slice_sprites, shape_bidi_runs, FontFallbackChain, PluralCategory, ShapedTextRun,
+    TextDirection,
+};
+
 use std::collections::BTreeMap;
 
 use monorok_core::{Vec2, Vec4};
@@ -733,5 +740,36 @@ mod tests {
         assert_eq!(captions.active_captions().len(), 1);
         captions.tick(2.0);
         assert_eq!(captions.active_captions(), &[]);
+
+        // Verify BiDi run shaping (`TXT-001`), 9-slice (`REN-L01`), and pluralization (`A11Y-001`).
+        let runs = shape_bidi_runs(
+            "Quest \u{05E9}\u{05DC}\u{05D5}\u{05DD}!",
+            TextDirection::Ltr,
+            &FontFallbackChain::default(),
+        );
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[1].direction, TextDirection::Rtl);
+        assert_eq!(runs[1].font_slot, 1);
+
+        let nine = expand_nine_slice_sprites(
+            ComputedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0,
+            },
+            12.0,
+            0.25,
+            Vec4::new(1.0, 1.0, 1.0, 1.0),
+            0,
+            0,
+            1,
+        );
+        assert!((nine[4].size.x - 176.0).abs() < 1e-4);
+
+        strings.insert("en-AU", "loot.shard.one", "{count} obsidian shard");
+        strings.insert("en-AU", "loot.shard.other", "{count} obsidian shards");
+        assert_eq!(strings.format_plural("loot.shard", 1), "1 obsidian shard");
+        assert_eq!(strings.format_plural("loot.shard", 5), "5 obsidian shards");
     }
 }

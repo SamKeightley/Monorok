@@ -339,6 +339,131 @@ pub fn inertialize_pose_step(
     }
 }
 
+/// Per-joint `[0.0, 1.0]` weight mask for layered upper-body / additive blending (`ANIM-002`).
+#[derive(Clone, Debug, Default)]
+pub struct BoneMask {
+    pub weights: Vec<f32>,
+}
+
+impl BoneMask {
+    #[must_use]
+    pub fn uniform(joint_count: usize, weight: f32) -> Self {
+        Self {
+            weights: vec![weight.clamp(0.0, 1.0); joint_count],
+        }
+    }
+
+    pub fn set_bone_weight(&mut self, bone: BoneId, weight: f32) {
+        if let Some(slot) = self.weights.get_mut(bone.0 as usize) {
+            *slot = weight.clamp(0.0, 1.0);
+        }
+    }
+}
+
+/// Layers `overlay_pose` onto `base_pose` modulated per joint by `mask * layer_weight` (`ANIM-002`).
+pub fn blend_masked_poses(
+    base_pose: &[Transform],
+    overlay_pose: &[Transform],
+    mask: &BoneMask,
+    layer_weight: f32,
+    out_pose: &mut Vec<Transform>,
+) {
+    let count = base_pose.len().min(overlay_pose.len());
+    let lw = layer_weight.clamp(0.0, 1.0);
+    out_pose.clear();
+    out_pose.reserve(count);
+    for i in 0..count {
+        let w = mask.weights.get(i).copied().unwrap_or(0.0) * lw;
+        out_pose.push(base_pose[i].interpolate(&overlay_pose[i], w));
+    }
+}
+
+/// 2D inverse-distance-weighted directional locomotion blend space (`(strafe, forward)`, `ANIM-002`).
+#[derive(Clone, Debug, Default)]
+pub struct BlendSpace2D {
+    samples: Vec<([f32; 2], AnimationClip)>,
+}
+
+impl BlendSpace2D {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            samples: Vec::new(),
+        }
+    }
+
+    pub fn add_sample(&mut self, x: f32, y: f32, clip: AnimationClip) {
+        self.samples.push(([x, y], clip));
+    }
+
+    pub fn sample(
+        &self,
+        skeleton: &Skeleton,
+        param_x: f32,
+        param_y: f32,
+        time_sec: f32,
+        out_pose: &mut Vec<Transform>,
+    ) {
+        if self.samples.is_empty() {
+            *out_pose = skeleton.rest_pose();
+            return;
+        }
+        let mut weights = Vec::with_capacity(self.samples.len());
+        let mut w_sum = 0.0_f32;
+        for (idx, &(pt, _)) in self.samples.iter().enumerate() {
+            let dx = param_x - pt[0];
+            let dy = param_y - pt[1];
+            let d2 = dx * dx + dy * dy;
+            if d2 < 1e-6 {
+                self.samples[idx]
+                    .1
+                    .sample(skeleton, time_sec, true, out_pose);
+                return;
+            }
+            let w = 1.0 / d2;
+            weights.push(w);
+            w_sum += w;
+        }
+
+        self.samples[0].1.sample(skeleton, time_sec, true, out_pose);
+        let mut accum_w = weights[0];
+        let mut scratch = Vec::new();
+        for (idx, (_, clip)) in self.samples.iter().enumerate().skip(1) {
+            let w = weights[idx];
+            if w <= 0.0 {
+                continue;
+            }
+            clip.sample(skeleton, time_sec, true, &mut scratch);
+            let t = w / (accum_w + w).max(1e-6);
+            for (dst, src) in out_pose.iter_mut().zip(scratch.iter()) {
+                *dst = dst.interpolate(src, t);
+            }
+            accum_w += w;
+        }
+        let _ = w_sum;
+    }
+}
+
+/// Extracts root-joint (`BoneId(0)`) translation and rotation delta between `prev_time_sec` and `curr_time_sec` (`ANIM-002`).
+#[must_use]
+pub fn extract_root_motion_delta(
+    clip: &AnimationClip,
+    skeleton: &Skeleton,
+    prev_time_sec: f32,
+    curr_time_sec: f32,
+) -> (Vec3, Quat) {
+    let mut prev_pose = Vec::new();
+    let mut curr_pose = Vec::new();
+    clip.sample(skeleton, prev_time_sec, false, &mut prev_pose);
+    clip.sample(skeleton, curr_time_sec, false, &mut curr_pose);
+    let (Some(p0), Some(p1)) = (prev_pose.first(), curr_pose.first()) else {
+        return (Vec3::ZERO, Quat::IDENTITY);
+    };
+    let delta_pos = p1.position - p0.position;
+    let delta_rot = (p1.rotation * p0.rotation.conjugate()).normalize();
+    (delta_pos, delta_rot)
+}
+
 /// Solves a cone-clamped, exponentially damped right-handed `-Z`-forward Look-At rotation (`ANIM-004`).
 #[must_use]
 pub fn solve_damped_look_at_quat(
@@ -581,5 +706,54 @@ mod tests {
         );
         let gazed = look_q * Vec3::NEG_Z;
         assert!(gazed.x > 0.3 && gazed.z < -0.3);
+    }
+
+    #[test]
+    fn bone_masks_2d_blend_spaces_and_root_motion_extract_accurately() {
+        let mut skel = Skeleton::new();
+        let root = skel
+            .add_joint("Pelvis", None, Transform::IDENTITY, Mat4::IDENTITY)
+            .unwrap();
+        let knee = skel
+            .add_joint(
+                "Shin",
+                Some(root),
+                Transform::from_xyz(0.0, 1.0, 0.0),
+                Mat4::IDENTITY,
+            )
+            .unwrap();
+        let blended = vec![Transform::IDENTITY, Transform::from_xyz(0.5, 1.0, 0.0)];
+
+        // Verify BoneMask, BlendSpace2D, and root-motion extraction (`ANIM-002`).
+        let mut mask = BoneMask::uniform(skel.len(), 0.0);
+        mask.set_bone_weight(knee, 1.0);
+        let mut masked_out = Vec::new();
+        blend_masked_poses(&skel.rest_pose(), &blended, &mask, 1.0, &mut masked_out);
+        assert!((masked_out[knee.0 as usize].position.x - 0.5).abs() < 1e-4);
+
+        let mut bs2d = BlendSpace2D::new();
+        bs2d.add_sample(0.0, 0.0, AnimationClip::new("Stand", 1.0));
+        bs2d.add_sample(1.0, 0.0, AnimationClip::new("StrafeR", 1.0));
+        let mut p2d = Vec::new();
+        bs2d.sample(&skel, 0.5, 0.0, 0.25, &mut p2d);
+        assert_eq!(p2d.len(), 2);
+
+        let mut root_clip = AnimationClip::new("RootAdvance", 1.0);
+        root_clip.tracks.push(BoneTrack {
+            bone: root,
+            translations: vec![
+                Keyframe {
+                    time_sec: 0.0,
+                    value: Vec3::ZERO,
+                },
+                Keyframe {
+                    time_sec: 1.0,
+                    value: Vec3::new(0.0, 0.0, -3.0),
+                },
+            ],
+            rotations: Vec::new(),
+        });
+        let (rm_pos, _rm_rot) = extract_root_motion_delta(&root_clip, &skel, 0.0, 0.5);
+        assert!((rm_pos.z + 1.5).abs() < 1e-4);
     }
 }

@@ -210,3 +210,96 @@ impl SaveMigrationRegistry {
         save.schema_version == self.current_version
     }
 }
+
+// ============================================================================
+// Binary `.mrk` `SceneBinary` Payload Compiler (`SER-001`)
+// ============================================================================
+
+/// Compiles `scene` into a compact little-endian binary `SceneBinary` payload ready to wrap in a
+/// 64B-aligned `.mrk` container (`SER-001`).
+#[must_use]
+pub fn encode_scene_binary_payload(scene: &Scene) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128 + scene.nodes().len() * 64);
+    out.extend_from_slice(b"MSCB");
+    out.extend_from_slice(&scene.id.0.to_le_bytes());
+
+    let write_str = |buf: &mut Vec<u8>, s: &str| {
+        let b = s.as_bytes();
+        buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        buf.extend_from_slice(b);
+    };
+    write_str(&mut out, &scene.name);
+    write_str(&mut out, &scene.asset_pack);
+
+    let non_root = scene.nodes().len().saturating_sub(1) as u32;
+    out.extend_from_slice(&non_root.to_le_bytes());
+    for node in scene.nodes().iter().skip(1) {
+        out.extend_from_slice(&node.parent.unwrap_or(0).to_le_bytes());
+        out.push(u8::from(node.active));
+        for f in [
+            node.local_transform.position.x,
+            node.local_transform.position.y,
+            node.local_transform.position.z,
+            node.local_transform.rotation.x,
+            node.local_transform.rotation.y,
+            node.local_transform.rotation.z,
+            node.local_transform.rotation.w,
+            node.local_transform.scale.x,
+            node.local_transform.scale.y,
+            node.local_transform.scale.z,
+        ] {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        write_str(&mut out, &node.name);
+    }
+    out
+}
+
+/// Rehydrates a [`Scene`] from a compiled binary `SceneBinary` payload (`SER-001`).
+///
+/// # Errors
+/// Returns [`SceneError`] if payload framing or hierarchy indices are invalid.
+pub fn decode_scene_binary_payload(bytes: &[u8]) -> Result<Scene, SceneError> {
+    if bytes.len() < 16 || &bytes[0..4] != b"MSCB" {
+        return Err(SceneError::NodeNotFound(0));
+    }
+    let scene_id = SceneId(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]));
+    let mut pos = 8usize;
+
+    let read_str = |pos: &mut usize| -> Option<String> {
+        let len_slice = bytes.get(*pos..*pos + 2)?;
+        let len = u16::from_le_bytes([len_slice[0], len_slice[1]]) as usize;
+        *pos += 2;
+        let str_slice = bytes.get(*pos..*pos + len)?;
+        *pos += len;
+        Some(String::from_utf8_lossy(str_slice).into_owned())
+    };
+    let scene_name = read_str(&mut pos).ok_or(SceneError::NodeNotFound(0))?;
+    let asset_pack = read_str(&mut pos).ok_or(SceneError::NodeNotFound(0))?;
+    let cnt_slice = bytes.get(pos..pos + 4).ok_or(SceneError::NodeNotFound(0))?;
+    let count = u32::from_le_bytes([cnt_slice[0], cnt_slice[1], cnt_slice[2], cnt_slice[3]]);
+    pos += 4;
+
+    let mut scene = Scene::new(scene_id, scene_name, asset_pack);
+    for _ in 0..count {
+        let hdr = bytes
+            .get(pos..pos + 45)
+            .ok_or(SceneError::NodeNotFound(0))?;
+        let parent = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let active = hdr[4] != 0;
+        let read_f32 = |idx: usize| -> f32 {
+            let off = 5 + idx * 4;
+            f32::from_le_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]])
+        };
+        let tr = Transform {
+            position: Vec3::new(read_f32(0), read_f32(1), read_f32(2)),
+            rotation: Quat::new(read_f32(3), read_f32(4), read_f32(5), read_f32(6)).normalize(),
+            scale: Vec3::new(read_f32(7), read_f32(8), read_f32(9)),
+        };
+        pos += 45;
+        let name = read_str(&mut pos).ok_or(SceneError::NodeNotFound(0))?;
+        let nid = scene.add_child_node(parent, name, tr, None)?;
+        scene.set_node_active(nid, active)?;
+    }
+    Ok(scene)
+}
