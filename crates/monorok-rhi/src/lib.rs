@@ -5,6 +5,10 @@
 //! All GPU resources are referenced through strongly typed generational handles (`HND-003`) so
 //! buffers, textures, and pipelines cannot be accidentally transposed at compile time.
 
+pub mod heap;
+
+pub use heap::{GpuHeapSubAllocator, GpuSubAllocation};
+
 use std::error::Error;
 use std::fmt;
 
@@ -308,4 +312,33 @@ pub trait GraphicsDevice: Send + Sync {
     /// # Errors
     /// Returns [`RhiError::DeviceLost`] if submission fails due to a driver reset.
     fn submit_and_present(&mut self, encoder: Self::Encoder) -> Result<u64, RhiError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_heap_sub_allocator_aligns_coalesces_and_tracks_vram_pressure() {
+        let mut heap = GpuHeapSubAllocator::new(1024 * 1024, 512 * 1024);
+        let a = heap.allocate(10_000).unwrap();
+        let b = heap.allocate(70_000).unwrap();
+        assert_eq!(a.offset_bytes, 0);
+        assert_eq!(a.aligned_size_bytes, 64 * 1024);
+        assert_eq!(b.offset_bytes, 64 * 1024);
+        assert_eq!(b.aligned_size_bytes, 128 * 1024);
+        assert!(!heap.is_over_vram_budget());
+
+        heap.notify_os_vram_budget(128 * 1024);
+        assert!(heap.is_over_vram_budget());
+
+        heap.free(a);
+        heap.free(b);
+        assert_eq!(heap.used_bytes(), 0);
+        assert_eq!(heap.high_water_bytes(), 192 * 1024);
+
+        // Coalesced free list allows allocating the full 1 MiB capacity in one block.
+        let full = heap.allocate(1024 * 1024).unwrap();
+        assert_eq!(full.offset_bytes, 0);
+    }
 }
