@@ -418,6 +418,168 @@ impl SlangCompiler {
         let _ = std::fs::remove_file(&temp_src);
         res
     }
+
+    /// Persists all cached shader/PSO blobs to disk keyed by `(vendor_id, device_id, driver_version)`
+    /// with FNV-64 integrity verification (`GPU-011`).
+    ///
+    /// # Errors
+    /// Returns [`ShaderError::IoFailure`] if writing the cache file fails.
+    pub fn save_disk_cache(
+        &self,
+        cache_dir: &Path,
+        vendor_id: u32,
+        device_id: u32,
+        driver_version: u32,
+    ) -> Result<PathBuf, ShaderError> {
+        std::fs::create_dir_all(cache_dir).map_err(|e| ShaderError::IoFailure {
+            path: cache_dir.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        let file_path = cache_dir.join(format!(
+            "pso_cache_{vendor_id:04x}_{device_id:04x}_{driver_version:08x}.mrkpso"
+        ));
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"MPSO");
+        payload.extend_from_slice(&vendor_id.to_le_bytes());
+        payload.extend_from_slice(&device_id.to_le_bytes());
+        payload.extend_from_slice(&driver_version.to_le_bytes());
+        payload.extend_from_slice(&(self.cache.len() as u32).to_le_bytes());
+
+        for blob in self.cache.values() {
+            payload.extend_from_slice(&blob.source_fnv64.to_le_bytes());
+            let target_id: u8 = match blob.target {
+                ShaderTarget::Spirv1_5 => 0,
+                ShaderTarget::DxilSm6_6 => 1,
+                ShaderTarget::MetalMsl => 2,
+            };
+            let stage_id: u8 = match blob.stage {
+                ShaderStage::Vertex => 0,
+                ShaderStage::Fragment => 1,
+                ShaderStage::Compute => 2,
+                ShaderStage::Mesh => 3,
+                ShaderStage::RayGen => 4,
+            };
+            payload.push(target_id);
+            payload.push(stage_id);
+            let ep_bytes = blob.entry_point.as_bytes();
+            payload.extend_from_slice(&(ep_bytes.len() as u16).to_le_bytes());
+            payload.extend_from_slice(ep_bytes);
+            payload.extend_from_slice(&(blob.bytecode.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&blob.bytecode);
+        }
+
+        let mut hasher = Fnv64Hasher::new();
+        hasher.write_bytes(&payload);
+        payload.extend_from_slice(&hasher.finish().to_le_bytes());
+
+        std::fs::write(&file_path, &payload).map_err(|e| ShaderError::IoFailure {
+            path: file_path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        Ok(file_path)
+    }
+
+    /// Loads a PCI/driver-keyed shader cache from disk (`GPU-011`), returning the number of restored blobs.
+    ///
+    /// # Errors
+    /// Returns [`ShaderError::IoFailure`] if reading or checksum verification fails.
+    pub fn load_disk_cache(
+        &mut self,
+        cache_dir: &Path,
+        vendor_id: u32,
+        device_id: u32,
+        driver_version: u32,
+    ) -> Result<usize, ShaderError> {
+        let file_path = cache_dir.join(format!(
+            "pso_cache_{vendor_id:04x}_{device_id:04x}_{driver_version:08x}.mrkpso"
+        ));
+        if !file_path.is_file() {
+            return Ok(0);
+        }
+        let bytes = std::fs::read(&file_path).map_err(|e| ShaderError::IoFailure {
+            path: file_path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        if bytes.len() < 28 || &bytes[0..4] != b"MPSO" {
+            return Err(ShaderError::IoFailure {
+                path: file_path.display().to_string(),
+                detail: "corrupt MPSO header".to_string(),
+            });
+        }
+        let body_end = bytes.len() - 8;
+        let mut expected_bytes = [0u8; 8];
+        expected_bytes.copy_from_slice(&bytes[body_end..]);
+        let expected_hash = u64::from_le_bytes(expected_bytes);
+        let mut hasher = Fnv64Hasher::new();
+        hasher.write_bytes(&bytes[..body_end]);
+        if hasher.finish() != expected_hash {
+            return Err(ShaderError::IoFailure {
+                path: file_path.display().to_string(),
+                detail: "MPSO FNV-64 checksum mismatch".to_string(),
+            });
+        }
+
+        let count = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        let mut pos = 20usize;
+        let mut loaded = 0usize;
+
+        for _ in 0..count {
+            if pos + 12 > body_end {
+                break;
+            }
+            let mut fnv_b = [0u8; 8];
+            fnv_b.copy_from_slice(&bytes[pos..pos + 8]);
+            let source_fnv64 = u64::from_le_bytes(fnv_b);
+            let target = match bytes[pos + 8] {
+                1 => ShaderTarget::DxilSm6_6,
+                2 => ShaderTarget::MetalMsl,
+                _ => ShaderTarget::Spirv1_5,
+            };
+            let stage = match bytes[pos + 9] {
+                0 => ShaderStage::Vertex,
+                1 => ShaderStage::Fragment,
+                3 => ShaderStage::Mesh,
+                4 => ShaderStage::RayGen,
+                _ => ShaderStage::Compute,
+            };
+            let ep_len = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]) as usize;
+            pos += 12;
+            if pos + ep_len + 4 > body_end {
+                break;
+            }
+            let entry_point = String::from_utf8_lossy(&bytes[pos..pos + ep_len]).into_owned();
+            pos += ep_len;
+            let bc_len =
+                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            pos += 4;
+            if pos + bc_len > body_end {
+                break;
+            }
+            let bytecode = bytes[pos..pos + bc_len].to_vec();
+            pos += bc_len;
+
+            let key = CacheKey {
+                source_fnv64,
+                entry_point: entry_point.clone(),
+                target,
+            };
+            self.cache.insert(
+                key,
+                CompiledShaderBlob {
+                    entry_point,
+                    target,
+                    stage,
+                    source_fnv64,
+                    reload_generation: 1,
+                    bytecode,
+                },
+            );
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +665,17 @@ mod tests {
             )
             .unwrap();
         assert!(motion_spv.bytecode.len() >= 64);
+
+        let sky_spv = compiler
+            .compile_file(
+                &shaders_dir.join("sky_post.slang"),
+                Some(&shaders_dir),
+                "csSkyAndTonemap",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(sky_spv.bytecode.len() >= 64);
     }
 
     #[test]
@@ -579,6 +752,21 @@ mod tests {
             )
             .unwrap();
         assert!(restir_spv.bytecode.len() >= 64);
+
+        // Verify PCI/driver-keyed persistent disk PSO/shader cache (`GPU-011`).
+        let temp_cache = std::env::temp_dir().join("monorok_pso_disk_cache_test");
+        let _ = std::fs::remove_dir_all(&temp_cache);
+        let saved_file = compiler
+            .save_disk_cache(&temp_cache, 0x10DE, 0x2C05, 0x0057_4000)
+            .unwrap();
+        assert!(saved_file.is_file());
+
+        let mut cold_compiler = SlangCompiler::discover();
+        let restored = cold_compiler
+            .load_disk_cache(&temp_cache, 0x10DE, 0x2C05, 0x0057_4000)
+            .unwrap();
+        assert_eq!(restored, 3);
+        let _ = std::fs::remove_dir_all(&temp_cache);
     }
 
     #[test]

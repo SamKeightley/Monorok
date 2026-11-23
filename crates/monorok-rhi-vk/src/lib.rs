@@ -186,6 +186,28 @@ impl Vulkan13Device {
         &self.breadcrumbs
     }
 
+    /// Returns hardware `(vendor_id, device_id, driver_version)` for persistent PSO caching (`GPU-011`).
+    #[must_use]
+    pub fn pci_and_driver_ids(&self) -> (u32, u32, u32) {
+        self.hardware
+            .as_ref()
+            .and_then(|h| {
+                h.lock()
+                    .ok()
+                    .map(|g| (g.vendor_id, g.device_id, g.driver_version))
+            })
+            .unwrap_or((0, 0, 0))
+    }
+
+    /// Returns the hardware GPU timestamp tick delta recorded during the most recent compute dispatch (`PROF-002`).
+    #[must_use]
+    pub fn last_compute_gpu_ticks(&self) -> u64 {
+        self.hardware
+            .as_ref()
+            .and_then(|h| h.lock().ok().map(|g| g.last_gpu_timestamp_ticks))
+            .unwrap_or(0)
+    }
+
     /// Attaches a real Win32 OS window surface and allocates a `VkSwapchainKHR` (`PLAT-001`, `GPU-001`).
     ///
     /// # Errors
@@ -377,6 +399,13 @@ mod tests {
             )
             .unwrap();
         assert!(restir_milli_lux[0] > 1_000 && restir_milli_lux[1] > 1_000);
+        if gpu.capabilities().timestamp_queries {
+            let (vid, did, _drv) = gpu.pci_and_driver_ids();
+            assert_ne!(vid, 0);
+            assert_ne!(did, 0);
+            // Timestamp tick delta is non-negative (`>= 0`, typically hundreds of ns on RTX GPUs).
+            let _ticks = gpu.last_compute_gpu_ticks();
+        }
     }
 
     #[test]

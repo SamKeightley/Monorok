@@ -39,6 +39,7 @@ mod imp {
     type VkSurfaceKHR = u64;
     type VkSwapchainKHR = u64;
     type VkImage = u64;
+    type VkQueryPool = u64;
     type VkResult = i32;
 
     const VK_SUCCESS: VkResult = 0;
@@ -74,9 +75,14 @@ mod imp {
     const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1_000_001_002;
     const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x0000_0001;
     const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x0000_0001;
+    const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0000_0800;
     const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x0000_1000;
     const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 0x0000_2000;
     const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x0000_1000;
+
+    const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
+    const VK_QUERY_RESULT_64_BIT: u32 = 0x0000_0001;
+    const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x0000_0002;
 
     const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
     const VK_PRESENT_MODE_MAILBOX_KHR: u32 = 1;
@@ -90,6 +96,7 @@ mod imp {
     const STYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
     const STYPE_FENCE_CREATE_INFO: u32 = 8;
     const STYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
+    const STYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
     const STYPE_BUFFER_CREATE_INFO: u32 = 12;
     const STYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
     const STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
@@ -773,6 +780,25 @@ mod imp {
             u32,
             *const VkImageSubresourceRange,
         ),
+        create_query_pool: unsafe extern "system" fn(
+            VkDevice,
+            *const VkQueryPoolCreateInfo,
+            *const c_void,
+            *mut VkQueryPool,
+        ) -> VkResult,
+        destroy_query_pool: unsafe extern "system" fn(VkDevice, VkQueryPool, *const c_void),
+        get_query_pool_results: unsafe extern "system" fn(
+            VkDevice,
+            VkQueryPool,
+            u32,
+            u32,
+            usize,
+            *mut c_void,
+            u64,
+            u32,
+        ) -> VkResult,
+        cmd_reset_query_pool: unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32),
+        cmd_write_timestamp: unsafe extern "system" fn(VkCommandBuffer, u32, VkQueryPool, u32),
         create_swapchain_khr: Option<
             unsafe extern "system" fn(
                 VkDevice,
@@ -800,6 +826,16 @@ mod imp {
             Option<unsafe extern "system" fn(VkQueue, *const VkPresentInfoKHR) -> VkResult>,
     }
 
+    #[repr(C)]
+    struct VkQueryPoolCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: u32,
+        query_type: u32,
+        query_count: u32,
+        pipeline_statistics: u32,
+    }
+
     struct SwapchainState {
         surface: VkSurfaceKHR,
         swapchain: VkSwapchainKHR,
@@ -819,10 +855,15 @@ mod imp {
         command_pool: VkCommandPool,
         command_buffer: VkCommandBuffer,
         timeline_semaphore: VkSemaphore,
+        timestamp_pool: VkQueryPool,
         swapchain: Option<SwapchainState>,
         inst_fns: VkInstanceFns,
         dev_fns: VkDeviceFns,
         pub(crate) adapter_name: String,
+        pub(crate) vendor_id: u32,
+        pub(crate) device_id: u32,
+        pub(crate) driver_version: u32,
+        pub(crate) last_gpu_timestamp_ticks: u64,
         pub(crate) capabilities: DeviceCapabilities,
         pub(crate) validation_enabled: bool,
     }
@@ -1361,6 +1402,27 @@ mod imp {
                 )
             };
 
+            let mut timestamp_pool: VkQueryPool = 0;
+            if capabilities.timestamp_queries {
+                let qp_ci = VkQueryPoolCreateInfo {
+                    s_type: STYPE_QUERY_POOL_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    query_type: VK_QUERY_TYPE_TIMESTAMP,
+                    query_count: 2,
+                    pipeline_statistics: 0,
+                };
+                // SAFETY: Creates 2-slot hardware timestamp query pool (`PROF-002`).
+                let _ = unsafe {
+                    (dev_fns.create_query_pool)(
+                        device,
+                        addr_of!(qp_ci),
+                        null(),
+                        addr_of_mut!(timestamp_pool),
+                    )
+                };
+            }
+
             let _ = VK_QUEUE_TRANSFER_BIT;
             Some(Self {
                 module,
@@ -1373,10 +1435,15 @@ mod imp {
                 command_pool,
                 command_buffer,
                 timeline_semaphore,
+                timestamp_pool,
                 swapchain: None,
                 inst_fns,
                 dev_fns,
                 adapter_name,
+                vendor_id: chosen_props.vendor_id,
+                device_id: chosen_props.device_id,
+                driver_version: chosen_props.driver_version,
+                last_gpu_timestamp_ticks: 0,
                 capabilities,
                 validation_enabled,
             })
@@ -1446,6 +1513,11 @@ mod imp {
                     cmd_dispatch: load_dev_fn(gdpa, dev, c"vkCmdDispatch")?,
                     cmd_pipeline_barrier: load_dev_fn(gdpa, dev, c"vkCmdPipelineBarrier")?,
                     cmd_clear_color_image: load_dev_fn(gdpa, dev, c"vkCmdClearColorImage")?,
+                    create_query_pool: load_dev_fn(gdpa, dev, c"vkCreateQueryPool")?,
+                    destroy_query_pool: load_dev_fn(gdpa, dev, c"vkDestroyQueryPool")?,
+                    get_query_pool_results: load_dev_fn(gdpa, dev, c"vkGetQueryPoolResults")?,
+                    cmd_reset_query_pool: load_dev_fn(gdpa, dev, c"vkCmdResetQueryPool")?,
+                    cmd_write_timestamp: load_dev_fn(gdpa, dev, c"vkCmdWriteTimestamp")?,
                     create_swapchain_khr: has_swapchain
                         .then(|| load_dev_fn(gdpa, dev, c"vkCreateSwapchainKHR"))
                         .flatten(),
@@ -2289,6 +2361,20 @@ mod imp {
                         self.command_buffer,
                         addr_of!(begin_info),
                     );
+                    if self.timestamp_pool != 0 {
+                        (self.dev_fns.cmd_reset_query_pool)(
+                            self.command_buffer,
+                            self.timestamp_pool,
+                            0,
+                            2,
+                        );
+                        (self.dev_fns.cmd_write_timestamp)(
+                            self.command_buffer,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            self.timestamp_pool,
+                            0,
+                        );
+                    }
                     (self.dev_fns.cmd_bind_pipeline)(
                         self.command_buffer,
                         VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -2310,6 +2396,14 @@ mod imp {
                         1,
                         1,
                     );
+                    if self.timestamp_pool != 0 {
+                        (self.dev_fns.cmd_write_timestamp)(
+                            self.command_buffer,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            self.timestamp_pool,
+                            1,
+                        );
+                    }
                     let _ = (self.dev_fns.end_command_buffer)(self.command_buffer);
 
                     let timeline_submit = VkTimelineSemaphoreSubmitInfo {
@@ -2346,6 +2440,23 @@ mod imp {
                         addr_of!(wait_info),
                         2_000_000_000,
                     );
+
+                    if self.timestamp_pool != 0 {
+                        let mut ts = [0u64; 2];
+                        if (self.dev_fns.get_query_pool_results)(
+                            self.device,
+                            self.timestamp_pool,
+                            0,
+                            2,
+                            size_of::<[u64; 2]>(),
+                            ts.as_mut_ptr().cast::<c_void>(),
+                            size_of::<u64>() as u64,
+                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+                        ) == VK_SUCCESS
+                        {
+                            self.last_gpu_timestamp_ticks = ts[1].saturating_sub(ts[0]);
+                        }
+                    }
 
                     let mut mapped: *mut c_void = null_mut();
                     if (self.dev_fns.map_memory)(
@@ -2409,6 +2520,9 @@ mod imp {
             // SAFETY: Waits for GPU idle and destroys Vulkan resources in strict reverse creation order.
             unsafe {
                 let _ = (self.dev_fns.device_wait_idle)(self.device);
+                if self.timestamp_pool != 0 {
+                    (self.dev_fns.destroy_query_pool)(self.device, self.timestamp_pool, null());
+                }
                 if self.command_pool != 0 {
                     (self.dev_fns.destroy_command_pool)(self.device, self.command_pool, null());
                 }
@@ -2435,6 +2549,10 @@ mod imp {
 
     pub(crate) struct VulkanHardwareRuntime {
         pub(crate) adapter_name: String,
+        pub(crate) vendor_id: u32,
+        pub(crate) device_id: u32,
+        pub(crate) driver_version: u32,
+        pub(crate) last_gpu_timestamp_ticks: u64,
         pub(crate) capabilities: DeviceCapabilities,
         pub(crate) validation_enabled: bool,
     }
