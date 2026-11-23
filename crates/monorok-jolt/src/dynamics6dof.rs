@@ -2,7 +2,7 @@
 //! lever-arm contact impulses `r × J`, `LockedAxes`), 32-bit `CollisionLayers`, `CollisionEvent`s,
 //! `SpatialQueryFilter`, and `Fixed`/`Spherical`/`Revolute`/`Prismatic` joints (`PHY-004`..`PHY-007`).
 
-use monorok_core::{Quat, Vec3};
+use monorok_core::{Quat, Vec2, Vec3};
 
 use crate::{BodyHandle, ColliderShape, ContactManifold, RigidBodyState};
 
@@ -124,6 +124,11 @@ pub fn compute_local_inv_inertia(shape: ColliderShape, inv_mass: f32) -> Vec3 {
             let ixz = ((mass / 12.0) * (3.0 * r2 + h_total * h_total)).max(1e-5);
             Vec3::new(1.0 / ixz, 1.0 / iy, 1.0 / ixz)
         }
+        ColliderShape::ConvexHull { .. } => {
+            let inertia = (0.4 * mass * 0.25).max(1e-5);
+            Vec3::splat(1.0 / inertia)
+        }
+        ColliderShape::TriMesh { .. } | ColliderShape::HeightField { .. } => Vec3::ZERO,
     }
 }
 
@@ -371,18 +376,27 @@ fn effective_friction_arm(
     r * scale
 }
 
-/// Solves a single 6-DOF normal + Coulomb tangential contact impulse with lever-arm torque (`PHY-004`).
-pub(crate) fn solve_6dof_contact_impulse(
+#[must_use]
+pub(crate) fn manifold_tangent_basis(normal: Vec3) -> (Vec3, Vec3) {
+    let ref_axis = if normal.x.abs() < 0.9 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let t1 = normal.cross(ref_axis).normalize_or_zero();
+    let t2 = normal.cross(t1).normalize_or_zero();
+    (t1, t2)
+}
+
+/// Applies cached previous-frame normal and tangential impulses at substep start (`PHY-004`).
+pub(crate) fn apply_manifold_warmstart(
     m: &ContactManifold,
     a: &mut RigidBodyState,
     b: &mut RigidBodyState,
 ) {
-    let inv_mass_sum = a.inv_mass + b.inv_mass;
-    if inv_mass_sum <= 0.0 {
+    if a.inv_mass + b.inv_mass <= 0.0 {
         return;
     }
-    let r_a = m.contact_point - a.position;
-    let r_b = m.contact_point - b.position;
     let i_a = world_inv_inertia_tensor(
         a.orientation,
         a.locked_axes.filter_angular(a.inv_inertia_local),
@@ -391,62 +405,139 @@ pub(crate) fn solve_6dof_contact_impulse(
         b.orientation,
         b.locked_axes.filter_angular(b.inv_inertia_local),
     );
+    let (t1, t2) = manifold_tangent_basis(m.normal);
 
-    let vel_a = a.velocity + a.angular_velocity.cross(r_a);
-    let vel_b = b.velocity + b.angular_velocity.cross(r_b);
-    let rv = vel_b - vel_a;
-    let vel_normal = rv.dot(m.normal);
-    if vel_normal >= 0.0 {
+    for idx in 0..usize::from(m.point_count) {
+        let jn = m.normal_impulses[idx];
+        let jt = m.tangent_impulses[idx];
+        if jn == 0.0 && jt == Vec2::ZERO {
+            continue;
+        }
+        let pt = m.points[idx];
+        let r_a = pt - a.position;
+        let r_b = pt - b.position;
+        let imp = m.normal * jn + t1 * jt.x + t2 * jt.y;
+        a.velocity = a.locked_axes.filter_linear(a.velocity - imp * a.inv_mass);
+        b.velocity = b.locked_axes.filter_linear(b.velocity + imp * b.inv_mass);
+        a.angular_velocity = a
+            .locked_axes
+            .filter_angular(a.angular_velocity - i_a.mul_vec3(r_a.cross(imp)));
+        b.angular_velocity = b
+            .locked_axes
+            .filter_angular(b.angular_velocity + i_b.mul_vec3(r_b.cross(imp)));
+    }
+}
+
+/// Solves multi-point 6-DOF Sequential Impulses with accumulated normal & 2D Coulomb friction clamping (`PHY-004`).
+pub(crate) fn solve_6dof_contact_impulse(
+    m: &mut ContactManifold,
+    a: &mut RigidBodyState,
+    b: &mut RigidBodyState,
+) {
+    let inv_mass_sum = a.inv_mass + b.inv_mass;
+    if inv_mass_sum <= 0.0 {
         return;
     }
+    let i_a = world_inv_inertia_tensor(
+        a.orientation,
+        a.locked_axes.filter_angular(a.inv_inertia_local),
+    );
+    let i_b = world_inv_inertia_tensor(
+        b.orientation,
+        b.locked_axes.filter_angular(b.inv_inertia_local),
+    );
+    let (t1, t2) = manifold_tangent_basis(m.normal);
+    let mu = (a.friction * b.friction).sqrt();
 
-    let ra_cn = r_a.cross(m.normal);
-    let rb_cn = r_b.cross(m.normal);
-    let ang_n =
-        i_a.mul_vec3(ra_cn).cross(r_a).dot(m.normal) + i_b.mul_vec3(rb_cn).cross(r_b).dot(m.normal);
-    let eff_mass_n = (inv_mass_sum + ang_n).max(1e-6);
-    let e = a.restitution.min(b.restitution);
-    let j_normal = -(1.0 + e) * vel_normal / eff_mass_n;
+    for idx in 0..usize::from(m.point_count) {
+        let pt = m.points[idx];
+        let r_a = pt - a.position;
+        let r_b = pt - b.position;
 
-    let normal_imp = m.normal * j_normal;
-    a.velocity = a
-        .locked_axes
-        .filter_linear(a.velocity - normal_imp * a.inv_mass);
-    b.velocity = b
-        .locked_axes
-        .filter_linear(b.velocity + normal_imp * b.inv_mass);
-    a.angular_velocity = a
-        .locked_axes
-        .filter_angular(a.angular_velocity - i_a.mul_vec3(r_a.cross(normal_imp)));
-    b.angular_velocity = b
-        .locked_axes
-        .filter_angular(b.angular_velocity + i_b.mul_vec3(r_b.cross(normal_imp)));
+        let vel_a = a.velocity + a.angular_velocity.cross(r_a);
+        let vel_b = b.velocity + b.angular_velocity.cross(r_b);
+        let rv = vel_b - vel_a;
+        let vel_normal = rv.dot(m.normal);
 
-    let rv_post =
-        (b.velocity + b.angular_velocity.cross(r_b)) - (a.velocity + a.angular_velocity.cross(r_a));
-    let tangent_dir = (rv_post - m.normal * rv_post.dot(m.normal)).normalize_or_zero();
-    if tangent_dir == Vec3::ZERO {
-        return;
+        let ra_cn = r_a.cross(m.normal);
+        let rb_cn = r_b.cross(m.normal);
+        let ang_n = i_a.mul_vec3(ra_cn).cross(r_a).dot(m.normal)
+            + i_b.mul_vec3(rb_cn).cross(r_b).dot(m.normal);
+        let eff_mass_n = (inv_mass_sum + ang_n).max(1e-6);
+
+        let target_vn = m.restitution_bias[idx];
+        let dj_n = (target_vn - vel_normal) / eff_mass_n;
+        let old_jn = m.normal_impulses[idx];
+        let new_jn = (old_jn + dj_n).max(0.0);
+        let applied_jn = new_jn - old_jn;
+        m.normal_impulses[idx] = new_jn;
+
+        if applied_jn.abs() > 1e-8 {
+            let normal_imp = m.normal * applied_jn;
+            a.velocity = a
+                .locked_axes
+                .filter_linear(a.velocity - normal_imp * a.inv_mass);
+            b.velocity = b
+                .locked_axes
+                .filter_linear(b.velocity + normal_imp * b.inv_mass);
+            a.angular_velocity = a
+                .locked_axes
+                .filter_angular(a.angular_velocity - i_a.mul_vec3(r_a.cross(normal_imp)));
+            b.angular_velocity = b
+                .locked_axes
+                .filter_angular(b.angular_velocity + i_b.mul_vec3(r_b.cross(normal_imp)));
+        }
+
+        if new_jn <= 0.0 || mu <= 0.0 {
+            continue;
+        }
+        let rv_post = (b.velocity + b.angular_velocity.cross(r_b))
+            - (a.velocity + a.angular_velocity.cross(r_a));
+        let ra_ct1 = r_a.cross(t1);
+        let rb_ct1 = r_b.cross(t1);
+        let eff_mass_t1 = (inv_mass_sum
+            + i_a.mul_vec3(ra_ct1).cross(r_a).dot(t1)
+            + i_b.mul_vec3(rb_ct1).cross(r_b).dot(t1))
+        .max(1e-6);
+
+        let ra_ct2 = r_a.cross(t2);
+        let rb_ct2 = r_b.cross(t2);
+        let eff_mass_t2 = (inv_mass_sum
+            + i_a.mul_vec3(ra_ct2).cross(r_a).dot(t2)
+            + i_b.mul_vec3(rb_ct2).cross(r_b).dot(t2))
+        .max(1e-6);
+
+        let djt1 = -rv_post.dot(t1) / eff_mass_t1;
+        let djt2 = -rv_post.dot(t2) / eff_mass_t2;
+        let old_jt = m.tangent_impulses[idx];
+        let mut new_jt = Vec2::new(old_jt.x + djt1, old_jt.y + djt2);
+        let max_friction = mu * new_jn;
+        let jt_len = new_jt.length();
+        if jt_len > max_friction && jt_len > 1e-7 {
+            new_jt = new_jt * (max_friction / jt_len);
+        }
+        let delta_jt = new_jt - old_jt;
+        m.tangent_impulses[idx] = new_jt;
+
+        let fric_imp = t1 * delta_jt.x + t2 * delta_jt.y;
+        let jt_mag = fric_imp.length();
+        if jt_mag > 1e-8 {
+            let arm_a = effective_friction_arm(a, r_a, m.normal, new_jn, jt_mag);
+            let arm_b = effective_friction_arm(b, r_b, m.normal, new_jn, jt_mag);
+            a.velocity = a
+                .locked_axes
+                .filter_linear(a.velocity - fric_imp * a.inv_mass);
+            b.velocity = b
+                .locked_axes
+                .filter_linear(b.velocity + fric_imp * b.inv_mass);
+            a.angular_velocity = a
+                .locked_axes
+                .filter_angular(a.angular_velocity - i_a.mul_vec3(arm_a.cross(fric_imp)));
+            b.angular_velocity = b
+                .locked_axes
+                .filter_angular(b.angular_velocity + i_b.mul_vec3(arm_b.cross(fric_imp)));
+        }
     }
-    let max_friction = (a.friction * b.friction).sqrt() * j_normal;
-    let jt =
-        (-rv_post.dot(tangent_dir) / inv_mass_sum.max(1e-6)).clamp(-max_friction, max_friction);
-    let fric_imp = tangent_dir * jt;
-
-    let arm_a = effective_friction_arm(a, r_a, m.normal, j_normal, jt.abs());
-    let arm_b = effective_friction_arm(b, r_b, m.normal, j_normal, jt.abs());
-    a.velocity = a
-        .locked_axes
-        .filter_linear(a.velocity - fric_imp * a.inv_mass);
-    b.velocity = b
-        .locked_axes
-        .filter_linear(b.velocity + fric_imp * b.inv_mass);
-    a.angular_velocity = a
-        .locked_axes
-        .filter_angular(a.angular_velocity - i_a.mul_vec3(arm_a.cross(fric_imp)));
-    b.angular_velocity = b
-        .locked_axes
-        .filter_angular(b.angular_velocity + i_b.mul_vec3(arm_b.cross(fric_imp)));
 }
 
 #[allow(clippy::too_many_arguments)]
