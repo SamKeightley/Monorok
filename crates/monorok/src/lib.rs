@@ -863,8 +863,10 @@ mod tests {
             let script_path = temp.join("live.luau");
             std::fs::write(
                 &script_path,
-                "function on_setup() state.h = world.spawn(vec3(0.0, 0.0, 0.0)) end\n\
-                 function step() world.translate(state.h, vec3(1.0, 0.0, 0.0)) end",
+                concat!(
+                    "function on_setup() state.h = world.spawn(vec3(0.0, 0.0, 0.0)) end\n",
+                    "function step() world.translate(state.h, vec3(1.0, 0.0, 0.0)) end"
+                ),
             )
             .unwrap();
 

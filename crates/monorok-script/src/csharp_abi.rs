@@ -1,0 +1,323 @@
+//! 100% Safe Rust `extern "C"` C# / `NativeAOT` host ABI entrypoints (`SPEC.md SCR-013`, `D-015`)
+//! matching every declaration in `api/monorok_bindings.cs` with zero `unsafe` code.
+
+use std::cell::RefCell;
+
+use monorok_core::{RawHandle, Vec3};
+use monorok_ecs::{Velocity, World};
+use monorok_input::DeterministicInputFrame;
+
+use crate::{CSharpHostBridge, FfiEntity, FfiVec3, ScriptRuntime, ScriptSfxEvent};
+
+thread_local! {
+    static ACTIVE_HOST_CTX: RefCell<Option<(World, DeterministicInputFrame)>> = const { RefCell::new(None) };
+}
+
+struct HostRestoreGuard<'a> {
+    world_slot: &'a mut World,
+}
+
+impl Drop for HostRestoreGuard<'_> {
+    fn drop(&mut self) {
+        ACTIVE_HOST_CTX.with(|cell| {
+            if let Some((updated_world, _)) = cell.borrow_mut().take() {
+                *self.world_slot = updated_world;
+            }
+        });
+    }
+}
+
+/// Binds `world` and `input` to the current thread for the duration of `f`, enabling C# /
+/// `NativeAOT` delegates (`monorok_*`) to invoke the engine host safely without raw pointers.
+pub fn with_csharp_host_context<R>(
+    world: &mut World,
+    input: &DeterministicInputFrame,
+    f: impl FnOnce() -> R,
+) -> R {
+    let taken_world = std::mem::take(world);
+    ACTIVE_HOST_CTX.with(|cell| {
+        *cell.borrow_mut() = Some((taken_world, input.clone()));
+    });
+    let _guard = HostRestoreGuard { world_slot: world };
+    f()
+}
+
+/// Blittable `#[repr(C)]` vtable of all 10 `extern "C"` host functions matching `api/monorok_bindings.cs`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CSharpNativeApiTable {
+    pub audio_play_sfx: extern "C" fn(f32, f32) -> bool,
+    pub input_axis: extern "C" fn(f32) -> f32,
+    pub input_just_pressed: extern "C" fn(f32) -> bool,
+    pub physics_cast_ray: extern "C" fn(FfiVec3, FfiVec3, f32) -> f32,
+    pub world_spawn: extern "C" fn(FfiVec3) -> FfiEntity,
+    pub world_despawn: extern "C" fn(FfiEntity) -> bool,
+    pub world_position: extern "C" fn(FfiEntity) -> FfiVec3,
+    pub world_translate: extern "C" fn(FfiEntity, FfiVec3) -> bool,
+    pub world_set_velocity: extern "C" fn(FfiEntity, FfiVec3) -> bool,
+    pub world_integrate_velocities_batch: extern "C" fn(f32) -> f32,
+}
+
+impl Default for CSharpNativeApiTable {
+    fn default() -> Self {
+        Self::canonical()
+    }
+}
+
+impl CSharpNativeApiTable {
+    #[must_use]
+    pub const fn canonical() -> Self {
+        Self {
+            audio_play_sfx: monorok_audio_play_sfx,
+            input_axis: monorok_input_axis,
+            input_just_pressed: monorok_input_just_pressed,
+            physics_cast_ray: monorok_physics_cast_ray,
+            world_spawn: monorok_world_spawn,
+            world_despawn: monorok_world_despawn,
+            world_position: monorok_world_position,
+            world_translate: monorok_world_translate,
+            world_set_velocity: monorok_world_set_velocity,
+            world_integrate_velocities_batch: monorok_world_integrate_velocities_batch,
+        }
+    }
+}
+
+#[must_use]
+pub extern "C" fn monorok_audio_play_sfx(bus_id: f32, gain_db: f32) -> bool {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return false;
+        };
+        world.send_event(ScriptSfxEvent {
+            bus_id: bus_id.clamp(0.0, f32::from(u16::MAX)) as u16,
+            gain_db,
+        });
+        true
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_input_axis(action_id: f32) -> f32 {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some((_, input)) = borrow.as_ref() else {
+            return 0.0;
+        };
+        CSharpHostBridge::input_axis(input, action_id.clamp(0.0, f32::from(u16::MAX)) as u16)
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_input_just_pressed(action_id: f32) -> bool {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some((_, input)) = borrow.as_ref() else {
+            return false;
+        };
+        CSharpHostBridge::input_just_pressed(
+            input,
+            action_id.clamp(0.0, f32::from(u16::MAX)) as u16,
+        )
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_physics_cast_ray(
+    origin: FfiVec3,
+    direction: FfiVec3,
+    max_distance: f32,
+) -> f32 {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some((world, _)) = borrow.as_ref() else {
+            return -1.0;
+        };
+        CSharpHostBridge::physics_cast_ray(world, origin, direction, max_distance)
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_world_spawn(position: FfiVec3) -> FfiEntity {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return FfiEntity {
+                packed: 0,
+                type_tag: 0,
+            };
+        };
+        CSharpHostBridge::world_spawn(world, position)
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_world_despawn(entity: FfiEntity) -> bool {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return false;
+        };
+        CSharpHostBridge::world_despawn(world, entity).unwrap_or(false)
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_world_position(entity: FfiEntity) -> FfiVec3 {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let Some((world, _)) = borrow.as_ref() else {
+            return FfiVec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            };
+        };
+        let Ok(validated) = ScriptRuntime::validate_entity_handle(RawHandle {
+            packed: entity.packed,
+            type_tag: entity.type_tag,
+        }) else {
+            return FfiVec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            };
+        };
+        let p = world
+            .transforms
+            .get(validated)
+            .map_or(Vec3::ZERO, |t| t.position);
+        FfiVec3 {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+        }
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_world_translate(entity: FfiEntity, delta: FfiVec3) -> bool {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return false;
+        };
+        CSharpHostBridge::world_translate(world, entity, delta).unwrap_or(false)
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_world_set_velocity(entity: FfiEntity, velocity: FfiVec3) -> bool {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return false;
+        };
+        let Ok(validated) = ScriptRuntime::validate_entity_handle(RawHandle {
+            packed: entity.packed,
+            type_tag: entity.type_tag,
+        }) else {
+            return false;
+        };
+        if !world.is_alive(validated) {
+            return false;
+        }
+        let tick = world.tick;
+        world.velocities.insert_tracked(
+            validated,
+            Velocity::from_linear(velocity.into_vec3()),
+            tick,
+        );
+        true
+    })
+}
+
+#[must_use]
+pub extern "C" fn monorok_world_integrate_velocities_batch(dt: f32) -> f32 {
+    ACTIVE_HOST_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some((world, _)) = borrow.as_mut() else {
+            return 0.0;
+        };
+        CSharpHostBridge::world_integrate_velocities_batch(world, dt) as f32
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, RawInputState};
+
+    #[test]
+    fn csharp_extern_c_abi_table_executes_all_10_schema_entrypoints_safely() {
+        use monorok_jolt::{JoltWorld, RigidBodyDesc};
+
+        let mut world = World::new();
+        let mut jolt = JoltWorld::new();
+        let _wall = jolt.add_body(RigidBodyDesc {
+            position: Vec3::new(3.0, 4.0, -5.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        world.insert_resource(jolt);
+        let mut map = ActionMap::new();
+        map.register_action(ActionId(1), "MoveX", ActionKind::Axis, 0.1);
+        map.bind(ActionId(1), InputSource::Key(KeyCode::KeyD), 1.0);
+        let mut raw = RawInputState::new();
+        raw.press_key(KeyCode::KeyD);
+        let input = map.sample_frame_stateful(&raw, 1);
+
+        let api = CSharpNativeApiTable::canonical();
+        with_csharp_host_context(&mut world, &input, || {
+            let e = (api.world_spawn)(FfiVec3 {
+                x: 1.0,
+                y: 2.0,
+                z: -5.0,
+            });
+            assert!((api.input_just_pressed)(1.0));
+            let ax = (api.input_axis)(1.0);
+            assert!((ax - 1.0).abs() < 1e-5);
+            assert!((api.world_translate)(
+                e,
+                FfiVec3 {
+                    x: ax * 2.0,
+                    y: 0.0,
+                    z: 0.0,
+                }
+            ));
+            assert!((api.world_set_velocity)(
+                e,
+                FfiVec3 {
+                    x: 0.0,
+                    y: 4.0,
+                    z: 0.0,
+                }
+            ));
+            assert!(((api.world_integrate_velocities_batch)(0.5) - 1.0).abs() < 1e-5);
+            let pos = (api.world_position)(e);
+            assert!((pos.x - 3.0).abs() < 1e-4 && (pos.y - 4.0).abs() < 1e-4);
+            let hit = (api.physics_cast_ray)(
+                FfiVec3 {
+                    x: 3.0,
+                    y: 4.0,
+                    z: 0.0,
+                },
+                FfiVec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: -1.0,
+                },
+                20.0,
+            );
+            assert!(hit > 3.5 && hit < 5.5);
+            assert!((api.audio_play_sfx)(2.0, -3.0));
+            assert!((api.world_despawn)(e));
+        });
+
+        assert_eq!(world.entity_count(), 0);
+        assert_eq!(world.read_events::<ScriptSfxEvent>().len(), 1);
+    }
+}
