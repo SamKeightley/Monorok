@@ -14,6 +14,8 @@
 pub mod high_end;
 pub mod lighting;
 pub mod modern;
+pub mod software_presenter;
+pub mod svgf;
 
 pub use high_end::{
     AccelStructureManager, BlasId, BlasRecord, GpuDagNode, GpuLightCandidate, LodCutSelection,
@@ -28,6 +30,8 @@ pub use modern::{
     compute_uv_motion_vector, halton_taa_jitter_ndc, DiagnosticOverlay, HiZMipLevel, HiZPyramid,
     OverlayTelemetry, VisibilityId64,
 };
+pub use software_presenter::{render_world_rgba8_frame, PresenterViewDesc, UiOverlayQuad};
+pub use svgf::{SvgfDenoiser, SvgfPixelSample};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

@@ -1,0 +1,1219 @@
+//! Hardware Ray Tracing (`VK_KHR_acceleration_structure` + `VK_KHR_ray_query`) `BLAS`/`TLAS`
+//! builder and inline RT Core `RayQuery` compute dispatcher (`SPEC.md REN-H06`, `D-014` Solari
+//! replacement), plus `vkCmdCopyBufferToImage` RGBA8 swapchain framebuffer upload.
+
+use std::ffi::{c_void, CString};
+use std::mem::size_of;
+use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
+
+use monorok_rhi::RhiError;
+
+use crate::vk_hal::imp::{
+    load_dev_fn, VkBuffer, VkBufferCreateInfo, VkCommandBufferBeginInfo,
+    VkComputePipelineCreateInfo, VkDescriptorBufferInfo, VkDescriptorPoolCreateInfo,
+    VkDescriptorPoolSize, VkDescriptorSetAllocateInfo, VkDescriptorSetLayoutBinding,
+    VkDescriptorSetLayoutCreateInfo, VkDeviceMemory, VkExtent3D, VkImageMemoryBarrier,
+    VkImageSubresourceRange, VkMemoryAllocateInfo, VkMemoryRequirements,
+    VkPipelineLayoutCreateInfo, VkPipelineShaderStageCreateInfo, VkSemaphoreWaitInfo,
+    VkShaderModuleCreateInfo, VkSubmitInfo, VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet,
+    VulkanHardwareRuntime, STYPE_BUFFER_CREATE_INFO, STYPE_COMMAND_BUFFER_BEGIN_INFO,
+    STYPE_COMPUTE_PIPELINE_CREATE_INFO, STYPE_DESCRIPTOR_POOL_CREATE_INFO,
+    STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+    STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_ALLOCATE_INFO, STYPE_PIPELINE_LAYOUT_CREATE_INFO,
+    STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, STYPE_SEMAPHORE_WAIT_INFO,
+    STYPE_SHADER_MODULE_CREATE_INFO, STYPE_SUBMIT_INFO, STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+    STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    VK_ERROR_DEVICE_LOST, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
+    VK_SUBOPTIMAL_KHR, VK_SUCCESS,
+};
+
+type VkAccelerationStructureKHR = u64;
+
+const STYPE_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1_000_060_000;
+const STYPE_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1_000_244_001;
+const STYPE_AS_BUILD_GEOMETRY_INFO_KHR: u32 = 1_000_150_000;
+const STYPE_AS_DEVICE_ADDRESS_INFO_KHR: u32 = 1_000_150_002;
+const STYPE_AS_GEOMETRY_INSTANCES_DATA_KHR: u32 = 1_000_150_004;
+const STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR: u32 = 1_000_150_005;
+const STYPE_AS_GEOMETRY_KHR: u32 = 1_000_150_006;
+const STYPE_WRITE_DESC_SET_AS_KHR: u32 = 1_000_150_007;
+const STYPE_AS_CREATE_INFO_KHR: u32 = 1_000_150_017;
+const STYPE_AS_BUILD_SIZES_INFO_KHR: u32 = 1_000_150_020;
+
+const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: u32 = 0x0000_0002;
+const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x0000_0001;
+const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: u32 = 0x0002_0000;
+const VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR: u32 = 0x0008_0000;
+const VK_BUFFER_USAGE_AS_STORAGE_BIT_KHR: u32 = 0x0010_0000;
+const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
+
+const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
+const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50;
+const VK_FORMAT_R32G32B32_SFLOAT: u32 = 106;
+const VK_INDEX_TYPE_UINT32: u32 = 1;
+const VK_GEOMETRY_TYPE_TRIANGLES_KHR: u32 = 0;
+const VK_GEOMETRY_TYPE_INSTANCES_KHR: u32 = 2;
+const VK_GEOMETRY_OPAQUE_BIT_KHR: u32 = 0x0000_0001;
+const VK_AS_TYPE_TOP_LEVEL_KHR: u32 = 0;
+const VK_AS_TYPE_BOTTOM_LEVEL_KHR: u32 = 1;
+const VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR: u32 = 0x0000_0004;
+const VK_BUILD_AS_MODE_BUILD_KHR: u32 = 0;
+const VK_AS_BUILD_TYPE_DEVICE_KHR: u32 = 0;
+const VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR: u32 = 0x0000_0001;
+
+#[repr(C)]
+struct VkMemoryAllocateFlagsInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    device_mask: u32,
+}
+
+#[repr(C)]
+struct VkBufferDeviceAddressInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    buffer: VkBuffer,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkAsBuildRangeInfoKHR {
+    primitive_count: u32,
+    primitive_offset: u32,
+    first_vertex: u32,
+    transform_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkAsGeometryTrianglesDataKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    vertex_format: u32,
+    vertex_data: u64,
+    vertex_stride: u64,
+    max_vertex: u32,
+    index_type: u32,
+    index_data: u64,
+    transform_data: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkAsGeometryInstancesDataKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    array_of_pointers: u32,
+    data: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union VkAsGeometryDataKHR {
+    triangles: VkAsGeometryTrianglesDataKHR,
+    instances: VkAsGeometryInstancesDataKHR,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkAsGeometryKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    geometry_type: u32,
+    geometry: VkAsGeometryDataKHR,
+    flags: u32,
+}
+
+#[repr(C)]
+struct VkAsBuildGeometryInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    ty: u32,
+    flags: u32,
+    mode: u32,
+    src_as: VkAccelerationStructureKHR,
+    dst_as: VkAccelerationStructureKHR,
+    geometry_count: u32,
+    p_geometries: *const VkAsGeometryKHR,
+    pp_geometries: *const *const VkAsGeometryKHR,
+    scratch_data: u64,
+}
+
+#[repr(C)]
+struct VkAsBuildSizesInfoKHR {
+    s_type: u32,
+    p_next: *mut c_void,
+    acceleration_structure_size: u64,
+    update_scratch_size: u64,
+    build_scratch_size: u64,
+}
+
+#[repr(C)]
+struct VkAsCreateInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    create_flags: u32,
+    buffer: VkBuffer,
+    offset: u64,
+    size: u64,
+    ty: u32,
+    device_address: u64,
+}
+
+#[repr(C)]
+struct VkAsDeviceAddressInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    acceleration_structure: VkAccelerationStructureKHR,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkAsInstanceKHR {
+    transform: [[f32; 4]; 3],
+    instance_custom_index_and_mask: u32,
+    instance_sbt_offset_and_flags: u32,
+    acceleration_structure_reference: u64,
+}
+
+#[repr(C)]
+struct VkWriteDescriptorSetAsKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    acceleration_structure_count: u32,
+    p_acceleration_structures: *const VkAccelerationStructureKHR,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkImageSubresourceLayers {
+    aspect_mask: u32,
+    mip_level: u32,
+    base_array_layer: u32,
+    layer_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkOffset3D {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct VkBufferImageCopy {
+    buffer_offset: u64,
+    buffer_row_length: u32,
+    buffer_image_height: u32,
+    image_subresource: VkImageSubresourceLayers,
+    image_offset: VkOffset3D,
+    image_extent: VkExtent3D,
+}
+
+struct RtExtensionFns {
+    get_buf_addr: unsafe extern "system" fn(usize, *const VkBufferDeviceAddressInfo) -> u64,
+    get_build_sizes: unsafe extern "system" fn(
+        usize,
+        u32,
+        *const VkAsBuildGeometryInfoKHR,
+        *const u32,
+        *mut VkAsBuildSizesInfoKHR,
+    ),
+    create_as: unsafe extern "system" fn(
+        usize,
+        *const VkAsCreateInfoKHR,
+        *const c_void,
+        *mut VkAccelerationStructureKHR,
+    ) -> i32,
+    destroy_as: unsafe extern "system" fn(usize, VkAccelerationStructureKHR, *const c_void),
+    get_as_addr: unsafe extern "system" fn(usize, *const VkAsDeviceAddressInfoKHR) -> u64,
+    cmd_build_as: unsafe extern "system" fn(
+        usize,
+        u32,
+        *const VkAsBuildGeometryInfoKHR,
+        *const *const VkAsBuildRangeInfoKHR,
+    ),
+}
+
+impl VulkanHardwareRuntime {
+    fn load_rt_fns(&self) -> Option<RtExtensionFns> {
+        if !self.hw_rt_enabled {
+            return None;
+        }
+        let gdpa = self.inst_fns.get_device_proc_addr;
+        let dev = self.device;
+        // SAFETY: `self.device` was created with `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`,
+        // and `bufferDeviceAddress` enabled when `self.hw_rt_enabled` is true.
+        unsafe {
+            Some(RtExtensionFns {
+                get_buf_addr: load_dev_fn(gdpa, dev, c"vkGetBufferDeviceAddress")?,
+                get_build_sizes: load_dev_fn(
+                    gdpa,
+                    dev,
+                    c"vkGetAccelerationStructureBuildSizesKHR",
+                )?,
+                create_as: load_dev_fn(gdpa, dev, c"vkCreateAccelerationStructureKHR")?,
+                destroy_as: load_dev_fn(gdpa, dev, c"vkDestroyAccelerationStructureKHR")?,
+                get_as_addr: load_dev_fn(gdpa, dev, c"vkGetAccelerationStructureDeviceAddressKHR")?,
+                cmd_build_as: load_dev_fn(gdpa, dev, c"vkCmdBuildAccelerationStructuresKHR")?,
+            })
+        }
+    }
+
+    fn create_bda_buffer(
+        &self,
+        rt: &RtExtensionFns,
+        size_bytes: u64,
+        usage: u32,
+        init_data: Option<&[u8]>,
+    ) -> Result<(VkBuffer, VkDeviceMemory, u64), RhiError> {
+        let buf_ci = VkBufferCreateInfo {
+            s_type: STYPE_BUFFER_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            size: size_bytes.max(64),
+            usage: usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            sharing_mode: 0,
+            queue_family_index_count: 0,
+            p_queue_family_indices: null(),
+        };
+        let mut buf: VkBuffer = 0;
+        // SAFETY: `buf_ci` is a valid stack `VkBufferCreateInfo`.
+        if unsafe {
+            (self.dev_fns.create_buffer)(self.device, addr_of!(buf_ci), null(), addr_of_mut!(buf))
+        } != VK_SUCCESS
+        {
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+
+        let mut reqs = VkMemoryRequirements::default();
+        // SAFETY: Queries memory requirements for `buf`.
+        unsafe {
+            (self.dev_fns.get_buffer_memory_requirements)(self.device, buf, addr_of_mut!(reqs));
+        }
+        let mem_type = if init_data.is_some() {
+            self.find_host_visible_mem_type(reqs.memory_type_bits)
+        } else {
+            self.find_device_or_host_mem_type(reqs.memory_type_bits)
+        };
+        let Some(mem_type) = mem_type else {
+            // SAFETY: Cleans up `buf`.
+            unsafe {
+                (self.dev_fns.destroy_buffer)(self.device, buf, null());
+            }
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+
+        let flags_info = VkMemoryAllocateFlagsInfo {
+            s_type: STYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            p_next: null(),
+            flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            device_mask: 0,
+        };
+        let alloc_info = VkMemoryAllocateInfo {
+            s_type: STYPE_MEMORY_ALLOCATE_INFO,
+            p_next: addr_of!(flags_info).cast::<c_void>(),
+            allocation_size: reqs.size,
+            memory_type_index: mem_type,
+        };
+        let mut mem: VkDeviceMemory = 0;
+        // SAFETY: Allocates BDA-capable memory with `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`.
+        if unsafe {
+            (self.dev_fns.allocate_memory)(
+                self.device,
+                addr_of!(alloc_info),
+                null(),
+                addr_of_mut!(mem),
+            )
+        } != VK_SUCCESS
+        {
+            // SAFETY: Cleans up `buf`.
+            unsafe {
+                (self.dev_fns.destroy_buffer)(self.device, buf, null());
+            }
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+        // SAFETY: Binds `mem` to `buf` and uploads optional `init_data`.
+        unsafe {
+            let _ = (self.dev_fns.bind_buffer_memory)(self.device, buf, mem, 0);
+            if let Some(bytes) = init_data {
+                let mut mapped: *mut c_void = null_mut();
+                if (self.dev_fns.map_memory)(
+                    self.device,
+                    mem,
+                    0,
+                    reqs.size,
+                    0,
+                    addr_of_mut!(mapped),
+                ) == VK_SUCCESS
+                    && !mapped.is_null()
+                {
+                    copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
+                    (self.dev_fns.unmap_memory)(self.device, mem);
+                }
+            }
+        }
+        let bda_info = VkBufferDeviceAddressInfo {
+            s_type: STYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            p_next: null(),
+            buffer: buf,
+        };
+        // SAFETY: Queries GPU 64-bit virtual address for `buf`.
+        let addr = unsafe { (rt.get_buf_addr)(self.device, addr_of!(bda_info)) };
+        Ok((buf, mem, addr))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_single_as(
+        &self,
+        rt: &RtExtensionFns,
+        as_type: u32,
+        geom: &VkAsGeometryKHR,
+        prim_count: u32,
+    ) -> Result<(VkAccelerationStructureKHR, VkBuffer, VkDeviceMemory, u64), RhiError> {
+        let mut build_info = VkAsBuildGeometryInfoKHR {
+            s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
+            p_next: null(),
+            ty: as_type,
+            flags: VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR,
+            mode: VK_BUILD_AS_MODE_BUILD_KHR,
+            src_as: 0,
+            dst_as: 0,
+            geometry_count: 1,
+            p_geometries: addr_of!(*geom),
+            pp_geometries: null(),
+            scratch_data: 0,
+        };
+        let mut sizes = VkAsBuildSizesInfoKHR {
+            s_type: STYPE_AS_BUILD_SIZES_INFO_KHR,
+            p_next: null_mut(),
+            acceleration_structure_size: 0,
+            update_scratch_size: 0,
+            build_scratch_size: 0,
+        };
+        // SAFETY: Queries driver-required storage and scratch byte sizes for `build_info`.
+        unsafe {
+            (rt.get_build_sizes)(
+                self.device,
+                VK_AS_BUILD_TYPE_DEVICE_KHR,
+                addr_of!(build_info),
+                addr_of!(prim_count),
+                addr_of_mut!(sizes),
+            );
+        }
+
+        let (as_buf, as_mem, _) = self.create_bda_buffer(
+            rt,
+            sizes.acceleration_structure_size.max(256),
+            VK_BUFFER_USAGE_AS_STORAGE_BIT_KHR,
+            None,
+        )?;
+        let as_ci = VkAsCreateInfoKHR {
+            s_type: STYPE_AS_CREATE_INFO_KHR,
+            p_next: null(),
+            create_flags: 0,
+            buffer: as_buf,
+            offset: 0,
+            size: sizes.acceleration_structure_size.max(256),
+            ty: as_type,
+            device_address: 0,
+        };
+        let mut accel: VkAccelerationStructureKHR = 0;
+        // SAFETY: Creates `VkAccelerationStructureKHR` backed by `as_buf`.
+        if unsafe { (rt.create_as)(self.device, addr_of!(as_ci), null(), addr_of_mut!(accel)) }
+            != VK_SUCCESS
+        {
+            return Err(RhiError::BackendInitFailed);
+        }
+
+        let (scratch_buf, scratch_mem, scratch_raw_addr) = self.create_bda_buffer(
+            rt,
+            sizes.build_scratch_size.max(256) + 256,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+        )?;
+        build_info.dst_as = accel;
+        build_info.scratch_data = (scratch_raw_addr + 255) & !255;
+
+        let range = VkAsBuildRangeInfoKHR {
+            primitive_count: prim_count,
+            primitive_offset: 0,
+            first_vertex: 0,
+            transform_offset: 0,
+        };
+        let range_ptr: *const VkAsBuildRangeInfoKHR = addr_of!(range);
+
+        // SAFETY: Records and synchronously executes GPU BVH construction on `self.queue`.
+        unsafe {
+            let _ = (self.dev_fns.reset_command_pool)(self.device, self.command_pool, 0);
+            let begin = VkCommandBufferBeginInfo {
+                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let _ = (self.dev_fns.begin_command_buffer)(self.command_buffer, addr_of!(begin));
+            (rt.cmd_build_as)(
+                self.command_buffer,
+                1,
+                addr_of!(build_info),
+                addr_of!(range_ptr),
+            );
+            let _ = (self.dev_fns.end_command_buffer)(self.command_buffer);
+            let submit = VkSubmitInfo {
+                s_type: STYPE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: addr_of!(self.command_buffer),
+                signal_semaphore_count: 0,
+                p_signal_semaphores: null(),
+            };
+            let _ = (self.dev_fns.queue_submit)(self.queue, 1, addr_of!(submit), 0);
+            let _ = (self.dev_fns.queue_wait_idle)(self.queue);
+            (self.dev_fns.destroy_buffer)(self.device, scratch_buf, null());
+            (self.dev_fns.free_memory)(self.device, scratch_mem, null());
+        }
+
+        let addr_info = VkAsDeviceAddressInfoKHR {
+            s_type: STYPE_AS_DEVICE_ADDRESS_INFO_KHR,
+            p_next: null(),
+            acceleration_structure: accel,
+        };
+        // SAFETY: Queries GPU device address of built acceleration structure.
+        let as_addr = unsafe { (rt.get_as_addr)(self.device, addr_of!(addr_info)) };
+        Ok((accel, as_buf, as_mem, as_addr))
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub(crate) fn execute_hardware_ray_query_pass(
+        &mut self,
+        spirv_bytes: &[u8],
+        entry_point: &str,
+        vertices_xyz: &[[f32; 3]],
+        indices: &[u32],
+        probe_bytes: &[u8],
+        probe_count: u32,
+        next_timeline_value: u64,
+    ) -> Result<Vec<u32>, RhiError> {
+        let rt = self.load_rt_fns().ok_or(RhiError::BackendInitFailed)?;
+        if spirv_bytes.len() % 4 != 0
+            || vertices_xyz.len() < 3
+            || indices.len() < 3
+            || probe_count == 0
+        {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+
+        // SAFETY: `vertices_xyz` and `indices` are contiguous `#[repr(C)]` POD slices.
+        let (vtx_bytes, idx_bytes) = unsafe {
+            (
+                std::slice::from_raw_parts(
+                    vertices_xyz.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(vertices_xyz),
+                ),
+                std::slice::from_raw_parts(
+                    indices.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(indices),
+                ),
+            )
+        };
+        let (vtx_buf, vtx_mem, vtx_addr) = self.create_bda_buffer(
+            &rt,
+            vtx_bytes.len() as u64,
+            VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            Some(vtx_bytes),
+        )?;
+        let (idx_buf, idx_mem, idx_addr) = self.create_bda_buffer(
+            &rt,
+            idx_bytes.len() as u64,
+            VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            Some(idx_bytes),
+        )?;
+
+        let blas_geom = VkAsGeometryKHR {
+            s_type: STYPE_AS_GEOMETRY_KHR,
+            p_next: null(),
+            geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+            geometry: VkAsGeometryDataKHR {
+                triangles: VkAsGeometryTrianglesDataKHR {
+                    s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
+                    p_next: null(),
+                    vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
+                    vertex_data: vtx_addr,
+                    vertex_stride: 12,
+                    max_vertex: (vertices_xyz.len() - 1) as u32,
+                    index_type: VK_INDEX_TYPE_UINT32,
+                    index_data: idx_addr,
+                    transform_data: 0,
+                },
+            },
+            flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
+        };
+        let (blas, blas_buf, blas_mem, blas_addr) = self.build_single_as(
+            &rt,
+            VK_AS_TYPE_BOTTOM_LEVEL_KHR,
+            &blas_geom,
+            (indices.len() / 3) as u32,
+        )?;
+
+        let instance = VkAsInstanceKHR {
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            instance_custom_index_and_mask: 0xFF00_0000,
+            instance_sbt_offset_and_flags: VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR
+                << 24,
+            acceleration_structure_reference: blas_addr,
+        };
+        // SAFETY: `VkAsInstanceKHR` is a 64-byte `#[repr(C)]` POD struct.
+        let inst_bytes = unsafe {
+            std::slice::from_raw_parts(
+                addr_of!(instance).cast::<u8>(),
+                size_of::<VkAsInstanceKHR>(),
+            )
+        };
+        let (inst_buf, inst_mem, inst_addr) = self.create_bda_buffer(
+            &rt,
+            inst_bytes.len() as u64,
+            VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            Some(inst_bytes),
+        )?;
+
+        let tlas_geom = VkAsGeometryKHR {
+            s_type: STYPE_AS_GEOMETRY_KHR,
+            p_next: null(),
+            geometry_type: VK_GEOMETRY_TYPE_INSTANCES_KHR,
+            geometry: VkAsGeometryDataKHR {
+                instances: VkAsGeometryInstancesDataKHR {
+                    s_type: STYPE_AS_GEOMETRY_INSTANCES_DATA_KHR,
+                    p_next: null(),
+                    array_of_pointers: 0,
+                    data: inst_addr,
+                },
+            },
+            flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
+        };
+        let (tlas, tlas_buf, tlas_mem, _) =
+            self.build_single_as(&rt, VK_AS_TYPE_TOP_LEVEL_KHR, &tlas_geom, 1)?;
+
+        let results = self.dispatch_ray_query_compute(
+            spirv_bytes,
+            entry_point,
+            tlas,
+            probe_bytes,
+            probe_count,
+            next_timeline_value,
+        );
+
+        // SAFETY: Synchronizes GPU and destroys TLAS, BLAS, and geometry buffers.
+        unsafe {
+            let _ = (self.dev_fns.device_wait_idle)(self.device);
+            (rt.destroy_as)(self.device, tlas, null());
+            (rt.destroy_as)(self.device, blas, null());
+            for (b, m) in [
+                (tlas_buf, tlas_mem),
+                (inst_buf, inst_mem),
+                (blas_buf, blas_mem),
+                (idx_buf, idx_mem),
+                (vtx_buf, vtx_mem),
+            ] {
+                (self.dev_fns.destroy_buffer)(self.device, b, null());
+                (self.dev_fns.free_memory)(self.device, m, null());
+            }
+        }
+        results
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_ray_query_compute(
+        &mut self,
+        spirv_bytes: &[u8],
+        entry_point: &str,
+        tlas: VkAccelerationStructureKHR,
+        probe_bytes: &[u8],
+        probe_count: u32,
+        next_timeline_value: u64,
+    ) -> Result<Vec<u32>, RhiError> {
+        let spirv_words: Vec<u32> = spirv_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let entry_c = CString::new(entry_point).map_err(|_| RhiError::BackendInitFailed)?;
+        let out_bytes_len = u64::from(probe_count) * 4;
+        let (probe_buf, probe_mem) = self.create_host_buffer(
+            probe_bytes.len() as u64,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            Some(probe_bytes),
+        )?;
+        let init_out = vec![0xFFu8; out_bytes_len as usize];
+        let (out_buf, out_mem) = self.create_host_buffer(
+            out_bytes_len,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            Some(&init_out),
+        )?;
+
+        let sm_ci = VkShaderModuleCreateInfo {
+            s_type: STYPE_SHADER_MODULE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            code_size: spirv_words.len() * 4,
+            p_code: spirv_words.as_ptr(),
+        };
+        let mut shader_mod = 0u64;
+        // SAFETY: Valid SPIR-V bytecode word array.
+        if unsafe {
+            (self.dev_fns.create_shader_module)(
+                self.device,
+                addr_of!(sm_ci),
+                null(),
+                addr_of_mut!(shader_mod),
+            )
+        } != VK_SUCCESS
+        {
+            return Err(RhiError::BackendInitFailed);
+        }
+
+        let bindings = [
+            VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 2,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
+        ];
+        let dsl_ci = VkDescriptorSetLayoutCreateInfo {
+            s_type: STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            binding_count: 3,
+            p_bindings: bindings.as_ptr(),
+        };
+        let mut dsl = 0u64;
+        let mut pipe_layout = 0u64;
+        let mut pipeline = 0u64;
+        let mut desc_pool = 0u64;
+        let mut desc_set = 0u64;
+        // SAFETY: Creates descriptor layout, pipeline layout, RayQuery compute pipeline, and descriptor set.
+        let cp_res = unsafe {
+            let _ = (self.dev_fns.create_descriptor_set_layout)(
+                self.device,
+                addr_of!(dsl_ci),
+                null(),
+                addr_of_mut!(dsl),
+            );
+            let pl_ci = VkPipelineLayoutCreateInfo {
+                s_type: STYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                set_layout_count: 1,
+                p_set_layouts: addr_of!(dsl),
+                push_constant_range_count: 0,
+                p_push_constant_ranges: null(),
+            };
+            let _ = (self.dev_fns.create_pipeline_layout)(
+                self.device,
+                addr_of!(pl_ci),
+                null(),
+                addr_of_mut!(pipe_layout),
+            );
+            let cp_ci = VkComputePipelineCreateInfo {
+                s_type: STYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                stage: VkPipelineShaderStageCreateInfo {
+                    s_type: STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                    module: shader_mod,
+                    p_name: entry_c.as_ptr(),
+                    p_specialization_info: null(),
+                },
+                layout: pipe_layout,
+                base_pipeline_handle: 0,
+                base_pipeline_index: -1,
+            };
+            let r = (self.dev_fns.create_compute_pipelines)(
+                self.device,
+                0,
+                1,
+                addr_of!(cp_ci),
+                null(),
+                addr_of_mut!(pipeline),
+            );
+            let pool_sizes = [
+                VkDescriptorPoolSize {
+                    ty: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                    descriptor_count: 1,
+                },
+                VkDescriptorPoolSize {
+                    ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptor_count: 2,
+                },
+            ];
+            let dp_ci = VkDescriptorPoolCreateInfo {
+                s_type: STYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                max_sets: 1,
+                pool_size_count: 2,
+                p_pool_sizes: pool_sizes.as_ptr(),
+            };
+            let _ = (self.dev_fns.create_descriptor_pool)(
+                self.device,
+                addr_of!(dp_ci),
+                null(),
+                addr_of_mut!(desc_pool),
+            );
+            let ds_ai = VkDescriptorSetAllocateInfo {
+                s_type: STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                p_next: null(),
+                descriptor_pool: desc_pool,
+                descriptor_set_count: 1,
+                p_set_layouts: addr_of!(dsl),
+            };
+            let _ = (self.dev_fns.allocate_descriptor_sets)(
+                self.device,
+                addr_of!(ds_ai),
+                addr_of_mut!(desc_set),
+            );
+            r
+        };
+
+        let as_write_ext = VkWriteDescriptorSetAsKHR {
+            s_type: STYPE_WRITE_DESC_SET_AS_KHR,
+            p_next: null(),
+            acceleration_structure_count: 1,
+            p_acceleration_structures: addr_of!(tlas),
+        };
+        let probe_info = VkDescriptorBufferInfo {
+            buffer: probe_buf,
+            offset: 0,
+            range: probe_bytes.len() as u64,
+        };
+        let out_info = VkDescriptorBufferInfo {
+            buffer: out_buf,
+            offset: 0,
+            range: out_bytes_len,
+        };
+        let writes = [
+            VkWriteDescriptorSet {
+                s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                p_next: addr_of!(as_write_ext).cast::<c_void>(),
+                dst_set: desc_set,
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                p_image_info: null(),
+                p_buffer_info: null(),
+                p_texel_buffer_view: null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                p_next: null(),
+                dst_set: desc_set,
+                dst_binding: 1,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: null(),
+                p_buffer_info: addr_of!(probe_info),
+                p_texel_buffer_view: null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                p_next: null(),
+                dst_set: desc_set,
+                dst_binding: 2,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: null(),
+                p_buffer_info: addr_of!(out_info),
+                p_texel_buffer_view: null(),
+            },
+        ];
+
+        let mut results = vec![0u32; probe_count as usize];
+        // SAFETY: Updates TLAS + buffer descriptors, dispatches hardware RayQuery compute, and reads back results.
+        unsafe {
+            (self.dev_fns.update_descriptor_sets)(self.device, 3, writes.as_ptr(), 0, null());
+            if cp_res == VK_SUCCESS && pipeline != 0 {
+                let _ = (self.dev_fns.reset_command_pool)(self.device, self.command_pool, 0);
+                let begin = VkCommandBufferBeginInfo {
+                    s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    p_inheritance_info: null(),
+                };
+                let _ = (self.dev_fns.begin_command_buffer)(self.command_buffer, addr_of!(begin));
+                (self.dev_fns.cmd_bind_pipeline)(
+                    self.command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipeline,
+                );
+                (self.dev_fns.cmd_bind_descriptor_sets)(
+                    self.command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe_layout,
+                    0,
+                    1,
+                    addr_of!(desc_set),
+                    0,
+                    null(),
+                );
+                (self.dev_fns.cmd_dispatch)(self.command_buffer, probe_count.div_ceil(64), 1, 1);
+                let _ = (self.dev_fns.end_command_buffer)(self.command_buffer);
+
+                let tl_submit = VkTimelineSemaphoreSubmitInfo {
+                    s_type: STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                    p_next: null(),
+                    wait_semaphore_value_count: 0,
+                    p_wait_semaphore_values: null(),
+                    signal_semaphore_value_count: 1,
+                    p_signal_semaphore_values: addr_of!(next_timeline_value),
+                };
+                let submit = VkSubmitInfo {
+                    s_type: STYPE_SUBMIT_INFO,
+                    p_next: addr_of!(tl_submit).cast::<c_void>(),
+                    wait_semaphore_count: 0,
+                    p_wait_semaphores: null(),
+                    p_wait_dst_stage_mask: null(),
+                    command_buffer_count: 1,
+                    p_command_buffers: addr_of!(self.command_buffer),
+                    signal_semaphore_count: 1,
+                    p_signal_semaphores: addr_of!(self.timeline_semaphore),
+                };
+                let _ = (self.dev_fns.queue_submit)(self.queue, 1, addr_of!(submit), 0);
+                let wait = VkSemaphoreWaitInfo {
+                    s_type: STYPE_SEMAPHORE_WAIT_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    semaphore_count: 1,
+                    p_semaphores: addr_of!(self.timeline_semaphore),
+                    p_values: addr_of!(next_timeline_value),
+                };
+                let _ = (self.dev_fns.wait_semaphores)(self.device, addr_of!(wait), 2_000_000_000);
+
+                let mut mapped: *mut c_void = null_mut();
+                if (self.dev_fns.map_memory)(
+                    self.device,
+                    out_mem,
+                    0,
+                    out_bytes_len,
+                    0,
+                    addr_of_mut!(mapped),
+                ) == VK_SUCCESS
+                    && !mapped.is_null()
+                {
+                    copy_nonoverlapping(
+                        mapped.cast::<u32>(),
+                        results.as_mut_ptr(),
+                        probe_count as usize,
+                    );
+                    (self.dev_fns.unmap_memory)(self.device, out_mem);
+                }
+            }
+            let _ = (self.dev_fns.device_wait_idle)(self.device);
+            if desc_pool != 0 {
+                (self.dev_fns.destroy_descriptor_pool)(self.device, desc_pool, null());
+            }
+            if pipeline != 0 {
+                (self.dev_fns.destroy_pipeline)(self.device, pipeline, null());
+            }
+            if pipe_layout != 0 {
+                (self.dev_fns.destroy_pipeline_layout)(self.device, pipe_layout, null());
+            }
+            if dsl != 0 {
+                (self.dev_fns.destroy_descriptor_set_layout)(self.device, dsl, null());
+            }
+            if shader_mod != 0 {
+                (self.dev_fns.destroy_shader_module)(self.device, shader_mod, null());
+            }
+            for (b, m) in [(probe_buf, probe_mem), (out_buf, out_mem)] {
+                (self.dev_fns.destroy_buffer)(self.device, b, null());
+                (self.dev_fns.free_memory)(self.device, m, null());
+            }
+        }
+        if cp_res != VK_SUCCESS {
+            return Err(RhiError::BackendInitFailed);
+        }
+        Ok(results)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn present_rgba8_frame(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        rgba8: &[u8],
+        next_timeline_value: u64,
+    ) -> Result<u64, RhiError> {
+        let Some(sc_info) = self
+            .swapchain
+            .as_ref()
+            .map(|s| (s.extent.width, s.extent.height, s.image_format))
+        else {
+            return self.submit_frame(next_timeline_value);
+        };
+        let (dst_w, dst_h, fmt) = sc_info;
+        if src_w == 0
+            || src_h == 0
+            || dst_w == 0
+            || dst_h == 0
+            || rgba8.len() < (src_w * src_h * 4) as usize
+        {
+            return self.submit_frame(next_timeline_value);
+        }
+
+        let swizzle_bgra = fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB;
+        let pixel_bytes = (dst_w as usize) * (dst_h as usize) * 4;
+        let mut upload = vec![0u8; pixel_bytes];
+        for y in 0..dst_h {
+            let sy = ((u64::from(y) * u64::from(src_h)) / u64::from(dst_h)) as u32;
+            for x in 0..dst_w {
+                let sx = ((u64::from(x) * u64::from(src_w)) / u64::from(dst_w)) as u32;
+                let s_idx = ((sy * src_w + sx) as usize) * 4;
+                let d_idx = ((y * dst_w + x) as usize) * 4;
+                if swizzle_bgra {
+                    upload[d_idx] = rgba8[s_idx + 2];
+                    upload[d_idx + 1] = rgba8[s_idx + 1];
+                    upload[d_idx + 2] = rgba8[s_idx];
+                    upload[d_idx + 3] = rgba8[s_idx + 3];
+                } else {
+                    upload[d_idx..d_idx + 4].copy_from_slice(&rgba8[s_idx..s_idx + 4]);
+                }
+            }
+        }
+
+        let (stage_buf, stage_mem) = self.create_host_buffer(
+            pixel_bytes as u64,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            Some(&upload),
+        )?;
+
+        let (Some(sc), Some(acquire_fn)) =
+            (self.swapchain.as_ref(), self.dev_fns.acquire_next_image_khr)
+        else {
+            // SAFETY: Destroys temporary staging buffer.
+            unsafe {
+                (self.dev_fns.destroy_buffer)(self.device, stage_buf, null());
+                (self.dev_fns.free_memory)(self.device, stage_mem, null());
+            }
+            return Err(RhiError::BackendInitFailed);
+        };
+
+        let mut img_idx = 0u32;
+        // SAFETY: Acquires swapchain image and blits `stage_buf` via `vkCmdCopyBufferToImage`.
+        let acq_res = unsafe {
+            let _ = (self.dev_fns.reset_command_pool)(self.device, self.command_pool, 0);
+            let begin = VkCommandBufferBeginInfo {
+                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let _ = (self.dev_fns.begin_command_buffer)(self.command_buffer, addr_of!(begin));
+            acquire_fn(
+                self.device,
+                sc.swapchain,
+                1_000_000_000,
+                0,
+                sc.acquire_fence,
+                addr_of_mut!(img_idx),
+            )
+        };
+
+        let mut present_sem = 0u64;
+        let mut acquired = None;
+        if acq_res == VK_SUCCESS || acq_res == VK_SUBOPTIMAL_KHR {
+            let img = sc.images[img_idx as usize];
+            present_sem = sc.render_done_semaphores[img_idx as usize];
+            acquired = Some(img_idx);
+            let range = VkImageSubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let to_dst = VkImageMemoryBarrier {
+                s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                p_next: null(),
+                src_access_mask: 0,
+                dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                src_queue_family_index: u32::MAX,
+                dst_queue_family_index: u32::MAX,
+                image: img,
+                subresource_range: range,
+            };
+            let copy_region = VkBufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: VkImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+                image_extent: VkExtent3D {
+                    width: dst_w,
+                    height: dst_h,
+                    depth: 1,
+                },
+            };
+            let to_present = VkImageMemoryBarrier {
+                s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                p_next: null(),
+                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                dst_access_mask: 0,
+                old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                new_layout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                src_queue_family_index: u32::MAX,
+                dst_queue_family_index: u32::MAX,
+                image: img,
+                subresource_range: range,
+            };
+            // SAFETY: Waits on acquire fence, transitions swapchain image, copies RGBA8/BGRA8 buffer, transitions to PRESENT_SRC_KHR.
+            unsafe {
+                let _ = (self.dev_fns.wait_for_fences)(
+                    self.device,
+                    1,
+                    addr_of!(sc.acquire_fence),
+                    1,
+                    1_000_000_000,
+                );
+                let _ = (self.dev_fns.reset_fences)(self.device, 1, addr_of!(sc.acquire_fence));
+                (self.dev_fns.cmd_pipeline_barrier)(
+                    self.command_buffer,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_dst),
+                );
+                (self.dev_fns.cmd_copy_buffer_to_image)(
+                    self.command_buffer,
+                    stage_buf,
+                    img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    addr_of!(copy_region),
+                );
+                (self.dev_fns.cmd_pipeline_barrier)(
+                    self.command_buffer,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_present),
+                );
+            }
+        }
+
+        // SAFETY: Submits, presents, waits for timeline completion, and frees `stage_buf`.
+        let res = unsafe {
+            let _ = (self.dev_fns.end_command_buffer)(self.command_buffer);
+            let sig_sems = [self.timeline_semaphore, present_sem];
+            let sig_vals = [next_timeline_value, 0u64];
+            let sig_count = if acquired.is_some() { 2u32 } else { 1u32 };
+            let tl_submit = VkTimelineSemaphoreSubmitInfo {
+                s_type: STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_value_count: 0,
+                p_wait_semaphore_values: null(),
+                signal_semaphore_value_count: sig_count,
+                p_signal_semaphore_values: sig_vals.as_ptr(),
+            };
+            let submit = VkSubmitInfo {
+                s_type: STYPE_SUBMIT_INFO,
+                p_next: addr_of!(tl_submit).cast::<c_void>(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: addr_of!(self.command_buffer),
+                signal_semaphore_count: sig_count,
+                p_signal_semaphores: sig_sems.as_ptr(),
+            };
+            let sr = (self.dev_fns.queue_submit)(self.queue, 1, addr_of!(submit), 0);
+            if let (Some(idx), Some(sc_ref), Some(pres_fn)) = (
+                acquired,
+                self.swapchain.as_ref(),
+                self.dev_fns.queue_present_khr,
+            ) {
+                let pi = crate::vk_hal::imp::VkPresentInfoKHR {
+                    s_type: crate::vk_hal::imp::STYPE_PRESENT_INFO_KHR,
+                    p_next: null(),
+                    wait_semaphore_count: 1,
+                    p_wait_semaphores: addr_of!(present_sem),
+                    swapchain_count: 1,
+                    p_swapchains: addr_of!(sc_ref.swapchain),
+                    p_image_indices: addr_of!(idx),
+                    p_results: null_mut(),
+                };
+                let _ = pres_fn(self.queue, addr_of!(pi));
+                let _ = (self.dev_fns.queue_wait_idle)(self.queue);
+            }
+            let wait = VkSemaphoreWaitInfo {
+                s_type: STYPE_SEMAPHORE_WAIT_INFO,
+                p_next: null(),
+                flags: 0,
+                semaphore_count: 1,
+                p_semaphores: addr_of!(self.timeline_semaphore),
+                p_values: addr_of!(next_timeline_value),
+            };
+            let _ = (self.dev_fns.wait_semaphores)(self.device, addr_of!(wait), 1_000_000_000);
+            (self.dev_fns.destroy_buffer)(self.device, stage_buf, null());
+            (self.dev_fns.free_memory)(self.device, stage_mem, null());
+            if sr == VK_ERROR_DEVICE_LOST {
+                Err(RhiError::DeviceLost)
+            } else if sr != VK_SUCCESS {
+                Err(RhiError::BackendInitFailed)
+            } else {
+                Ok(next_timeline_value)
+            }
+        };
+        res
+    }
+}

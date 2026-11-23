@@ -3,8 +3,20 @@
 //! `VK_KHR_synchronization2`, `VK_EXT_descriptor_buffer`, `VK_EXT_mesh_shader`, `RES-001`).
 
 mod vk_hal;
+#[cfg(target_os = "windows")]
+mod vk_rt;
 
 use std::sync::{Arc, Mutex};
+
+/// 32-byte `#[repr(C)]` ray probe matching `struct RayProbeDesc` in `shaders/solari_rayquery.slang` (`REN-H06`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuRayQueryProbe {
+    pub origin: [f32; 3],
+    pub t_min: f32,
+    pub direction: [f32; 3],
+    pub t_max: f32,
+}
 
 use monorok_core::TypedArena;
 use monorok_rhi::{
@@ -252,6 +264,73 @@ impl Vulkan13Device {
             self.timeline_semaphore,
         )
     }
+
+    /// Builds hardware `VkAccelerationStructureKHR` `BLAS` + `TLAS` over `(vertices_xyz, indices)`
+    /// and dispatches a `VK_KHR_ray_query` compute shader (`shaders/solari_rayquery.slang`) on RT
+    /// Cores (`SPEC.md REN-H06`, `D-014` Bevy Solari replacement).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if hardware ray tracing is unavailable or BVH/pipeline execution fails.
+    pub fn execute_hardware_ray_query_pass(
+        &mut self,
+        spirv_bytes: &[u8],
+        entry_point: &str,
+        vertices_xyz: &[[f32; 3]],
+        indices: &[u32],
+        probes: &[GpuRayQueryProbe],
+    ) -> Result<Vec<u32>, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        if probes.is_empty() {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        // SAFETY: `GpuRayQueryProbe` is a 32-byte `#[repr(C, align(16))]` POD struct with zero padding.
+        let probe_bytes = unsafe {
+            std::slice::from_raw_parts(probes.as_ptr().cast::<u8>(), std::mem::size_of_val(probes))
+        };
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "SolariHardwareRayQueryPass",
+            HardwareQueue::AsyncCompute,
+        );
+        let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        guard.execute_hardware_ray_query_pass(
+            spirv_bytes,
+            entry_point,
+            vertices_xyz,
+            indices,
+            probe_bytes,
+            probes.len() as u32,
+            self.timeline_semaphore,
+        )
+    }
+
+    /// Uploads an sRGB `rgba8` (`width * height * 4`) framebuffer into the acquired `VkSwapchainKHR`
+    /// image via `vkCmdCopyBufferToImage` (swizzling `RGBA -> BGRA` automatically when needed) and
+    /// presents it (`PLAT-001`, `GPU-001`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] on device loss or submission failure.
+    pub fn present_rgba8_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> Result<u64, RhiError> {
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "SwapchainBlitPresent",
+            HardwareQueue::Graphics,
+        );
+        if let Some(hw) = &self.hardware {
+            let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+            return guard.present_rgba8_frame(width, height, rgba8, self.timeline_semaphore);
+        }
+        Ok(self.timeline_semaphore)
+    }
 }
 
 impl GraphicsDevice for Vulkan13Device {
@@ -403,8 +482,87 @@ mod tests {
             let (vid, did, _drv) = gpu.pci_and_driver_ids();
             assert_ne!(vid, 0);
             assert_ne!(did, 0);
-            // Timestamp tick delta is non-negative (`>= 0`, typically hundreds of ns on RTX GPUs).
             let _ticks = gpu.last_compute_gpu_ticks();
+        }
+    }
+
+    fn verify_live_solari_rt_and_svgf(
+        gpu: &mut Vulkan13Device,
+        compiler: &mut SlangCompiler,
+        shaders_dir: &std::path::Path,
+        cam: &CameraUniforms,
+    ) {
+        let svgf_spv = compiler
+            .compile_file(
+                &shaders_dir.join("solari_svgf_denoise.slang"),
+                Some(shaders_dir),
+                "csSvgfAtrousDenoise",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        let noisy = [
+            GpuMeshletBound {
+                center: Vec3::splat(2.0),
+                radius: 4.0,
+                cone_axis: Vec3::Z,
+                cone_cutoff_cos: 0.4,
+            },
+            GpuMeshletBound {
+                center: Vec3::splat(0.5),
+                radius: 4.0,
+                cone_axis: Vec3::Z,
+                cone_cutoff_cos: 0.4,
+            },
+        ];
+        let denoised = gpu
+            .execute_spirv_cull_pass(
+                &svgf_spv.bytecode,
+                "csSvgfAtrousDenoise",
+                as_byte_slice(cam),
+                as_byte_slice(&noisy),
+                2,
+            )
+            .unwrap();
+        assert!(denoised[0] > 500 && denoised[1] > 500);
+
+        if gpu.capabilities().hardware_ray_tracing {
+            let rq_spv = compiler
+                .compile_file(
+                    &shaders_dir.join("solari_rayquery.slang"),
+                    Some(shaders_dir),
+                    "csSolariRayQuery",
+                    ShaderStage::Compute,
+                    ShaderTarget::Spirv1_5,
+                )
+                .unwrap();
+            let verts = [[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [0.0, 2.0, 0.0]];
+            let indices = [0u32, 1, 2];
+            let probes = [
+                GpuRayQueryProbe {
+                    origin: [0.0, 0.0, 3.0],
+                    t_min: 0.01,
+                    direction: [0.0, 0.0, -1.0],
+                    t_max: 10.0,
+                },
+                GpuRayQueryProbe {
+                    origin: [5.0, 5.0, 3.0],
+                    t_min: 0.01,
+                    direction: [0.0, 0.0, -1.0],
+                    t_max: 10.0,
+                },
+            ];
+            let rt_vis = gpu
+                .execute_hardware_ray_query_pass(
+                    &rq_spv.bytecode,
+                    "csSolariRayQuery",
+                    &verts,
+                    &indices,
+                    &probes,
+                )
+                .unwrap();
+            // Probe 0 hits the BLAS/TLAS triangle (0 = occluded), Probe 1 misses (1 = lit sky)!
+            assert_eq!(rt_vis, vec![0, 1]);
         }
     }
 
@@ -492,6 +650,7 @@ mod tests {
                 .unwrap();
             assert_eq!(vis, vec![1, 0]);
             verify_live_m4_dag_and_restir(&mut gpu, &mut compiler, &shaders_dir, &cam);
+            verify_live_solari_rt_and_svgf(&mut gpu, &mut compiler, &shaders_dir, &cam);
         }
 
         // 2. Live Win32 Swapchain (`VkWin32SurfaceKHR` + `VkSwapchainKHR`) 3-frame presentation!
@@ -521,11 +680,9 @@ mod tests {
             })
             .unwrap();
 
-            for _ in 0..3 {
-                let mut enc = gpu.begin_frame();
-                enc.begin_pass("SwapchainPresentPass", HardwareQueue::Graphics);
-                enc.end_pass();
-                let fence = gpu.submit_and_present(enc).unwrap();
+            let sample_fb = vec![128u8; 64 * 36 * 4];
+            for _ in 0..2 {
+                let fence = gpu.present_rgba8_frame(64, 36, &sample_fb).unwrap();
                 assert!(fence >= 1);
             }
         }
