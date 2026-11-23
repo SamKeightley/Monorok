@@ -160,6 +160,7 @@ dependencies = [
  "monorok-input",
  "monorok-platform",
  "monorok-rhi",
+ "monorok-shader",
 ]
 
 [[package]]

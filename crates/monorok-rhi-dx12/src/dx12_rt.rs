@@ -9,13 +9,13 @@ use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 use monorok_rhi::RhiError;
 
 use crate::dx12_hal::imp::{
-    com_release, vtbl_fn, ComObj, D3d12HeapProperties, D3d12ResourceBarrier, D3d12ResourceDesc,
-    Dx12HardwareRuntime, DxgiSampleDesc, Guid, Hresult, D3D12_HEAP_TYPE_UPLOAD,
+    com_release, load_dll_fn, vtbl_fn, ComObj, D3d12HeapProperties, D3d12ResourceBarrier,
+    D3d12ResourceDesc, Dx12HardwareRuntime, DxgiSampleDesc, Guid, Hresult, D3D12_HEAP_TYPE_UPLOAD,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, DXGI_FORMAT_UNKNOWN,
     IID_ID3D12RESOURCE,
 };
-use crate::Dx12RtSceneStats;
+use crate::{Dx12RtSceneStats, GpuDx12RayProbe};
 
 const DXGI_FORMAT_R32G32B32_FLOAT: u32 = 6;
 const DXGI_FORMAT_R32_UINT: u32 = 42;
@@ -622,5 +622,636 @@ impl Dx12HardwareRuntime {
             blas_compacted_bytes: compacted[0],
             tlas_compacted_bytes: compacted[1],
         })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn execute_hardware_dxr_ray_query_pass(
+        &mut self,
+        dxil_bytes: &[u8],
+        vertices_xyz: &[[f32; 3]],
+        indices: &[u32],
+        probes: &[GpuDx12RayProbe],
+        next_fence_value: u64,
+    ) -> Result<Vec<u32>, RhiError> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct D3d12RootDescriptorTable {
+            num_ranges: u32,
+            p_ranges: *const c_void,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct D3d12RootDescriptor {
+            shader_register: u32,
+            register_space: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        union D3d12RootParamUnion {
+            table: D3d12RootDescriptorTable,
+            descriptor: D3d12RootDescriptor,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct D3d12RootParameter {
+            parameter_type: u32,
+            u: D3d12RootParamUnion,
+            shader_visibility: u32,
+        }
+
+        #[repr(C)]
+        struct D3d12RootSignatureDesc {
+            num_parameters: u32,
+            p_parameters: *const D3d12RootParameter,
+            num_static_samplers: u32,
+            p_static_samplers: *const c_void,
+            flags: u32,
+        }
+
+        #[repr(C)]
+        struct D3d12ComputePipelineStateDesc {
+            p_root_signature: *mut ComObj,
+            cs_bytecode: *const c_void,
+            cs_bytecode_length: usize,
+            node_mask: u32,
+            cached_pso: *const c_void,
+            cached_pso_length: usize,
+            flags: u32,
+        }
+
+        const _: () = assert!(size_of::<D3d12RootParameter>() == 32);
+        const _: () = assert!(size_of::<D3d12ComputePipelineStateDesc>() == 56);
+
+        static IID_ID3D12ROOTSIGNATURE: Guid = Guid {
+            data1: 0xC54A_6B66,
+            data2: 0x72DF,
+            data3: 0x4EE8,
+            data4: [0x8B, 0xE5, 0xA9, 0x46, 0xA1, 0x42, 0x92, 0x14],
+        };
+        static IID_ID3D12PIPELINESTATE: Guid = Guid {
+            data1: 0x765A_30F3,
+            data2: 0xF624,
+            data3: 0x4C6F,
+            data4: [0xA8, 0x28, 0xAC, 0xE9, 0x48, 0x62, 0x24, 0x45],
+        };
+
+        type SerializeRsFn = unsafe extern "system" fn(
+            *const D3d12RootSignatureDesc,
+            u32,
+            *mut *mut ComObj,
+            *mut *mut ComObj,
+        ) -> Hresult;
+        type BlobGetPtrFn = unsafe extern "system" fn(*mut ComObj) -> *const c_void;
+        type BlobGetSizeFn = unsafe extern "system" fn(*mut ComObj) -> usize;
+        type CreateRsFn = unsafe extern "system" fn(
+            *mut ComObj,
+            u32,
+            *const c_void,
+            usize,
+            *const Guid,
+            *mut *mut ComObj,
+        ) -> Hresult;
+        type CreateComputePsoFn = unsafe extern "system" fn(
+            *mut ComObj,
+            *const D3d12ComputePipelineStateDesc,
+            *const Guid,
+            *mut *mut ComObj,
+        ) -> Hresult;
+        type QiFn =
+            unsafe extern "system" fn(*mut ComObj, *const Guid, *mut *mut ComObj) -> Hresult;
+        type GetPrebuildFn = unsafe extern "system" fn(
+            *mut ComObj,
+            *const D3d12BuildRtAsInputs,
+            *mut D3d12RtPrebuildInfo,
+        );
+        type AllocResetFn = unsafe extern "system" fn(*mut ComObj) -> Hresult;
+        type ListResetFn =
+            unsafe extern "system" fn(*mut ComObj, *mut ComObj, *mut ComObj) -> Hresult;
+        type BarrierFn = unsafe extern "system" fn(*mut ComObj, u32, *const D3d12ResourceBarrier);
+        type BuildRtAsFn = unsafe extern "system" fn(
+            *mut ComObj,
+            *const D3d12BuildRtAsDesc,
+            u32,
+            *const D3d12RtPostbuildInfoDesc,
+        );
+        type SetPsoFn = unsafe extern "system" fn(*mut ComObj, *mut ComObj);
+        type SetRootSigFn = unsafe extern "system" fn(*mut ComObj, *mut ComObj);
+        type SetRootGpuVaFn = unsafe extern "system" fn(*mut ComObj, u32, u64);
+        type DispatchFn = unsafe extern "system" fn(*mut ComObj, u32, u32, u32);
+        type CopyBufFn =
+            unsafe extern "system" fn(*mut ComObj, *mut ComObj, u64, *mut ComObj, u64, u64);
+        type ListCloseFn = unsafe extern "system" fn(*mut ComObj) -> Hresult;
+        type ExecListsFn = unsafe extern "system" fn(*mut ComObj, u32, *const *mut ComObj);
+        type MapFn =
+            unsafe extern "system" fn(*mut ComObj, u32, *const c_void, *mut *mut c_void) -> Hresult;
+        type UnmapFn = unsafe extern "system" fn(*mut ComObj, u32, *const c_void);
+
+        if !self.capabilities.hardware_ray_tracing
+            || dxil_bytes.is_empty()
+            || vertices_xyz.len() < 3
+            || indices.len() < 3
+            || probes.is_empty()
+        {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+
+        let dev = self.device as *mut ComObj;
+        let list = self.command_list as *mut ComObj;
+        let alloc = self.command_allocator as *mut ComObj;
+        let queue = self.command_queue as *mut ComObj;
+
+        // 1. Serialize 4-parameter Root Signature (`CBV b0`, `SRV t0`, `SRV t1`, `UAV u0`) & compile Compute PSO!
+        let params = [
+            D3d12RootParameter {
+                parameter_type: 2, // D3D12_ROOT_PARAMETER_TYPE_CBV
+                u: D3d12RootParamUnion {
+                    descriptor: D3d12RootDescriptor {
+                        shader_register: 0,
+                        register_space: 0,
+                    },
+                },
+                shader_visibility: 0,
+            },
+            D3d12RootParameter {
+                parameter_type: 3, // D3D12_ROOT_PARAMETER_TYPE_SRV (t0 = TLAS)
+                u: D3d12RootParamUnion {
+                    descriptor: D3d12RootDescriptor {
+                        shader_register: 0,
+                        register_space: 0,
+                    },
+                },
+                shader_visibility: 0,
+            },
+            D3d12RootParameter {
+                parameter_type: 3, // D3D12_ROOT_PARAMETER_TYPE_SRV (t1 = Probes)
+                u: D3d12RootParamUnion {
+                    descriptor: D3d12RootDescriptor {
+                        shader_register: 1,
+                        register_space: 0,
+                    },
+                },
+                shader_visibility: 0,
+            },
+            D3d12RootParameter {
+                parameter_type: 4, // D3D12_ROOT_PARAMETER_TYPE_UAV (u0 = VisibilityOut)
+                u: D3d12RootParamUnion {
+                    descriptor: D3d12RootDescriptor {
+                        shader_register: 0,
+                        register_space: 0,
+                    },
+                },
+                shader_visibility: 0,
+            },
+        ];
+        let rs_desc = D3d12RootSignatureDesc {
+            num_parameters: params.len() as u32,
+            p_parameters: params.as_ptr(),
+            num_static_samplers: 0,
+            p_static_samplers: null(),
+            flags: 0,
+        };
+
+        let mut root_sig: *mut ComObj = null_mut();
+        let mut pso: *mut ComObj = null_mut();
+        let mut dev5: *mut ComObj = null_mut();
+        let mut list4: *mut ComObj = null_mut();
+
+        // SAFETY: Serializes root signature via `D3D12SerializeRootSignature`, creates `ID3D12RootSignature`
+        // (slot 16) + `ID3D12PipelineState` (slot 11), and queries `ID3D12Device5` / `ID3D12GraphicsCommandList4`.
+        unsafe {
+            let Some(ser_fn) =
+                load_dll_fn::<SerializeRsFn>(self.d3d12_mod, c"D3D12SerializeRootSignature")
+            else {
+                return Err(RhiError::BackendInitFailed);
+            };
+            let mut sig_blob: *mut ComObj = null_mut();
+            let mut err_blob: *mut ComObj = null_mut();
+            if ser_fn(
+                addr_of!(rs_desc),
+                1,
+                addr_of_mut!(sig_blob),
+                addr_of_mut!(err_blob),
+            ) < 0
+                || sig_blob.is_null()
+            {
+                com_release(err_blob);
+                com_release(sig_blob);
+                return Err(RhiError::BackendInitFailed);
+            }
+            com_release(err_blob);
+
+            let get_ptr: BlobGetPtrFn = vtbl_fn(sig_blob, 3);
+            let get_sz: BlobGetSizeFn = vtbl_fn(sig_blob, 4);
+            let create_rs: CreateRsFn = vtbl_fn(dev, 16);
+            let rs_hr = create_rs(
+                dev,
+                0,
+                get_ptr(sig_blob),
+                get_sz(sig_blob),
+                addr_of!(IID_ID3D12ROOTSIGNATURE),
+                addr_of_mut!(root_sig),
+            );
+            com_release(sig_blob);
+            if rs_hr < 0 || root_sig.is_null() {
+                return Err(RhiError::BackendInitFailed);
+            }
+
+            let pso_desc = D3d12ComputePipelineStateDesc {
+                p_root_signature: root_sig,
+                cs_bytecode: dxil_bytes.as_ptr().cast::<c_void>(),
+                cs_bytecode_length: dxil_bytes.len(),
+                node_mask: 0,
+                cached_pso: null(),
+                cached_pso_length: 0,
+                flags: 0,
+            };
+            let create_pso: CreateComputePsoFn = vtbl_fn(dev, 11);
+            if create_pso(
+                dev,
+                addr_of!(pso_desc),
+                addr_of!(IID_ID3D12PIPELINESTATE),
+                addr_of_mut!(pso),
+            ) < 0
+                || pso.is_null()
+            {
+                com_release(root_sig);
+                return Err(RhiError::BackendInitFailed);
+            }
+
+            let qi_dev: QiFn = vtbl_fn(dev, 0);
+            let qi_list: QiFn = vtbl_fn(list, 0);
+            let _ = qi_dev(dev, addr_of!(IID_ID3D12DEVICE5), addr_of_mut!(dev5));
+            let _ = qi_list(
+                list,
+                addr_of!(IID_ID3D12GRAPHICS_COMMAND_LIST4),
+                addr_of_mut!(list4),
+            );
+            if dev5.is_null() || list4.is_null() {
+                com_release(list4);
+                com_release(dev5);
+                com_release(pso);
+                com_release(root_sig);
+                return Err(RhiError::BackendInitFailed);
+            }
+        }
+
+        let probe_count = probes.len() as u32;
+        let cbv_data = [probe_count, 0u32, 0u32, 0u32];
+        // SAFETY: Contiguous `#[repr(C)]` POD buffers.
+        let (vtx_bytes, idx_bytes, probe_bytes, cbv_bytes) = unsafe {
+            (
+                std::slice::from_raw_parts(
+                    vertices_xyz.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(vertices_xyz),
+                ),
+                std::slice::from_raw_parts(
+                    indices.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(indices),
+                ),
+                std::slice::from_raw_parts(
+                    probes.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(probes),
+                ),
+                std::slice::from_raw_parts(cbv_data.as_ptr().cast::<u8>(), 16),
+            )
+        };
+
+        let mut objs = vec![pso, root_sig, list4, dev5];
+        let release_objs = |items: Vec<*mut ComObj>| {
+            // SAFETY: Releases COM handles.
+            unsafe {
+                for item in items {
+                    com_release(item);
+                }
+            }
+        };
+
+        let Ok((vtx_res, vtx_va)) = self.create_dxr_buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            vtx_bytes.len() as u64,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            Some(vtx_bytes),
+        ) else {
+            release_objs(objs);
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        objs.push(vtx_res);
+
+        let Ok((idx_res, idx_va)) = self.create_dxr_buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            idx_bytes.len() as u64,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            Some(idx_bytes),
+        ) else {
+            release_objs(objs);
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        objs.push(idx_res);
+
+        let blas_geom = D3d12RtGeometryDesc {
+            ty: D3D12_RT_GEOMETRY_TYPE_TRIANGLES,
+            flags: D3D12_RT_GEOMETRY_FLAG_OPAQUE,
+            triangles: D3d12RtGeometryTrianglesDesc {
+                transform_3x4: 0,
+                index_format: DXGI_FORMAT_R32_UINT,
+                vertex_format: DXGI_FORMAT_R32G32B32_FLOAT,
+                index_count: indices.len() as u32,
+                vertex_count: vertices_xyz.len() as u32,
+                index_buffer: idx_va,
+                vertex_buffer_start_address: vtx_va,
+                vertex_buffer_stride_in_bytes: 12,
+            },
+        };
+        let blas_inputs = D3d12BuildRtAsInputs {
+            ty: D3D12_RT_AS_TYPE_BOTTOM_LEVEL,
+            flags: D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE,
+            num_descs: 1,
+            descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            descs_ptr_or_gpu_va: addr_of!(blas_geom) as usize as u64,
+        };
+        let mut blas_prebuild = D3d12RtPrebuildInfo::default();
+        // SAFETY: Queries BLAS prebuild sizes.
+        unsafe {
+            let get_pb: GetPrebuildFn = vtbl_fn(dev5, 63);
+            get_pb(dev5, addr_of!(blas_inputs), addr_of_mut!(blas_prebuild));
+        }
+
+        let Ok((blas_res, blas_va)) = self.create_dxr_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            blas_prebuild.result_max,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            None,
+        ) else {
+            release_objs(objs);
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        objs.push(blas_res);
+
+        let Ok((blas_scratch, blas_scratch_va)) = self.create_dxr_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            blas_prebuild.build_scratch,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+        ) else {
+            release_objs(objs);
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        objs.push(blas_scratch);
+
+        let inst_desc = D3d12RtInstanceDesc {
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            instance_id_and_mask: 0xFF00_0000,
+            hit_group_and_flags: 0x0100_0000,
+            acceleration_structure: blas_va,
+        };
+        // SAFETY: 64-byte POD `D3d12RtInstanceDesc`.
+        let inst_bytes =
+            unsafe { std::slice::from_raw_parts(addr_of!(inst_desc).cast::<u8>(), 64) };
+        let Ok((inst_res, inst_va)) = self.create_dxr_buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            64,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            Some(inst_bytes),
+        ) else {
+            release_objs(objs);
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        objs.push(inst_res);
+
+        let tlas_inputs = D3d12BuildRtAsInputs {
+            ty: D3D12_RT_AS_TYPE_TOP_LEVEL,
+            flags: D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE,
+            num_descs: 1,
+            descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            descs_ptr_or_gpu_va: inst_va,
+        };
+        let mut tlas_prebuild = D3d12RtPrebuildInfo::default();
+        // SAFETY: Queries TLAS prebuild sizes.
+        unsafe {
+            let get_pb: GetPrebuildFn = vtbl_fn(dev5, 63);
+            get_pb(dev5, addr_of!(tlas_inputs), addr_of_mut!(tlas_prebuild));
+        }
+
+        let Ok((tlas_res, tlas_va)) = self.create_dxr_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            tlas_prebuild.result_max,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            None,
+        ) else {
+            release_objs(objs);
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        objs.push(tlas_res);
+
+        let Ok((tlas_scratch, tlas_scratch_va)) = self.create_dxr_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            tlas_prebuild.build_scratch,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+        ) else {
+            release_objs(objs);
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        objs.push(tlas_scratch);
+
+        let Ok((cbv_res, cbv_va)) = self.create_dxr_buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            256,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            Some(cbv_bytes),
+        ) else {
+            release_objs(objs);
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        objs.push(cbv_res);
+
+        let Ok((probes_res, probes_va)) = self.create_dxr_buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            probe_bytes.len() as u64,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            Some(probe_bytes),
+        ) else {
+            release_objs(objs);
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        objs.push(probes_res);
+
+        let out_bytes_len = u64::from(probe_count) * 4;
+        let Ok((out_uav_res, out_uav_va)) = self.create_dxr_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            out_bytes_len,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+        ) else {
+            release_objs(objs);
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        objs.push(out_uav_res);
+
+        let Ok((out_rb_res, _)) = self.create_dxr_buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            out_bytes_len,
+            0,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+        ) else {
+            release_objs(objs);
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        objs.push(out_rb_res);
+
+        let blas_build = D3d12BuildRtAsDesc {
+            dest_acceleration_structure_data: blas_va,
+            inputs: blas_inputs,
+            source_acceleration_structure_data: 0,
+            scratch_acceleration_structure_data: blas_scratch_va,
+        };
+        let tlas_build = D3d12BuildRtAsDesc {
+            dest_acceleration_structure_data: tlas_va,
+            inputs: tlas_inputs,
+            source_acceleration_structure_data: 0,
+            scratch_acceleration_structure_data: tlas_scratch_va,
+        };
+
+        // SAFETY: Records BLAS + TLAS builds, binds DX12 Compute PSO + Root Signature + Root GPU VAs,
+        // dispatches DXR 1.1 `TraceRayInline` compute threads, copies UAV -> Readback, and waits on fence.
+        let wait_res = unsafe {
+            let ar: AllocResetFn = vtbl_fn(alloc, 8);
+            let _ = ar(alloc);
+            let lr: ListResetFn = vtbl_fn(list4, 10);
+            let _ = lr(list4, alloc, pso);
+
+            let barrier_fn: BarrierFn = vtbl_fn(list4, 26);
+            let build_as: BuildRtAsFn = vtbl_fn(list4, 72);
+            let set_pso: SetPsoFn = vtbl_fn(list4, 25);
+            let set_rs: SetRootSigFn = vtbl_fn(list4, 29);
+            let set_cbv: SetRootGpuVaFn = vtbl_fn(list4, 37);
+            let set_srv: SetRootGpuVaFn = vtbl_fn(list4, 39);
+            let set_uav: SetRootGpuVaFn = vtbl_fn(list4, 41);
+            let dispatch: DispatchFn = vtbl_fn(list4, 14);
+            let copy_buf: CopyBufFn = vtbl_fn(list4, 15);
+
+            let init_barriers = [
+                D3d12ResourceBarrier {
+                    ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    flags: 0,
+                    p_resource: blas_scratch,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: D3D12_RESOURCE_STATE_COMMON,
+                    state_after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    _pad: 0,
+                },
+                D3d12ResourceBarrier {
+                    ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    flags: 0,
+                    p_resource: tlas_scratch,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: D3D12_RESOURCE_STATE_COMMON,
+                    state_after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    _pad: 0,
+                },
+                D3d12ResourceBarrier {
+                    ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    flags: 0,
+                    p_resource: out_uav_res,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: D3D12_RESOURCE_STATE_COMMON,
+                    state_after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    _pad: 0,
+                },
+            ];
+            barrier_fn(list4, init_barriers.len() as u32, init_barriers.as_ptr());
+
+            build_as(list4, addr_of!(blas_build), 0, null());
+            let blas_uav = D3d12ResourceBarrier {
+                ty: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                flags: 0,
+                p_resource: blas_res,
+                subresource: 0,
+                state_before: 0,
+                state_after: 0,
+                _pad: 0,
+            };
+            barrier_fn(list4, 1, addr_of!(blas_uav));
+
+            build_as(list4, addr_of!(tlas_build), 0, null());
+            let tlas_uav = D3d12ResourceBarrier {
+                ty: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                flags: 0,
+                p_resource: tlas_res,
+                subresource: 0,
+                state_before: 0,
+                state_after: 0,
+                _pad: 0,
+            };
+            barrier_fn(list4, 1, addr_of!(tlas_uav));
+
+            set_pso(list4, pso);
+            set_rs(list4, root_sig);
+            set_cbv(list4, 0, cbv_va);
+            set_srv(list4, 1, tlas_va);
+            set_srv(list4, 2, probes_va);
+            set_uav(list4, 3, out_uav_va);
+            dispatch(list4, probe_count.div_ceil(64), 1, 1);
+
+            let to_copy = D3d12ResourceBarrier {
+                ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                flags: 0,
+                p_resource: out_uav_res,
+                subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                state_before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                state_after: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                _pad: 0,
+            };
+            barrier_fn(list4, 1, addr_of!(to_copy));
+            copy_buf(list4, out_rb_res, 0, out_uav_res, 0, out_bytes_len);
+
+            let lc: ListCloseFn = vtbl_fn(list4, 9);
+            let _ = lc(list4);
+            let exec: ExecListsFn = vtbl_fn(queue, 10);
+            let list_base = self.command_list as *mut ComObj;
+            exec(queue, 1, addr_of!(list_base));
+
+            self.wait_for_gpu_idle(next_fence_value)
+        };
+
+        let mut results = vec![0xFFFF_FFFFu32; probe_count as usize];
+        if wait_res.is_ok() {
+            // SAFETY: Maps `out_rb_res` after GPU fence completion and copies `probe_count` words.
+            unsafe {
+                let map_fn: MapFn = vtbl_fn(out_rb_res, 8);
+                let unmap_fn: UnmapFn = vtbl_fn(out_rb_res, 9);
+                let mut mapped: *mut c_void = null_mut();
+                if map_fn(out_rb_res, 0, null(), addr_of_mut!(mapped)) >= 0 && !mapped.is_null() {
+                    copy_nonoverlapping(
+                        mapped.cast::<u32>(),
+                        results.as_mut_ptr(),
+                        probe_count as usize,
+                    );
+                    unmap_fn(out_rb_res, 0, null());
+                }
+            }
+        }
+
+        release_objs(objs);
+        wait_res?;
+        Ok(results)
     }
 }

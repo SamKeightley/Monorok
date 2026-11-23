@@ -39,6 +39,8 @@ pub(crate) mod imp {
     pub(crate) type VkSurfaceKHR = u64;
     pub(crate) type VkSwapchainKHR = u64;
     pub(crate) type VkImage = u64;
+    pub(crate) type VkImageView = u64;
+    pub(crate) type VkSampler = u64;
     pub(crate) type VkQueryPool = u64;
     pub(crate) type VkResult = i32;
 
@@ -66,19 +68,26 @@ pub(crate) mod imp {
 
     pub(crate) const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x0000_0020;
     pub(crate) const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
+    pub(crate) const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
+    pub(crate) const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
     const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
     pub(crate) const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 
     const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 0x0000_0010;
-    const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x0000_0002;
+    pub(crate) const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x0000_0002;
+    pub(crate) const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x0000_0004;
+    pub(crate) const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
     pub(crate) const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
+    pub(crate) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
     pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
     pub(crate) const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1_000_001_002;
     pub(crate) const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x0000_0001;
     pub(crate) const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x0000_0001;
-    const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0000_0800;
+    pub(crate) const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0000_0800;
     pub(crate) const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x0000_1000;
     pub(crate) const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 0x0000_2000;
+    pub(crate) const VK_ACCESS_SHADER_READ_BIT: u32 = 0x0000_0020;
+    pub(crate) const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x0000_0040;
     pub(crate) const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x0000_1000;
 
     const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
@@ -99,10 +108,13 @@ pub(crate) mod imp {
     const STYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
     const STYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
     pub(crate) const STYPE_BUFFER_CREATE_INFO: u32 = 12;
+    pub(crate) const STYPE_IMAGE_CREATE_INFO: u32 = 14;
+    pub(crate) const STYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
     pub(crate) const STYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
     pub(crate) const STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
     pub(crate) const STYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
     pub(crate) const STYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
+    pub(crate) const STYPE_SAMPLER_CREATE_INFO: u32 = 31;
     pub(crate) const STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
     pub(crate) const STYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
     pub(crate) const STYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
@@ -111,6 +123,7 @@ pub(crate) mod imp {
     const STYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
     pub(crate) const STYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
     pub(crate) const STYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
+    pub(crate) const STYPE_MEMORY_BARRIER: u32 = 46;
     const STYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1_000_001_000;
     pub(crate) const STYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
     const STYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1_000_009_000;
@@ -120,6 +133,7 @@ pub(crate) mod imp {
     pub(crate) const STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: u32 = 1_000_207_003;
     pub(crate) const STYPE_SEMAPHORE_WAIT_INFO: u32 = 1_000_207_004;
     const STYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: u32 = 1_000_257_000;
+    const STYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT: u32 = 1_000_328_000;
     const STYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: u32 = 1_000_348_013;
 
     #[link(name = "kernel32")]
@@ -260,6 +274,18 @@ pub(crate) mod imp {
         s_type: u32,
         p_next: *mut c_void,
         ray_query: u32,
+    }
+
+    #[repr(C)]
+    #[allow(clippy::struct_field_names)]
+    struct VkPhysicalDeviceMeshShaderFeaturesEXT {
+        s_type: u32,
+        p_next: *mut c_void,
+        task_shader: u32,
+        mesh_shader: u32,
+        multiview_mesh_shader: u32,
+        primitive_fragment_shading_rate_mesh_shader: u32,
+        mesh_shader_queries: u32,
     }
 
     #[repr(C)]
@@ -486,6 +512,75 @@ pub(crate) mod imp {
         pub(crate) buffer: VkBuffer,
         pub(crate) offset: u64,
         pub(crate) range: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct VkDescriptorImageInfo {
+        pub(crate) sampler: VkSampler,
+        pub(crate) image_view: VkImageView,
+        pub(crate) image_layout: u32,
+    }
+
+    #[repr(C)]
+    pub(crate) struct VkImageCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) image_type: u32,
+        pub(crate) format: u32,
+        pub(crate) extent: VkExtent3D,
+        pub(crate) mip_levels: u32,
+        pub(crate) array_layers: u32,
+        pub(crate) samples: u32,
+        pub(crate) tiling: u32,
+        pub(crate) usage: u32,
+        pub(crate) sharing_mode: u32,
+        pub(crate) queue_family_index_count: u32,
+        pub(crate) p_queue_family_indices: *const u32,
+        pub(crate) initial_layout: u32,
+    }
+
+    #[repr(C)]
+    pub(crate) struct VkImageViewCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) image: VkImage,
+        pub(crate) view_type: u32,
+        pub(crate) format: u32,
+        pub(crate) components: [u32; 4],
+        pub(crate) subresource_range: VkImageSubresourceRange,
+    }
+
+    #[repr(C)]
+    pub(crate) struct VkSamplerCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) mag_filter: u32,
+        pub(crate) min_filter: u32,
+        pub(crate) mipmap_mode: u32,
+        pub(crate) address_mode_u: u32,
+        pub(crate) address_mode_v: u32,
+        pub(crate) address_mode_w: u32,
+        pub(crate) mip_lod_bias: f32,
+        pub(crate) anisotropy_enable: u32,
+        pub(crate) max_anisotropy: f32,
+        pub(crate) compare_enable: u32,
+        pub(crate) compare_op: u32,
+        pub(crate) min_lod: f32,
+        pub(crate) max_lod: f32,
+        pub(crate) border_color: u32,
+        pub(crate) unnormalized_coordinates: u32,
+    }
+
+    #[repr(C)]
+    pub(crate) struct VkMemoryBarrier {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) src_access_mask: u32,
+        pub(crate) dst_access_mask: u32,
     }
 
     #[repr(C)]
@@ -720,6 +815,32 @@ pub(crate) mod imp {
         pub(crate) free_memory: unsafe extern "system" fn(VkDevice, VkDeviceMemory, *const c_void),
         pub(crate) bind_buffer_memory:
             unsafe extern "system" fn(VkDevice, VkBuffer, VkDeviceMemory, u64) -> VkResult,
+        pub(crate) create_image: unsafe extern "system" fn(
+            VkDevice,
+            *const VkImageCreateInfo,
+            *const c_void,
+            *mut VkImage,
+        ) -> VkResult,
+        pub(crate) destroy_image: unsafe extern "system" fn(VkDevice, VkImage, *const c_void),
+        pub(crate) get_image_memory_requirements:
+            unsafe extern "system" fn(VkDevice, VkImage, *mut VkMemoryRequirements),
+        pub(crate) bind_image_memory:
+            unsafe extern "system" fn(VkDevice, VkImage, VkDeviceMemory, u64) -> VkResult,
+        pub(crate) create_image_view: unsafe extern "system" fn(
+            VkDevice,
+            *const VkImageViewCreateInfo,
+            *const c_void,
+            *mut VkImageView,
+        ) -> VkResult,
+        pub(crate) destroy_image_view:
+            unsafe extern "system" fn(VkDevice, VkImageView, *const c_void),
+        pub(crate) create_sampler: unsafe extern "system" fn(
+            VkDevice,
+            *const VkSamplerCreateInfo,
+            *const c_void,
+            *mut VkSampler,
+        ) -> VkResult,
+        pub(crate) destroy_sampler: unsafe extern "system" fn(VkDevice, VkSampler, *const c_void),
         pub(crate) map_memory: unsafe extern "system" fn(
             VkDevice,
             VkDeviceMemory,
@@ -866,6 +987,8 @@ pub(crate) mod imp {
         >,
         pub(crate) queue_present_khr:
             Option<unsafe extern "system" fn(VkQueue, *const VkPresentInfoKHR) -> VkResult>,
+        pub(crate) cmd_draw_mesh_tasks_ext:
+            Option<unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32)>,
     }
 
     #[repr(C)]
@@ -899,6 +1022,7 @@ pub(crate) mod imp {
         pub(crate) command_pool: VkCommandPool,
         pub(crate) command_buffer: VkCommandBuffer,
         pub(crate) timeline_semaphore: VkSemaphore,
+        pub(crate) last_signaled_timeline: u64,
         timestamp_pool: VkQueryPool,
         pub(crate) swapchain: Option<SwapchainState>,
         pub(crate) inst_fns: VkInstanceFns,
@@ -1323,9 +1447,23 @@ pub(crate) mod imp {
                 queue_count: 1,
                 p_queue_priorities: addr_of!(priority),
             };
+            let has_mesh_shader = capabilities.mesh_shaders;
+            let mut mesh_features = VkPhysicalDeviceMeshShaderFeaturesEXT {
+                s_type: STYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
+                p_next: null_mut(),
+                task_shader: 1,
+                mesh_shader: 1,
+                multiview_mesh_shader: 0,
+                primitive_fragment_shading_rate_mesh_shader: 0,
+                mesh_shader_queries: 0,
+            };
             let mut rq_features = VkPhysicalDeviceRayQueryFeaturesKHR {
                 s_type: STYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
-                p_next: null_mut(),
+                p_next: if has_mesh_shader {
+                    addr_of_mut!(mesh_features).cast::<c_void>()
+                } else {
+                    null_mut()
+                },
                 ray_query: 1,
             };
             let mut as_features = VkPhysicalDeviceAccelerationStructureFeaturesKHR {
@@ -1348,6 +1486,8 @@ pub(crate) mod imp {
                 s_type: STYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
                 p_next: if has_hw_rt {
                     addr_of_mut!(bda_features).cast::<c_void>()
+                } else if has_mesh_shader {
+                    addr_of_mut!(mesh_features).cast::<c_void>()
                 } else {
                     null_mut()
                 },
@@ -1362,6 +1502,9 @@ pub(crate) mod imp {
                 enabled_dev_exts.push(c"VK_KHR_deferred_host_operations".as_ptr());
                 enabled_dev_exts.push(c"VK_KHR_acceleration_structure".as_ptr());
                 enabled_dev_exts.push(c"VK_KHR_ray_query".as_ptr());
+            }
+            if has_mesh_shader {
+                enabled_dev_exts.push(c"VK_EXT_mesh_shader".as_ptr());
             }
 
             let dev_ci = VkDeviceCreateInfo {
@@ -1398,7 +1541,12 @@ pub(crate) mod imp {
 
             // SAFETY: `device` was just created by `vkCreateDevice`.
             let dev_fns = unsafe {
-                Self::load_device_fns(inst_fns.get_device_proc_addr, device, has_swapchain_ext)
+                Self::load_device_fns(
+                    inst_fns.get_device_proc_addr,
+                    device,
+                    has_swapchain_ext,
+                    has_mesh_shader,
+                )
             };
             let Some(dev_fns) = dev_fns else {
                 // SAFETY: Cleans up `instance` and `module`.
@@ -1513,6 +1661,7 @@ pub(crate) mod imp {
                 command_pool,
                 command_buffer,
                 timeline_semaphore,
+                last_signaled_timeline: 0,
                 timestamp_pool,
                 swapchain: None,
                 inst_fns,
@@ -1533,6 +1682,7 @@ pub(crate) mod imp {
             gdpa: FnGetDeviceProcAddr,
             dev: VkDevice,
             has_swapchain: bool,
+            has_mesh_shader: bool,
         ) -> Option<VkDeviceFns> {
             // SAFETY: Resolves device-specific Vulkan function pointers via `vkGetDeviceProcAddr`.
             unsafe {
@@ -1565,6 +1715,18 @@ pub(crate) mod imp {
                     allocate_memory: load_dev_fn(gdpa, dev, c"vkAllocateMemory")?,
                     free_memory: load_dev_fn(gdpa, dev, c"vkFreeMemory")?,
                     bind_buffer_memory: load_dev_fn(gdpa, dev, c"vkBindBufferMemory")?,
+                    create_image: load_dev_fn(gdpa, dev, c"vkCreateImage")?,
+                    destroy_image: load_dev_fn(gdpa, dev, c"vkDestroyImage")?,
+                    get_image_memory_requirements: load_dev_fn(
+                        gdpa,
+                        dev,
+                        c"vkGetImageMemoryRequirements",
+                    )?,
+                    bind_image_memory: load_dev_fn(gdpa, dev, c"vkBindImageMemory")?,
+                    create_image_view: load_dev_fn(gdpa, dev, c"vkCreateImageView")?,
+                    destroy_image_view: load_dev_fn(gdpa, dev, c"vkDestroyImageView")?,
+                    create_sampler: load_dev_fn(gdpa, dev, c"vkCreateSampler")?,
+                    destroy_sampler: load_dev_fn(gdpa, dev, c"vkDestroySampler")?,
                     map_memory: load_dev_fn(gdpa, dev, c"vkMapMemory")?,
                     unmap_memory: load_dev_fn(gdpa, dev, c"vkUnmapMemory")?,
                     create_shader_module: load_dev_fn(gdpa, dev, c"vkCreateShaderModule")?,
@@ -1612,6 +1774,9 @@ pub(crate) mod imp {
                         .flatten(),
                     queue_present_khr: has_swapchain
                         .then(|| load_dev_fn(gdpa, dev, c"vkQueuePresentKHR"))
+                        .flatten(),
+                    cmd_draw_mesh_tasks_ext: has_mesh_shader
+                        .then(|| load_dev_fn(gdpa, dev, c"vkCmdDrawMeshTasksEXT"))
                         .flatten(),
                 })
             }
@@ -1971,7 +2136,9 @@ pub(crate) mod imp {
         }
 
         #[allow(clippy::too_many_lines)]
-        pub(crate) fn submit_frame(&mut self, next_timeline_value: u64) -> Result<u64, RhiError> {
+        pub(crate) fn submit_frame(&mut self, requested_timeline: u64) -> Result<u64, RhiError> {
+            let next_timeline_value = requested_timeline.max(self.last_signaled_timeline + 1);
+            self.last_signaled_timeline = next_timeline_value;
             // SAFETY: Resets command pool and begins primary one-time command buffer.
             unsafe {
                 let _ = (self.dev_fns.reset_command_pool)(self.device, self.command_pool, 0);
@@ -2194,8 +2361,10 @@ pub(crate) mod imp {
             camera_bytes: &[u8],
             meshlet_bounds_bytes: &[u8],
             cluster_count: u32,
-            next_timeline_value: u64,
+            requested_timeline: u64,
         ) -> Result<Vec<u32>, RhiError> {
+            let next_timeline_value = requested_timeline.max(self.last_signaled_timeline + 1);
+            self.last_signaled_timeline = next_timeline_value;
             if spirv_bytes.is_empty() || spirv_bytes.len() % 4 != 0 || cluster_count == 0 {
                 return Err(RhiError::InvalidDescriptorSlot);
             }

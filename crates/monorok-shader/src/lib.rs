@@ -341,6 +341,8 @@ impl SlangCompiler {
             .arg(&temp_out);
         if target == ShaderTarget::Spirv1_5 {
             cmd.arg("-fvk-use-entrypoint-name");
+        } else if target == ShaderTarget::DxilSm6_6 {
+            cmd.arg("-profile").arg("sm_6_5");
         }
 
         if let Some(inc) = include_dir {

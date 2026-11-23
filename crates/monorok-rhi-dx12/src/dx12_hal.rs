@@ -279,7 +279,7 @@ pub(crate) mod imp {
         fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
     }
 
-    unsafe fn load_dll_fn<F: Copy>(module: Hmodule, name: &CStr) -> Option<F> {
+    pub(crate) unsafe fn load_dll_fn<F: Copy>(module: Hmodule, name: &CStr) -> Option<F> {
         debug_assert_eq!(size_of::<*mut c_void>(), size_of::<F>());
         // SAFETY: `module` is valid and `name` is a static NUL-terminated export symbol.
         unsafe {
@@ -320,7 +320,7 @@ pub(crate) mod imp {
 
     pub(crate) struct Dx12HardwareRuntime {
         dxgi_mod: Hmodule,
-        d3d12_mod: Hmodule,
+        pub(crate) d3d12_mod: Hmodule,
         factory: usize,
         pub(crate) device: usize,
         pub(crate) command_queue: usize,
