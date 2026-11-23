@@ -186,6 +186,15 @@ impl EventBus {
             .downcast_ref::<Events<E>>()
     }
 
+    #[must_use]
+    pub fn channel_mut<E: Event>(&mut self) -> Option<&mut Events<E>> {
+        self.queues
+            .get_mut(&TypeId::of::<E>())?
+            .as_mut()
+            .as_any_mut()
+            .downcast_mut::<Events<E>>()
+    }
+
     pub fn swap_all_buffers(&mut self) {
         for q in self.queues.values_mut() {
             q.swap_buffers();
