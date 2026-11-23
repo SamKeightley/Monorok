@@ -3,8 +3,13 @@
 //! (`TXT-002`), hot-reloadable localization `StringTable` (`A11Y-001`), and resolution-independent
 //! retained Flexbox UI layout + `AccessRole` semantic accessibility tree (`UI-001`, `A11Y-002`).
 
+pub mod msdf;
 pub mod text_bidi;
 
+pub use msdf::{
+    build_default_msdf_atlas, color_contour_edges, sample_msdf_median, MsdfContour, MsdfGlyphAtlas,
+    MsdfSegment,
+};
 pub use text_bidi::{
     expand_nine_slice_sprites, shape_bidi_runs, FontFallbackChain, PluralCategory, ShapedTextRun,
     TextDirection,
@@ -771,5 +776,14 @@ mod tests {
         strings.insert("en-AU", "loot.shard.other", "{count} obsidian shards");
         assert_eq!(strings.format_plural("loot.shard", 1), "1 obsidian shard");
         assert_eq!(strings.format_plural("loot.shard", 5), "5 obsidian shards");
+
+        // Verify 3-channel MSDF sharp-corner glyph atlas & median evaluator (`TXT-002`).
+        let msdf = build_default_msdf_atlas(24, 4.0);
+        // Inside the vertical stem of 'L' (`x = 0.25`, `y_top_down = 0.40` -> contour `y = 0.60`): opaque!
+        assert!(msdf.sample_coverage('L', Vec2::new(0.25, 0.40), 12.0) > 0.95);
+        // Outside in the upper-right cutout of 'L' (`x = 0.60`, `y_top_down = 0.40`): transparent!
+        assert!(msdf.sample_coverage('L', Vec2::new(0.60, 0.40), 12.0) < 0.05);
+        // Right inside the sharp 90-degree bottom-left corner `(0.17, 0.83)` at high magnification: sharp!
+        assert!(msdf.sample_coverage('L', Vec2::new(0.18, 0.82), 16.0) > 0.70);
     }
 }
