@@ -18,6 +18,12 @@ pub mod modern;
 pub mod software_presenter;
 pub mod svgf;
 pub mod upscaler_post;
+pub mod vfx;
+
+pub use vfx::{
+    eval_curl_noise_3d, GpuVfxParticle, GpuVfxSimUniforms, ParticleEmitterDesc, VfxBillboardVertex,
+    VfxSimulation,
+};
 
 pub use high_end::{
     AccelStructureManager, BlasId, BlasRecord, GpuDagNode, GpuLightCandidate, LodCutSelection,
