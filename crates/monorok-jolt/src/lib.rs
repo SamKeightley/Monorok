@@ -10,6 +10,7 @@ pub mod character;
 pub mod dynamics6dof;
 pub mod ecs_sync;
 pub mod narrowphase;
+pub mod spaceflight;
 
 pub use bvh::{closest_point_on_triangle, BvhAabbTree, HeightFieldCollider, TriMeshCollider};
 pub use character::{CharacterController, CharacterMoveResult, DistanceJoint};
@@ -19,6 +20,9 @@ pub use dynamics6dof::{
 };
 pub use ecs_sync::{PhysicsBodyLink, PhysicsSyncBridge, Sensor};
 pub use narrowphase::{closest_points_segment_segment, ConvexHullCollider, NarrowphaseManifold};
+pub use spaceflight::{
+    compute_ballistic_lead_intercept, SpaceflightConfig6Dof, SpaceflightInput, SpaceflightState6Dof,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1630,6 +1634,30 @@ mod tests {
         );
         assert!(step_mv.stepped_up);
         assert!(step_mv.grounded);
+
+        // 6. 6-DOF Spaceflight (`Freeport-7`) & exact quadratic ballistic lead-pip intercept!
+        let mut ship = SpaceflightState6Dof::default();
+        let ship_cfg = SpaceflightConfig6Dof::default();
+        ship.step(
+            &ship_cfg,
+            &SpaceflightInput {
+                throttle_xyz: Vec3::new(0.0, 0.0, 1.0),
+                pitch_yaw_roll: Vec3::new(0.8, -0.4, 0.5),
+                afterburner: true,
+                engine_kill_drift: false,
+            },
+            0.1,
+        );
+        assert!(ship.position.z < -0.5 && ship.orientation != Quat::IDENTITY);
+        let (lead_pt, tti) = compute_ballistic_lead_intercept(
+            Vec3::ZERO,
+            Vec3::ZERO,
+            100.0,
+            Vec3::new(0.0, 0.0, -80.0),
+            Vec3::new(60.0, 0.0, 0.0),
+        )
+        .unwrap();
+        assert!((tti - 1.0).abs() < 1e-4 && (lead_pt.x - 60.0).abs() < 1e-3);
         assert!(!step_mv.hit_wall);
         assert!(step_mv.new_position.y > 1.50);
     }
