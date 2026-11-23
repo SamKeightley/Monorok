@@ -60,8 +60,49 @@ pub use monorok_rhi_vk as rhi_vulkan;
 pub use monorok_script as script;
 #[cfg(feature = "shaders")]
 pub use monorok_shader as shader;
+#[cfg(feature = "studio")]
+pub use monorok_studio as studio;
 #[cfg(feature = "ui")]
 pub use monorok_ui as ui;
+
+/// Resolves the engine's `.slang` shader directory (`./shaders` if present, otherwise Monorok's
+/// Cargo Git-checkout `shaders/` folder) so downstream games pulling `monorok` from GitHub find
+/// all built-in shaders automatically regardless of working directory.
+#[must_use]
+pub fn engine_shaders_dir() -> std::path::PathBuf {
+    let local = std::path::Path::new("shaders");
+    if local.join("common.slang").is_file() {
+        return local.to_path_buf();
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map_or_else(|| local.to_path_buf(), |root| root.join("shaders"))
+}
+
+/// Encodes an `RGBA8` framebuffer and writes it to `path` as a standard PNG screenshot (`AST-001`).
+///
+/// # Errors
+/// Returns an actionable error string if PNG encoding or disk creation fails.
+#[cfg(feature = "assets")]
+pub fn save_screenshot_png(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+) -> Result<(), String> {
+    let png = monorok_assets::encode_rgba8_to_png(width, height, rgba8)
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("failed to create screenshot dir {}: {e}", parent.display())
+            })?;
+        }
+    }
+    std::fs::write(path, png)
+        .map_err(|e| format!("failed to write screenshot {}: {e}", path.display()))
+}
 
 use monorok_core::{FixedClock, Vec3};
 use monorok_ecs::{
@@ -591,11 +632,12 @@ impl Engine {
         #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
         let rt_spirv = if monorok_rhi::GraphicsDevice::capabilities(&vk_gpu).hardware_ray_tracing {
             let mut sc = monorok_shader::SlangCompiler::discover();
-            let sh_path = std::path::Path::new("shaders/solari_fullscreen_rt.slang");
+            let shaders_dir = engine_shaders_dir();
+            let sh_path = shaders_dir.join("solari_fullscreen_rt.slang");
             if sc.is_available() && sh_path.is_file() {
                 sc.compile_file(
-                    sh_path,
-                    sh_path.parent(),
+                    &sh_path,
+                    Some(&shaders_dir),
                     "csSolariFullscreenRt",
                     monorok_shader::ShaderStage::Compute,
                     monorok_shader::ShaderTarget::Spirv1_5,
@@ -1054,6 +1096,12 @@ mod tests {
                 assert_eq!(hier.skeleton_joint_count, 2);
                 assert_eq!(hier.animation_clip_count, 1);
             }
+
+            let shot_path = std::env::temp_dir().join("monorok_screenshot_test/frame0.png");
+            save_screenshot_png(&shot_path, 2, 2, &[220u8; 16]).unwrap();
+            assert!(shot_path.is_file());
+            let _ = std::fs::remove_dir_all(shot_path.parent().unwrap());
         }
+        assert!(engine_shaders_dir().join("common.slang").is_file());
     }
 }
