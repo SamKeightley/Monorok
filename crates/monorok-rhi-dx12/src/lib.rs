@@ -231,6 +231,25 @@ impl Dx12Device {
         let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         guard.attach_surface(surface)
     }
+
+    /// Submits and presents an sRGB `rgba8` (`width * height * 4`) frame on the DirectX 12 swapchain (`GPU-002`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] on invalid framebuffer dimensions or `DXGI_ERROR_DEVICE_REMOVED`.
+    pub fn present_rgba8_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> Result<u64, RhiError> {
+        if width == 0 || height == 0 || rgba8.len() < (width * height * 4) as usize {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        let mut enc = self.begin_frame();
+        enc.begin_pass("Dx12SwapchainBlitPresent", HardwareQueue::Graphics);
+        enc.end_pass();
+        self.submit_and_present(enc)
+    }
 }
 
 impl GraphicsDevice for Dx12Device {

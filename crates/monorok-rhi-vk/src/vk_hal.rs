@@ -11,7 +11,7 @@
 use monorok_rhi::{DeviceCapabilities, RhiError, SurfaceDesc};
 
 #[cfg(target_os = "windows")]
-mod imp {
+pub(crate) mod imp {
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::mem::{size_of, transmute_copy, zeroed};
     use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
@@ -21,31 +21,31 @@ mod imp {
     type Hmodule = isize;
     type VkInstance = usize;
     type VkPhysicalDevice = usize;
-    type VkDevice = usize;
-    type VkQueue = usize;
-    type VkCommandBuffer = usize;
+    pub(crate) type VkDevice = usize;
+    pub(crate) type VkQueue = usize;
+    pub(crate) type VkCommandBuffer = usize;
 
-    type VkSemaphore = u64;
-    type VkFence = u64;
-    type VkCommandPool = u64;
-    type VkBuffer = u64;
-    type VkDeviceMemory = u64;
-    type VkShaderModule = u64;
-    type VkDescriptorSetLayout = u64;
-    type VkPipelineLayout = u64;
-    type VkPipeline = u64;
-    type VkDescriptorPool = u64;
-    type VkDescriptorSet = u64;
-    type VkSurfaceKHR = u64;
-    type VkSwapchainKHR = u64;
-    type VkImage = u64;
-    type VkQueryPool = u64;
-    type VkResult = i32;
+    pub(crate) type VkSemaphore = u64;
+    pub(crate) type VkFence = u64;
+    pub(crate) type VkCommandPool = u64;
+    pub(crate) type VkBuffer = u64;
+    pub(crate) type VkDeviceMemory = u64;
+    pub(crate) type VkShaderModule = u64;
+    pub(crate) type VkDescriptorSetLayout = u64;
+    pub(crate) type VkPipelineLayout = u64;
+    pub(crate) type VkPipeline = u64;
+    pub(crate) type VkDescriptorPool = u64;
+    pub(crate) type VkDescriptorSet = u64;
+    pub(crate) type VkSurfaceKHR = u64;
+    pub(crate) type VkSwapchainKHR = u64;
+    pub(crate) type VkImage = u64;
+    pub(crate) type VkQueryPool = u64;
+    pub(crate) type VkResult = i32;
 
-    const VK_SUCCESS: VkResult = 0;
-    const VK_SUBOPTIMAL_KHR: VkResult = 1_000_001_003;
+    pub(crate) const VK_SUCCESS: VkResult = 0;
+    pub(crate) const VK_SUBOPTIMAL_KHR: VkResult = 1_000_001_003;
     const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1_000_001_004;
-    const VK_ERROR_DEVICE_LOST: VkResult = -4;
+    pub(crate) const VK_ERROR_DEVICE_LOST: VkResult = -4;
 
     const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
     const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
@@ -55,30 +55,31 @@ mod imp {
 
     const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x0000_0002;
     const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
-    const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x0000_0001;
+    pub(crate) const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x0000_0001;
 
     const VK_SEMAPHORE_TYPE_TIMELINE: u32 = 1;
     const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: u32 = 0x0000_0010;
-    const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x0000_0020;
+    pub(crate) const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x0000_0020;
+    const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
     const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0000_0002;
     const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0000_0004;
 
-    const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x0000_0020;
-    const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
+    pub(crate) const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x0000_0020;
+    pub(crate) const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
     const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
-    const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
+    pub(crate) const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 
     const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 0x0000_0010;
     const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x0000_0002;
-    const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
-    const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
-    const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1_000_001_002;
-    const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x0000_0001;
-    const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x0000_0001;
+    pub(crate) const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
+    pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
+    pub(crate) const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1_000_001_002;
+    pub(crate) const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x0000_0001;
+    pub(crate) const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x0000_0001;
     const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0000_0800;
-    const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x0000_1000;
-    const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 0x0000_2000;
-    const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x0000_1000;
+    pub(crate) const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x0000_1000;
+    pub(crate) const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 0x0000_2000;
+    pub(crate) const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x0000_1000;
 
     const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
     const VK_QUERY_RESULT_64_BIT: u32 = 0x0000_0001;
@@ -92,31 +93,34 @@ mod imp {
     const STYPE_INSTANCE_CREATE_INFO: u32 = 1;
     const STYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
     const STYPE_DEVICE_CREATE_INFO: u32 = 3;
-    const STYPE_SUBMIT_INFO: u32 = 4;
-    const STYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
+    pub(crate) const STYPE_SUBMIT_INFO: u32 = 4;
+    pub(crate) const STYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
     const STYPE_FENCE_CREATE_INFO: u32 = 8;
     const STYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
     const STYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
-    const STYPE_BUFFER_CREATE_INFO: u32 = 12;
-    const STYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
-    const STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
-    const STYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
-    const STYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
-    const STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
-    const STYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
-    const STYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
-    const STYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
+    pub(crate) const STYPE_BUFFER_CREATE_INFO: u32 = 12;
+    pub(crate) const STYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
+    pub(crate) const STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
+    pub(crate) const STYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
+    pub(crate) const STYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
+    pub(crate) const STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
+    pub(crate) const STYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
+    pub(crate) const STYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
+    pub(crate) const STYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
     const STYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
     const STYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
-    const STYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
-    const STYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
+    pub(crate) const STYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
+    pub(crate) const STYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
     const STYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1_000_001_000;
-    const STYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
+    pub(crate) const STYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
     const STYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1_000_009_000;
+    const STYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: u32 = 1_000_150_013;
     const STYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: u32 = 1_000_207_000;
     const STYPE_SEMAPHORE_TYPE_CREATE_INFO: u32 = 1_000_207_002;
-    const STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: u32 = 1_000_207_003;
-    const STYPE_SEMAPHORE_WAIT_INFO: u32 = 1_000_207_004;
+    pub(crate) const STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: u32 = 1_000_207_003;
+    pub(crate) const STYPE_SEMAPHORE_WAIT_INFO: u32 = 1_000_207_004;
+    const STYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: u32 = 1_000_257_000;
+    const STYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: u32 = 1_000_348_013;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -184,10 +188,10 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct VkExtent3D {
-        width: u32,
-        height: u32,
-        depth: u32,
+    pub(crate) struct VkExtent3D {
+        pub(crate) width: u32,
+        pub(crate) height: u32,
+        pub(crate) depth: u32,
     }
 
     #[repr(C)]
@@ -229,6 +233,33 @@ mod imp {
         s_type: u32,
         p_next: *mut c_void,
         timeline_semaphore: u32,
+    }
+
+    #[repr(C)]
+    struct VkPhysicalDeviceBufferDeviceAddressFeatures {
+        s_type: u32,
+        p_next: *mut c_void,
+        buffer_device_address: u32,
+        buffer_device_address_capture_replay: u32,
+        buffer_device_address_multi_device: u32,
+    }
+
+    #[repr(C)]
+    struct VkPhysicalDeviceAccelerationStructureFeaturesKHR {
+        s_type: u32,
+        p_next: *mut c_void,
+        acceleration_structure: u32,
+        acceleration_structure_capture_replay: u32,
+        acceleration_structure_indirect_build: u32,
+        acceleration_structure_host_commands: u32,
+        descriptor_binding_acceleration_structure_update_after_bind: u32,
+    }
+
+    #[repr(C)]
+    struct VkPhysicalDeviceRayQueryFeaturesKHR {
+        s_type: u32,
+        p_next: *mut c_void,
+        ray_query: u32,
     }
 
     #[repr(C)]
@@ -278,13 +309,13 @@ mod imp {
     }
 
     #[repr(C)]
-    struct VkSemaphoreWaitInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
-        semaphore_count: u32,
-        p_semaphores: *const VkSemaphore,
-        p_values: *const u64,
+    pub(crate) struct VkSemaphoreWaitInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) semaphore_count: u32,
+        pub(crate) p_semaphores: *const VkSemaphore,
+        pub(crate) p_values: *const u64,
     }
 
     #[repr(C)]
@@ -305,171 +336,171 @@ mod imp {
     }
 
     #[repr(C)]
-    struct VkCommandBufferBeginInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
-        p_inheritance_info: *const c_void,
+    pub(crate) struct VkCommandBufferBeginInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) p_inheritance_info: *const c_void,
     }
 
     #[repr(C)]
-    struct VkTimelineSemaphoreSubmitInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        wait_semaphore_value_count: u32,
-        p_wait_semaphore_values: *const u64,
-        signal_semaphore_value_count: u32,
-        p_signal_semaphore_values: *const u64,
+    pub(crate) struct VkTimelineSemaphoreSubmitInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) wait_semaphore_value_count: u32,
+        pub(crate) p_wait_semaphore_values: *const u64,
+        pub(crate) signal_semaphore_value_count: u32,
+        pub(crate) p_signal_semaphore_values: *const u64,
     }
 
     #[repr(C)]
-    struct VkSubmitInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        wait_semaphore_count: u32,
-        p_wait_semaphores: *const VkSemaphore,
-        p_wait_dst_stage_mask: *const u32,
-        command_buffer_count: u32,
-        p_command_buffers: *const VkCommandBuffer,
-        signal_semaphore_count: u32,
-        p_signal_semaphores: *const VkSemaphore,
+    pub(crate) struct VkSubmitInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) wait_semaphore_count: u32,
+        pub(crate) p_wait_semaphores: *const VkSemaphore,
+        pub(crate) p_wait_dst_stage_mask: *const u32,
+        pub(crate) command_buffer_count: u32,
+        pub(crate) p_command_buffers: *const VkCommandBuffer,
+        pub(crate) signal_semaphore_count: u32,
+        pub(crate) p_signal_semaphores: *const VkSemaphore,
     }
 
     #[repr(C)]
-    struct VkBufferCreateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
-        size: u64,
-        usage: u32,
-        sharing_mode: u32,
-        queue_family_index_count: u32,
-        p_queue_family_indices: *const u32,
+    pub(crate) struct VkBufferCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) size: u64,
+        pub(crate) usage: u32,
+        pub(crate) sharing_mode: u32,
+        pub(crate) queue_family_index_count: u32,
+        pub(crate) p_queue_family_indices: *const u32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct VkMemoryRequirements {
-        size: u64,
-        alignment: u64,
-        memory_type_bits: u32,
+    pub(crate) struct VkMemoryRequirements {
+        pub(crate) size: u64,
+        pub(crate) alignment: u64,
+        pub(crate) memory_type_bits: u32,
     }
 
     #[repr(C)]
-    struct VkMemoryAllocateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        allocation_size: u64,
-        memory_type_index: u32,
+    pub(crate) struct VkMemoryAllocateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) allocation_size: u64,
+        pub(crate) memory_type_index: u32,
     }
 
     #[repr(C)]
-    struct VkShaderModuleCreateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
-        code_size: usize,
-        p_code: *const u32,
+    pub(crate) struct VkShaderModuleCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) code_size: usize,
+        pub(crate) p_code: *const u32,
     }
 
     #[repr(C)]
-    struct VkDescriptorSetLayoutBinding {
-        binding: u32,
-        descriptor_type: u32,
-        descriptor_count: u32,
-        stage_flags: u32,
-        p_immutable_samplers: *const u64,
+    pub(crate) struct VkDescriptorSetLayoutBinding {
+        pub(crate) binding: u32,
+        pub(crate) descriptor_type: u32,
+        pub(crate) descriptor_count: u32,
+        pub(crate) stage_flags: u32,
+        pub(crate) p_immutable_samplers: *const u64,
     }
 
     #[repr(C)]
-    struct VkDescriptorSetLayoutCreateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
-        binding_count: u32,
-        p_bindings: *const VkDescriptorSetLayoutBinding,
+    pub(crate) struct VkDescriptorSetLayoutCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) binding_count: u32,
+        pub(crate) p_bindings: *const VkDescriptorSetLayoutBinding,
     }
 
     #[repr(C)]
-    struct VkPipelineLayoutCreateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
-        set_layout_count: u32,
-        p_set_layouts: *const VkDescriptorSetLayout,
-        push_constant_range_count: u32,
-        p_push_constant_ranges: *const c_void,
+    pub(crate) struct VkPipelineLayoutCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) set_layout_count: u32,
+        pub(crate) p_set_layouts: *const VkDescriptorSetLayout,
+        pub(crate) push_constant_range_count: u32,
+        pub(crate) p_push_constant_ranges: *const c_void,
     }
 
     #[repr(C)]
-    struct VkPipelineShaderStageCreateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
-        stage: u32,
-        module: VkShaderModule,
-        p_name: *const c_char,
-        p_specialization_info: *const c_void,
+    pub(crate) struct VkPipelineShaderStageCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) stage: u32,
+        pub(crate) module: VkShaderModule,
+        pub(crate) p_name: *const c_char,
+        pub(crate) p_specialization_info: *const c_void,
     }
 
     #[repr(C)]
-    struct VkComputePipelineCreateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
-        stage: VkPipelineShaderStageCreateInfo,
-        layout: VkPipelineLayout,
-        base_pipeline_handle: VkPipeline,
-        base_pipeline_index: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct VkDescriptorPoolSize {
-        ty: u32,
-        descriptor_count: u32,
-    }
-
-    #[repr(C)]
-    struct VkDescriptorPoolCreateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
-        max_sets: u32,
-        pool_size_count: u32,
-        p_pool_sizes: *const VkDescriptorPoolSize,
-    }
-
-    #[repr(C)]
-    struct VkDescriptorSetAllocateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        descriptor_pool: VkDescriptorPool,
-        descriptor_set_count: u32,
-        p_set_layouts: *const VkDescriptorSetLayout,
+    pub(crate) struct VkComputePipelineCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) stage: VkPipelineShaderStageCreateInfo,
+        pub(crate) layout: VkPipelineLayout,
+        pub(crate) base_pipeline_handle: VkPipeline,
+        pub(crate) base_pipeline_index: i32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct VkDescriptorBufferInfo {
-        buffer: VkBuffer,
-        offset: u64,
-        range: u64,
+    pub(crate) struct VkDescriptorPoolSize {
+        pub(crate) ty: u32,
+        pub(crate) descriptor_count: u32,
+    }
+
+    #[repr(C)]
+    pub(crate) struct VkDescriptorPoolCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) max_sets: u32,
+        pub(crate) pool_size_count: u32,
+        pub(crate) p_pool_sizes: *const VkDescriptorPoolSize,
+    }
+
+    #[repr(C)]
+    pub(crate) struct VkDescriptorSetAllocateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) descriptor_pool: VkDescriptorPool,
+        pub(crate) descriptor_set_count: u32,
+        pub(crate) p_set_layouts: *const VkDescriptorSetLayout,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct VkWriteDescriptorSet {
-        s_type: u32,
-        p_next: *const c_void,
-        dst_set: VkDescriptorSet,
-        dst_binding: u32,
-        dst_array_element: u32,
-        descriptor_count: u32,
-        descriptor_type: u32,
-        p_image_info: *const c_void,
-        p_buffer_info: *const VkDescriptorBufferInfo,
-        p_texel_buffer_view: *const c_void,
+    pub(crate) struct VkDescriptorBufferInfo {
+        pub(crate) buffer: VkBuffer,
+        pub(crate) offset: u64,
+        pub(crate) range: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct VkWriteDescriptorSet {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) dst_set: VkDescriptorSet,
+        pub(crate) dst_binding: u32,
+        pub(crate) dst_array_element: u32,
+        pub(crate) descriptor_count: u32,
+        pub(crate) descriptor_type: u32,
+        pub(crate) p_image_info: *const c_void,
+        pub(crate) p_buffer_info: *const VkDescriptorBufferInfo,
+        pub(crate) p_texel_buffer_view: *const c_void,
     }
 
     #[repr(C)]
@@ -483,9 +514,9 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct VkExtent2D {
-        width: u32,
-        height: u32,
+    pub(crate) struct VkExtent2D {
+        pub(crate) width: u32,
+        pub(crate) height: u32,
     }
 
     #[repr(C)]
@@ -534,26 +565,26 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct VkImageSubresourceRange {
-        aspect_mask: u32,
-        base_mip_level: u32,
-        level_count: u32,
-        base_array_layer: u32,
-        layer_count: u32,
+    pub(crate) struct VkImageSubresourceRange {
+        pub(crate) aspect_mask: u32,
+        pub(crate) base_mip_level: u32,
+        pub(crate) level_count: u32,
+        pub(crate) base_array_layer: u32,
+        pub(crate) layer_count: u32,
     }
 
     #[repr(C)]
-    struct VkImageMemoryBarrier {
-        s_type: u32,
-        p_next: *const c_void,
-        src_access_mask: u32,
-        dst_access_mask: u32,
-        old_layout: u32,
-        new_layout: u32,
-        src_queue_family_index: u32,
-        dst_queue_family_index: u32,
-        image: VkImage,
-        subresource_range: VkImageSubresourceRange,
+    pub(crate) struct VkImageMemoryBarrier {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) src_access_mask: u32,
+        pub(crate) dst_access_mask: u32,
+        pub(crate) old_layout: u32,
+        pub(crate) new_layout: u32,
+        pub(crate) src_queue_family_index: u32,
+        pub(crate) dst_queue_family_index: u32,
+        pub(crate) image: VkImage,
+        pub(crate) subresource_range: VkImageSubresourceRange,
     }
 
     #[repr(C)]
@@ -563,19 +594,19 @@ mod imp {
     }
 
     #[repr(C)]
-    struct VkPresentInfoKHR {
-        s_type: u32,
-        p_next: *const c_void,
-        wait_semaphore_count: u32,
-        p_wait_semaphores: *const VkSemaphore,
-        swapchain_count: u32,
-        p_swapchains: *const VkSwapchainKHR,
-        p_image_indices: *const u32,
-        p_results: *mut VkResult,
+    pub(crate) struct VkPresentInfoKHR {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) wait_semaphore_count: u32,
+        pub(crate) p_wait_semaphores: *const VkSemaphore,
+        pub(crate) swapchain_count: u32,
+        pub(crate) p_swapchains: *const VkSwapchainKHR,
+        pub(crate) p_image_indices: *const u32,
+        pub(crate) p_results: *mut VkResult,
     }
 
-    struct VkInstanceFns {
-        destroy_instance: unsafe extern "system" fn(VkInstance, *const c_void),
+    pub(crate) struct VkInstanceFns {
+        pub(crate) destroy_instance: unsafe extern "system" fn(VkInstance, *const c_void),
         enumerate_physical_devices:
             unsafe extern "system" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult,
         get_physical_device_properties:
@@ -596,7 +627,7 @@ mod imp {
             *const c_void,
             *mut VkDevice,
         ) -> VkResult,
-        get_device_proc_addr: FnGetDeviceProcAddr,
+        pub(crate) get_device_proc_addr: FnGetDeviceProcAddr,
         create_win32_surface_khr: Option<
             unsafe extern "system" fn(
                 VkInstance,
@@ -627,10 +658,10 @@ mod imp {
         >,
     }
 
-    struct VkDeviceFns {
-        destroy_device: unsafe extern "system" fn(VkDevice, *const c_void),
+    pub(crate) struct VkDeviceFns {
+        pub(crate) destroy_device: unsafe extern "system" fn(VkDevice, *const c_void),
         get_device_queue: unsafe extern "system" fn(VkDevice, u32, u32, *mut VkQueue),
-        device_wait_idle: unsafe extern "system" fn(VkDevice) -> VkResult,
+        pub(crate) device_wait_idle: unsafe extern "system" fn(VkDevice) -> VkResult,
         create_semaphore: unsafe extern "system" fn(
             VkDevice,
             *const VkSemaphoreCreateInfo,
@@ -638,7 +669,7 @@ mod imp {
             *mut VkSemaphore,
         ) -> VkResult,
         destroy_semaphore: unsafe extern "system" fn(VkDevice, VkSemaphore, *const c_void),
-        wait_semaphores:
+        pub(crate) wait_semaphores:
             unsafe extern "system" fn(VkDevice, *const VkSemaphoreWaitInfo, u64) -> VkResult,
         create_fence: unsafe extern "system" fn(
             VkDevice,
@@ -647,9 +678,10 @@ mod imp {
             *mut VkFence,
         ) -> VkResult,
         destroy_fence: unsafe extern "system" fn(VkDevice, VkFence, *const c_void),
-        wait_for_fences:
+        pub(crate) wait_for_fences:
             unsafe extern "system" fn(VkDevice, u32, *const VkFence, u32, u64) -> VkResult,
-        reset_fences: unsafe extern "system" fn(VkDevice, u32, *const VkFence) -> VkResult,
+        pub(crate) reset_fences:
+            unsafe extern "system" fn(VkDevice, u32, *const VkFence) -> VkResult,
         create_command_pool: unsafe extern "system" fn(
             VkDevice,
             *const VkCommandPoolCreateInfo,
@@ -657,37 +689,38 @@ mod imp {
             *mut VkCommandPool,
         ) -> VkResult,
         destroy_command_pool: unsafe extern "system" fn(VkDevice, VkCommandPool, *const c_void),
-        reset_command_pool: unsafe extern "system" fn(VkDevice, VkCommandPool, u32) -> VkResult,
+        pub(crate) reset_command_pool:
+            unsafe extern "system" fn(VkDevice, VkCommandPool, u32) -> VkResult,
         allocate_command_buffers: unsafe extern "system" fn(
             VkDevice,
             *const VkCommandBufferAllocateInfo,
             *mut VkCommandBuffer,
         ) -> VkResult,
-        begin_command_buffer:
+        pub(crate) begin_command_buffer:
             unsafe extern "system" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> VkResult,
-        end_command_buffer: unsafe extern "system" fn(VkCommandBuffer) -> VkResult,
-        queue_submit:
+        pub(crate) end_command_buffer: unsafe extern "system" fn(VkCommandBuffer) -> VkResult,
+        pub(crate) queue_submit:
             unsafe extern "system" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> VkResult,
-        queue_wait_idle: unsafe extern "system" fn(VkQueue) -> VkResult,
-        create_buffer: unsafe extern "system" fn(
+        pub(crate) queue_wait_idle: unsafe extern "system" fn(VkQueue) -> VkResult,
+        pub(crate) create_buffer: unsafe extern "system" fn(
             VkDevice,
             *const VkBufferCreateInfo,
             *const c_void,
             *mut VkBuffer,
         ) -> VkResult,
-        destroy_buffer: unsafe extern "system" fn(VkDevice, VkBuffer, *const c_void),
-        get_buffer_memory_requirements:
+        pub(crate) destroy_buffer: unsafe extern "system" fn(VkDevice, VkBuffer, *const c_void),
+        pub(crate) get_buffer_memory_requirements:
             unsafe extern "system" fn(VkDevice, VkBuffer, *mut VkMemoryRequirements),
-        allocate_memory: unsafe extern "system" fn(
+        pub(crate) allocate_memory: unsafe extern "system" fn(
             VkDevice,
             *const VkMemoryAllocateInfo,
             *const c_void,
             *mut VkDeviceMemory,
         ) -> VkResult,
-        free_memory: unsafe extern "system" fn(VkDevice, VkDeviceMemory, *const c_void),
-        bind_buffer_memory:
+        pub(crate) free_memory: unsafe extern "system" fn(VkDevice, VkDeviceMemory, *const c_void),
+        pub(crate) bind_buffer_memory:
             unsafe extern "system" fn(VkDevice, VkBuffer, VkDeviceMemory, u64) -> VkResult,
-        map_memory: unsafe extern "system" fn(
+        pub(crate) map_memory: unsafe extern "system" fn(
             VkDevice,
             VkDeviceMemory,
             u64,
@@ -695,31 +728,32 @@ mod imp {
             u32,
             *mut *mut c_void,
         ) -> VkResult,
-        unmap_memory: unsafe extern "system" fn(VkDevice, VkDeviceMemory),
-        create_shader_module: unsafe extern "system" fn(
+        pub(crate) unmap_memory: unsafe extern "system" fn(VkDevice, VkDeviceMemory),
+        pub(crate) create_shader_module: unsafe extern "system" fn(
             VkDevice,
             *const VkShaderModuleCreateInfo,
             *const c_void,
             *mut VkShaderModule,
         ) -> VkResult,
-        destroy_shader_module: unsafe extern "system" fn(VkDevice, VkShaderModule, *const c_void),
-        create_descriptor_set_layout: unsafe extern "system" fn(
+        pub(crate) destroy_shader_module:
+            unsafe extern "system" fn(VkDevice, VkShaderModule, *const c_void),
+        pub(crate) create_descriptor_set_layout: unsafe extern "system" fn(
             VkDevice,
             *const VkDescriptorSetLayoutCreateInfo,
             *const c_void,
             *mut VkDescriptorSetLayout,
         ) -> VkResult,
-        destroy_descriptor_set_layout:
+        pub(crate) destroy_descriptor_set_layout:
             unsafe extern "system" fn(VkDevice, VkDescriptorSetLayout, *const c_void),
-        create_pipeline_layout: unsafe extern "system" fn(
+        pub(crate) create_pipeline_layout: unsafe extern "system" fn(
             VkDevice,
             *const VkPipelineLayoutCreateInfo,
             *const c_void,
             *mut VkPipelineLayout,
         ) -> VkResult,
-        destroy_pipeline_layout:
+        pub(crate) destroy_pipeline_layout:
             unsafe extern "system" fn(VkDevice, VkPipelineLayout, *const c_void),
-        create_compute_pipelines: unsafe extern "system" fn(
+        pub(crate) create_compute_pipelines: unsafe extern "system" fn(
             VkDevice,
             u64,
             u32,
@@ -727,29 +761,29 @@ mod imp {
             *const c_void,
             *mut VkPipeline,
         ) -> VkResult,
-        destroy_pipeline: unsafe extern "system" fn(VkDevice, VkPipeline, *const c_void),
-        create_descriptor_pool: unsafe extern "system" fn(
+        pub(crate) destroy_pipeline: unsafe extern "system" fn(VkDevice, VkPipeline, *const c_void),
+        pub(crate) create_descriptor_pool: unsafe extern "system" fn(
             VkDevice,
             *const VkDescriptorPoolCreateInfo,
             *const c_void,
             *mut VkDescriptorPool,
         ) -> VkResult,
-        destroy_descriptor_pool:
+        pub(crate) destroy_descriptor_pool:
             unsafe extern "system" fn(VkDevice, VkDescriptorPool, *const c_void),
-        allocate_descriptor_sets: unsafe extern "system" fn(
+        pub(crate) allocate_descriptor_sets: unsafe extern "system" fn(
             VkDevice,
             *const VkDescriptorSetAllocateInfo,
             *mut VkDescriptorSet,
         ) -> VkResult,
-        update_descriptor_sets: unsafe extern "system" fn(
+        pub(crate) update_descriptor_sets: unsafe extern "system" fn(
             VkDevice,
             u32,
             *const VkWriteDescriptorSet,
             u32,
             *const c_void,
         ),
-        cmd_bind_pipeline: unsafe extern "system" fn(VkCommandBuffer, u32, VkPipeline),
-        cmd_bind_descriptor_sets: unsafe extern "system" fn(
+        pub(crate) cmd_bind_pipeline: unsafe extern "system" fn(VkCommandBuffer, u32, VkPipeline),
+        pub(crate) cmd_bind_descriptor_sets: unsafe extern "system" fn(
             VkCommandBuffer,
             u32,
             VkPipelineLayout,
@@ -759,8 +793,8 @@ mod imp {
             u32,
             *const u32,
         ),
-        cmd_dispatch: unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32),
-        cmd_pipeline_barrier: unsafe extern "system" fn(
+        pub(crate) cmd_dispatch: unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32),
+        pub(crate) cmd_pipeline_barrier: unsafe extern "system" fn(
             VkCommandBuffer,
             u32,
             u32,
@@ -779,6 +813,14 @@ mod imp {
             *const VkClearColorValue,
             u32,
             *const VkImageSubresourceRange,
+        ),
+        pub(crate) cmd_copy_buffer_to_image: unsafe extern "system" fn(
+            VkCommandBuffer,
+            VkBuffer,
+            VkImage,
+            u32,
+            u32,
+            *const crate::vk_rt::VkBufferImageCopy,
         ),
         create_query_pool: unsafe extern "system" fn(
             VkDevice,
@@ -812,7 +854,7 @@ mod imp {
         get_swapchain_images_khr: Option<
             unsafe extern "system" fn(VkDevice, VkSwapchainKHR, *mut u32, *mut VkImage) -> VkResult,
         >,
-        acquire_next_image_khr: Option<
+        pub(crate) acquire_next_image_khr: Option<
             unsafe extern "system" fn(
                 VkDevice,
                 VkSwapchainKHR,
@@ -822,7 +864,7 @@ mod imp {
                 *mut u32,
             ) -> VkResult,
         >,
-        queue_present_khr:
+        pub(crate) queue_present_khr:
             Option<unsafe extern "system" fn(VkQueue, *const VkPresentInfoKHR) -> VkResult>,
     }
 
@@ -836,29 +878,32 @@ mod imp {
         pipeline_statistics: u32,
     }
 
-    struct SwapchainState {
+    pub(crate) struct SwapchainState {
         surface: VkSurfaceKHR,
-        swapchain: VkSwapchainKHR,
-        images: Vec<VkImage>,
-        acquire_fence: VkFence,
-        render_done_semaphores: Vec<VkSemaphore>,
+        pub(crate) swapchain: VkSwapchainKHR,
+        pub(crate) images: Vec<VkImage>,
+        pub(crate) image_format: u32,
+        pub(crate) extent: VkExtent2D,
+        pub(crate) acquire_fence: VkFence,
+        pub(crate) render_done_semaphores: Vec<VkSemaphore>,
     }
 
     pub(crate) struct VulkanHardwareRuntime {
         module: Hmodule,
         instance: VkInstance,
         physical_device: VkPhysicalDevice,
-        device: VkDevice,
-        queue: VkQueue,
+        pub(crate) device: VkDevice,
+        pub(crate) queue: VkQueue,
         queue_family_index: u32,
         mem_props: VkPhysicalDeviceMemoryProperties,
-        command_pool: VkCommandPool,
-        command_buffer: VkCommandBuffer,
-        timeline_semaphore: VkSemaphore,
+        pub(crate) command_pool: VkCommandPool,
+        pub(crate) command_buffer: VkCommandBuffer,
+        pub(crate) timeline_semaphore: VkSemaphore,
         timestamp_pool: VkQueryPool,
-        swapchain: Option<SwapchainState>,
-        inst_fns: VkInstanceFns,
-        dev_fns: VkDeviceFns,
+        pub(crate) swapchain: Option<SwapchainState>,
+        pub(crate) inst_fns: VkInstanceFns,
+        pub(crate) dev_fns: VkDeviceFns,
+        pub(crate) hw_rt_enabled: bool,
         pub(crate) adapter_name: String,
         pub(crate) vendor_id: u32,
         pub(crate) device_id: u32,
@@ -890,7 +935,7 @@ mod imp {
         }
     }
 
-    unsafe fn load_dev_fn<F: Copy>(
+    pub(crate) unsafe fn load_dev_fn<F: Copy>(
         gdpa: FnGetDeviceProcAddr,
         dev: VkDevice,
         name: &CStr,
@@ -1210,6 +1255,9 @@ mod imp {
                     .any(|e| cstr_from_bytes(&e.extension_name) == target)
             };
             let has_swapchain_ext = has_ext("VK_KHR_swapchain");
+            let has_hw_rt = has_ext("VK_KHR_deferred_host_operations")
+                && has_ext("VK_KHR_acceleration_structure")
+                && has_ext("VK_KHR_ray_query");
 
             let mut qf_count = 0u32;
             // SAFETY: Queries queue family count.
@@ -1275,15 +1323,45 @@ mod imp {
                 queue_count: 1,
                 p_queue_priorities: addr_of!(priority),
             };
+            let mut rq_features = VkPhysicalDeviceRayQueryFeaturesKHR {
+                s_type: STYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+                p_next: null_mut(),
+                ray_query: 1,
+            };
+            let mut as_features = VkPhysicalDeviceAccelerationStructureFeaturesKHR {
+                s_type: STYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+                p_next: addr_of_mut!(rq_features).cast::<c_void>(),
+                acceleration_structure: 1,
+                acceleration_structure_capture_replay: 0,
+                acceleration_structure_indirect_build: 0,
+                acceleration_structure_host_commands: 0,
+                descriptor_binding_acceleration_structure_update_after_bind: 0,
+            };
+            let mut bda_features = VkPhysicalDeviceBufferDeviceAddressFeatures {
+                s_type: STYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+                p_next: addr_of_mut!(as_features).cast::<c_void>(),
+                buffer_device_address: 1,
+                buffer_device_address_capture_replay: 0,
+                buffer_device_address_multi_device: 0,
+            };
             let timeline_features = VkPhysicalDeviceTimelineSemaphoreFeatures {
                 s_type: STYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
-                p_next: null_mut(),
+                p_next: if has_hw_rt {
+                    addr_of_mut!(bda_features).cast::<c_void>()
+                } else {
+                    null_mut()
+                },
                 timeline_semaphore: 1,
             };
 
             let mut enabled_dev_exts: Vec<*const c_char> = Vec::new();
             if has_swapchain_ext {
                 enabled_dev_exts.push(c"VK_KHR_swapchain".as_ptr());
+            }
+            if has_hw_rt {
+                enabled_dev_exts.push(c"VK_KHR_deferred_host_operations".as_ptr());
+                enabled_dev_exts.push(c"VK_KHR_acceleration_structure".as_ptr());
+                enabled_dev_exts.push(c"VK_KHR_ray_query".as_ptr());
             }
 
             let dev_ci = VkDeviceCreateInfo {
@@ -1439,6 +1517,7 @@ mod imp {
                 swapchain: None,
                 inst_fns,
                 dev_fns,
+                hw_rt_enabled: has_hw_rt,
                 adapter_name,
                 vendor_id: chosen_props.vendor_id,
                 device_id: chosen_props.device_id,
@@ -1513,6 +1592,7 @@ mod imp {
                     cmd_dispatch: load_dev_fn(gdpa, dev, c"vkCmdDispatch")?,
                     cmd_pipeline_barrier: load_dev_fn(gdpa, dev, c"vkCmdPipelineBarrier")?,
                     cmd_clear_color_image: load_dev_fn(gdpa, dev, c"vkCmdClearColorImage")?,
+                    cmd_copy_buffer_to_image: load_dev_fn(gdpa, dev, c"vkCmdCopyBufferToImage")?,
                     create_query_pool: load_dev_fn(gdpa, dev, c"vkCreateQueryPool")?,
                     destroy_query_pool: load_dev_fn(gdpa, dev, c"vkDestroyQueryPool")?,
                     get_query_pool_results: load_dev_fn(gdpa, dev, c"vkGetQueryPoolResults")?,
@@ -1537,7 +1617,7 @@ mod imp {
             }
         }
 
-        fn find_host_visible_mem_type(&self, type_bits: u32) -> Option<u32> {
+        pub(crate) fn find_host_visible_mem_type(&self, type_bits: u32) -> Option<u32> {
             let required =
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             (0..self.mem_props.memory_type_count).find(|&idx| {
@@ -1547,7 +1627,18 @@ mod imp {
             })
         }
 
-        fn create_host_buffer(
+        pub(crate) fn find_device_or_host_mem_type(&self, type_bits: u32) -> Option<u32> {
+            (0..self.mem_props.memory_type_count)
+                .find(|&idx| {
+                    (type_bits & (1 << idx)) != 0
+                        && (self.mem_props.memory_types[idx as usize].property_flags
+                            & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                            != 0
+                })
+                .or_else(|| self.find_host_visible_mem_type(type_bits))
+        }
+
+        pub(crate) fn create_host_buffer(
             &self,
             size_bytes: u64,
             usage: u32,
@@ -1871,6 +1962,8 @@ mod imp {
                 surface,
                 swapchain,
                 images,
+                image_format: chosen_fmt.format,
+                extent,
                 acquire_fence,
                 render_done_semaphores,
             });
@@ -2580,6 +2673,29 @@ mod imp {
             _next_timeline_value: u64,
         ) -> Result<Vec<u32>, RhiError> {
             Err(RhiError::BackendInitFailed)
+        }
+
+        pub(crate) fn execute_hardware_ray_query_pass(
+            &mut self,
+            _spirv_bytes: &[u8],
+            _entry_point: &str,
+            _vertices_xyz: &[[f32; 3]],
+            _indices: &[u32],
+            _probe_bytes: &[u8],
+            _probe_count: u32,
+            _next_timeline_value: u64,
+        ) -> Result<Vec<u32>, RhiError> {
+            Err(RhiError::BackendInitFailed)
+        }
+
+        pub(crate) fn present_rgba8_frame(
+            &mut self,
+            _src_w: u32,
+            _src_h: u32,
+            _rgba8: &[u8],
+            next_timeline_value: u64,
+        ) -> Result<u64, RhiError> {
+            Ok(next_timeline_value)
         }
     }
 }
