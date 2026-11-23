@@ -1190,7 +1190,13 @@ mod tests {
                     ShaderTarget::Spirv1_5,
                 )
                 .unwrap();
-            let (atlas_w, atlas_h, atlas_rgba8) = build_default_pbr_atlas_rgba8();
+            let (atlas_w, atlas_h, mut atlas_rgba8) = build_default_pbr_atlas_rgba8();
+            // Carve a transparent alpha-cutout grate window (`alpha = 0`) across the center of Tile 0 `(8..24, 8..24)`.
+            for y in 8..24u32 {
+                for x in 8..24u32 {
+                    atlas_rgba8[((y * atlas_w + x) as usize) * 4 + 3] = 0;
+                }
+            }
             let deformable_prism = GpuRtMeshAsset {
                 positions: vec![
                     [-1.3, 0.0, 1.3],
@@ -1209,6 +1215,17 @@ mod tests {
                 uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.5, 0.5]],
                 indices: vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4],
             };
+            let cutout_quad = GpuRtMeshAsset {
+                positions: vec![
+                    [-1.2, -0.2, 2.2],
+                    [1.2, -0.2, 2.2],
+                    [1.2, 2.2, 2.2],
+                    [-1.2, 2.2, 2.2],
+                ],
+                normals: vec![[0.0, 0.0, 1.0]; 4],
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                indices: vec![0, 1, 2, 0, 2, 3],
+            };
             let tex_mat = GpuRtTexturedMaterial {
                 base_color: [1.0, 0.84, 0.42, 1.0],
                 emissive: [0.06, 0.04, 0.01],
@@ -1218,7 +1235,20 @@ mod tests {
                 albedo_tile: 3,
                 normal_tile: 1,
                 mr_tile: 2,
-                pad0: [0; 3],
+                alpha_cutoff: 0.0,
+                pad0: [0; 2],
+            };
+            let cutout_mat = GpuRtTexturedMaterial {
+                base_color: [0.1, 0.2, 1.0, 1.0],
+                emissive: [0.0, 0.0, 0.0],
+                metallic: 0.0,
+                roughness: 0.8,
+                uv_scale: 1.0,
+                albedo_tile: 0,
+                normal_tile: 1,
+                mr_tile: 2,
+                alpha_cutoff: 0.5,
+                pad0: [0; 2],
             };
             let mut persistent_scene = gpu
                 .create_persistent_rt_scene(
@@ -1228,29 +1258,42 @@ mod tests {
                     "csChainedSvgfAndAgxPost",
                     32,
                     18,
-                    &[deformable_prism],
-                    &[true],
-                    &[tex_mat],
+                    &[deformable_prism, cutout_quad],
+                    &[true, false],
+                    &[tex_mat, cutout_mat],
                     atlas_w,
                     atlas_h,
                     &atlas_rgba8,
                 )
                 .unwrap();
-            assert_eq!(persistent_scene.persistent_blas_count(), 1);
-            let inst_arr = [GpuRtMeshInstance {
-                mesh_index: 0,
-                material_index: 0,
-                custom_id: 1,
-                transform_3x4: [
-                    [1.0, 0.0, 0.0, 0.0],
-                    [0.0, 1.0, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                ],
-            }];
+            assert_eq!(persistent_scene.persistent_blas_count(), 2);
+            let inst_arr = [
+                GpuRtMeshInstance {
+                    mesh_index: 0,
+                    material_index: 0,
+                    custom_id: 1,
+                    transform_3x4: [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                    ],
+                },
+                GpuRtMeshInstance {
+                    mesh_index: 1,
+                    material_index: 1,
+                    custom_id: 2,
+                    transform_3x4: [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                    ],
+                },
+            ];
             let frame0 = persistent_scene
                 .render_chained_frame(&fs_view, &inst_arr)
                 .unwrap();
             assert_eq!(frame0.len(), 32 * 18 * 4);
+            // Center ray passes straight through the blue `alpha = 0` cutout quad (`z = 2.2`) to hit warm gold (`R > B`)!
             assert!(frame0[center_off] > frame0[center_off + 2]);
 
             // Refit deformable BLAS in place (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`) & render temporal frame 1!
