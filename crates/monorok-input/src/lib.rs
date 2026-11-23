@@ -83,6 +83,7 @@ pub enum InputEvent {
     MouseButtonPressed(MouseButton),
     MouseButtonReleased(MouseButton),
     MouseMoved { delta_x: f32, delta_y: f32 },
+    CursorMoved { x: f32, y: f32 },
     MouseScrolled { delta_y: f32 },
     GamepadButtonPressed(GamepadButton),
     GamepadButtonReleased(GamepadButton),
@@ -95,6 +96,8 @@ pub struct RawInputState {
     pub mouse_buttons_down: BTreeSet<MouseButton>,
     pub gamepad_buttons_down: BTreeSet<GamepadButton>,
     pub mouse_delta: (f32, f32),
+    pub cursor_position: (f32, f32),
+    pub cursor_uv: (f32, f32),
     pub mouse_wheel_y: f32,
     pub gamepad_axes: BTreeMap<GamepadAxis, f32>,
     events: Vec<InputEvent>,
@@ -150,6 +153,15 @@ impl RawInputState {
                 delta_y: dy,
             });
         }
+    }
+
+    /// Updates client-space cursor coordinates `(x, y)` and normalized `[0, 1]` `cursor_uv` (`PLAT-002`, `TOOL-003`).
+    pub fn set_cursor_position(&mut self, x: f32, y: f32, client_width: u32, client_height: u32) {
+        self.cursor_position = (x, y);
+        let u = (x / (client_width.max(1) as f32)).clamp(0.0, 1.0);
+        let v = (y / (client_height.max(1) as f32)).clamp(0.0, 1.0);
+        self.cursor_uv = (u, v);
+        self.events.push(InputEvent::CursorMoved { x, y });
     }
 
     pub fn add_mouse_wheel(&mut self, wheel_y: f32) {

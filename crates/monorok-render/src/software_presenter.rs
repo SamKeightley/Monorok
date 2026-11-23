@@ -1,10 +1,18 @@
 //! Safe Rust 3D scene + Solari sky/shadow + Studio UI RGBA8 framebuffer compositor for live
 //! Vulkan 1.3 and DirectX 12 swapchain presentation (`PLAT-001`, `GPU-001`, `TOOL-003`).
 
+use std::sync::OnceLock;
+
 use monorok_core::{Vec2, Vec3};
 use monorok_ecs::{Entity, World};
+use monorok_ui::{build_default_msdf_atlas, MsdfGlyphAtlas};
 
 use crate::lighting::{apply_tonemap, evaluate_sky_and_aerial_fog, TonemapOperator};
+
+fn shared_msdf_atlas() -> &'static MsdfGlyphAtlas {
+    static ATLAS: OnceLock<MsdfGlyphAtlas> = OnceLock::new();
+    ATLAS.get_or_init(|| build_default_msdf_atlas(20, 3.5))
+}
 
 /// Translucent or opaque UI panel rectangle with crisp border and 5×7 ASCII title text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,9 +195,112 @@ pub fn render_world_rgba8_frame(
         }
     }
 
+    if let Some(sel) = view.selected_entity {
+        if let Some(tr) = world.transforms.get(sel) {
+            composite_3d_gizmo_axes_rgba8(&mut rgba, view, tr.position, 1.35);
+        }
+    }
     composite_ui_overlays_rgba8(&mut rgba, w, h, overlays);
     let _ = Vec2::ZERO;
     rgba
+}
+
+fn project_world_to_screen(view: &PresenterViewDesc, pt: Vec3) -> Option<(i32, i32)> {
+    let w = view.width.max(1) as f32;
+    let h = view.height.max(1) as f32;
+    let forward = (view.camera_target - view.camera_eye).normalize_or_zero();
+    let right = forward.cross(Vec3::Y).normalize_or_zero();
+    let up = right.cross(forward).normalize_or_zero();
+    let rel = pt - view.camera_eye;
+    let cz = rel.dot(forward);
+    if cz <= 0.05 {
+        return None;
+    }
+    let aspect = w / h;
+    let fov_scale = (60.0_f32.to_radians() * 0.5).tan();
+    let ndc_x = rel.dot(right) / (cz * fov_scale * aspect);
+    let ndc_y = rel.dot(up) / (cz * fov_scale);
+    let sx = ((ndc_x * 0.5 + 0.5) * w).round() as i32;
+    let sy = ((1.0 - (ndc_y * 0.5 + 0.5)) * h).round() as i32;
+    Some((sx, sy))
+}
+
+fn draw_thick_line_rgba8(
+    rgba: &mut [u8],
+    fb_w: u32,
+    fb_h: u32,
+    p0: (i32, i32),
+    p1: (i32, i32),
+    color: [u8; 4],
+) {
+    let dx = (p1.0 - p0.0).abs();
+    let dy = (p1.1 - p0.1).abs();
+    let steps = dx.max(dy).clamp(1, 2_048);
+    for step in 0..=steps {
+        let t = (step as f32) / (steps as f32);
+        let cx = (p0.0 as f32 + (p1.0 - p0.0) as f32 * t).round() as i32;
+        let cy = (p0.1 as f32 + (p1.1 - p0.1) as f32 * t).round() as i32;
+        for oy in 0..=1 {
+            for ox in 0..=1 {
+                let px = cx + ox;
+                let py = cy + oy;
+                if px >= 0 && py >= 0 && (px as u32) < fb_w && (py as u32) < fb_h {
+                    let idx = ((py as u32 * fb_w + px as u32) as usize) * 4;
+                    blend_pixel(rgba, idx, color);
+                }
+            }
+        }
+    }
+}
+
+/// Projects and composites interactive RGB (`X`/`Y`/`Z`) 3D gizmo axes + tip handles + axis labels
+/// onto an `RGBA8` framebuffer (`TOOL-003`).
+pub fn composite_3d_gizmo_axes_rgba8(
+    rgba: &mut [u8],
+    view: &PresenterViewDesc,
+    origin_world: Vec3,
+    axis_length: f32,
+) {
+    let w = view.width.max(1);
+    let h = view.height.max(1);
+    if rgba.len() < (w as usize) * (h as usize) * 4 {
+        return;
+    }
+    let Some(orig_px) = project_world_to_screen(view, origin_world) else {
+        return;
+    };
+    let axes = [
+        (Vec3::X, [250, 72, 72, 245], b'X'),
+        (Vec3::Y, [72, 236, 108, 245], b'Y'),
+        (Vec3::Z, [78, 152, 255, 245], b'Z'),
+    ];
+    for (dir, color, label_ch) in axes {
+        let tip_world = origin_world + dir * axis_length.max(0.25);
+        if let Some(tip_px) = project_world_to_screen(view, tip_world) {
+            draw_thick_line_rgba8(rgba, w, h, orig_px, tip_px, color);
+            for hy in -2..=2 {
+                for hx in -2..=2 {
+                    let px = tip_px.0 + hx;
+                    let py = tip_px.1 + hy;
+                    if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                        blend_pixel(rgba, ((py as u32 * w + px as u32) as usize) * 4, color);
+                    }
+                }
+            }
+            let rows = glyph_5x7_rows(label_ch);
+            for (ry, &mask) in rows.iter().enumerate() {
+                for rx in 0..5i32 {
+                    if (mask & (1 << (4 - rx))) != 0 {
+                        let px = tip_px.0 + 4 + rx;
+                        let py = tip_px.1 - 3 + ry as i32;
+                        if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                            blend_pixel(rgba, ((py as u32 * w + px as u32) as usize) * 4, color);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Alpha-blends crisp UI panel rectangles and 5x7 ASCII labels onto an existing `width * height * 4`
@@ -280,12 +391,33 @@ fn draw_overlay_quad(rgba: &mut [u8], fb_w: u32, fb_h: u32, q: &UiOverlayQuad) {
         }
     }
 
+    let msdf = shared_msdf_atlas();
     let text_x = x0.saturating_add(6);
     let text_y = y0.saturating_add(6);
-    for (ci, byte) in q.label.bytes().take(42).enumerate() {
+    for (ci, byte) in q.label.bytes().take(48).enumerate() {
         let cx = text_x.saturating_add((ci as u32) * 6);
-        if cx + 5 >= x1 {
+        if cx + 6 >= x1 {
             break;
+        }
+        let upper_ch = char::from(byte.to_ascii_uppercase());
+        if msdf.metrics.contains_key(&upper_ch) {
+            for ry in 0..7u32 {
+                let py = text_y.saturating_add(ry);
+                if py >= y1 {
+                    break;
+                }
+                let gy = (ry as f32 + 0.5) / 7.0;
+                for rx in 0..5u32 {
+                    let gx = (rx as f32 + 0.5) / 5.0;
+                    let cov = msdf.sample_coverage(upper_ch, Vec2::new(gx, gy), 3.5);
+                    if cov > 0.05 {
+                        let alpha = (cov * 255.0).round() as u8;
+                        let dst = ((py * fb_w + cx + rx) as usize) * 4;
+                        blend_pixel(rgba, dst, [235, 242, 250, alpha]);
+                    }
+                }
+            }
+            continue;
         }
         let rows = glyph_5x7_rows(byte);
         for (ry, &mask) in rows.iter().enumerate() {

@@ -141,7 +141,7 @@ pub struct AudioEndpointMonitor {
 impl Default for AudioEndpointMonitor {
     fn default() -> Self {
         Self {
-            active_endpoint_id: "wasapi://default-render-endpoint".to_string(),
+            active_endpoint_id: "wasapi:default-render-endpoint".to_string(),
             rebind_count: 0,
             stream_healthy: true,
         }
@@ -362,7 +362,7 @@ mod tests {
         assert!(out[4].abs() < 1e-6 && out[5].abs() < 1e-6);
 
         let mut monitor = AudioEndpointMonitor::default();
-        monitor.handle_device_invalidated("wasapi://usb-headset-dac");
+        monitor.handle_device_invalidated("wasapi:usb-headset-dac");
         assert!(monitor.is_healthy());
         assert_eq!(monitor.rebind_count(), 1);
     }
@@ -385,11 +385,14 @@ mod tests {
         win.post_synthetic_key_down(0x57); // 'W'
         win.post_synthetic_key_down(0x20); // Space
         win.post_synthetic_char('M');
+        win.post_synthetic_mouse_click(320, 180);
 
         let mut raw = RawInputState::new();
         assert!(win.pump_messages(&mut raw));
         assert!(raw.keys_down.contains(&KeyCode::KeyW));
         assert!(raw.keys_down.contains(&KeyCode::Space));
+        assert!(raw.mouse_buttons_down.contains(&MouseButton::Left));
+        assert!((raw.cursor_uv.0 - 0.5).abs() < 1e-4 && (raw.cursor_uv.1 - 0.5).abs() < 1e-4);
         assert!(raw
             .events()
             .contains(&monorok_input::InputEvent::TextInput('M')));

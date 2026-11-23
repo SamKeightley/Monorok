@@ -38,6 +38,16 @@ pub struct AssetBrowserEntry {
     pub payload_bytes: u64,
 }
 
+/// Result of processing a pointer/mouse frame in [`StudioEditor::handle_pointer_frame`] (`TOOL-003`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StudioPointerOutcome {
+    pub toggled_pie: bool,
+    pub cycled_gizmo: bool,
+    pub picked_outliner_node: Option<u32>,
+    pub picked_viewport_node: Option<u32>,
+    pub dragged_gizmo: bool,
+}
+
 #[derive(Clone, Debug)]
 struct PieCheckpoint {
     scene: Scene,
@@ -138,6 +148,87 @@ impl StudioEditor {
             world,
         )?;
         Ok(true)
+    }
+
+    /// Processes interactive cursor clicks across Toolbar buttons, Hierarchy Outliner rows, and 3D
+    /// Viewport ray-picking, plus left-drag gizmo manipulation with Undo/Redo (`TOOL-003`..`TOOL-005`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_pointer_frame(
+        &mut self,
+        ui: &UiTree,
+        scene: &mut Scene,
+        mut world: Option<&mut World>,
+        cursor_x: f32,
+        cursor_y: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+        left_just_pressed: bool,
+        left_held: bool,
+        drag_delta_x: f32,
+    ) -> StudioPointerOutcome {
+        let mut outcome = StudioPointerOutcome::default();
+        if left_just_pressed {
+            let nodes = ui.export_accessibility_tree();
+            let hit = nodes.iter().rev().find(|n| {
+                n.id.0 != 0
+                    && !n.label.starts_with("StudioMainWorkspace")
+                    && cursor_x >= n.bounds.x
+                    && cursor_x <= n.bounds.x + n.bounds.width
+                    && cursor_y >= n.bounds.y
+                    && cursor_y <= n.bounds.y + n.bounds.height
+            });
+            if let Some(node) = hit {
+                if node.role == AccessRole::Button
+                    && (node.label.contains("Play") || node.label.contains("PIE"))
+                {
+                    if let Some(w_ref) = world.as_deref_mut() {
+                        if self.playing_in_editor {
+                            outcome.toggled_pie = self.stop_play_in_editor(scene, w_ref);
+                        } else {
+                            outcome.toggled_pie = self.enter_play_in_editor(scene, w_ref);
+                        }
+                    }
+                    return outcome;
+                }
+                if node.role == AccessRole::Button && node.label.starts_with("Gizmo:") {
+                    let _ = self.cycle_gizmo_mode();
+                    outcome.cycled_gizmo = true;
+                    return outcome;
+                }
+                if node.role == AccessRole::Button && node.label.starts_with('#') {
+                    if let Some(id_tok) = node.label[1..].split_whitespace().next() {
+                        if let Ok(nid) = id_tok.parse::<u32>() {
+                            if (nid as usize) < scene.nodes().len() {
+                                self.selected_node = Some(nid);
+                                outcome.picked_outliner_node = Some(nid);
+                                return outcome;
+                            }
+                        }
+                    }
+                }
+                if !node.label.starts_with("Viewport3D") {
+                    return outcome;
+                }
+            }
+            let uv = Vec2::new(
+                (cursor_x / viewport_w.max(1.0)).clamp(0.0, 1.0),
+                (cursor_y / viewport_h.max(1.0)).clamp(0.0, 1.0),
+            );
+            outcome.picked_viewport_node =
+                self.select_by_viewport_ray(scene, uv, viewport_w.max(1.0) / viewport_h.max(1.0));
+            return outcome;
+        }
+
+        if left_held
+            && !self.playing_in_editor
+            && self.gizmo_mode != GizmoMode::Select
+            && drag_delta_x.abs() > 0.25
+        {
+            if let Ok(true) = self.apply_gizmo_delta(scene, world, drag_delta_x * 0.02) {
+                outcome.dragged_gizmo = true;
+            }
+        }
+        outcome
     }
 
     /// Saves `scene` in deterministic diffable `.mrks` text format (`TOOL-003`, `AST-002`).
@@ -570,5 +661,59 @@ mod tests {
         let mrks_out = std::env::temp_dir().join("monorok_studio_saved.mrks");
         assert!(studio.save_scene_to_mrks_file(&scene, &mrks_out).unwrap() > 20);
         let _ = std::fs::remove_file(&mrks_out);
+
+        // 7. Interactive Toolbar, Outliner, and Drag Gizmo pointer handling (`TOOL-003`..`TOOL-005`).
+        let gizmo_btn = ui
+            .export_accessibility_tree()
+            .into_iter()
+            .find(|n| n.label.starts_with("Gizmo:"))
+            .unwrap();
+        let click_gizmo = studio.handle_pointer_frame(
+            &ui,
+            &mut scene,
+            Some(&mut world),
+            gizmo_btn.bounds.x + 10.0,
+            gizmo_btn.bounds.y + 10.0,
+            1920.0,
+            1080.0,
+            true,
+            true,
+            0.0,
+        );
+        assert!(click_gizmo.cycled_gizmo);
+
+        let outliner_row = ui
+            .export_accessibility_tree()
+            .into_iter()
+            .find(|n| n.label.starts_with("#1 "))
+            .unwrap();
+        let click_row = studio.handle_pointer_frame(
+            &ui,
+            &mut scene,
+            Some(&mut world),
+            outliner_row.bounds.x + 8.0,
+            outliner_row.bounds.y + 8.0,
+            1920.0,
+            1080.0,
+            true,
+            true,
+            0.0,
+        );
+        assert_eq!(click_row.picked_outliner_node, Some(shrine));
+
+        let _ = studio.cycle_gizmo_mode(); // Select -> Translate
+        let drag_res = studio.handle_pointer_frame(
+            &ui,
+            &mut scene,
+            Some(&mut world),
+            960.0,
+            540.0,
+            1920.0,
+            1080.0,
+            false,
+            true,
+            12.5,
+        );
+        assert!(drag_res.dragged_gizmo);
     }
 }
