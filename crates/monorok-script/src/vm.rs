@@ -4,14 +4,18 @@
 
 use std::collections::BTreeMap;
 
+use monorok_ai::NavMesh;
 use monorok_core::{RawHandle, Vec3};
-use monorok_ecs::{Transform, Velocity, World};
+use monorok_ecs::{AudioEmitter, Transform, Velocity, World};
 use monorok_input::{ActionId, DeterministicInputFrame};
-use monorok_jolt::{Aabb, JoltWorld, PhysicsSyncBridge};
+use monorok_jolt::{world_inv_inertia_tensor, Aabb, JoltWorld, PhysicsBodyLink, PhysicsSyncBridge};
 
 use crate::dap::DapDebugSession;
 use crate::lexer::{tokenize_luau, Token, TokenKind};
-use crate::{SandboxPolicy, ScriptError, ScriptRuntime, ScriptSfxEvent};
+use crate::{
+    SandboxPolicy, ScriptAnimParamEvent, ScriptCaptionEvent, ScriptError, ScriptRuntime,
+    ScriptSfxEvent, ScriptVfxBurstEvent,
+};
 
 /// Runtime value inside the sandboxed Luau gameplay interpreter (`SCR-001`, `SCR-003`).
 #[derive(Clone, Debug, PartialEq)]
@@ -1430,8 +1434,262 @@ fn dispatch_host_builtin(
             });
             Ok(LuauValue::Bool(true))
         })()),
+        "physics.cast_sphere" => Some((|| {
+            if args.len() != 4 {
+                return Err(make_err(
+                    file,
+                    line,
+                    "physics.cast_sphere(origin, radius, dir, max_dist) requires 4 arguments",
+                ));
+            }
+            let o = args[0].as_vec3(file, line)?;
+            let r = args[1].as_f32(file, line)?;
+            let d = args[2].as_vec3(file, line)?;
+            let max_d = args[3].as_f32(file, line)?;
+            Ok(cast_world_sphere_distance(world, o, r, d, max_d)
+                .map_or(LuauValue::Nil, |dist| LuauValue::Number(f64::from(dist))))
+        })()),
+        "physics.apply_impulse" => Some((|| {
+            if args.len() != 2 {
+                return Err(make_err(
+                    file,
+                    line,
+                    "physics.apply_impulse(entity, impulse) requires 2 arguments",
+                ));
+            }
+            let e = ScriptRuntime::validate_entity_handle(args[0].as_handle(file, line)?)
+                .map_err(|err| make_err(file, line, err.to_string()))?;
+            let imp = args[1].as_vec3(file, line)?;
+            Ok(LuauValue::Bool(apply_entity_linear_impulse(world, e, imp)))
+        })()),
+        "physics.apply_torque_impulse" => Some((|| {
+            if args.len() != 2 {
+                return Err(make_err(
+                    file,
+                    line,
+                    "physics.apply_torque_impulse(entity, torque) requires 2 arguments",
+                ));
+            }
+            let e = ScriptRuntime::validate_entity_handle(args[0].as_handle(file, line)?)
+                .map_err(|err| make_err(file, line, err.to_string()))?;
+            let tq = args[1].as_vec3(file, line)?;
+            Ok(LuauValue::Bool(apply_entity_torque_impulse(world, e, tq)))
+        })()),
+        "audio.set_emitter" => Some((|| {
+            if args.len() != 4 {
+                return Err(make_err(
+                    file,
+                    line,
+                    "audio.set_emitter(entity, bus_id, gain_db, max_distance) requires 4 arguments",
+                ));
+            }
+            let e = ScriptRuntime::validate_entity_handle(args[0].as_handle(file, line)?)
+                .map_err(|err| make_err(file, line, err.to_string()))?;
+            let bus_id = args[1].as_f32(file, line)? as u16;
+            let gain_db = args[2].as_f32(file, line)?;
+            let max_dist = args[3].as_f32(file, line)?;
+            Ok(LuauValue::Bool(set_entity_audio_emitter(
+                world, e, bus_id, gain_db, max_dist,
+            )))
+        })()),
+        "anim.set_param" => Some((|| {
+            if args.len() != 3 {
+                return Err(make_err(
+                    file,
+                    line,
+                    "anim.set_param(entity, param_id, value) requires 3 arguments",
+                ));
+            }
+            let e = ScriptRuntime::validate_entity_handle(args[0].as_handle(file, line)?)
+                .map_err(|err| make_err(file, line, err.to_string()))?;
+            let param_id = args[1].as_f32(file, line)? as u16;
+            let val = args[2].as_f32(file, line)?;
+            if !world.is_alive(e) {
+                return Ok(LuauValue::Bool(false));
+            }
+            world.send_event(ScriptAnimParamEvent {
+                entity: e,
+                param_id,
+                value: val,
+            });
+            Ok(LuauValue::Bool(true))
+        })()),
+        "vfx.spawn_burst" => Some((|| {
+            if args.len() != 3 {
+                return Err(make_err(
+                    file,
+                    line,
+                    "vfx.spawn_burst(pos, count, speed) requires 3 arguments",
+                ));
+            }
+            let pos = args[0].as_vec3(file, line)?;
+            let count = args[1].as_f32(file, line)?.max(0.0) as u32;
+            let speed = args[2].as_f32(file, line)?.max(0.0);
+            world.send_event(ScriptVfxBurstEvent {
+                position: pos,
+                count,
+                speed,
+            });
+            Ok(LuauValue::Number(f64::from(count)))
+        })()),
+        "ai.find_path_next" => Some((|| {
+            if args.len() != 2 {
+                return Err(make_err(
+                    file,
+                    line,
+                    "ai.find_path_next(start, goal) requires 2 arguments",
+                ));
+            }
+            let start = args[0].as_vec3(file, line)?;
+            let goal = args[1].as_vec3(file, line)?;
+            Ok(LuauValue::Vec3(query_world_navmesh_next(
+                world, start, goal,
+            )))
+        })()),
+        "ui.push_caption" => Some((|| {
+            if args.len() != 2 {
+                return Err(make_err(
+                    file,
+                    line,
+                    "ui.push_caption(speaker_id, duration) requires 2 arguments",
+                ));
+            }
+            let speaker_id = args[0].as_f32(file, line)? as u16;
+            let duration_sec = args[1].as_f32(file, line)?;
+            world.send_event(ScriptCaptionEvent {
+                speaker_id,
+                duration_sec,
+            });
+            Ok(LuauValue::Bool(true))
+        })()),
         _ => None,
     }
+}
+
+pub(crate) fn cast_world_sphere_distance(
+    world: &World,
+    origin: Vec3,
+    radius: f32,
+    dir: Vec3,
+    max_d: f32,
+) -> Option<f32> {
+    if let Some(jolt) = world.resource::<JoltWorld>() {
+        return jolt
+            .sweep_sphere(origin, radius, dir, max_d)
+            .map(|h| h.distance);
+    }
+    if let Some(bridge) = world.resource::<PhysicsSyncBridge>() {
+        return bridge
+            .jolt
+            .sweep_sphere(origin, radius, dir, max_d)
+            .map(|h| h.distance);
+    }
+    cast_world_ray_distance(world, origin, dir, max_d)
+}
+
+pub(crate) fn apply_entity_linear_impulse(
+    world: &mut World,
+    entity: monorok_ecs::Entity,
+    impulse: Vec3,
+) -> bool {
+    if !world.is_alive(entity) {
+        return false;
+    }
+    if let Some(PhysicsBodyLink(handle)) = world.get_custom::<PhysicsBodyLink>(entity).copied() {
+        if let Some(jolt) = world.resource_mut::<JoltWorld>() {
+            if let Some(pos) = jolt.body(handle).map(|b| b.position) {
+                jolt.apply_impulse_at_point(handle, impulse, pos);
+                return true;
+            }
+        }
+        if let Some(bridge) = world.resource_mut::<PhysicsSyncBridge>() {
+            if let Some(pos) = bridge.jolt.body(handle).map(|b| b.position) {
+                bridge.jolt.apply_impulse_at_point(handle, impulse, pos);
+                return true;
+            }
+        }
+    }
+    let tick = world.tick;
+    let cur = world
+        .velocities
+        .get(entity)
+        .map_or(Vec3::ZERO, |v| v.linear);
+    world
+        .velocities
+        .insert_tracked(entity, Velocity::from_linear(cur + impulse), tick);
+    true
+}
+
+pub(crate) fn apply_entity_torque_impulse(
+    world: &mut World,
+    entity: monorok_ecs::Entity,
+    torque: Vec3,
+) -> bool {
+    if !world.is_alive(entity) {
+        return false;
+    }
+    if let Some(PhysicsBodyLink(handle)) = world.get_custom::<PhysicsBodyLink>(entity).copied() {
+        if let Some(jolt) = world.resource_mut::<JoltWorld>() {
+            if let Some(b) = jolt.body_mut(handle) {
+                let iw = world_inv_inertia_tensor(b.orientation, b.inv_inertia_local);
+                b.angular_velocity = b
+                    .locked_axes
+                    .filter_angular(b.angular_velocity + iw.mul_vec3(torque));
+                b.sleeping = false;
+                return true;
+            }
+        }
+        if let Some(bridge) = world.resource_mut::<PhysicsSyncBridge>() {
+            if let Some(b) = bridge.jolt.body_mut(handle) {
+                let iw = world_inv_inertia_tensor(b.orientation, b.inv_inertia_local);
+                b.angular_velocity = b
+                    .locked_axes
+                    .filter_angular(b.angular_velocity + iw.mul_vec3(torque));
+                b.sleeping = false;
+                return true;
+            }
+        }
+    }
+    let tick = world.tick;
+    let mut vel = world.velocities.get(entity).copied().unwrap_or_default();
+    vel.angular_y += torque.y;
+    world.velocities.insert_tracked(entity, vel, tick);
+    true
+}
+
+pub(crate) fn set_entity_audio_emitter(
+    world: &mut World,
+    entity: monorok_ecs::Entity,
+    bus_id: u16,
+    gain_db: f32,
+    max_distance: f32,
+) -> bool {
+    if !world.is_alive(entity) {
+        return false;
+    }
+    let tick = world.tick;
+    world.audio_emitters.insert_tracked(
+        entity,
+        AudioEmitter {
+            bus_id,
+            gain_db,
+            occluded: false,
+            attenuation: (1.0 / max_distance.max(1.0)).clamp(0.01, 1.0),
+        },
+        tick,
+    );
+    true
+}
+
+pub(crate) fn query_world_navmesh_next(world: &World, start: Vec3, goal: Vec3) -> Vec3 {
+    if let Some(nav) = world.resource::<NavMesh>() {
+        if let Some(path) = nav.find_path(start, goal) {
+            if let Some(wp) = path.waypoints.get(1).or_else(|| path.waypoints.last()) {
+                return wp.position;
+            }
+        }
+    }
+    goal
 }
 
 fn eval_binary_values(
