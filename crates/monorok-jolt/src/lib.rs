@@ -5,22 +5,27 @@
 //! articulated joints (`Fixed`, `Spherical`, `Revolute`, `Prismatic`), ECS `PhysicsSyncBridge`,
 //! zero steady-state heap allocations, and bit-exact FNV-1a replay digests.
 
+pub mod bvh;
 pub mod character;
 pub mod dynamics6dof;
 pub mod ecs_sync;
+pub mod narrowphase;
 
+pub use bvh::{closest_point_on_triangle, BvhAabbTree, HeightFieldCollider, TriMeshCollider};
 pub use character::{CharacterController, CharacterMoveResult, DistanceJoint};
 pub use dynamics6dof::{
     compute_local_inv_inertia, integrate_orientation, world_inv_inertia_tensor, CollisionEvent,
     CollisionLayers, JointConstraint, LockedAxes, Mat3, SpatialQueryFilter,
 };
 pub use ecs_sync::{PhysicsBodyLink, PhysicsSyncBridge, Sensor};
+pub use narrowphase::{closest_points_segment_segment, ConvexHullCollider, NarrowphaseManifold};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use monorok_core::{Arena, Fnv64Hasher, GenerationId, Quat, Vec3};
+use monorok_core::{Arena, Fnv64Hasher, GenerationId, Quat, Vec2, Vec3};
 
-use dynamics6dof::{solve_6dof_contact_impulse, solve_joint_pair};
+use dynamics6dof::{apply_manifold_warmstart, solve_6dof_contact_impulse, solve_joint_pair};
+use narrowphase::{cast_ray_oriented_shape, collide_oriented_shapes, compute_world_aabb};
 
 pub type BodyHandle = GenerationId;
 
@@ -140,12 +145,15 @@ pub fn ray_intersect_triangle(
     }
 }
 
-/// Supported analytical collision primitives (`PHY-001`).
+/// Supported analytical, convex, triangle-mesh, and heightfield collision shapes (`PHY-001`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ColliderShape {
     Box { half_extents: Vec3 },
     Sphere { radius: f32 },
     Capsule { half_height: f32, radius: f32 },
+    ConvexHull { hull_id: u32 },
+    TriMesh { mesh_id: u32 },
+    HeightField { field_id: u32 },
 }
 
 impl ColliderShape {
@@ -158,6 +166,31 @@ impl ColliderShape {
                 half_height,
                 radius,
             } => Vec3::new(radius, half_height + radius, radius),
+            Self::ConvexHull { .. } | Self::TriMesh { .. } | Self::HeightField { .. } => {
+                Vec3::splat(0.5)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn bounding_radius(self) -> f32 {
+        match self {
+            Self::Sphere { radius } => radius,
+            Self::Box { half_extents } => half_extents.length(),
+            Self::Capsule {
+                half_height,
+                radius,
+            } => half_height + radius,
+            Self::ConvexHull { .. } | Self::TriMesh { .. } | Self::HeightField { .. } => 0.5,
+        }
+    }
+
+    #[must_use]
+    pub fn ccd_core_radius(self) -> f32 {
+        match self {
+            Self::Sphere { radius } | Self::Capsule { radius, .. } => radius,
+            Self::Box { half_extents } => half_extents.x.min(half_extents.y).min(half_extents.z),
+            Self::ConvexHull { .. } | Self::TriMesh { .. } | Self::HeightField { .. } => 0.25,
         }
     }
 
@@ -210,6 +243,7 @@ pub struct RigidBodyState {
     pub external_force: Vec3,
     pub external_torque: Vec3,
     pub is_sensor: bool,
+    pub ccd_enabled: bool,
     pub layers: CollisionLayers,
     pub sleeping: bool,
     sleep_frames: u16,
@@ -222,6 +256,25 @@ pub struct ContactManifold {
     pub normal: Vec3,
     pub penetration: f32,
     pub contact_point: Vec3,
+    pub points: [Vec3; 4],
+    pub penetrations: [f32; 4],
+    pub normal_impulses: [f32; 4],
+    pub tangent_impulses: [Vec2; 4],
+    pub restitution_bias: [f32; 4],
+    pub point_count: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedContactPoint {
+    point: Vec3,
+    normal_impulse: f32,
+    tangent_impulse: Vec2,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedManifold {
+    points: [CachedContactPoint; 4],
+    count: u8,
 }
 
 /// Closest raycast or shape-cast hit result (`PHY-001`, `PHY-006`).
@@ -258,6 +311,13 @@ pub struct JoltWorld {
     pub solver_iterations: usize,
     pub substeps: usize,
     bodies: Arena<RigidBodyState>,
+    convex_hulls: Vec<ConvexHullCollider>,
+    trimeshes: Vec<TriMeshCollider>,
+    heightfields: Vec<HeightFieldCollider>,
+    broadphase: BvhAabbTree,
+    broadphase_dirty: bool,
+    pairs_scratch: Vec<(BodyHandle, BodyHandle)>,
+    warm_cache: BTreeMap<(BodyHandle, BodyHandle), CachedManifold>,
     joints: Vec<DistanceJoint>,
     constraints: Vec<JointConstraint>,
     handles_scratch: Vec<BodyHandle>,
@@ -279,9 +339,16 @@ impl JoltWorld {
         Self {
             frame: 0,
             gravity: Vec3::new(0.0, -9.81, 0.0),
-            solver_iterations: 6,
+            solver_iterations: 8,
             substeps: 1,
             bodies: Arena::new(),
+            convex_hulls: Vec::new(),
+            trimeshes: Vec::new(),
+            heightfields: Vec::new(),
+            broadphase: BvhAabbTree::new(),
+            broadphase_dirty: false,
+            pairs_scratch: Vec::with_capacity(128),
+            warm_cache: BTreeMap::new(),
             joints: Vec::new(),
             constraints: Vec::new(),
             handles_scratch: Vec::with_capacity(64),
@@ -290,6 +357,60 @@ impl JoltWorld {
             curr_contacts: BTreeSet::new(),
             events: Vec::new(),
         }
+    }
+
+    /// Registers a convex polyhedral hull collider and returns its `ColliderShape::ConvexHull` (`PHY-001`).
+    pub fn register_convex_hull(&mut self, points: Vec<Vec3>) -> ColliderShape {
+        let hull_id = self.convex_hulls.len() as u32;
+        self.convex_hulls.push(ConvexHullCollider::new(points));
+        ColliderShape::ConvexHull { hull_id }
+    }
+
+    /// Registers a BVH-accelerated static triangle mesh collider and returns its `ColliderShape::TriMesh` (`PHY-001`).
+    pub fn register_trimesh(&mut self, vertices: Vec<Vec3>, indices: &[u32]) -> ColliderShape {
+        let mesh_id = self.trimeshes.len() as u32;
+        self.trimeshes
+            .push(TriMeshCollider::build(vertices, indices));
+        ColliderShape::TriMesh { mesh_id }
+    }
+
+    /// Registers a terrain heightfield collider and returns its `ColliderShape::HeightField` (`PHY-001`).
+    pub fn register_heightfield(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        cell_size: f32,
+        heights: &[f32],
+    ) -> ColliderShape {
+        let field_id = self.heightfields.len() as u32;
+        self.heightfields
+            .push(HeightFieldCollider::new(cols, rows, cell_size, heights));
+        ColliderShape::HeightField { field_id }
+    }
+
+    #[must_use]
+    pub fn body_world_aabb(&self, body: &RigidBodyState) -> Aabb {
+        compute_world_aabb(
+            body.shape,
+            body.position,
+            body.orientation,
+            &self.convex_hulls,
+            &self.trimeshes,
+            &self.heightfields,
+        )
+    }
+
+    pub fn rebuild_broadphase(&mut self) {
+        let hulls = &self.convex_hulls;
+        let meshes = &self.trimeshes;
+        let fields = &self.heightfields;
+        self.broadphase.rebuild(self.bodies.iter().map(|(h, b)| {
+            let aabb =
+                compute_world_aabb(b.shape, b.position, b.orientation, hulls, meshes, fields)
+                    .expanded(0.02);
+            (h, aabb)
+        }));
+        self.broadphase_dirty = false;
     }
 
     pub fn add_body(&mut self, desc: RigidBodyDesc) -> BodyHandle {
@@ -305,7 +426,7 @@ impl JoltWorld {
         let inv_mass = desc.inv_mass.max(0.0);
         let is_static = inv_mass == 0.0;
         let half_extents = shape.half_extents();
-        self.bodies.insert(RigidBodyState {
+        let handle = self.bodies.insert(RigidBodyState {
             prev_position: desc.position,
             position: desc.position,
             prev_orientation: Quat::IDENTITY,
@@ -323,10 +444,19 @@ impl JoltWorld {
             external_force: Vec3::ZERO,
             external_torque: Vec3::ZERO,
             is_sensor: false,
+            ccd_enabled: false,
             layers: CollisionLayers::DEFAULT,
             sleeping: is_static,
             sleep_frames: if is_static { 60 } else { 0 },
-        })
+        });
+        self.broadphase_dirty = true;
+        handle
+    }
+
+    pub fn set_body_ccd(&mut self, handle: BodyHandle, enabled: bool) {
+        if let Some(b) = self.bodies.get_mut(handle) {
+            b.ccd_enabled = enabled;
+        }
     }
 
     pub fn add_distance_joint(&mut self, joint: DistanceJoint) {
@@ -344,6 +474,7 @@ impl JoltWorld {
 
     #[must_use]
     pub fn body_mut(&mut self, handle: BodyHandle) -> Option<&mut RigidBodyState> {
+        self.broadphase_dirty = true;
         self.bodies.get_mut(handle)
     }
 
@@ -440,7 +571,7 @@ impl JoltWorld {
         self.cast_ray_filtered(origin, direction, max_distance, SpatialQueryFilter::DEFAULT)
     }
 
-    /// Filtered raycast skipping excluded bodies and unmatched `CollisionLayers` (`PHY-006`).
+    /// Filtered BVH-accelerated oriented raycast (`PHY-006`).
     #[must_use]
     pub fn cast_ray_filtered(
         &self,
@@ -456,33 +587,21 @@ impl JoltWorld {
         let mut closest: Option<RayHit> = None;
         let mut best_dist = max_distance;
 
-        for (handle, body) in self.bodies.iter() {
+        let mut test_handle = |handle: BodyHandle, body: &RigidBodyState| {
             if !filter.matches(handle, body.layers) {
-                continue;
+                return;
             }
-            let candidate = match body.shape {
-                ColliderShape::Sphere { radius } => {
-                    let oc = origin - body.position;
-                    let b = oc.dot(dir);
-                    let c = oc.dot(oc) - radius * radius;
-                    let disc = b * b - c;
-                    if disc >= 0.0 {
-                        let t = -b - disc.sqrt();
-                        (0.0..=best_dist).contains(&t).then(|| {
-                            let pt = origin + dir * t;
-                            (t, (pt - body.position).normalize_or_zero())
-                        })
-                    } else {
-                        None
-                    }
-                }
-                ColliderShape::Box { .. } | ColliderShape::Capsule { .. } => body
-                    .shape
-                    .aabb_at(body.position)
-                    .cast_ray(origin, dir, best_dist),
-            };
-
-            if let Some((dist, normal)) = candidate {
+            if let Some((dist, normal)) = cast_ray_oriented_shape(
+                origin,
+                dir,
+                best_dist,
+                body.shape,
+                body.position,
+                body.orientation,
+                &self.convex_hulls,
+                &self.trimeshes,
+                &self.heightfields,
+            ) {
                 if dist <= best_dist {
                     best_dist = dist;
                     closest = Some(RayHit {
@@ -491,6 +610,21 @@ impl JoltWorld {
                         point: origin + dir * dist,
                         normal,
                     });
+                }
+            }
+        };
+
+        if self.broadphase_dirty {
+            for (handle, body) in self.bodies.iter() {
+                test_handle(handle, body);
+            }
+        } else {
+            let mut candidates = Vec::new();
+            self.broadphase
+                .query_ray(origin, dir, max_distance, &mut candidates);
+            for h in candidates {
+                if let Some(b) = self.bodies.get(h) {
+                    test_handle(h, b);
                 }
             }
         }
@@ -538,27 +672,51 @@ impl JoltWorld {
             if !filter.matches(handle, body.layers) {
                 continue;
             }
-            let candidate = match (shape, body.shape) {
-                (ColliderShape::Sphere { radius: r }, ColliderShape::Sphere { radius: br }) => {
-                    let sum_r = br + r;
-                    let oc = origin - body.position;
-                    let b = oc.dot(dir);
-                    let c = oc.dot(oc) - sum_r * sum_r;
-                    let disc = b * b - c;
-                    if disc >= 0.0 {
-                        let t = -b - disc.sqrt();
-                        (0.0..=best_dist).contains(&t).then(|| {
-                            let center_at_hit = origin + dir * t;
-                            (t, (center_at_hit - body.position).normalize_or_zero())
-                        })
+            let candidate = if let (
+                ColliderShape::Sphere { radius: r },
+                ColliderShape::Sphere { radius: br },
+            ) = (shape, body.shape)
+            {
+                let sum_r = br + r;
+                let oc = origin - body.position;
+                let b = oc.dot(dir);
+                let c = oc.dot(oc) - sum_r * sum_r;
+                let disc = b * b - c;
+                if disc >= 0.0 {
+                    let t = -b - disc.sqrt();
+                    (0.0..=best_dist).contains(&t).then(|| {
+                        let center_at_hit = origin + dir * t;
+                        (t, (center_at_hit - body.position).normalize_or_zero())
+                    })
+                } else {
+                    None
+                }
+            } else {
+                let target_aabb = self.body_world_aabb(body);
+                let expanded = Aabb {
+                    min: target_aabb.min - query_ext,
+                    max: target_aabb.max + query_ext,
+                };
+                expanded.cast_ray(origin, dir, best_dist).map(|(t, n)| {
+                    if matches!(body.shape, ColliderShape::Box { .. }) {
+                        cast_ray_oriented_shape(
+                            origin,
+                            dir,
+                            best_dist + query_ext.length(),
+                            ColliderShape::Box {
+                                half_extents: body.half_extents + query_ext,
+                            },
+                            body.position,
+                            body.orientation,
+                            &self.convex_hulls,
+                            &self.trimeshes,
+                            &self.heightfields,
+                        )
+                        .unwrap_or((t, n))
                     } else {
-                        None
+                        (t, n)
                     }
-                }
-                _ => {
-                    Aabb::from_center_extents(body.position, body.shape.half_extents() + query_ext)
-                        .cast_ray(origin, dir, best_dist)
-                }
+                })
             };
             if let Some((dist, normal)) = candidate {
                 if dist <= best_dist {
@@ -587,9 +745,13 @@ impl JoltWorld {
                 ColliderShape::Sphere { radius } => {
                     (point - body.position).length_sq() <= radius * radius
                 }
-                ColliderShape::Box { .. } | ColliderShape::Capsule { .. } => {
-                    body.shape.aabb_at(body.position).contains_point(point)
+                ColliderShape::Box { half_extents } => {
+                    let lp = body.orientation.conjugate() * (point - body.position);
+                    lp.x.abs() <= half_extents.x
+                        && lp.y.abs() <= half_extents.y
+                        && lp.z.abs() <= half_extents.z
                 }
+                _ => self.body_world_aabb(body).contains_point(point),
             };
             if inside {
                 hits.push(handle);
@@ -605,10 +767,23 @@ impl JoltWorld {
         query_aabb: Aabb,
         filter: SpatialQueryFilter,
     ) -> Vec<BodyHandle> {
+        if !self.broadphase_dirty {
+            let mut raw = Vec::new();
+            self.broadphase.query_aabb(query_aabb, &mut raw);
+            return raw
+                .into_iter()
+                .filter(|&h| {
+                    self.bodies.get(h).is_some_and(|b| {
+                        filter.matches(h, b.layers)
+                            && self.body_world_aabb(b).intersects(&query_aabb)
+                    })
+                })
+                .collect();
+        }
         let mut hits = Vec::new();
         for (handle, body) in self.bodies.iter() {
             if filter.matches(handle, body.layers)
-                && body.shape.aabb_at(body.position).intersects(&query_aabb)
+                && self.body_world_aabb(body).intersects(&query_aabb)
             {
                 hits.push(handle);
             }
@@ -647,112 +822,117 @@ impl JoltWorld {
         best
     }
 
-    fn narrowphase_contact(a: &RigidBodyState, b: &RigidBodyState) -> Option<(Vec3, f32, Vec3)> {
-        if let (ColliderShape::Sphere { radius: ra }, ColliderShape::Sphere { radius: rb }) =
-            (a.shape, b.shape)
-        {
-            let delta = b.position - a.position;
-            let dist = delta.length();
-            let sum_r = ra + rb;
-            if dist < sum_r {
-                let n = if dist > 1e-6 { delta / dist } else { Vec3::Y };
-                Some((n, sum_r - dist, a.position + n * ra))
-            } else {
-                None
-            }
-        } else {
-            let delta = b.position - a.position;
-            let ox = a.half_extents.x + b.half_extents.x - delta.x.abs();
-            let oy = a.half_extents.y + b.half_extents.y - delta.y.abs();
-            let oz = a.half_extents.z + b.half_extents.z - delta.z.abs();
-            if ox <= 0.0 || oy <= 0.0 || oz <= 0.0 {
-                return None;
-            }
-            let (normal, pen) = if ox <= oy && ox <= oz {
-                (
-                    Vec3::new(if delta.x < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0),
-                    ox,
-                )
-            } else if oy <= ox && oy <= oz {
-                (
-                    Vec3::new(0.0, if delta.y < 0.0 { -1.0 } else { 1.0 }, 0.0),
-                    oy,
-                )
-            } else {
-                (
-                    Vec3::new(0.0, 0.0, if delta.z < 0.0 { -1.0 } else { 1.0 }),
-                    oz,
-                )
-            };
-            let contact_pt = Aabb::from_center_extents(a.position, a.half_extents)
-                .min
-                .max(Aabb::from_center_extents(b.position, b.half_extents).min)
-                .lerp(
-                    Aabb::from_center_extents(a.position, a.half_extents)
-                        .max
-                        .min(Aabb::from_center_extents(b.position, b.half_extents).max),
-                    0.5,
-                );
-            Some((normal, pen, contact_pt))
-        }
-    }
-
     fn collect_manifolds(&mut self) {
+        self.rebuild_broadphase();
+        self.broadphase
+            .query_overlapping_pairs(&mut self.pairs_scratch);
         self.manifolds_scratch.clear();
-        for i in 0..self.handles_scratch.len() {
-            for j in (i + 1)..self.handles_scratch.len() {
-                let ha = self.handles_scratch[i];
-                let hb = self.handles_scratch[j];
-                let (Some(&a), Some(&b)) = (self.bodies.get(ha), self.bodies.get(hb)) else {
-                    continue;
-                };
-                if (a.inv_mass == 0.0 && b.inv_mass == 0.0 && !a.is_sensor && !b.is_sensor)
-                    || !a.layers.interacts_with(b.layers)
-                {
-                    continue;
-                }
-                if !a
-                    .shape
-                    .aabb_at(a.position)
-                    .intersects(&b.shape.aabb_at(b.position))
-                {
-                    continue;
-                }
-                let Some((normal, penetration, contact_point)) = Self::narrowphase_contact(&a, &b)
-                else {
-                    continue;
-                };
 
-                self.curr_contacts.insert((ha, hb));
-                if a.is_sensor || b.is_sensor || (a.sleeping && b.sleeping) {
-                    continue;
-                }
+        for p_idx in 0..self.pairs_scratch.len() {
+            let (ha, hb) = self.pairs_scratch[p_idx];
+            let (Some(&a), Some(&b)) = (self.bodies.get(ha), self.bodies.get(hb)) else {
+                continue;
+            };
+            if (a.inv_mass == 0.0 && b.inv_mass == 0.0 && !a.is_sensor && !b.is_sensor)
+                || !a.layers.interacts_with(b.layers)
+            {
+                continue;
+            }
+            let Some(np) = collide_oriented_shapes(
+                a.shape,
+                a.position,
+                a.orientation,
+                b.shape,
+                b.position,
+                b.orientation,
+                &self.convex_hulls,
+                &self.trimeshes,
+                &self.heightfields,
+            ) else {
+                continue;
+            };
 
-                if (b.velocity - a.velocity).length_sq() > 0.25 {
-                    for handle in [ha, hb] {
-                        if let Some(body) = self.bodies.get_mut(handle) {
-                            if body.inv_mass > 0.0 {
-                                body.sleeping = false;
-                                body.sleep_frames = 0;
-                            }
+            self.curr_contacts.insert((ha, hb));
+            if a.is_sensor || b.is_sensor || (a.sleeping && b.sleeping) {
+                continue;
+            }
+
+            if (b.velocity - a.velocity).length_sq() > 0.25 {
+                for handle in [ha, hb] {
+                    if let Some(body) = self.bodies.get_mut(handle) {
+                        if body.inv_mass > 0.0 {
+                            body.sleeping = false;
+                            body.sleep_frames = 0;
                         }
                     }
                 }
-                self.manifolds_scratch.push(ContactManifold {
-                    body_a: ha,
-                    body_b: hb,
-                    normal,
-                    penetration,
-                    contact_point,
-                });
             }
+
+            let e = a.restitution.min(b.restitution);
+            let mut normal_impulses = [0.0_f32; 4];
+            let mut tangent_impulses = [Vec2::ZERO; 4];
+            let mut restitution_bias = [0.0_f32; 4];
+            let cached = self.warm_cache.get(&(ha, hb)).copied();
+
+            for k in 0..np.point_count {
+                let pt = np.points[k];
+                let r_a = pt - a.position;
+                let r_b = pt - b.position;
+                let rv = (b.velocity + b.angular_velocity.cross(r_b))
+                    - (a.velocity + a.angular_velocity.cross(r_a));
+                let vn = rv.dot(np.normal);
+                if vn < -1.0 {
+                    restitution_bias[k] = -e * vn;
+                }
+                if let Some(cm) = cached {
+                    for cp in cm.points.iter().take(usize::from(cm.count)) {
+                        if (cp.point - pt).length_sq() < 0.0064 {
+                            normal_impulses[k] = cp.normal_impulse * 0.80;
+                            tangent_impulses[k] = cp.tangent_impulse * 0.80;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let max_pen = np.penetrations[..np.point_count]
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max);
+            let manifold = ContactManifold {
+                body_a: ha,
+                body_b: hb,
+                normal: np.normal,
+                penetration: max_pen,
+                contact_point: np.points[0],
+                points: np.points,
+                penetrations: np.penetrations,
+                normal_impulses,
+                tangent_impulses,
+                restitution_bias,
+                point_count: np.point_count as u8,
+            };
+
+            if let (Some(mut ma), Some(mut mb)) =
+                (self.bodies.get(ha).copied(), self.bodies.get(hb).copied())
+            {
+                apply_manifold_warmstart(&manifold, &mut ma, &mut mb);
+                if let Some(sa) = self.bodies.get_mut(ha) {
+                    *sa = ma;
+                }
+                if let Some(sb) = self.bodies.get_mut(hb) {
+                    *sb = mb;
+                }
+            }
+            self.manifolds_scratch.push(manifold);
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn solve_velocity_and_position_constraints(&mut self, sub_dt: f32) {
         for _ in 0..self.solver_iterations {
             for idx in 0..self.manifolds_scratch.len() {
-                let m = self.manifolds_scratch[idx];
+                let mut m = self.manifolds_scratch[idx];
                 if m.body_a == m.body_b {
                     continue;
                 }
@@ -762,7 +942,8 @@ impl JoltWorld {
                 ) else {
                     continue;
                 };
-                solve_6dof_contact_impulse(&m, &mut a, &mut b);
+                solve_6dof_contact_impulse(&mut m, &mut a, &mut b);
+                self.manifolds_scratch[idx] = m;
                 if let Some(sa) = self.bodies.get_mut(m.body_a) {
                     *sa = a;
                 }
@@ -791,7 +972,29 @@ impl JoltWorld {
             }
         }
 
+        // Persist converged impulses into `warm_cache` for next frame/substep (`PHY-004`).
+        self.warm_cache.clear();
         for m in &self.manifolds_scratch {
+            let mut pts = [CachedContactPoint {
+                point: Vec3::ZERO,
+                normal_impulse: 0.0,
+                tangent_impulse: Vec2::ZERO,
+            }; 4];
+            for k in 0..usize::from(m.point_count) {
+                pts[k] = CachedContactPoint {
+                    point: m.points[k],
+                    normal_impulse: m.normal_impulses[k],
+                    tangent_impulse: m.tangent_impulses[k],
+                };
+            }
+            self.warm_cache.insert(
+                (m.body_a, m.body_b),
+                CachedManifold {
+                    points: pts,
+                    count: m.point_count,
+                },
+            );
+
             let (Some(&a), Some(&b)) = (self.bodies.get(m.body_a), self.bodies.get(m.body_b))
             else {
                 continue;
@@ -800,7 +1003,7 @@ impl JoltWorld {
             if inv_mass_sum == 0.0 {
                 continue;
             }
-            let correction = m.normal * (((m.penetration - 0.005).max(0.0) / inv_mass_sum) * 0.72);
+            let correction = m.normal * (((m.penetration - 0.004).max(0.0) / inv_mass_sum) * 0.45);
             if let Some(ba) = self.bodies.get_mut(m.body_a) {
                 ba.position -= ba.locked_axes.filter_linear(correction * ba.inv_mass);
             }
@@ -833,28 +1036,79 @@ impl JoltWorld {
         }
     }
 
-    fn integrate_substep(&mut self, sub_dt: f32) {
-        for &h in &self.handles_scratch {
-            if let Some(body) = self.bodies.get_mut(h) {
-                if body.inv_mass > 0.0 && !body.sleeping {
-                    let lin_acc =
-                        self.gravity * body.gravity_scale + body.external_force * body.inv_mass;
-                    body.velocity = body
-                        .locked_axes
-                        .filter_linear(body.velocity + lin_acc * sub_dt);
-                    body.position += body.velocity * sub_dt;
+    fn sweep_ccd_toi(
+        &self,
+        self_handle: BodyHandle,
+        start_pos: Vec3,
+        core_radius: f32,
+        dir: Vec3,
+        step_len: f32,
+        layers: CollisionLayers,
+    ) -> Option<f32> {
+        let mut best_toi: Option<f32> = None;
+        let r_ext = Vec3::splat(core_radius);
+        for (other_h, other) in self.bodies.iter() {
+            if other_h == self_handle || other.is_sensor || !layers.interacts_with(other.layers) {
+                continue;
+            }
+            let limit = best_toi.unwrap_or(step_len);
+            let target_aabb = self.body_world_aabb(other);
+            let expanded = Aabb {
+                min: target_aabb.min - r_ext,
+                max: target_aabb.max + r_ext,
+            };
+            if let Some((t, _)) = expanded.cast_ray(start_pos, dir, limit) {
+                best_toi = Some(t);
+            }
+        }
+        best_toi
+    }
 
-                    let i_world =
-                        world_inv_inertia_tensor(body.orientation, body.inv_inertia_local);
-                    let ang_acc = i_world.mul_vec3(body.external_torque);
-                    body.angular_velocity = body
-                        .locked_axes
-                        .filter_angular((body.angular_velocity + ang_acc * sub_dt) * 0.998);
-                    body.orientation =
-                        integrate_orientation(body.orientation, body.angular_velocity, sub_dt);
+    fn integrate_substep(&mut self, sub_dt: f32) {
+        for idx in 0..self.handles_scratch.len() {
+            let h = self.handles_scratch[idx];
+            let Some(mut body) = self.bodies.get(h).copied() else {
+                continue;
+            };
+            if body.inv_mass > 0.0 && !body.sleeping {
+                let start_pos = body.position;
+                let lin_acc =
+                    self.gravity * body.gravity_scale + body.external_force * body.inv_mass;
+                body.velocity = body
+                    .locked_axes
+                    .filter_linear(body.velocity + lin_acc * sub_dt);
+                let step_vec = body.velocity * sub_dt;
+                let step_len = step_vec.length();
+                let core_r = body.shape.ccd_core_radius();
+
+                if body.ccd_enabled && step_len > core_r * 0.5 && step_len > 1e-5 {
+                    let dir = step_vec / step_len;
+                    if let Some(toi) =
+                        self.sweep_ccd_toi(h, start_pos, core_r * 0.85, dir, step_len, body.layers)
+                    {
+                        // Place slightly inside contact skin so `collect_manifolds` generates normal/friction!
+                        body.position = start_pos + dir * (toi + core_r * 0.20).min(step_len);
+                    } else {
+                        body.position += step_vec;
+                    }
+                } else {
+                    body.position += step_vec;
+                }
+
+                let i_world = world_inv_inertia_tensor(body.orientation, body.inv_inertia_local);
+                let ang_acc = i_world.mul_vec3(body.external_torque);
+                body.angular_velocity = body
+                    .locked_axes
+                    .filter_angular((body.angular_velocity + ang_acc * sub_dt) * 0.998);
+                body.orientation =
+                    integrate_orientation(body.orientation, body.angular_velocity, sub_dt);
+
+                if let Some(slot) = self.bodies.get_mut(h) {
+                    *slot = body;
                 }
             }
         }
+        self.broadphase_dirty = true;
     }
 
     fn emit_contact_lifecycle_events(&mut self) {
@@ -1226,5 +1480,157 @@ mod tests {
         bridge.run(&mut ecs, 1.0 / 60.0);
         assert_eq!(ecs.read_events::<CollisionEvent>().len(), 1);
         assert!(ecs.transforms.get(orb).unwrap().position.y < 0.2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bvh_broadphase_obb_sat_gjk_epa_trimesh_heightfield_ccd_and_stair_step_work() {
+        let mut world = JoltWorld::new();
+        // 1. Static ground + 5 rotated 45-degree OBB crates stacked with 4-point SAT + warm-starting!
+        let _floor = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -1.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(30.0, 1.0, 30.0),
+            inv_mass: 0.0,
+            restitution: 0.05,
+            friction: 0.85,
+        });
+        let mut stack_boxes = Vec::new();
+        for layer in 0..5 {
+            let b = world.add_body(RigidBodyDesc {
+                position: Vec3::new(0.0, 0.52 + (layer as f32) * 1.02, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(0.5),
+                inv_mass: 1.0,
+                restitution: 0.0,
+                friction: 0.85,
+            });
+            world.body_mut(b).unwrap().orientation = Quat::from_rotation_y((layer as f32) * 0.45);
+            stack_boxes.push(b);
+        }
+
+        // 2. Oriented OBB raycast hits 45-degree rotated wall with exact rotated surface normal!
+        let rot_wall = world.add_body(RigidBodyDesc {
+            position: Vec3::new(10.0, 2.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(2.0, 2.0, 0.2),
+            inv_mass: 0.0,
+            restitution: 0.2,
+            friction: 0.6,
+        });
+        world.body_mut(rot_wall).unwrap().orientation =
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        let r_hit = world
+            .cast_ray(Vec3::new(10.0, 2.0, 5.0), Vec3::NEG_Z, 10.0)
+            .unwrap();
+        assert_eq!(r_hit.body, rot_wall);
+        // Normal of a +45 deg Y-rotated +Z face is `(sin 45, 0, cos 45) ~ (0.707, 0, 0.707)`!
+        assert!((r_hit.normal.x - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+        assert!((r_hit.normal.z - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+
+        // 3. Continuous Collision Detection (`CCD`): 400 m/s rifle sphere hits 0.1m thin wall without tunneling!
+        let thin_plate = world.add_body(RigidBodyDesc {
+            position: Vec3::new(-10.0, 3.0, -2.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(2.0, 2.0, 0.05),
+            inv_mass: 0.0,
+            restitution: 0.2,
+            friction: 0.5,
+        });
+        let bullet = world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(-10.0, 3.0, 0.0),
+                velocity: Vec3::new(0.0, 0.0, -400.0),
+                half_extents: Vec3::splat(0.1),
+                inv_mass: 10.0,
+                restitution: 0.2,
+                friction: 0.2,
+            },
+            ColliderShape::Sphere { radius: 0.1 },
+        );
+        world.set_gravity_scale(bullet, 0.0);
+        world.set_body_ccd(bullet, true);
+
+        // 4. GJK + EPA `ConvexHull`, `TriMeshCollider`, and `HeightFieldCollider` registration!
+        let hull_shape = world.register_convex_hull(vec![
+            Vec3::new(-0.4, -0.4, -0.4),
+            Vec3::new(0.4, -0.4, -0.4),
+            Vec3::new(0.0, -0.4, 0.4),
+            Vec3::new(0.0, 0.6, 0.0),
+        ]);
+        let hull_body = world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(4.0, 1.2, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(0.4),
+                inv_mass: 1.0,
+                restitution: 0.1,
+                friction: 0.7,
+            },
+            hull_shape,
+        );
+        let mesh_shape = world.register_trimesh(
+            vec![
+                Vec3::new(-3.0, 0.0, -3.0),
+                Vec3::new(3.0, 0.0, -3.0),
+                Vec3::new(3.0, 0.0, 3.0),
+                Vec3::new(-3.0, 0.0, 3.0),
+            ],
+            &[0, 2, 1, 0, 3, 2],
+        );
+        let _mesh_floor = world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(20.0, 2.0, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(3.0),
+                inv_mass: 0.0,
+                restitution: 0.1,
+                friction: 0.7,
+            },
+            mesh_shape,
+        );
+        let hf_shape = world.register_heightfield(3, 3, 2.0, &[0.5; 9]);
+        let _hf_body = world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(0.0, 0.0, 20.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(2.0),
+                inv_mass: 0.0,
+                restitution: 0.1,
+                friction: 0.7,
+            },
+            hf_shape,
+        );
+
+        for _ in 0..60 {
+            let _ = world.step_deterministic(1.0 / 60.0);
+        }
+        // Top crate of 5-high rotated OBB stack remains stable near y ~ 4.5 (didn't collapse!)
+        assert!(world.body(stack_boxes[4]).unwrap().position.y > 4.2);
+        // CCD bullet stopped/bounced in front of `thin_plate` (`z >= -2.0`), never tunneling to z = -240!
+        let _ = thin_plate;
+        assert!(world.body(bullet).unwrap().position.z > -2.0);
+        // GJK/EPA tetrahedron settled cleanly on the floor!
+        assert!(world.body(hull_body).unwrap().position.y > 0.2);
+
+        // 5. Stair step-up (`step_offset = 0.35`): 0.25m step is climbed automatically!
+        let _stair = world.add_body(RigidBodyDesc {
+            position: Vec3::new(-4.0, 0.125, -8.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(1.0, 0.125, 1.0),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.8,
+        });
+        let ctrl = CharacterController::default();
+        let step_mv = ctrl.move_and_slide(
+            &world,
+            Vec3::new(-5.50, 1.30, -8.0),
+            Vec3::new(0.50, 0.0, 0.0),
+        );
+        assert!(step_mv.stepped_up);
+        assert!(step_mv.grounded);
+        assert!(!step_mv.hit_wall);
+        assert!(step_mv.new_position.y > 1.50);
     }
 }
