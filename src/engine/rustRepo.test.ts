@@ -11,6 +11,7 @@ const SAFE_CRATES = [
   'crates/monorok-scene',
   'crates/monorok-input',
   'crates/monorok-jolt',
+  'crates/monorok-ai',
   'crates/monorok-audio',
   'crates/monorok-assets',
   'crates/monorok-shader',
@@ -20,6 +21,7 @@ const SAFE_CRATES = [
   'crates/monorok-rhi',
   'crates/monorok-render',
   'crates/monorok-replay',
+  'crates/monorok-net',
   'crates/monorok',
   'crates/monorok-studio',
   'crates/monorok-cli',
@@ -54,10 +56,10 @@ function assertBalancedDelimiters(src: string, filePath: string): void {
   assert.equal(stack.length, 0, `Unclosed delimiters ${stack.join('')} in ${filePath}`);
 }
 
-test('root Cargo.toml declares all 22 workspace crates and every crate exists on disk', () => {
+test('root Cargo.toml declares all 24 workspace crates and every crate exists on disk', () => {
   const rootToml = fs.readFileSync(path.join(REPO_ROOT, 'Cargo.toml'), 'utf8');
   const allMembers = [...SAFE_CRATES, ...AUDITED_HAL_CRATES];
-  assert.equal(allMembers.length, 22);
+  assert.equal(allMembers.length, 24);
 
   for (const member of allMembers) {
     assert.equal(

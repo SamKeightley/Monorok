@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | v2.0 |
+| Status | v3.0 |
 | Owner | Sam |
 | Created | 2026-11-11 |
 | Updated | 2026-11-23 |
@@ -165,6 +165,7 @@ Performance and friendliness only fight each other when an engine forces one lev
 | D-017 | Embedded sandboxed `LuauVm` primary script runtime + `#![forbid(unsafe_code)]` `extern "C"` `CSharpNativeApiTable` & `WIT` bindings | Decided | Resolves `Q-08`: combines sub-microsecond typed Luau hot-reload with zero-unsafe blittable C# P/Invoke / NativeAOT and WebAssembly mod interfaces |
 | D-018 | `WorldPos64` 1024 m sector camera-relative `RenderExtract` (`MATH-003`) + retained Flexbox `UiTree` with 3-channel `MSDF` text (`UI-001`, `TXT-002`) | Decided | Resolves `Q-09` & `Q-10`: eliminates `f32` jitter beyond `1,000 km` while keeping GPU shaders fast `f32`, and unifies accessible game HUDs with `monorok-studio` panels |
 | D-019 | Reference desktop benchmark target locked on Windows 11 x64 + **NVIDIA GeForce RTX 5070 Ti** (16 GiB VRAM, Vulkan 1.3 + DX12 Ultimate) | Decided | Resolves `Q-12`: anchors `BUD-001`..`BUD-009` and live hardware RT validation (`VK_KHR_ray_query` multi-mesh PBR + DXR 1.1 `BLAS`/`TLAS`) to concrete measured telemetry |
+| D-020 | Dedicated Safe Rust `monorok-ai` (NavMesh + SSFA + ORCA + BT/Utility) and `monorok-net` (GGPO Rollback + `MRKN` UDP) crates plus `ClipmapTerrain`/`WorldSectorStreamer` | Decided | Completes open-world RPG & multiplayer engine foundations ahead of migrating `Noolith` and `Daggerfall` onto Monorok v3.0 |
 
 ---
 
@@ -188,7 +189,7 @@ Performance and friendliness only fight each other when an engine forces one lev
 | Q-02 | Primary early audience (indie/modders vs Unity C# migrants)? | **Resolved (`D-015`)**: Developers seeking a modern, independent alternative to **Bevy** (zero crate-churn Rust), **Unreal** (AAA meshlet/RTGI fidelity without EULA/C++ weight), **Unity** (clean Inspector/Prefab workflow + schema-generated C# bindings `SCR-013`), and **Godot** (tiny single-binary workflow + `.mrks` text scenes + fast typed `Luau` scaling to high-end 3D) |
 | Q-03 | Minimum supported GPU for v1 games? | **Mitigated by `D-010`/`D-013`**: `HighEnd` targets DX12U/VK1.3 RT, while `Modern`/`Lite` support older GPUs automatically |
 | Q-04 | Which native FFI backend wires real OS swapchain first in M0: DX12 or Vulkan 1.3? | **Resolved (`v0.4`)**: **Both Vulkan 1.3 (`vulkan-1.dll`) and DirectX 12 Ultimate (`dxgi.dll` + `d3d12.dll`)** dynamically bind physical GPUs, query RT/MeshShader/VRS tiers, and present live Win32 `HWND` swapchains with zero SDK link-time dependencies |
-| Q-05 | Final engine distribution licence? | **Resolved (`D-016`)**: Dual permissive `MIT OR Apache-2.0` across all 22 workspace crates, verified by `deny.toml` |
+| Q-05 | Final engine distribution licence? | **Resolved (`D-016`)**: Dual permissive `MIT OR Apache-2.0` across all 24 workspace crates, verified by `deny.toml` |
 | Q-06 | Team size & weekly engineering budget? | Open — solo-founder friendly architecture with milestone-gated scope |
 | Q-07 | Engine name? | **Resolved (`D-013`)**: **Monorok** (`monorok-*`) |
 | Q-08 | Lua 5.4, LuaJIT, or Luau? | **Resolved (`D-017`)**: **Luau** (`LuauVm` + `.d.luau` codegen) paired with schema-generated C# `extern "C"` (`CSharpNativeApiTable`) and `WIT` bindings |

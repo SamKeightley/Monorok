@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | v2.0 — Core Engine Pillars Upgrade: `BvhAabbTree` + 15-Axis `OBB` SAT + `GJK/EPA` + `TriMesh`/`HeightField` + `CCD` Physics (`monorok-jolt`), `VulkanPersistentRtScene` + `VkImage` PBR Atlas + Chained `RT -> SVGF -> AgX` + DX12 `DXIL` + `DXR 1.1` Compute (`monorok-rhi-*`), 3D Doppler/Hermite/Sidechain Audio + Live `WASAPI` Bridge (`monorok-audio`), and `AnimStateMachine` + `FABRIK` IK + GPU Skinning & Curl-Noise VFX (`monorok-anim`, `monorok-render`) |
+| Status | v3.0 — Full Open-World & Multiplayer Engine Upgrade: `NavMesh` + `SSFA` Funnel + `ORCA` Crowd + Behavior Trees/Utility AI (`monorok-ai`), `monorok-studio` v2.0 + Live GPU UI/MSDF Compositor (`ui_msdf_composite.slang`), `engine.schema.toml` v2.0 (18 Polyglot Entrypoints + Timers + Live TCP `DAP`), Deterministic Rollback + `UDP` Netcode (`monorok-net`), and Clipmap Terrain + Wind Foliage + `WorldPos64` Sector Streaming (`monorok-render`, `monorok-scene`) |
 | Owner | Sam |
 | Created | 2026-11-11 |
 | Updated | 2026-11-23 |
@@ -117,6 +117,12 @@ Monorok/
     restir_di_gi.slang        Spatiotemporal ReSTIR DI/GI reservoir resampling kernel (REN-H02..H04)
     solari_rayquery.slang     Hardware VK_KHR_ray_query BLAS/TLAS inline RT Core visibility pass (REN-H06)
     solari_svgf_denoise.slang Spatiotemporal Variance-Guided Filtering (SVGF) à-trous denoiser (REN-H06)
+    solari_pbr_post_chain.slang Persistent Textured PBR RT + Chained SVGF + YCoCg + Bloom + AgX (REN-H06)
+    dx12_dxr_rayquery.slang   Live DirectX 12 SM 6.5 DXIL + DXR 1.1 inline RayQuery pass (GPU-002)
+    gpu_skinning.slang        Dual-buffer 4-bone linear-blend GPU skinning & motion vectors (ANIM-003)
+    vfx_particles.slang       Divergence-free 3D curl-noise GPU particle simulation (REN-M07)
+    ui_msdf_composite.slang   GPU rounded/bordered UI quad & 3-channel MSDF text compositor (UI-001, TXT-002)
+    terrain_foliage.slang     GPU clipmap terrain morphing, 4-layer splatting & wind foliage culling
   crates/
     monorok-core/             Core: FixedClock, Handle<T>/RawHandle/StableId, FrameArena,
                               FixedPool, JobPool/TaskGraph (RW hazards), Profiler, MemoryBudgetTracker
@@ -126,12 +132,14 @@ Monorok/
                               MemoryMappedFile, OverlappedFileReader, DirectoryWatcher, WASAPI
     monorok-input/            Systems: InputEvent stream, ActionMap, InputBuffer, CoyoteTimer,
                               chords, contexts, radial deadzones & keybinding serialization
-    monorok-scene/            Systems: Scene streaming, .mrks Git text & SceneBinary .mrk formats,
+    monorok-scene/            Systems: Scene streaming, WorldPos64 WorldSectorStreamer, .mrks/SceneBinary,
                               Prefabs + overrides, SaveMigrationRegistry, 3D TRS propagation
-    monorok-jolt/             Systems: PhysicsBackend, Coulomb friction, Box/Sphere/Capsule/Trimesh,
-                              sweep_sphere, DistanceJoint, CharacterController, raycasts
-    monorok-audio/            Systems: Smoothers, biquad occlusion, Woodworth ITD delay panner,
-                              Hadamard FDN reverb, 32-voice VoicePool & AudioCommandQueue
+    monorok-jolt/             Systems: BvhAabbTree, 15-axis OBB SAT, GJK/EPA, TriMesh/HeightField,
+                              CCD, CharacterController stair step-up, 6-DOF joints & ray/shape casts
+    monorok-ai/               Systems: TriMesh/HeightField NavMesh, A* + SSFA funnel, dynamic obstacle
+                              carving, off-mesh links, ORCA crowd avoidance, Behavior Trees & Utility AI
+    monorok-audio/            Systems: SpatialAudioGraph, Hermite resampler, 3D Doppler, 5-ray occlusion,
+                              Woodworth ITD, Hadamard FDN reverb, sidechain ducking & true-peak limiter
     monorok-assets/           Systems: 64B .mrk containers, LZ4 .mrkpak archives, AsyncStreamingQueue,
                               meshlets, WAV/GLB/PNG/HDR/BC1/BC6H/BC7 codecs & CookManifest
     monorok-shader/           Systems: Slang compiler driver (SPIR-V/DXIL/MSL), PCI-keyed .mrkpso
@@ -147,9 +155,11 @@ Monorok/
     monorok-rhi-metal/        GPU Backend (Audited HAL): Apple Metal 3
     monorok-render/           Systems: Lite/Modern/HighEnd FrameGraph, HiZ, VisBuffer64, ShProbe9,
                               ClusteredLightGrid, VSM dirty pages, MeshletLodDag & ReSTIR
-    monorok-script/           Friendly API: Schema codegen, embedded Luau VM, SandboxPolicy,
-                              state-preserving hot reload & Debug Adapter Protocol (DAP)
+    monorok-script/           Friendly API: Schema v2.0 codegen (18 fns), LuauVm, CSharpNativeApiTable,
+                              ScriptTimerScheduler, hot reload & live TCP Debug Adapter Protocol (DAP)
     monorok-replay/           Systems: Deterministic input journal & FNV-64 divergence verifier
+    monorok-net/              Systems: GGPO deterministic rollback session, MRKN FNV-64 wire codec,
+                              32-bit ack bitfield reliability, non-blocking UdpSocket & interest deltas
     monorok/                  Friendly API: Public facade, feature gates, Game trait, Engine runner
     monorok-studio/           Tools: 3D viewport ray picking, Undo/Redo, Inspector & instant PIE
     monorok-cli/              Tools: `new`, `run`, `cook`, `package`, `verify-replay`, `verify-schemas`, `bench`
@@ -577,3 +587,4 @@ Runtime crates currently compile with **zero external crates (`std` only)**. As 
 | 1.1 | 2026-11-23 | Deep systems completeness pass eliminating all remaining partial paths across all 22 crates: single-source `api/engine.schema.toml` parser + CI drift check + full `LuauVm` strings, `BTreeMap` tables/arrays, `#`, `..`, `for..in`, `physics.cast_ray` & `audio.play_sfx` (`SCR-001`..`SCR-013`, `API-005`); glTF 2.0 multi-node scenes + PBR materials + `skins` (`inverseBindMatrices`) + keyframe `animations` (`spawn_glb_scene_hierarchy` & `convert_glb_skin_and_animations`), baseline ITU-T T.81 JPEG (`SOF0`/`DHT`/`DQT`/`SOS` 8x8 FDCT/IDCT), Xiph `OggS` CRC-32 + 4-bit IMA-ADPCM audio streams (`AST-001`, `AUD-004`), and 3-channel Chlumsky `MsdfGlyphAtlas` (`TXT-002`); `Modern`-tier `FsrTemporalUpscaler` (`EASU` + `YCoCg` 3x3 variance clipping + `RCAS`) & `PostProcessStack` (thin-lens bokeh DoF, velocity motion blur, Dual-Kawase bloom, `16x16x16` trilinear 3D LUT) (`REN-M06`, `REN-M07`); live full-screen RT Core `VK_KHR_ray_query` viewport renderer (`solari_fullscreen_rt.slang`) + real DirectX 12 `D3D12_HEAP_TYPE_UPLOAD` -> `CopyTextureRegion` backbuffer upload & HDR10/VRR (`REN-H06`, `GPU-002`, `GPU-010`); and zero-alloc `query_join_2`/`query_join_3`, `JobPool` parallel ECS integration, and interactive Studio gizmos + `.mrks` saving (`ENT-003`, `TOOL-003`). |
 | 1.2 | 2026-11-23 | Added `monorok-cli migrate-bevy` static codebase scanner + plugin scaffolder and four migration guides (`docs/MIGRATE_FROM_BEVY.md`, `docs/MIGRATE_FROM_UNREAL.md`, `docs/MIGRATE_FROM_UNITY.md`, `docs/MIGRATE_FROM_GODOT.md`) (`D-014`, `D-015`); upgraded Vulkan 1.3 hardware RT (`render_hardware_rt_scene` + `solari_fullscreen_rt.slang`) to per-mesh `VkAccelerationStructureKHR` `BLAS`es, `CommittedTriangleBarycentrics()` smooth normals/UVs, Cook-Torrance GGX PBR, shadow rays, and ambient GI rays (`REN-H02`..`REN-H06`); implemented live DirectX 12 Ultimate DXR 1.1 `BLAS` + `TLAS` construction + GPU compacted-size readback (`dx12_rt.rs`, `GPU-002`) and symmetric `Metal3Device` surface/RT parity (`PLAT-007`); wired Win32 client cursor coordinates, projected 3D `X`/`Y`/`Z` RGB gizmo handles, MSDF panel labels, and interactive `StudioEditor::handle_pointer_frame` (`TOOL-003`..`TOOL-005`, `TXT-002`); added `World::world_positions_64` + `RenderExtractPacket::extract_camera_relative` (`MATH-003`) and `#![forbid(unsafe_code)]` `extern "C"` `CSharpNativeApiTable` (`SCR-013`); and locked `D-016`..`D-019` (`Q-05`, `Q-08`..`Q-10`, `Q-12`). |
 | 2.0 | 2026-11-23 | Upgraded all 4 core engine pillars (`Monorok v2.0`): (1) **6-DOF Physics (`monorok-jolt`)** — `O(N log N)` `BvhAabbTree` broadphase, `TriMeshCollider` + `HeightFieldCollider` + `ConvexHullCollider`, 15-axis `OBB vs OBB` SAT + Sutherland-Hodgman 4-point manifold clipping, exact `Capsule` segment-segment, `GJK + EPA`, accumulated 2D Coulomb sequential impulses with cross-frame warm-starting, swept `CCD`, and stair-stepping `CharacterController` (`PHY-001`..`PHY-007`); (2) **Persistent GPU Renderer & Chained Passes (`monorok-rhi-vk`, `monorok-rhi-dx12`, `monorok-render`)** — `VulkanPersistentRtScene` persistent `BLAS`es + deformable `ALLOW_UPDATE` refits + cached compute PSOs + `VkImage`/`VkSampler` PBR texture atlas + `VK_EXT_mesh_shader` `vkCmdDrawMeshTasksEXT` + single-submission chained `Textured PBR RT -> SVGF + Temporal YCoCg + Bloom + AgX` (`solari_pbr_post_chain.slang`), plus live DirectX 12 SM 6.5 `DXIL` `CreateComputePipelineState` + DXR 1.1 inline `TraceRayInline` (`dx12_dxr_rayquery.slang`, `GPU-001`..`GPU-011`, `REN-H01`..`REN-H06`); (3) **Real-Time 3D Spatial Audio (`monorok-audio`, `monorok`)** — `SpatialAudioGraph` with 4-point Hermite cubic resampling, 3D Doppler shift, 5-ray `JoltWorld` acoustic obstruction/diffraction, sidechain bus ducking (`Voice`/`Sfx` -> `Music`), `LookaheadTruePeakLimiter`, and live `LiveAudioBridge` feeding `WasapiAudioStream`'s `SpscSampleRing` (`AUD-001`..`AUD-007`); (4) **Animation State Machine, `FABRIK` IK & GPU VFX (`monorok-anim`, `monorok-render`)** — `AnimStateMachine` + `AnimNotifyMarker` events + multi-bone `solve_fabrik_chain`, live GPU dual-buffer skinning (`gpu_skinning.slang`), and curl-noise particle + trail-ribbon `VfxSimulation` (`vfx_particles.slang`, `ANIM-002`..`ANIM-004`). |
+| 3.0 | 2026-11-23 | Delivered all 5 `Monorok v3.0` open-world, AI, tooling, scripting, and multiplayer pillars across 24 `std`-only workspace crates: (1) **AI, NavMesh & Crowd Steering (`monorok-ai`)** — `TriMesh`/`HeightField` walkable `NavMesh` builder, dynamic AABB obstacle carving, `OffMeshLink` traversal, deterministic A* + Simple Stupid Funnel (`SSFA`) string-pulling, spatial-hashed `ORCA` crowd avoidance (`CrowdSimulator`), `BtNode` Behavior Trees, and IAUS `UtilityBrain`; (2) **Studio v2.0 & GPU UI/MSDF (`monorok-studio`, `monorok-ui`, `monorok-rhi-vk`)** — 3D per-axis/planar gizmo ray-picking & snapped ray-dragging, marquee multi-selection, undoable inline Inspector field editing, live subsystem preview docks, and hardware GPU `ui_msdf_composite.slang` (`execute_gpu_ui_msdf_pass`) compositing rounded UI quads + 3-channel MSDF vector text; (3) **Scripting & C# FFI v2.0 (`monorok-script`, `api/engine.schema.toml`)** — expanded schema to 18 cross-language entrypoints (`physics.cast_sphere`/`apply_impulse`/`apply_torque_impulse`, `audio.set_emitter`, `anim.set_param`, `vfx.spawn_burst`, `ai.find_path_next`, `ui.push_caption`), `ScriptTimerScheduler`, and non-blocking local TCP `DapTcpServer`; (4) **Deterministic Rollback & UDP Multiplayer (`monorok-net`)** — `RollbackSession` snapshot ring + input prediction + fast-forward re-simulation, FNV-64 binary `MRKN` packet codec, 32-bit sliding ack reliability, `UdpNetEndpoint` (`std::net::UdpSocket`), `NetConditioner`, and `build_spatial_interest_deltas`; (5) **Clipmap Terrain, Wind Foliage & Open-World Streaming (`monorok-render`, `monorok-scene`, `terrain_foliage.slang`)** — texel-snapped `ClipmapTerrain` rings with outer-band morphing + 4-layer PBR splatting, `FoliageScatterField` frustum/distance/wind culling, and hysteresis-guarded `WorldPos64` `WorldSectorStreamer` ready for `Noolith` & `Daggerfall`. |

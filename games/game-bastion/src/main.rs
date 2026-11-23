@@ -6,7 +6,11 @@
 //! Accessible Flexbox UI + Closed Captions, Luau VM (`for` loops), `HighEnd` Meshlet DAG +
 //! `ReSTIR` GI/DI + `BLAS`/`TLAS`, Vulkan 1.3 + DirectX 12 Ultimate HALs, and FNV-1a Replay.
 
-use monorok::{AppBuilder, Engine, EngineContext, Game, Plugin, SceneEnvironment};
+use monorok::{
+    ai::{CrowdSimulator, NavMesh, NavMeshBuildConfig},
+    net::{NetPacket, NetPayload, RollbackConfig, RollbackSession},
+    AppBuilder, Engine, EngineContext, Game, Plugin, SceneEnvironment,
+};
 use monorok_anim::{
     solve_damped_look_at_quat, solve_fabrik_chain, solve_two_bone_ik_positions, AnimNotifyMarker,
     AnimStateMachine, AnimStateMotion, AnimStateNode, AnimTransition, AnimationClip, Skeleton,
@@ -39,11 +43,12 @@ use monorok_input::{
 use monorok_jolt::{BodyHandle, CharacterController, JoltWorld, PhysicsSyncBridge, RigidBodyDesc};
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
 use monorok_render::{
-    AccelStructureManager, ColorGradingLut3D, DiagnosticOverlay, FrameGraph, FsrTemporalUpscaler,
-    HiZPyramid, MeshletLodDag, OverlayTelemetry, ParticleEmitterDesc, PostProcessSettings,
-    PostProcessStack, RenderExtractPacket, RenderQualitySettings, RenderTier, RestirReservoir,
-    RestirSample, ShProbe9, SvgfDenoiser, SvgfPixelSample, TemporalUpscaler, TlasInstance,
-    UpscaleInput, VfxSimulation, VirtualShadowMapCache, VisibilityId64, WorldRadianceCache,
+    AccelStructureManager, ClipmapTerrain, ColorGradingLut3D, DiagnosticOverlay,
+    FoliageScatterField, FrameGraph, FsrTemporalUpscaler, HiZPyramid, MeshletLodDag,
+    OverlayTelemetry, ParticleEmitterDesc, PostProcessSettings, PostProcessStack,
+    RenderExtractPacket, RenderQualitySettings, RenderTier, RestirReservoir, RestirSample,
+    ShProbe9, SvgfDenoiser, SvgfPixelSample, TemporalUpscaler, TlasInstance, UpscaleInput,
+    VfxSimulation, VirtualShadowMapCache, VisibilityId64, WorldRadianceCache,
 };
 use monorok_replay::ReplayLog;
 use monorok_rhi::{GpuHeapSubAllocator, GraphicsDevice};
@@ -51,17 +56,18 @@ use monorok_rhi_dx12::Dx12Device;
 use monorok_rhi_vk::Vulkan13Device;
 use monorok_scene::{
     decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload, SceneId,
-    SceneManager,
+    SceneManager, WorldSectorStreamer,
 };
 use monorok_script::{
     with_csharp_host_context, CSharpHostBridge, CSharpNativeApiTable, FfiVec3, LuauValue, LuauVm,
-    SandboxPolicy,
+    SandboxPolicy, ScriptTimerScheduler,
 };
 use monorok_shader::{MaterialAsset, MaterialGraph, MaterialNode};
-use monorok_studio::StudioEditor;
+use monorok_studio::{StudioEditor, StudioSubsystemSummary};
 use monorok_ui::{
-    build_default_msdf_atlas, shape_bidi_runs, AccessRole, AccessibilitySettings, CaptionQueue,
-    ColorBlindMode, FontFallbackChain, TextDirection, UiNodeId, UiStyle, UiTree,
+    build_default_msdf_atlas, build_ui_gpu_batches, shape_bidi_runs, AccessRole,
+    AccessibilitySettings, CaptionQueue, ColorBlindMode, FontFallbackChain, TextDirection,
+    UiNodeId, UiStyle, UiTree,
 };
 
 const BASTION_DIRECTOR_LUAU: &str = include_str!("../scripts/bastion_director.luau");
@@ -296,8 +302,73 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
             y: 1.0,
             z: -2.0,
         });
+        let _ = (cs_api.vfx_spawn_burst)(
+            FfiVec3 {
+                x: 0.0,
+                y: 1.5,
+                z: -4.0,
+            },
+            8.0,
+            4.0,
+        );
         let _ = (cs_api.world_despawn)(e);
     });
+
+    // Exercise v3.0 AI (`NavMesh` + `CrowdSimulator`), Terrain/Foliage, Sector Streaming, Rollback Netcode & GPU UI batches!
+    let terrain = ClipmapTerrain::procedural_ridge_valley(16, 16, 4.0, 6.0);
+    let _clipmap_verts = terrain.build_clipmap_rings(Vec3::ZERO, 2, 6);
+    let foliage = FoliageScatterField::scatter_from_terrain(&terrain, 4.0, 0.35, 0xBA57);
+    let _foliage_vis =
+        foliage.cull_and_animate(Vec3::new(0.0, 3.0, 12.0), Vec3::NEG_Z, 40.0, Vec2::ONE, 0.5);
+    let hf = monorok_jolt::HeightFieldCollider::new(
+        terrain.cols,
+        terrain.rows,
+        terrain.base_cell_size,
+        &terrain.heights,
+    );
+    let navmesh = NavMesh::build_from_heightfield(&hf, &NavMeshBuildConfig::default());
+    let _path = navmesh.find_path(Vec3::new(-8.0, 0.0, -8.0), Vec3::new(8.0, 0.0, 8.0));
+    let mut crowd = CrowdSimulator::new(3.0);
+    crowd.add_agent(None, Vec3::new(-2.0, 0.0, 0.0), 0.4, 3.0);
+    crowd.add_agent(None, Vec3::new(2.0, 0.0, 0.0), 0.4, 3.0);
+    crowd.set_agent_goal(0, Vec3::new(2.0, 0.0, 0.0), 0.2);
+    crowd.set_agent_goal(1, Vec3::new(-2.0, 0.0, 0.0), 0.2);
+    crowd.step(1.0 / 60.0);
+
+    let mut streamer = WorldSectorStreamer::new(819.2, 1, 2, 4);
+    let _stream_ev = streamer.update_observer(cam64, Vec3::NEG_Z);
+
+    let mut timers = ScriptTimerScheduler::new();
+    let _ = timers.schedule_once(0.1, "on_brazier_flare");
+    let _ = timers.tick_and_collect_due(0.2);
+
+    let mut rb = RollbackSession::new(RollbackConfig::default());
+    let _ = rb.submit_local_input(0, empty_inp.clone(), 4);
+    let net_raw = NetPacket {
+        sequence: 1,
+        ack: 0,
+        ack_bits: 0,
+        payload: NetPayload::Ping { sent_nanos: 100 },
+    }
+    .encode();
+    let _ = NetPacket::decode(&net_raw).expect("valid MRKN packet");
+
+    let stub_ui = StudioEditor::new().build_dock_ui_with_subsystems(
+        &monorok_scene::Scene::new(SceneId(99), "Preview", "scenes/p.mrk"),
+        &monorok_core::Profiler::default(),
+        None,
+        Some(&StudioSubsystemSummary {
+            navmesh_polys: navmesh.polys.len(),
+            crowd_agents: crowd.agents.len(),
+            active_vfx_particles: 8,
+            anim_state: "Patrol".to_string(),
+            material_nodes: 5,
+        }),
+        1280.0,
+        720.0,
+        1.0,
+    );
+    let _ = build_ui_gpu_batches(&stub_ui, &msdf, None);
 
     (clusters.len(), dag.nodes().len())
 }

@@ -6,6 +6,7 @@ members = [
   "crates/monorok-scene",
   "crates/monorok-input",
   "crates/monorok-jolt",
+  "crates/monorok-ai",
   "crates/monorok-audio",
   "crates/monorok-assets",
   "crates/monorok-shader",
@@ -19,6 +20,7 @@ members = [
   "crates/monorok-rhi-metal",
   "crates/monorok-platform",
   "crates/monorok-replay",
+  "crates/monorok-net",
   "crates/monorok",
   "crates/monorok-studio",
   "crates/monorok-cli",
@@ -59,6 +61,7 @@ monorok-ecs = { path = "crates/monorok-ecs" }
 monorok-scene = { path = "crates/monorok-scene" }
 monorok-input = { path = "crates/monorok-input" }
 monorok-jolt = { path = "crates/monorok-jolt" }
+monorok-ai = { path = "crates/monorok-ai" }
 monorok-audio = { path = "crates/monorok-audio" }
 monorok-assets = { path = "crates/monorok-assets" }
 monorok-shader = { path = "crates/monorok-shader" }
@@ -72,6 +75,7 @@ monorok-rhi-vk = { path = "crates/monorok-rhi-vk" }
 monorok-rhi-metal = { path = "crates/monorok-rhi-metal" }
 monorok-platform = { path = "crates/monorok-platform" }
 monorok-replay = { path = "crates/monorok-replay" }
+monorok-net = { path = "crates/monorok-net" }
 monorok = { path = "crates/monorok" }
 monorok-studio = { path = "crates/monorok-studio" }
 

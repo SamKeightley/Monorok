@@ -32,6 +32,8 @@ pub use monorok_platform as platform;
 pub use monorok_scene as scene;
 pub use plugins::{AppBuilder, AppState, Plugin, RunIfInState, State, StateMachine};
 
+#[cfg(feature = "ai")]
+pub use monorok_ai as ai;
 #[cfg(feature = "animation")]
 pub use monorok_anim as anim;
 #[cfg(feature = "assets")]
@@ -40,6 +42,8 @@ pub use monorok_assets as assets;
 pub use monorok_audio as audio;
 #[cfg(feature = "physics")]
 pub use monorok_jolt as physics;
+#[cfg(feature = "net")]
+pub use monorok_net as net;
 #[cfg(feature = "render")]
 pub use monorok_render as render;
 #[cfg(feature = "replay")]
