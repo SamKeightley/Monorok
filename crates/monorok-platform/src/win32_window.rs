@@ -49,6 +49,7 @@ mod imp {
     const WM_CHAR: Uint = 0x0102;
     const WM_SYSKEYDOWN: Uint = 0x0104;
     const WM_SYSKEYUP: Uint = 0x0105;
+    const WM_MOUSEMOVE: Uint = 0x0200;
     const WM_LBUTTONDOWN: Uint = 0x0201;
     const WM_LBUTTONUP: Uint = 0x0202;
     const WM_RBUTTONDOWN: Uint = 0x0204;
@@ -236,10 +237,17 @@ mod imp {
         KeyDown(KeyCode),
         KeyUp(KeyCode),
         Char(char),
+        CursorPos(f32, f32),
         MouseDown(MouseButton),
         MouseUp(MouseButton),
         MouseDelta(f32, f32),
         MouseWheel(f32),
+    }
+
+    fn decode_mouse_lparam(l_param: Lparam) -> (f32, f32) {
+        let x = (l_param as usize & 0xFFFF) as u16 as i16;
+        let y = ((l_param as usize >> 16) & 0xFFFF) as u16 as i16;
+        (f32::from(x), f32::from(y))
     }
 
     struct WindowCallbackState {
@@ -337,6 +345,7 @@ mod imp {
         None
     }
 
+    #[allow(clippy::too_many_lines)]
     unsafe extern "system" fn monorok_wnd_proc(
         hwnd: Hwnd,
         msg: Uint,
@@ -391,21 +400,34 @@ mod imp {
                     }
                     return 0;
                 }
+                WM_MOUSEMOVE => {
+                    let (cx, cy) = decode_mouse_lparam(l_param);
+                    state.events.push(QueuedEvent::CursorPos(cx, cy));
+                    return 0;
+                }
                 WM_LBUTTONDOWN => {
+                    let (cx, cy) = decode_mouse_lparam(l_param);
+                    state.events.push(QueuedEvent::CursorPos(cx, cy));
                     state.events.push(QueuedEvent::MouseDown(MouseButton::Left));
                     return 0;
                 }
                 WM_LBUTTONUP => {
+                    let (cx, cy) = decode_mouse_lparam(l_param);
+                    state.events.push(QueuedEvent::CursorPos(cx, cy));
                     state.events.push(QueuedEvent::MouseUp(MouseButton::Left));
                     return 0;
                 }
                 WM_RBUTTONDOWN => {
+                    let (cx, cy) = decode_mouse_lparam(l_param);
+                    state.events.push(QueuedEvent::CursorPos(cx, cy));
                     state
                         .events
                         .push(QueuedEvent::MouseDown(MouseButton::Right));
                     return 0;
                 }
                 WM_RBUTTONUP => {
+                    let (cx, cy) = decode_mouse_lparam(l_param);
+                    state.events.push(QueuedEvent::CursorPos(cx, cy));
                     state.events.push(QueuedEvent::MouseUp(MouseButton::Right));
                     return 0;
                 }
@@ -695,6 +717,15 @@ mod imp {
             }
         }
 
+        pub(super) fn post_synthetic_mouse_click(&self, x: i16, y: i16) {
+            let packed = (((y as u16 as usize) << 16) | (x as u16 as usize)) as isize;
+            // SAFETY: `self.hwnd` is valid; `PostMessageW` enqueues `WM_MOUSEMOVE` + `WM_LBUTTONDOWN`.
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_MOUSEMOVE, 0, packed);
+                let _ = PostMessageW(self.hwnd, WM_LBUTTONDOWN, 1, packed);
+            }
+        }
+
         pub(super) fn pump_messages(&mut self, out_input: &mut RawInputState) -> bool {
             out_input.begin_frame();
             // SAFETY: `Msg` is plain-old-data and safe to zero-initialize.
@@ -718,11 +749,13 @@ mod imp {
 
             // SAFETY: `DispatchMessageW` has returned; `self.state_ptr` is uniquely owned here.
             let state = unsafe { &mut *self.state_ptr };
+            let (cw, ch) = (state.width, state.height);
             for ev in state.events.drain(..) {
                 match ev {
                     QueuedEvent::KeyDown(k) => out_input.press_key(k),
                     QueuedEvent::KeyUp(k) => out_input.release_key(k),
                     QueuedEvent::Char(c) => out_input.push_text_input(c),
+                    QueuedEvent::CursorPos(cx, cy) => out_input.set_cursor_position(cx, cy, cw, ch),
                     QueuedEvent::MouseDown(b) => out_input.press_mouse_button(b),
                     QueuedEvent::MouseUp(b) => out_input.release_mouse_button(b),
                     QueuedEvent::MouseDelta(dx, dy) => out_input.add_mouse_delta(dx, dy),
@@ -758,7 +791,7 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::{KeyCode, RawInputState, WindowConfig};
+    use super::{KeyCode, MouseButton, RawInputState, WindowConfig};
 
     pub(super) struct PlatformWindowInner {
         width: u32,
@@ -767,6 +800,7 @@ mod imp {
         close_requested: bool,
         synthetic_keys: Vec<u16>,
         synthetic_chars: Vec<char>,
+        synthetic_clicks: Vec<(i16, i16)>,
     }
 
     impl PlatformWindowInner {
@@ -778,6 +812,7 @@ mod imp {
                 close_requested: false,
                 synthetic_keys: Vec::new(),
                 synthetic_chars: Vec::new(),
+                synthetic_clicks: Vec::new(),
             })
         }
 
@@ -809,6 +844,10 @@ mod imp {
             self.synthetic_chars.push(ch);
         }
 
+        pub(super) fn post_synthetic_mouse_click(&mut self, x: i16, y: i16) {
+            self.synthetic_clicks.push((x, y));
+        }
+
         pub(super) fn pump_messages(&mut self, out_input: &mut RawInputState) -> bool {
             out_input.begin_frame();
             for vk in self.synthetic_keys.drain(..) {
@@ -820,6 +859,15 @@ mod imp {
             }
             for ch in self.synthetic_chars.drain(..) {
                 out_input.push_text_input(ch);
+            }
+            for (cx, cy) in self.synthetic_clicks.drain(..) {
+                out_input.set_cursor_position(
+                    f32::from(cx),
+                    f32::from(cy),
+                    self.width,
+                    self.height,
+                );
+                out_input.press_mouse_button(MouseButton::Left);
             }
             !self.close_requested
         }
@@ -885,6 +933,11 @@ impl Win32Window {
     /// Enqueues a synthetic character input (`WM_CHAR` on Windows) for deterministic testing.
     pub fn post_synthetic_char(&mut self, ch: char) {
         self.inner.post_synthetic_char(ch);
+    }
+
+    /// Enqueues a synthetic left-click at client coordinates `(x, y)` (`WM_MOUSEMOVE` + `WM_LBUTTONDOWN`).
+    pub fn post_synthetic_mouse_click(&mut self, x: i16, y: i16) {
+        self.inner.post_synthetic_mouse_click(x, y);
     }
 
     /// Pumps the OS window message loop + `XInput` state into `out_input`.
