@@ -14,7 +14,7 @@ fn map_csharp_type(schema_ty: &str) -> &'static str {
     match schema_ty {
         "Entity" => "Entity",
         "Vec3" => "Vec3",
-        "number" => "float",
+        "number" | "number?" => "float",
         "boolean" => "bool",
         _ => "IntPtr",
     }
@@ -25,6 +25,7 @@ fn map_wit_type(schema_ty: &str) -> &'static str {
         "Entity" => "entity",
         "Vec3" => "vec3",
         "number" => "f32",
+        "number?" => "option<f32>",
         "boolean" => "bool",
         _ => "u64",
     }
@@ -68,9 +69,12 @@ impl EngineApiSchema {
             self.version
         );
 
-        let mut by_module: BTreeMap<&'static str, Vec<&SchemaFunction>> = BTreeMap::new();
+        let mut by_module: BTreeMap<&str, Vec<&SchemaFunction>> = BTreeMap::new();
         for func in &self.functions {
-            by_module.entry(func.module).or_default().push(func);
+            by_module
+                .entry(func.module.as_str())
+                .or_default()
+                .push(func);
         }
 
         for (module, funcs) in by_module {
@@ -81,9 +85,9 @@ impl EngineApiSchema {
                 "    private const string NativeLib = \"monorok_host\";\n"
             );
             for f in funcs {
-                let method_name = to_pascal_case(f.name);
+                let method_name = to_pascal_case(&f.name);
                 let entry_point = format!("monorok_{}_{}", f.module, f.name);
-                let ret_cs = map_csharp_type(f.return_type);
+                let ret_cs = map_csharp_type(&f.return_type);
                 let params_cs = f
                     .params
                     .iter()
@@ -132,9 +136,12 @@ impl EngineApiSchema {
             self.version, self.version
         );
 
-        let mut by_module: BTreeMap<&'static str, Vec<&SchemaFunction>> = BTreeMap::new();
+        let mut by_module: BTreeMap<&str, Vec<&SchemaFunction>> = BTreeMap::new();
         for func in &self.functions {
-            by_module.entry(func.module).or_default().push(func);
+            by_module
+                .entry(func.module.as_str())
+                .or_default()
+                .push(func);
         }
 
         let mut module_names = Vec::new();
@@ -144,14 +151,14 @@ impl EngineApiSchema {
             let _ = writeln!(out, "interface {iface} {{");
             let _ = writeln!(out, "  use types.{{entity, vec3}};");
             for f in funcs {
-                let fn_name = to_kebab_case(f.name);
+                let fn_name = to_kebab_case(&f.name);
                 let params_wit = f
                     .params
                     .iter()
                     .map(|(p, t)| format!("{}: {}", to_kebab_case(p), map_wit_type(t)))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let ret_wit = map_wit_type(f.return_type);
+                let ret_wit = map_wit_type(&f.return_type);
                 let _ = writeln!(out, "  /// {}", f.doc);
                 let _ = writeln!(out, "  {fn_name}: func({params_wit}) -> {ret_wit};");
             }
@@ -270,5 +277,21 @@ impl CSharpHostBridge {
     #[must_use]
     pub fn input_just_pressed(input: &DeterministicInputFrame, action_id: u16) -> bool {
         input.just_pressed(ActionId(action_id))
+    }
+
+    #[must_use]
+    pub fn physics_cast_ray(
+        world: &World,
+        origin: FfiVec3,
+        direction: FfiVec3,
+        max_distance: f32,
+    ) -> f32 {
+        crate::vm::cast_world_ray_distance(
+            world,
+            origin.into_vec3(),
+            direction.into_vec3(),
+            max_distance,
+        )
+        .unwrap_or(-1.0)
     }
 }

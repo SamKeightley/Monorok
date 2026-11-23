@@ -1,9 +1,11 @@
-//! Luau-subset lexer producing line-stamped tokens for gameplay scripts (`SCR-001`, `SCR-006`).
+//! Luau gameplay lexer producing line-stamped tokens including strings, tables, indexing,
+//! length `#`, concatenation `..`, and generic `for .. in` loops (`SCR-001`, `SCR-006`).
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TokenKind {
     Ident(String),
     Number(f64),
+    Str(String),
     KwLocal,
     KwFunction,
     KwEnd,
@@ -13,6 +15,7 @@ pub enum TokenKind {
     KwElse,
     KwWhile,
     KwFor,
+    KwIn,
     KwBreak,
     KwNil,
     KwDo,
@@ -24,9 +27,15 @@ pub enum TokenKind {
     KwFalse,
     LParen,
     RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
     Comma,
     Colon,
     Dot,
+    Concat,
+    Hash,
     Assign,
     Eq,
     NotEq,
@@ -58,6 +67,7 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "else" => TokenKind::KwElse,
         "while" => TokenKind::KwWhile,
         "for" => TokenKind::KwFor,
+        "in" => TokenKind::KwIn,
         "break" => TokenKind::KwBreak,
         "nil" => TokenKind::KwNil,
         "do" => TokenKind::KwDo,
@@ -71,10 +81,41 @@ fn keyword_or_ident(word: &str) -> TokenKind {
     }
 }
 
+fn lex_string(chars: &[char], start: usize, line: u32) -> Result<(String, usize), (u32, String)> {
+    let quote = chars[start];
+    let mut idx = start + 1;
+    let mut out = String::new();
+    while idx < chars.len() {
+        let c = chars[idx];
+        if c == '\n' {
+            return Err((line, "unterminated string literal".to_string()));
+        }
+        if c == quote {
+            return Ok((out, idx + 1));
+        }
+        if c == '\\' {
+            let Some(&esc) = chars.get(idx + 1) else {
+                return Err((line, "unterminated escape sequence".to_string()));
+            };
+            out.push(match esc {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                other => other,
+            });
+            idx += 2;
+        } else {
+            out.push(c);
+            idx += 1;
+        }
+    }
+    Err((line, "unterminated string literal at EOF".to_string()))
+}
+
 /// Tokenizes Luau gameplay source into line-numbered tokens.
 ///
 /// # Errors
-/// Returns `(line, message)` if an invalid number or unrecognized symbol is encountered.
+/// Returns `(line, message)` if an invalid number, unterminated string, or unrecognized symbol occurs.
 pub fn tokenize_luau(src: &str) -> Result<Vec<Token>, (u32, String)> {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
@@ -92,11 +133,19 @@ pub fn tokenize_luau(src: &str) -> Result<Vec<Token>, (u32, String)> {
             i += 1;
             continue;
         }
-        // `--` single-line comment.
         if ch == '-' && chars.get(i + 1) == Some(&'-') {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let (s, next_i) = lex_string(&chars, i, line)?;
+            tokens.push(Token {
+                kind: TokenKind::Str(s),
+                line,
+            });
+            i = next_i;
             continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
@@ -113,7 +162,10 @@ pub fn tokenize_luau(src: &str) -> Result<Vec<Token>, (u32, String)> {
         }
         if ch.is_ascii_digit() {
             let start = i;
-            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+            while i < chars.len()
+                && (chars[i].is_ascii_digit()
+                    || (chars[i] == '.' && chars.get(i + 1) != Some(&'.')))
+            {
                 i += 1;
             }
             let raw: String = chars[start..i].iter().collect();
@@ -133,11 +185,17 @@ pub fn tokenize_luau(src: &str) -> Result<Vec<Token>, (u32, String)> {
             ('~', Some('=')) => (TokenKind::NotEq, 2),
             ('<', Some('=')) => (TokenKind::Le, 2),
             ('>', Some('=')) => (TokenKind::Ge, 2),
+            ('.', Some('.')) => (TokenKind::Concat, 2),
             ('=', _) => (TokenKind::Assign, 1),
             ('<', _) => (TokenKind::Lt, 1),
             ('>', _) => (TokenKind::Gt, 1),
             ('(', _) => (TokenKind::LParen, 1),
             (')', _) => (TokenKind::RParen, 1),
+            ('{', _) => (TokenKind::LBrace, 1),
+            ('}', _) => (TokenKind::RBrace, 1),
+            ('[', _) => (TokenKind::LBracket, 1),
+            (']', _) => (TokenKind::RBracket, 1),
+            ('#', _) => (TokenKind::Hash, 1),
             (',', _) => (TokenKind::Comma, 1),
             (':', _) => (TokenKind::Colon, 1),
             ('.', _) => (TokenKind::Dot, 1),

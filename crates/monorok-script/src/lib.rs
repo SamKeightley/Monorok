@@ -8,10 +8,12 @@
 pub mod dap;
 pub mod lexer;
 pub mod polyglot;
+pub mod schema_toml;
 pub mod vm;
 
 pub use dap::{DapDebugSession, DapPauseSnapshot, DapStackFrame, DapStepMode};
 pub use polyglot::{CSharpHostBridge, FfiEntity, FfiVec3};
+pub use schema_toml::parse_engine_schema_toml;
 pub use vm::{compile_luau_script, CompiledLuauScript, LuauValue, LuauVm};
 
 use std::collections::BTreeMap;
@@ -24,6 +26,14 @@ use monorok_ecs::{Entity, Transform, Velocity, World};
 
 /// Canonical type tag identifying `Entity` handles across the script boundary (`HND-003`, `SCR-003`).
 pub const ENTITY_HANDLE_TAG: u32 = 0x454E_5459; // "ENTY"
+const ENGINE_SCHEMA_TOML: &str = include_str!("../../../api/engine.schema.toml");
+
+/// Sound effect trigger emitted into `World::events` by `audio.play_sfx` (`SCR-002`, `AUD-002`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScriptSfxEvent {
+    pub bus_id: u16,
+    pub gain_db: f32,
+}
 
 // ============================================================================
 // Engine API Schema & Binding Generators (`SCR-002`, `SCR-009`, `API-005`)
@@ -31,18 +41,18 @@ pub const ENTITY_HANDLE_TAG: u32 = 0x454E_5459; // "ENTY"
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaFunction {
-    pub module: &'static str,
-    pub name: &'static str,
-    pub params: Vec<(&'static str, &'static str)>,
-    pub return_type: &'static str,
+    pub module: String,
+    pub name: String,
+    pub params: Vec<(String, String)>,
+    pub return_type: String,
     pub is_bulk: bool,
-    pub doc: &'static str,
+    pub doc: String,
 }
 
-/// Single source of truth mirroring `/api/engine.schema.toml` (`SCR-002`).
+/// Single source of truth parsed directly from `/api/engine.schema.toml` (`SCR-002`).
 #[derive(Clone, Debug)]
 pub struct EngineApiSchema {
-    pub version: &'static str,
+    pub version: String,
     pub functions: Vec<SchemaFunction>,
 }
 
@@ -53,61 +63,15 @@ impl Default for EngineApiSchema {
 }
 
 impl EngineApiSchema {
+    /// Parses the embedded `/api/engine.schema.toml` specification (`SCR-002`).
     #[must_use]
     pub fn canonical() -> Self {
-        Self {
-            version: "0.2.0",
-            functions: vec![
-                SchemaFunction {
-                    module: "world",
-                    name: "spawn",
-                    params: vec![("position", "Vec3")],
-                    return_type: "Entity",
-                    is_bulk: false,
-                    doc: "Spawns a new entity at the given position.",
-                },
-                SchemaFunction {
-                    module: "world",
-                    name: "despawn",
-                    params: vec![("entity", "Entity")],
-                    return_type: "boolean",
-                    is_bulk: false,
-                    doc: "Queues an entity for safe removal at the next sync point.",
-                },
-                SchemaFunction {
-                    module: "world",
-                    name: "translate",
-                    params: vec![("entity", "Entity"), ("delta", "Vec3")],
-                    return_type: "boolean",
-                    is_bulk: false,
-                    doc: "Translates an alive entity's position by delta.",
-                },
-                SchemaFunction {
-                    module: "world",
-                    name: "integrate_velocities_batch",
-                    params: vec![("dt", "number")],
-                    return_type: "number",
-                    is_bulk: true,
-                    doc: "Bulk Rust loop integrating velocities across all dynamic entities.",
-                },
-                SchemaFunction {
-                    module: "input",
-                    name: "axis",
-                    params: vec![("action_id", "number")],
-                    return_type: "number",
-                    is_bulk: false,
-                    doc: "Reads the deterministic quantized axis value in [-1.0, 1.0].",
-                },
-                SchemaFunction {
-                    module: "input",
-                    name: "just_pressed",
-                    params: vec![("action_id", "number")],
-                    return_type: "boolean",
-                    is_bulk: false,
-                    doc: "Returns true only on the tick an action transitions to pressed.",
-                },
-            ],
-        }
+        parse_engine_schema_toml(ENGINE_SCHEMA_TOML)
+    }
+
+    #[must_use]
+    pub fn from_toml(toml_src: &str) -> Self {
+        parse_engine_schema_toml(toml_src)
     }
 
     /// Generates strict Luau autocomplete declarations (`.d.luau`) from the schema (`SCR-009`).
@@ -120,9 +84,12 @@ impl EngineApiSchema {
             self.version
         );
 
-        let mut by_module: BTreeMap<&'static str, Vec<&SchemaFunction>> = BTreeMap::new();
+        let mut by_module: BTreeMap<&str, Vec<&SchemaFunction>> = BTreeMap::new();
         for func in &self.functions {
-            by_module.entry(func.module).or_default().push(func);
+            by_module
+                .entry(func.module.as_str())
+                .or_default()
+                .push(func);
         }
 
         for (module, funcs) in by_module {
@@ -437,11 +404,15 @@ mod tests {
 
         assert!(luau.contains("export type Entity"));
         assert!(luau.contains("integrate_velocities_batch: (dt: number) -> number"));
+        assert!(luau.contains(
+            "cast_ray: (origin: Vec3, direction: Vec3, max_distance: number) -> number?"
+        ));
         assert!(csharp.contains("namespace Monorok;"));
         assert!(csharp.contains("EntryPoint = \"monorok_world_spawn\""));
-        assert!(wit.contains("package monorok:engine@0.2.0;"));
+        assert!(csharp.contains("EntryPoint = \"monorok_physics_cast_ray\""));
+        assert!(wit.contains("package monorok:engine@1.0.0;"));
         assert!(wit.contains("world gameplay-mod"));
-        assert!(docs.contains("world.spawn"));
+        assert!(docs.contains("physics.cast_ray"));
 
         let mut world = World::new();
         let e = CSharpHostBridge::world_spawn(
@@ -633,5 +604,52 @@ end\n";
             .format_dap_stopped_event()
             .unwrap()
             .contains("\"reason\":\"breakpoint\""));
+    }
+
+    #[test]
+    fn luau_tables_strings_for_in_raycast_and_audio_sfx_work_deterministically() {
+        use monorok_input::{ActionMap, RawInputState};
+        use monorok_jolt::{JoltWorld, RigidBodyDesc};
+
+        let mut world = World::new();
+        let mut jolt = JoltWorld::new();
+        let _wall = jolt.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 1.0, -6.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(1.0),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        world.insert_resource(jolt);
+
+        let input = ActionMap::new().sample_frame(&RawInputState::new(), 0);
+        let mut vm = LuauVm::new(SandboxPolicy::default());
+        let src = "\
+            function eval_combat()\n\
+                local squad = { 10, 20, 30, leader = 'Warden' }\n\
+                squad[2] = 25\n\
+                local sum = 0\n\
+                for k, v in squad do\n\
+                    if k ~= 'leader' then\n\
+                        sum = sum + v\n\
+                    end\n\
+                end\n\
+                local tag = squad.leader .. ':' .. #squad\n\
+                local dist = physics.cast_ray(vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, -1.0), 20.0)\n\
+                audio.play_sfx(2, -6.0)\n\
+                state.banner = tag\n\
+                return sum + dist\n\
+            end\n";
+        vm.load_or_reload("combat.luau", src, &mut world, &input)
+            .unwrap();
+        let res = vm.call("eval_combat", &[], &mut world, &input).unwrap();
+        // sum = 10 + 25 + 30 = 65; ray hits wall front face z = -5.0 -> dist = 5.0 -> total = 70.0!
+        assert_eq!(res, LuauValue::Number(70.0));
+        assert_eq!(
+            vm.state_var("banner"),
+            LuauValue::Str("Warden:3".to_string())
+        );
+        assert_eq!(world.read_events::<ScriptSfxEvent>().len(), 1);
     }
 }

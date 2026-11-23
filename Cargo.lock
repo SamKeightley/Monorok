@@ -196,6 +196,7 @@ dependencies = [
  "monorok-core",
  "monorok-ecs",
  "monorok-input",
+ "monorok-jolt",
 ]
 
 [[package]]
