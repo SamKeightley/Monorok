@@ -12,11 +12,17 @@
 //! - Mermaid graph visualization export (`RG-008`).
 
 pub mod high_end;
+pub mod lighting;
 pub mod modern;
 
 pub use high_end::{
     AccelStructureManager, BlasId, BlasRecord, GpuDagNode, GpuLightCandidate, LodCutSelection,
     MeshletDagNode, MeshletLodDag, RestirReservoir, RestirSample, TlasInstance, WorldRadianceCache,
+};
+pub use lighting::{
+    apply_tonemap, compute_auto_exposure_ev100, evaluate_sky_and_aerial_fog, ClusteredLightGrid,
+    PunctualLight, RenderQualitySettings, ShProbe9, TonemapOperator, VirtualShadowMapCache,
+    VsmPageEntry,
 };
 pub use modern::{
     compute_uv_motion_vector, halton_taa_jitter_ndc, DiagnosticOverlay, HiZMipLevel, HiZPyramid,
@@ -1097,5 +1103,49 @@ mod tests {
         let mut gi_cache = WorldRadianceCache::new(2.0);
         gi_cache.inject_radiance(Vec3::new(1.2, 0.5, -3.1), Vec3::new(0.8, 0.6, 0.4));
         assert!((gi_cache.query_irradiance(Vec3::new(1.5, 0.9, -3.5)).x - 0.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sh_probes_clustered_froxels_vsm_dirty_pages_and_quality_scalars_work_cleanly() {
+        use monorok_core::Vec3;
+
+        let q = RenderQualitySettings {
+            internal_resolution_scale: 0.67,
+            tonemap_operator: TonemapOperator::AcesFitted,
+            ..RenderQualitySettings::default()
+        };
+        let (rw, rh) = q.scaled_render_extent(3840, 2160);
+        assert_eq!((rw, rh), (2573, 1447));
+
+        let ev = compute_auto_exposure_ev100(&[12.0, 16.0, 18.0, 20.0, 250.0]);
+        let ldr = apply_tonemap(Vec3::new(4.0, 2.0, 1.0), ev, q.tonemap_operator);
+        assert!(ldr.x > 0.0 && ldr.x <= 1.0);
+
+        let sky = evaluate_sky_and_aerial_fog(
+            Vec3::new(0.0, 0.2, -1.0),
+            Vec3::new(0.0, -0.4, -0.9),
+            120.0,
+            5.0,
+            0.004,
+        );
+        assert!(sky.z > 0.2);
+
+        let mut probe = ShProbe9::default();
+        probe.accumulate_directional(Vec3::Y, Vec3::new(2.0, 2.0, 2.0));
+        assert!(probe.evaluate_irradiance(Vec3::Y).x > probe.evaluate_irradiance(-Vec3::Y).x);
+
+        let mut froxels = ClusteredLightGrid::new(4, 4, 8, 0.1, 100.0);
+        let assigned = froxels.assign_lights(&[PunctualLight {
+            view_space_pos: Vec3::new(0.0, 0.0, -10.0),
+            radius_m: 3.0,
+            lumens: 800.0,
+        }]);
+        assert!(assigned > 0);
+
+        let mut vsm = VirtualShadowMapCache::new(128, 256.0, 512);
+        let p = vsm.request_page(64, 64).unwrap();
+        assert!(p.dirty);
+        vsm.mark_clean(64, 64);
+        assert_eq!(vsm.invalidate_world_sphere(Vec3::ZERO, 2.5), 1);
     }
 }
