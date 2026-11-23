@@ -4,7 +4,8 @@ Desktop-first, deterministic **Safe Rust** game engine sitting directly above **
 
 - **Strict Memory Safety Boundary (`GEN-002`)**: All 18 core, ECS, scene, physics, audio, asset, shader, animation, UI, scripting, studio editor, CLI, and game crates enforce `#![forbid(unsafe_code)]`. Audited `unsafe` FFI calls are strictly isolated to 4 thin hardware/OS abstraction crates (`monorok-platform`, `monorok-rhi-dx12`, `monorok-rhi-vk`, `monorok-rhi-metal`) with `#![deny(unsafe_op_in_unsafe_fn)]` and `clippy::undocumented_unsafe_blocks = "deny"`.
 - **Live Hardware Backends with Zero External Crates (`GPU-001`..`GPU-003`, `PLAT-001`..`PLAT-006`)**: Dynamically connects to physical **Vulkan 1.3** (`vulkan-1.dll` + `VK_LAYER_KHRONOS_validation` + `VkSwapchainKHR` + live Slang SPIR-V compute) and **DirectX 12 Ultimate** (`dxgi.dll` + `d3d12.dll` + DXR/MeshShader/VRS feature queries + `IDXGISwapChain`), real **Win32** windows (Per-Monitor V2 DPI, `WM_INPUT` raw mouse, `XInput1_4`), and event-driven **WASAPI** audio with automatic endpoint hot-swap.
-- **First-Class Luau Scripting, DAP Debugger & Lifetime-Free Rust Facade (`monorok`, `monorok-script`)**: Sandboxed, instruction-budgeted Luau VM (`for`/`while` loops, `break`, hot reload), Debug Adapter Protocol (`DapDebugSession`) breakpoints/watch/JSON events, schema-generated `.d.luau` LSP declarations ([api/monorok.d.luau](api/monorok.d.luau)), and a 12-line `monorok::prelude::*` Rust API.
+- **First-Class Bevy + Solari + Avian Replacement (`D-014`)**: Typed singleton `World` resources, double-buffered `Events<E>`, `Plugin` + `StateMachine<S>` (`OnEnter`/`OnExit`/`RunIfInState`), `ArchetypeFilter` queries, one-call `.glb` bundle spawning, full 6-DOF rotational inertia (`Mat3`) + `CollisionLayers` + `Sensor` triggers + `CollisionEvent` + `Fixed`/`Spherical`/`Revolute`/`Prismatic` joints + `PhysicsSyncBridge`, and live hardware `VK_KHR_ray_query` `BLAS`/`TLAS` ray tracing + `SVGF` spatiotemporal denoiser.
+- **Polyglot Luau, C# & WebAssembly `WIT` Scripting (`D-015`, `monorok-script`)**: Sandboxed, instruction-budgeted Luau VM (`for`/`while` loops, `break`, hot reload), Debug Adapter Protocol (`DapDebugSession`), schema-generated `.d.luau` declarations ([api/monorok.d.luau](api/monorok.d.luau)), C# P/Invoke bindings ([api/monorok_bindings.cs](api/monorok_bindings.cs)) + `CSharpHostBridge` for Unity/.NET teams, and WebAssembly Component Model `WIT` interfaces ([api/monorok.wit](api/monorok.wit)).
 - **Visual Studio Editor & Node Material Graph (`monorok-studio`, `monorok-shader`)**: 3D fly/orbit Reverse-Z viewport with ray picking, reversible Undo/Redo command stack, reflection-driven component inspector, `.mrk` asset browser, instant `< 1 ms` Play-in-Editor (`PIE`) state snapshot/restore, and acyclic PBR `MaterialGraph` -> Slang -> SPIR-V 1.5 compilation.
 - **Tiered `Lite` / `Modern` / `HighEnd` Renderer (`monorok-render`)**: Declarative `FrameGraph` with dead-pass culling, UAV hazard barriers, and transient VRAM lifetime aliasing; 64-bit Visibility Buffer, Reverse-Z `HiZPyramid`, Halton `(2, 3)` TAA jitter & motion vectors; crack-free monotonic `MeshletLodDag`, compacted/skinned `AccelStructureManager` (`BLAS`/`TLAS`), `WorldRadianceCache`, and live GPU `ReSTIR` reservoir resampling.
 
@@ -16,9 +17,9 @@ Monorok/
 ├── rust-toolchain.toml         # Pinned stable toolchain (rustfmt + clippy)
 ├── rustfmt.toml                # Canonical formatting rules
 ├── deny.toml                   # Permissive-only license & advisory policy (cargo-deny)
-├── SPEC.md                     # Numbered testable specification & measured budgets (v0.5)
-├── DESIGN.md                   # Architecture rationale, decisions & open questions (v0.4)
-├── api/                        # engine.schema.toml + generated monorok.d.luau types
+├── SPEC.md                     # Numbered testable specification & measured budgets (v1.0)
+├── DESIGN.md                   # Architecture rationale, decisions & open questions (v1.0)
+├── api/                        # engine.schema.toml + generated .d.luau, .cs & .wit bindings
 ├── docs/                       # Generated SCRIPT_API.md reference
 ├── shaders/                    # Slang shaders (common, visbuffer_cull/motion, hiz, pbr, dag_lod, restir)
 ├── crates/
@@ -60,6 +61,9 @@ cargo run --release -p monorok-cli -- bench
 cargo run -p monorok-cli -- verify-replay 60
 cargo run -p monorok-cli -- verify-schemas
 cargo run -p monorok-cli -- new game-myproject
+
+# Launch the interactive Monorok Studio 3D scene editor & Play-in-Editor (PIE) window
+cargo run --release -p monorok-cli -- studio games/game-bastion/scenes/citadel.mrks
 
 # Run the M0–M4 reference vertical slice (or pass --window for an interactive Win32 + Vulkan 1.3 window)
 cargo run --release -p game-bastion

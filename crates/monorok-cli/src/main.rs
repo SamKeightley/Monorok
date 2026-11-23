@@ -8,13 +8,14 @@ use std::process::ExitCode;
 use monorok_assets::CookManifest;
 use monorok_cli::{
     cook_directory, generate_schema_bindings, package_cooked_directory, run_budget_benchmarks,
-    scaffold_project, verify_deterministic_replay,
+    run_studio_window, scaffold_project, verify_deterministic_replay,
 };
 
 fn print_usage() {
-    println!("Monorok Engine CLI (TOOL-001 / TOOL-002)");
+    println!("Monorok Engine CLI (TOOL-001..TOOL-005)");
     println!("Usage:");
     println!("  monorok-cli new <project-name> [target-dir]");
+    println!("  monorok-cli studio [scene.mrks] [--frames N]");
     println!("  monorok-cli run [ticks]");
     println!("  monorok-cli cook <source-dir> <output-dir>");
     println!("  monorok-cli package <cooked-dir> <output.mrkpak>");
@@ -112,6 +113,31 @@ fn cmd_bench() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_studio(args: &[String]) -> ExitCode {
+    let mut scene_arg: Option<&Path> = None;
+    let mut max_frames: Option<u64> = None;
+    let mut idx = 1usize;
+    while idx < args.len() {
+        if args[idx] == "--frames" {
+            max_frames = args.get(idx + 1).and_then(|s| s.parse::<u64>().ok());
+            idx += 2;
+        } else {
+            scene_arg = Some(Path::new(&args[idx]));
+            idx += 1;
+        }
+    }
+    match run_studio_window(scene_arg, true, max_frames) {
+        Ok(frames) => {
+            println!("Monorok Studio closed cleanly after {frames} rendered frames");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -121,6 +147,7 @@ fn main() -> ExitCode {
 
     match cmd {
         "new" => cmd_new(&args),
+        "studio" => cmd_studio(&args),
         "cook" => cmd_cook(&args),
         "package" => cmd_package(&args),
         "run" | "verify-replay" => cmd_verify_replay(&args),
@@ -128,7 +155,11 @@ fn main() -> ExitCode {
             let root = args.get(1).map_or_else(|| Path::new("."), Path::new);
             match generate_schema_bindings(root) {
                 Ok((luau, docs)) => {
-                    println!("Generated {} and {}", luau.display(), docs.display());
+                    println!(
+                        "Generated {}, api/monorok_bindings.cs, api/monorok.wit, and {}",
+                        luau.display(),
+                        docs.display()
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(err) => {

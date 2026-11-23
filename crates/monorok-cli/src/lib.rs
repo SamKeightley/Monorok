@@ -14,13 +14,20 @@ use monorok_assets::{
     pack_meshlet_set_binary, pack_mrk_container, AssetKind, CookManifest, MrkPackBuilder,
 };
 use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, RawInputState};
-use monorok_platform::HardwareClock;
-use monorok_render::{FrameGraph, PassResourceAccess, RenderPassNode};
-use monorok_rhi::{GraphicsDevice, HardwareQueue, ResourceState, TextureDesc};
+use monorok_platform::{
+    AudioStreamConfig, HardwareClock, SpscSampleRing, WasapiAudioStream, Win32Window, WindowConfig,
+};
+use monorok_render::{
+    render_world_rgba8_frame, FrameGraph, PassResourceAccess, PresenterViewDesc, RenderPassNode,
+    UiOverlayQuad,
+};
+use monorok_rhi::{GraphicsDevice, HardwareQueue, ResourceState, SurfaceDesc, TextureDesc};
 use monorok_rhi_vk::Vulkan13Device;
 use monorok_scene::{deserialize_scene_from_mrks, serialize_scene_to_mrks};
 use monorok_script::{EngineApiSchema, LuauValue, LuauVm, SandboxPolicy};
 use monorok_shader::{ShaderStage, ShaderTarget, SlangCompiler};
+use monorok_studio::StudioEditor;
+use monorok_ui::AccessRole;
 
 /// Actionable CLI error (`GEN-010`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +197,16 @@ fn cook_single_asset(
                 "csBuildHiZMip"
             } else if key_path.contains("motion") {
                 "csResolveMotionVectors"
+            } else if key_path.contains("dag") {
+                "csSelectDagLod"
+            } else if key_path.contains("restir") {
+                "csRestirResample"
+            } else if key_path.contains("svgf") {
+                "csSvgfAtrousDenoise"
+            } else if key_path.contains("rayquery") {
+                "csSolariRayQuery"
+            } else if key_path.contains("sky") {
+                "csSkyAndTonemap"
             } else {
                 "csShadePbr"
             };
@@ -282,16 +299,21 @@ pub fn cook_directory(
 // Schema Binding & Reference Docs Sync (`SCR-002`, `SCR-009`)
 // ============================================================================
 
-/// Generates `api/monorok.d.luau` and `docs/SCRIPT_API.md` from [`EngineApiSchema::canonical`].
+/// Generates `api/monorok.d.luau`, `api/monorok_bindings.cs`, `api/monorok.wit`, and
+/// `docs/SCRIPT_API.md` from [`EngineApiSchema::canonical`] (`SCR-002`, `SCR-009`, `SCR-012`, `SCR-013`).
 ///
 /// # Errors
-/// Returns [`CliError::Io`] if writing either generated file fails.
+/// Returns [`CliError::Io`] if writing any generated file fails.
 pub fn generate_schema_bindings(repo_root: &Path) -> Result<(PathBuf, PathBuf), CliError> {
     let schema = EngineApiSchema::canonical();
     let luau_path = repo_root.join("api/monorok.d.luau");
+    let csharp_path = repo_root.join("api/monorok_bindings.cs");
+    let wit_path = repo_root.join("api/monorok.wit");
     let docs_path = repo_root.join("docs/SCRIPT_API.md");
 
     write_checked(&luau_path, schema.generate_luau_typedefs().as_bytes())?;
+    write_checked(&csharp_path, schema.generate_csharp_bindings().as_bytes())?;
+    write_checked(&wit_path, schema.generate_wit_interface().as_bytes())?;
     write_checked(&docs_path, schema.generate_markdown_docs().as_bytes())?;
     Ok((luau_path, docs_path))
 }
@@ -346,6 +368,167 @@ pub fn verify_deterministic_replay(ticks: u64) -> (bool, u64) {
     let a = Engine::default().run_headless::<ReplayProbeGame>(ticks);
     let b = Engine::default().run_headless::<ReplayProbeGame>(ticks);
     (a == b, a.world_state_hash)
+}
+
+fn populate_studio_scene_and_world(scene_path: Option<&Path>) -> Result<(Scene, World), CliError> {
+    let mut world = World::new();
+    let mut scene = if let Some(p) = scene_path {
+        let raw = fs::read_to_string(p).map_err(|e| CliError::Io {
+            path: p.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        deserialize_scene_from_mrks(&raw).map_err(|e| CliError::CookFailed {
+            path: p.display().to_string(),
+            detail: e.to_string(),
+        })?
+    } else {
+        let mut s = Scene::new(SceneId(1), "StudioShowcase", "scenes/studio.mrk");
+        let _ = s.add_child_node(0, "CitadelKeep", Transform::from_xyz(0.0, 1.2, 0.0), None);
+        let _ = s.add_child_node(
+            0,
+            "WestObsidianPillar",
+            Transform::from_xyz(-2.8, 1.0, -1.5),
+            None,
+        );
+        let _ = s.add_child_node(
+            0,
+            "EastSolarBrazier",
+            Transform::from_xyz(2.8, 0.9, -1.2),
+            None,
+        );
+        s
+    };
+
+    for idx in 1..scene.nodes().len() {
+        let tr = scene.nodes()[idx].world_transform;
+        let e = world.spawn();
+        world.transforms.insert(e, tr);
+        world.renderables.insert(
+            e,
+            Renderable {
+                meshlet_asset_id: idx as u32,
+                material_slot: idx as u32,
+                cast_shadows: true,
+                visible: true,
+                culled: false,
+            },
+        );
+    }
+    scene.propagate_transforms(Some(&mut world));
+    Ok((scene, world))
+}
+
+/// Launches the interactive Monorok Studio visual scene editor, outliner, reflection inspector,
+/// and instant Play-in-Editor (`PIE`) desktop window (`TOOL-003`..`TOOL-005`).
+///
+/// # Errors
+/// Returns [`CliError`] if `scene_path` fails to parse or OS window creation fails.
+#[allow(clippy::too_many_lines)]
+pub fn run_studio_window(
+    scene_path: Option<&Path>,
+    visible: bool,
+    max_frames: Option<u64>,
+) -> Result<u64, CliError> {
+    let (mut scene, mut world) = populate_studio_scene_and_world(scene_path)?;
+    let mut studio = StudioEditor::new();
+    let pivot = Vec3::new(0.0, 1.0, -0.5);
+    studio.camera.orbit_around(pivot, 8.5, 0.0, 0.0);
+    studio.selected_node = (scene.nodes().len() > 1).then_some(1);
+
+    let win_cfg = WindowConfig {
+        title: "Monorok Studio v1.0 — Visual Scene Editor & PIE".to_string(),
+        width: 1280,
+        height: 720,
+        borderless_fullscreen: false,
+        dpi_scale_percent: 100,
+        hdr_scrgb: false,
+    };
+    let mut window = Win32Window::create(&win_cfg, visible).map_err(|detail| CliError::Io {
+        path: "Win32Window".to_string(),
+        detail,
+    })?;
+    let ring = std::sync::Arc::new(SpscSampleRing::with_power_of_two_capacity(4096));
+    let _audio = WasapiAudioStream::start(AudioStreamConfig::default(), ring, !visible);
+
+    let mut gpu = Vulkan13Device::new_hardware_or_headless(false);
+    let (cw, ch) = window.client_size();
+    let _ = gpu.attach_surface(&SurfaceDesc {
+        hinstance: window.hinstance(),
+        hwnd: window.hwnd(),
+        width: cw,
+        height: ch,
+        vsync: true,
+        hdr_scrgb: false,
+    });
+
+    let profiler = monorok_core::Profiler::default();
+    let mut actions = ActionMap::new();
+    actions.register_action(ActionId(1), "OrbitYaw", ActionKind::Axis, 0.1);
+    actions.bind(ActionId(1), InputSource::Key(KeyCode::KeyD), 1.0);
+    actions.bind(ActionId(1), InputSource::Key(KeyCode::KeyA), -1.0);
+    actions.register_action(ActionId(2), "TogglePie", ActionKind::Digital, 0.1);
+    actions.bind(ActionId(2), InputSource::Key(KeyCode::Space), 1.0);
+    let mut raw_input = RawInputState::new();
+    let mut frames = 0u64;
+
+    while window.pump_messages(&mut raw_input) {
+        if max_frames.is_some_and(|limit| frames >= limit) {
+            break;
+        }
+        let inp = actions.sample_frame_stateful(&raw_input, frames);
+        let yaw_input = inp.axis_f32(ActionId(1));
+        if yaw_input.abs() > 0.01 {
+            studio
+                .camera
+                .orbit_around(pivot, 8.5, yaw_input * 0.03, 0.0);
+        }
+        if inp.just_pressed(ActionId(2)) && !studio.is_playing_in_editor() {
+            let _ = studio.enter_play_in_editor(&scene, &world);
+        }
+
+        let fb_w = 480u32;
+        let fb_h = 270u32;
+        let ui = studio.build_dock_ui(&scene, &profiler, None, fb_w as f32, fb_h as f32, 1.0);
+        let overlays: Vec<UiOverlayQuad> = ui
+            .export_accessibility_tree()
+            .into_iter()
+            .filter(|n| {
+                n.id.0 != 0
+                    && !n.label.starts_with("Viewport3D")
+                    && !n.label.starts_with("StudioMainWorkspace")
+            })
+            .map(|n| UiOverlayQuad {
+                x: n.bounds.x.max(0.0) as u32,
+                y: n.bounds.y.max(0.0) as u32,
+                width: n.bounds.width.max(1.0) as u32,
+                height: n.bounds.height.max(1.0) as u32,
+                fill_rgba: if n.role == AccessRole::Button {
+                    [34, 52, 78, 225]
+                } else {
+                    [16, 20, 28, 205]
+                },
+                border_rgba: [72, 118, 178, 255],
+                label: n.label,
+            })
+            .collect();
+
+        let view = PresenterViewDesc {
+            width: fb_w,
+            height: fb_h,
+            camera_eye: studio.camera.eye,
+            camera_target: pivot,
+            sun_direction: Vec3::new(-0.45, -0.78, -0.42).normalize_or_zero(),
+            selected_entity: world.entities().next(),
+        };
+        let rgba = render_world_rgba8_frame(&world, &view, &overlays);
+        let _ = gpu.present_rgba8_frame(fb_w, fb_h, &rgba);
+        frames += 1;
+    }
+
+    if studio.is_playing_in_editor() {
+        let _ = studio.stop_play_in_editor(&mut scene, &mut world);
+    }
+    Ok(frames)
 }
 
 // ============================================================================
@@ -528,5 +711,8 @@ mod tests {
         let bench = run_budget_benchmarks();
         assert!(bench.empty_frame_us >= 0.0);
         assert!(bench.frame_graph_100_passes_us >= 0.0);
+
+        let studio_frames = run_studio_window(None, false, Some(2)).unwrap();
+        assert_eq!(studio_frames, 2);
     }
 }

@@ -21,11 +21,14 @@
 //! assert_eq!(summary.fixed_ticks_run, 10);
 //! ```
 
+pub mod plugins;
+
 pub use monorok_core as core;
 pub use monorok_ecs as ecs;
 pub use monorok_input as input;
 pub use monorok_platform as platform;
 pub use monorok_scene as scene;
+pub use plugins::{AppBuilder, AppState, Plugin, RunIfInState, State, StateMachine};
 
 #[cfg(feature = "animation")]
 pub use monorok_anim as anim;
@@ -69,10 +72,21 @@ use monorok_platform::{
 
 /// Ergonomic single-import prelude without lifetime juggling (`API-003`).
 pub mod prelude {
-    pub use crate::{Engine, EngineContext, EngineRunSummary, Game};
+    pub use crate::{
+        AppBuilder, AppState, Engine, EngineContext, EngineRunSummary, Game, Plugin, RunIfInState,
+        State, StateMachine,
+    };
     pub use monorok_core::{FixedClock, Handle, Mat4, Quat, StableId, Vec2, Vec3, Vec4};
-    pub use monorok_ecs::{Entity, Renderable, RigidBodyMode, Transform, Velocity, World};
+    pub use monorok_ecs::{
+        ArchetypeFilter, ArchetypeMask, Entity, Event, Events, Renderable, Resource, RigidBodyMode,
+        ScheduleStage, Transform, Velocity, World,
+    };
     pub use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, MouseButton};
+    #[cfg(feature = "physics")]
+    pub use monorok_jolt::{
+        ColliderShape, CollisionEvent, CollisionLayers, JointConstraint, LockedAxes,
+        PhysicsSyncBridge, Sensor, SpatialQueryFilter,
+    };
     pub use monorok_scene::{Prefab, Scene, SceneId, SceneManager};
 }
 
@@ -132,6 +146,16 @@ impl Default for EngineContext {
     }
 }
 
+/// Summary returned by [`EngineContext::spawn_glb_bundle`] (`ENT-010`).
+#[cfg(feature = "assets")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnedGlbBundle {
+    pub entity: Entity,
+    pub scene_node_id: Option<u32>,
+    pub meshlet_count: usize,
+    pub triangle_count: usize,
+}
+
 impl EngineContext {
     /// Spawns a visible, shadow-casting mesh entity at `position` (`API-004`).
     ///
@@ -155,6 +179,55 @@ impl EngineContext {
             tick,
         );
         entity
+    }
+
+    /// Extracts a glTF 2.0 `.glb` mesh, clusterizes it into GPU meshlets, spawns a lit ECS
+    /// entity, and optionally attaches it under `scene`'s root (`ENT-010` `SceneRoot` parity).
+    ///
+    /// # Errors
+    /// Returns [`monorok_assets::AssetError`] if `.glb` decoding or meshlet clusterization fails.
+    #[cfg(feature = "assets")]
+    pub fn spawn_glb_bundle(
+        &mut self,
+        glb_bytes: &[u8],
+        name: impl Into<String>,
+        root_transform: Transform,
+        meshlet_asset_id: u32,
+        scene: Option<&mut monorok_scene::Scene>,
+    ) -> Result<SpawnedGlbBundle, monorok_assets::AssetError> {
+        let mesh = monorok_assets::extract_glb_mesh(glb_bytes)?;
+        let clusters = monorok_assets::build_meshlets(&mesh.positions, &mesh.indices)?;
+        let entity = self.world.spawn();
+        let tick = self.world.tick;
+        self.world
+            .transforms
+            .insert_tracked(entity, root_transform, tick);
+        self.world.renderables.insert_tracked(
+            entity,
+            Renderable {
+                meshlet_asset_id,
+                material_slot: 0,
+                cast_shadows: true,
+                visible: true,
+                culled: false,
+            },
+            tick,
+        );
+        let scene_node_id = if let Some(sc) = scene {
+            let node_id = sc
+                .add_child_node(0, name, root_transform, Some(entity))
+                .ok();
+            sc.propagate_transforms(Some(&mut self.world));
+            node_id
+        } else {
+            None
+        };
+        Ok(SpawnedGlbBundle {
+            entity,
+            scene_node_id,
+            meshlet_count: clusters.len(),
+            triangle_count: mesh.indices.len() / 3,
+        })
     }
 
     pub fn translate(&mut self, entity: Entity, delta: Vec3) {
@@ -278,20 +351,28 @@ impl Engine {
         }
     }
 
-    /// Opens a real OS desktop window (`Win32Window`), attaches a live Vulkan 1.3 swapchain if
-    /// available on the host, and executes the interactive `API-006` loop until closed or
-    /// `max_frames` is reached (`PLAT-001`, `GPU-001`).
+    /// Opens a real OS desktop window (`Win32Window`), attaches a live Vulkan 1.3 swapchain and
+    /// WASAPI shared-mode audio stream (`AUD-005`), and renders the 3D `World` + `AgX` sky + HUD
+    /// interactively until closed or `max_frames` is reached (`PLAT-001`, `GPU-001`).
     ///
     /// Pass `visible = false` with `Some(n)` frames for off-screen automated integration tests.
     ///
     /// # Errors
     /// Returns an actionable error string if OS window creation fails.
+    #[allow(clippy::too_many_lines)]
     pub fn run_windowed<G: Game>(
         &self,
         visible: bool,
         max_frames: Option<u64>,
     ) -> Result<EngineRunSummary, String> {
         let mut window = Win32Window::create(&self.window, visible)?;
+        let audio_ring =
+            std::sync::Arc::new(monorok_platform::SpscSampleRing::with_power_of_two_capacity(4096));
+        let _wasapi = monorok_platform::WasapiAudioStream::start(
+            AudioStreamConfig::default(),
+            audio_ring,
+            !visible,
+        );
         let hw_clock = HardwareClock::new();
         let mut last_nanos = hw_clock.elapsed_nanos();
         let mut clock = FixedClock::new(self.fixed_dt_nanos);
@@ -359,11 +440,25 @@ impl Engine {
 
             #[cfg(feature = "backend-vulkan")]
             {
-                use monorok_rhi::{CommandEncoder, GraphicsDevice, HardwareQueue};
-                let mut enc = vk_gpu.begin_frame();
-                enc.begin_pass("WindowedFramePresent", HardwareQueue::Graphics);
-                enc.end_pass();
-                let _ = vk_gpu.submit_and_present(enc);
+                let view = monorok_render::PresenterViewDesc {
+                    width: 320,
+                    height: 180,
+                    camera_eye: ctx.environment.camera_eye,
+                    camera_target: ctx.environment.camera_target,
+                    sun_direction: ctx.environment.sun_direction,
+                    selected_entity: None,
+                };
+                let hud = [monorok_render::UiOverlayQuad {
+                    x: 8,
+                    y: 8,
+                    width: 210,
+                    height: 20,
+                    fill_rgba: [18, 24, 34, 210],
+                    border_rgba: [70, 140, 220, 255],
+                    label: format!("MONOROK V1.0 TICK:{fixed_ticks_run}"),
+                }];
+                let rgba = monorok_render::render_world_rgba8_frame(&ctx.world, &view, &hud);
+                let _ = vk_gpu.present_rgba8_frame(view.width, view.height, &rgba);
             }
 
             frames_rendered += 1;
@@ -559,6 +654,91 @@ mod tests {
             assert!((ctx.position(ent).x - 5.0).abs() < 1e-4);
             drop(coordinator);
             let _ = std::fs::remove_dir_all(&temp);
+        }
+    }
+
+    #[test]
+    fn bevy_plugin_state_machine_and_glb_bundle_spawning_work() {
+        // Verify Bevy-parity Plugin + StateMachine + OnEnter/OnExit + RunIfInState (`ENT-009`).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        enum FlowState {
+            Menu,
+            Playing,
+        }
+        #[derive(Debug, PartialEq)]
+        struct Score(u32);
+        struct ScoreSystem;
+        impl monorok_ecs::DeterministicSystem for ScoreSystem {
+            fn name(&self) -> &'static str {
+                "ScoreSystem"
+            }
+            fn run(&mut self, world: &mut World, _dt: f32) {
+                if let Some(s) = world.resource_mut::<Score>() {
+                    s.0 += 10;
+                }
+            }
+        }
+        struct CombatPlugin;
+        impl Plugin for CombatPlugin {
+            fn build(&self, app: &mut AppBuilder) {
+                app.insert_resource(Score(0))
+                    .init_state(FlowState::Menu)
+                    .add_system_in_state(
+                        ScheduleStage::FixedUpdate,
+                        FlowState::Playing,
+                        ScoreSystem,
+                    );
+            }
+        }
+
+        let mut app = AppBuilder::new();
+        app.add_plugin(&CombatPlugin);
+        app.step_frame(1.0 / 60.0);
+        assert_eq!(app.world.resource::<Score>(), Some(&Score(0)));
+
+        let mut sm = StateMachine::new();
+        sm.add_on_enter(FlowState::Playing, |w| {
+            if let Some(s) = w.resource_mut::<Score>() {
+                s.0 += 100;
+            }
+        });
+        app.world
+            .resource_mut::<State<FlowState>>()
+            .unwrap()
+            .set_next(FlowState::Playing);
+        assert!(sm.apply_transitions(&mut app.world));
+        app.step_frame(1.0 / 60.0);
+        assert_eq!(app.world.resource::<Score>(), Some(&Score(110)));
+
+        #[cfg(feature = "assets")]
+        {
+            let glb = monorok_assets::encode_glb_mesh(&monorok_assets::ExtractedGlbMesh {
+                positions: vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ],
+                normals: vec![Vec3::Z, Vec3::Z, Vec3::Z],
+                uvs: vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)],
+                joint_indices: Vec::new(),
+                joint_weights: Vec::new(),
+                indices: vec![0, 1, 2],
+            });
+            let mut ctx = EngineContext::default();
+            let mut scene = Scene::new(SceneId(1), "Level", "level.mrk");
+            let spawned = ctx
+                .spawn_glb_bundle(
+                    &glb,
+                    "PropTriangle",
+                    Transform::from_xyz(3.0, 2.0, -4.0),
+                    7,
+                    Some(&mut scene),
+                )
+                .unwrap();
+            assert_eq!(spawned.meshlet_count, 1);
+            assert_eq!(spawned.triangle_count, 1);
+            assert_eq!(spawned.scene_node_id, Some(1));
+            assert!((ctx.position(spawned.entity).x - 3.0).abs() < 1e-5);
         }
     }
 }

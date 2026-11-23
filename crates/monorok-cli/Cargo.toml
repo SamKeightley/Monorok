@@ -23,6 +23,8 @@ monorok-rhi = { workspace = true }
 monorok-rhi-vk = { workspace = true }
 monorok-render = { workspace = true }
 monorok-platform = { workspace = true }
+monorok-studio = { workspace = true }
+monorok-ui = { workspace = true }
 
 [lints]
 workspace = true
