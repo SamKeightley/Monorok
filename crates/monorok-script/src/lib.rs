@@ -7,9 +7,11 @@
 
 pub mod dap;
 pub mod lexer;
+pub mod polyglot;
 pub mod vm;
 
 pub use dap::{DapDebugSession, DapPauseSnapshot, DapStackFrame, DapStepMode};
+pub use polyglot::{CSharpHostBridge, FfiEntity, FfiVec3};
 pub use vm::{compile_luau_script, CompiledLuauScript, LuauValue, LuauVm};
 
 use std::collections::BTreeMap;
@@ -426,14 +428,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_generates_luau_typedefs_and_markdown_reference() {
+    fn schema_generates_luau_csharp_wit_and_csharp_host_bridge_validates_handles() {
         let schema = EngineApiSchema::canonical();
         let luau = schema.generate_luau_typedefs();
+        let csharp = schema.generate_csharp_bindings();
+        let wit = schema.generate_wit_interface();
         let docs = schema.generate_markdown_docs();
 
         assert!(luau.contains("export type Entity"));
         assert!(luau.contains("integrate_velocities_batch: (dt: number) -> number"));
+        assert!(csharp.contains("namespace Monorok;"));
+        assert!(csharp.contains("EntryPoint = \"monorok_world_spawn\""));
+        assert!(wit.contains("package monorok:engine@0.2.0;"));
+        assert!(wit.contains("world gameplay-mod"));
         assert!(docs.contains("world.spawn"));
+
+        let mut world = World::new();
+        let e = CSharpHostBridge::world_spawn(
+            &mut world,
+            FfiVec3 {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+        );
+        assert!(CSharpHostBridge::world_translate(
+            &mut world,
+            e,
+            FfiVec3 {
+                x: 4.0,
+                y: 0.0,
+                z: 0.0
+            }
+        )
+        .unwrap());
+        let forged = FfiEntity {
+            packed: e.packed,
+            type_tag: 0xDEAD_BEEF,
+        };
+        assert!(CSharpHostBridge::world_translate(
+            &mut world,
+            forged,
+            FfiVec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0
+            }
+        )
+        .is_err());
     }
 
     #[test]
