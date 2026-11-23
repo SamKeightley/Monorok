@@ -304,6 +304,135 @@ pub fn assert_replay_parity(log: &InputLog, expected_digest: u64) -> Result<(), 
     if actual == expected_digest { Ok(()) } else { Err(Divergence { expected_digest, actual }) }
 }`,
   },
+  {
+    name: 'monorok-shader',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 3400,
+    unsafeLines: 0,
+    deps: ['monorok-core'],
+    responsibility:
+      'Slang SPIR-V/DXIL/MSL compiler driver, PCI-keyed persistent .mrkpso cache, #[repr(C)] layout verification, and PBR MaterialGraph codegen.',
+    invariantNote: '100% Safe Rust. Enforces 16-byte CPU/GPU constant-buffer layout parity at compile time.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct MaterialGraph {
+    pub name: String,
+    nodes: Vec<MaterialNode>,
+}`,
+  },
+  {
+    name: 'monorok-anim',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 3900,
+    unsafeLines: 0,
+    deps: ['monorok-core', 'monorok-ecs'],
+    responsibility:
+      'Topological skeletons, 1D/2D blend spaces, BoneMask layering, inertialization, root-motion extraction, Two-Bone IK, damped Look-At, and dual-buffer skinning.',
+    invariantNote: '100% Safe Rust. Outputs current & previous vertex positions for motion vectors and BLAS refits.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub fn solve_two_bone_ik_positions(
+    root: Vec3, upper: f32, lower: f32, target: Vec3, pole: Vec3,
+) -> (Vec3, Vec3) { /* analytical law of cosines */ }`,
+  },
+  {
+    name: 'monorok-ui',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 4600,
+    unsafeLines: 0,
+    deps: ['monorok-core'],
+    responsibility:
+      'Instanced 2D SpriteBatcher, nine-slice panels, UAX #9 BiDi text shaping, pluralized StringTable, Flexbox UiTree, Daltonization LUTs, and closed captions.',
+    invariantNote: '100% Safe Rust. Exports AccessKit-compatible semantic widget hierarchies.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct UiTree {
+    nodes: Vec<UiNode>,
+    pub ui_scale: f32,
+}`,
+  },
+  {
+    name: 'monorok-script',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 5800,
+    unsafeLines: 0,
+    deps: ['monorok-core', 'monorok-ecs', 'monorok-input'],
+    responsibility:
+      'Schema-driven .d.luau generator, embedded sandboxed Luau compiler & VM, state-preserving hot reload, and Debug Adapter Protocol (DAP) debugger.',
+    invariantNote: '100% Safe Rust. Scripts hold only type-tagged RawHandles and obey strict instruction budgets.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct LuauVm {
+    pub sandbox: SandboxPolicy,
+    state_vars: BTreeMap<String, LuauValue>,
+}`,
+  },
+  {
+    name: 'monorok',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 2600,
+    unsafeLines: 0,
+    deps: ['monorok-core', 'monorok-ecs', 'monorok-render', 'monorok-platform'],
+    responsibility:
+      'Lifetime-free public engine facade (Game trait, Engine::run_windowed, HotReloadCoordinator, and monorok::prelude::*).',
+    invariantNote: '100% Safe Rust. Every subsystem is feature-gated while lower layers remain accessible.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub trait Game: Sized {
+    fn setup(ctx: &mut EngineContext) -> Self;
+    fn fixed_update(&mut self, ctx: &mut EngineContext, dt: f32) {}
+}`,
+  },
+  {
+    name: 'monorok-studio',
+    layer: 'tooling',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 4200,
+    unsafeLines: 0,
+    deps: ['monorok-core', 'monorok-ecs', 'monorok-scene', 'monorok-render', 'monorok-ui'],
+    responsibility:
+      'Visual 3D editor with fly/orbit Reverse-Z ray picking, Undo/Redo stack, reflection inspector, asset browser, and instant Play-in-Editor (PIE).',
+    invariantNote: '100% Safe Rust built exclusively atop public monorok-* crates (TOOL-003..TOOL-005).',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct StudioEditor {
+    pub camera: EditorViewportCamera,
+    pub commands: EditorCommandStack,
+}`,
+  },
+  {
+    name: 'monorok-cli',
+    layer: 'tooling',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 2400,
+    unsafeLines: 0,
+    deps: ['monorok', 'monorok-assets', 'monorok-script'],
+    responsibility:
+      'Unified command-line tool: project scaffolder (new), incremental cooker (cook), LZ4 .mrkpak packager (package), verify-replay, and bench.',
+    invariantNote: '100% Safe Rust developer workflow driver.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+// monorok-cli new | run | cook | package | verify-replay | verify-schemas | bench`,
+  },
+  {
+    name: 'game-bastion',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 2200,
+    unsafeLines: 0,
+    deps: ['monorok', 'monorok-studio'],
+    responsibility:
+      'M0–M4 reference vertical slice exercising Studio PIE, Luau director, Jolt physics, spatial audio, MeshletLodDag, ReSTIR, and live Vulkan 1.3 + DX12 GPUs.',
+    invariantNote: '100% Safe Rust gameplay binary (640 KB release executable) verified bit-exact over 60 ticks.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary { /* ... */ }`,
+  },
 ];
 
 export const DEFAULT_WORKSPACE_CONFIG: WorkspaceConfig = {
@@ -391,7 +520,7 @@ export function generateCargoWorkspaceToml(config: WorkspaceConfig): string {
   if (config.subsystems.joltPhysics) engineMembers.push('crates/monorok-jolt');
   if (config.subsystems.spatialAudio) engineMembers.push('crates/monorok-audio');
   if (config.subsystems.deterministicReplay) engineMembers.push('crates/monorok-replay');
-  if (config.subsystems.editorTools) engineMembers.push('tools/monorok-studio');
+  if (config.subsystems.editorTools) engineMembers.push('crates/monorok-studio');
 
   const gameMembers = config.gameCrates.map((g) => `games/${g}`);
   const allMembers = [...engineMembers, ...gameMembers];

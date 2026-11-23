@@ -47,6 +47,14 @@ doc = "Queues an entity for safe removal at the next frame synchronization point
 
 [[functions]]
 module = "world"
+name = "translate"
+params = ["entity: Entity", "delta: Vec3"]
+returns = "bool"
+bulk = false
+doc = "Translates an alive entity's local/world position by delta."
+
+[[functions]]
+module = "world"
 name = "integrate_velocities_batch"
 params = ["dt: f32"]
 returns = "u32"

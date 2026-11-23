@@ -14,6 +14,8 @@ declare world: {
   spawn: (position: Vec3) -> Entity,
   --- Queues an entity for safe removal at the next sync point.
   despawn: (entity: Entity) -> boolean,
+  --- Translates an alive entity's position by delta.
+  translate: (entity: Entity, delta: Vec3) -> boolean,
   --- Bulk Rust loop integrating velocities across all dynamic entities.
   integrate_velocities_batch: (dt: number) -> number,
 }

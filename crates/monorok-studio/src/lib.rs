@@ -14,7 +14,7 @@ pub use viewport::{EditorViewportCamera, GizmoMode, Ray3D};
 use std::path::Path;
 
 use monorok_assets::{map_mrk_slice, AssetKind};
-use monorok_core::{Profiler, StableId, Vec2};
+use monorok_core::{MemoryBudgetTracker, Profiler, StableId, Vec2};
 use monorok_ecs::{Entity, ReflectedFieldKind, World, WorldSnapshot};
 use monorok_render::FrameGraphReport;
 use monorok_scene::Scene;
@@ -53,6 +53,7 @@ pub struct StudioEditor {
     pub selected_node: Option<u32>,
     pub commands: EditorCommandStack,
     pub assets: Vec<AssetBrowserEntry>,
+    pub memory_budgets: MemoryBudgetTracker,
     playing_in_editor: bool,
     pie_checkpoint: Option<PieCheckpoint>,
 }
