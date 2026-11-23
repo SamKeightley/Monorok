@@ -187,11 +187,25 @@ pub fn render_world_rgba8_frame(
         }
     }
 
-    for quad in overlays {
-        draw_overlay_quad(&mut rgba, w, h, quad);
-    }
+    composite_ui_overlays_rgba8(&mut rgba, w, h, overlays);
     let _ = Vec2::ZERO;
     rgba
+}
+
+/// Alpha-blends crisp UI panel rectangles and 5x7 ASCII labels onto an existing `width * height * 4`
+/// RGBA8 framebuffer (used by both CPU fallback and live GPU `VK_KHR_ray_query` viewports).
+pub fn composite_ui_overlays_rgba8(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    overlays: &[UiOverlayQuad],
+) {
+    if rgba.len() < (width as usize) * (height as usize) * 4 {
+        return;
+    }
+    for quad in overlays {
+        draw_overlay_quad(rgba, width, height, quad);
+    }
 }
 
 fn glyph_5x7_rows(ch: u8) -> [u8; 7] {

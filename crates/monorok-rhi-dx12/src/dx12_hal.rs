@@ -22,12 +22,24 @@ mod imp {
 
     const D3D_FEATURE_LEVEL_12_0: u32 = 0xC000;
     const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    const DXGI_FORMAT_UNKNOWN: u32 = 0;
+    const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
     const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
     const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x0000_0020;
     const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
     const DXGI_ALPHA_MODE_IGNORE: u32 = 3;
+    const DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING: u32 = 0x0800;
+    const DXGI_FEATURE_PRESENT_ALLOW_TEARING: u32 = 0;
+    const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12;
 
     const D3D12_COMMAND_LIST_TYPE_DIRECT: u32 = 0;
+    const D3D12_HEAP_TYPE_UPLOAD: u32 = 2;
+    const D3D12_RESOURCE_DIMENSION_BUFFER: u32 = 1;
+    const D3D12_TEXTURE_LAYOUT_ROW_MAJOR: u32 = 1;
+    const D3D12_RESOURCE_STATE_PRESENT: u32 = 0;
+    const D3D12_RESOURCE_STATE_COPY_DEST: u32 = 0x0400;
+    const D3D12_RESOURCE_STATE_GENERIC_READ: u32 = 0x0AC3;
+    const D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = 0xFFFF_FFFF;
     const D3D12_FEATURE_OPTIONS5: u32 = 27;
     const D3D12_FEATURE_OPTIONS6: u32 = 30;
     const D3D12_FEATURE_OPTIONS7: u32 = 32;
@@ -85,6 +97,24 @@ mod imp {
         data2: 0xC4D8,
         data3: 0x4B91,
         data4: [0xAD, 0xF6, 0xBE, 0x5A, 0x60, 0xD9, 0x5A, 0x76],
+    };
+    static IID_ID3D12RESOURCE: Guid = Guid {
+        data1: 0x6964_42BE,
+        data2: 0xA72E,
+        data3: 0x4059,
+        data4: [0xBC, 0x79, 0x5B, 0x5C, 0x98, 0x04, 0x0F, 0xAD],
+    };
+    static IID_IDXGISWAPCHAIN3: Guid = Guid {
+        data1: 0x94D9_9BDB,
+        data2: 0xF1F8,
+        data3: 0x4AB0,
+        data4: [0xB2, 0x36, 0x7D, 0xA0, 0x17, 0x0E, 0xDA, 0xB1],
+    };
+    static IID_IDXGIFACTORY5: Guid = Guid {
+        data1: 0x7632_E1F5,
+        data2: 0xEE65,
+        data3: 0x4DCA,
+        data4: [0x87, 0xFD, 0x84, 0xCD, 0x75, 0xF8, 0x83, 0x8D],
     };
 
     #[repr(C)]
@@ -148,10 +178,76 @@ mod imp {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct DxgiSampleDesc {
         count: u32,
         quality: u32,
     }
+
+    #[repr(C)]
+    struct D3d12HeapProperties {
+        ty: u32,
+        cpu_page_property: u32,
+        memory_pool_preference: u32,
+        creation_node_mask: u32,
+        visible_node_mask: u32,
+    }
+
+    #[repr(C)]
+    struct D3d12ResourceDesc {
+        dimension: u32,
+        alignment: u64,
+        width: u64,
+        height: u32,
+        depth_or_array_size: u16,
+        mip_levels: u16,
+        format: u32,
+        sample_desc: DxgiSampleDesc,
+        layout: u32,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct D3d12PlacedSubresourceFootprint {
+        offset: u64,
+        format: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        row_pitch: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union D3d12CopyLocationUnion {
+        placed_footprint: D3d12PlacedSubresourceFootprint,
+        subresource_index: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct D3d12TextureCopyLocation {
+        p_resource: *mut ComObj,
+        ty: u32,
+        u: D3d12CopyLocationUnion,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct D3d12ResourceBarrier {
+        ty: u32,
+        flags: u32,
+        p_resource: *mut ComObj,
+        subresource: u32,
+        state_before: u32,
+        state_after: u32,
+        _pad: u32,
+    }
+
+    const _: () = assert!(size_of::<D3d12ResourceDesc>() == 56);
+    const _: () = assert!(size_of::<D3d12TextureCopyLocation>() == 48);
+    const _: () = assert!(size_of::<D3d12ResourceBarrier>() == 32);
 
     #[repr(C)]
     struct DxgiSwapChainDesc1 {
@@ -233,6 +329,10 @@ mod imp {
         fence: usize,
         fence_event: Handle,
         swapchain: usize,
+        swapchain_width: u32,
+        swapchain_height: u32,
+        swapchain_vsync: bool,
+        pub(crate) tearing_supported: bool,
         pub(crate) adapter_name: String,
         pub(crate) vendor_id: u32,
         pub(crate) device_id: u32,
@@ -522,6 +622,32 @@ mod imp {
                 return None;
             }
 
+            let mut allow_tearing: i32 = 0;
+            // SAFETY: Queries `IDXGIFactory5::CheckFeatureSupport` (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`) for VRR (`GPU-010`).
+            unsafe {
+                type QiFn = unsafe extern "system" fn(
+                    *mut ComObj,
+                    *const Guid,
+                    *mut *mut ComObj,
+                ) -> Hresult;
+                type CheckDxgiFn =
+                    unsafe extern "system" fn(*mut ComObj, u32, *mut c_void, u32) -> Hresult;
+                let qi: QiFn = vtbl_fn(factory, 0);
+                let mut fac5: *mut ComObj = null_mut();
+                if qi(factory, addr_of!(IID_IDXGIFACTORY5), addr_of_mut!(fac5)) >= 0
+                    && !fac5.is_null()
+                {
+                    let chk: CheckDxgiFn = vtbl_fn(fac5, 28);
+                    let _ = chk(
+                        fac5,
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        addr_of_mut!(allow_tearing).cast::<c_void>(),
+                        size_of::<i32>() as u32,
+                    );
+                    com_release(fac5);
+                }
+            }
+
             Some(Self {
                 dxgi_mod,
                 d3d12_mod,
@@ -533,6 +659,10 @@ mod imp {
                 fence: fence as usize,
                 fence_event,
                 swapchain: 0,
+                swapchain_width: 0,
+                swapchain_height: 0,
+                swapchain_vsync: true,
+                tearing_supported: allow_tearing != 0,
                 adapter_name: wide_to_string(&chosen_desc.description),
                 vendor_id: chosen_desc.vendor_id,
                 device_id: chosen_desc.device_id,
@@ -594,10 +724,21 @@ mod imp {
                 self.swapchain = 0;
             }
 
+            let w = desc.width.max(64);
+            let h = desc.height.max(64);
+            let sc_flags = if !desc.vsync && self.tearing_supported {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                0
+            };
             let sc_desc = DxgiSwapChainDesc1 {
-                width: desc.width.max(64),
-                height: desc.height.max(64),
-                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                width: w,
+                height: h,
+                format: if desc.hdr_scrgb {
+                    DXGI_FORMAT_R10G10B10A2_UNORM
+                } else {
+                    DXGI_FORMAT_R8G8B8A8_UNORM
+                },
                 stereo: 0,
                 sample_desc: DxgiSampleDesc {
                     count: 1,
@@ -608,7 +749,7 @@ mod imp {
                 scaling: 0,
                 swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 alpha_mode: DXGI_ALPHA_MODE_IGNORE,
-                flags: 0,
+                flags: sc_flags,
             };
 
             let mut sc: *mut ComObj = null_mut();
@@ -630,7 +771,30 @@ mod imp {
             if hr < 0 || sc.is_null() {
                 return Err(RhiError::BackendInitFailed);
             }
+            if desc.hdr_scrgb {
+                // SAFETY: Attempts HDR10 PQ Rec.2020 `IDXGISwapChain3::SetColorSpace1` (slot 38, `GPU-010`).
+                unsafe {
+                    type QiFn = unsafe extern "system" fn(
+                        *mut ComObj,
+                        *const Guid,
+                        *mut *mut ComObj,
+                    ) -> Hresult;
+                    type SetCsFn = unsafe extern "system" fn(*mut ComObj, u32) -> Hresult;
+                    let qi: QiFn = vtbl_fn(sc, 0);
+                    let mut sc3: *mut ComObj = null_mut();
+                    if qi(sc, addr_of!(IID_IDXGISWAPCHAIN3), addr_of_mut!(sc3)) >= 0
+                        && !sc3.is_null()
+                    {
+                        let set_cs: SetCsFn = vtbl_fn(sc3, 38);
+                        let _ = set_cs(sc3, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                        com_release(sc3);
+                    }
+                }
+            }
             self.swapchain = sc as usize;
+            self.swapchain_width = w;
+            self.swapchain_height = h;
+            self.swapchain_vsync = desc.vsync;
             Ok(())
         }
 
@@ -671,6 +835,240 @@ mod imp {
             self.wait_for_gpu_idle(next_fence_value)?;
             Ok(next_fence_value)
         }
+
+        #[allow(clippy::too_many_lines)]
+        pub(crate) fn present_rgba8_frame(
+            &mut self,
+            src_w: u32,
+            src_h: u32,
+            rgba8: &[u8],
+            next_fence_value: u64,
+        ) -> Result<u64, RhiError> {
+            type QiFn =
+                unsafe extern "system" fn(*mut ComObj, *const Guid, *mut *mut ComObj) -> Hresult;
+            type GetBackIdxFn = unsafe extern "system" fn(*mut ComObj) -> u32;
+            type GetBufferFn = unsafe extern "system" fn(
+                *mut ComObj,
+                u32,
+                *const Guid,
+                *mut *mut ComObj,
+            ) -> Hresult;
+            type CreateCommittedFn = unsafe extern "system" fn(
+                *mut ComObj,
+                *const D3d12HeapProperties,
+                u32,
+                *const D3d12ResourceDesc,
+                u32,
+                *const c_void,
+                *const Guid,
+                *mut *mut ComObj,
+            ) -> Hresult;
+            type MapFn = unsafe extern "system" fn(
+                *mut ComObj,
+                u32,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> Hresult;
+            type UnmapFn = unsafe extern "system" fn(*mut ComObj, u32, *const c_void);
+            type AllocResetFn = unsafe extern "system" fn(*mut ComObj) -> Hresult;
+            type ListResetFn =
+                unsafe extern "system" fn(*mut ComObj, *mut ComObj, *mut ComObj) -> Hresult;
+            type BarrierFn =
+                unsafe extern "system" fn(*mut ComObj, u32, *const D3d12ResourceBarrier);
+            type CopyTexFn = unsafe extern "system" fn(
+                *mut ComObj,
+                *const D3d12TextureCopyLocation,
+                u32,
+                u32,
+                u32,
+                *const D3d12TextureCopyLocation,
+                *const c_void,
+            );
+            type ListCloseFn = unsafe extern "system" fn(*mut ComObj) -> Hresult;
+            type ExecListsFn = unsafe extern "system" fn(*mut ComObj, u32, *const *mut ComObj);
+            type PresentFn = unsafe extern "system" fn(*mut ComObj, u32, u32) -> Hresult;
+
+            if self.swapchain == 0 || self.swapchain_width == 0 || self.swapchain_height == 0 {
+                return self.submit_frame(next_fence_value);
+            }
+            let dst_w = self.swapchain_width;
+            let dst_h = self.swapchain_height;
+            let row_pitch = (dst_w * 4 + 255) & !255;
+            let upload_bytes = u64::from(row_pitch) * u64::from(dst_h);
+
+            let mut staged = vec![0u8; upload_bytes as usize];
+            for y in 0..dst_h {
+                let sy = ((u64::from(y) * u64::from(src_h)) / u64::from(dst_h)) as u32;
+                let row_off = (y * row_pitch) as usize;
+                for x in 0..dst_w {
+                    let sx = ((u64::from(x) * u64::from(src_w)) / u64::from(dst_w)) as u32;
+                    let s_idx = ((sy * src_w + sx) as usize) * 4;
+                    let d_idx = row_off + (x as usize) * 4;
+                    staged[d_idx..d_idx + 4].copy_from_slice(&rgba8[s_idx..s_idx + 4]);
+                }
+            }
+
+            let heap_props = D3d12HeapProperties {
+                ty: D3D12_HEAP_TYPE_UPLOAD,
+                cpu_page_property: 0,
+                memory_pool_preference: 0,
+                creation_node_mask: 1,
+                visible_node_mask: 1,
+            };
+            let buf_desc = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                alignment: 0,
+                width: upload_bytes,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: DXGI_FORMAT_UNKNOWN,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                flags: 0,
+            };
+
+            let dev = self.device as *mut ComObj;
+            let sc = self.swapchain as *mut ComObj;
+            let alloc = self.command_allocator as *mut ComObj;
+            let list = self.command_list as *mut ComObj;
+            let queue = self.command_queue as *mut ComObj;
+
+            let mut upload_res: *mut ComObj = null_mut();
+            let mut backbuffer: *mut ComObj = null_mut();
+            // SAFETY: Allocates 256B-pitched `D3D12_HEAP_TYPE_UPLOAD` buffer, maps `staged`, queries
+            // `IDXGISwapChain3::GetCurrentBackBufferIndex`, transitions `PRESENT -> COPY_DEST`,
+            // executes `CopyTextureRegion`, transitions `COPY_DEST -> PRESENT`, and calls `Present`.
+            let present_hr = unsafe {
+                let create_res: CreateCommittedFn = vtbl_fn(dev, 27);
+                if create_res(
+                    dev,
+                    addr_of!(heap_props),
+                    0,
+                    addr_of!(buf_desc),
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    null(),
+                    addr_of!(IID_ID3D12RESOURCE),
+                    addr_of_mut!(upload_res),
+                ) < 0
+                    || upload_res.is_null()
+                {
+                    return Err(RhiError::OutOfDeviceMemory);
+                }
+
+                let map_fn: MapFn = vtbl_fn(upload_res, 8);
+                let unmap_fn: UnmapFn = vtbl_fn(upload_res, 9);
+                let mut mapped: *mut c_void = null_mut();
+                if map_fn(upload_res, 0, null(), addr_of_mut!(mapped)) >= 0 && !mapped.is_null() {
+                    std::ptr::copy_nonoverlapping(
+                        staged.as_ptr(),
+                        mapped.cast::<u8>(),
+                        staged.len(),
+                    );
+                    unmap_fn(upload_res, 0, null());
+                }
+
+                let qi: QiFn = vtbl_fn(sc, 0);
+                let mut sc3: *mut ComObj = null_mut();
+                let back_idx = if qi(sc, addr_of!(IID_IDXGISWAPCHAIN3), addr_of_mut!(sc3)) >= 0
+                    && !sc3.is_null()
+                {
+                    let get_idx: GetBackIdxFn = vtbl_fn(sc3, 36);
+                    let idx = get_idx(sc3);
+                    com_release(sc3);
+                    idx
+                } else {
+                    0
+                };
+
+                let get_buf: GetBufferFn = vtbl_fn(sc, 9);
+                if get_buf(
+                    sc,
+                    back_idx,
+                    addr_of!(IID_ID3D12RESOURCE),
+                    addr_of_mut!(backbuffer),
+                ) < 0
+                    || backbuffer.is_null()
+                {
+                    com_release(upload_res);
+                    return Err(RhiError::BackendInitFailed);
+                }
+
+                let ar: AllocResetFn = vtbl_fn(alloc, 8);
+                let _ = ar(alloc);
+                let lr: ListResetFn = vtbl_fn(list, 10);
+                let _ = lr(list, alloc, null_mut());
+
+                let barrier_fn: BarrierFn = vtbl_fn(list, 26);
+                let copy_fn: CopyTexFn = vtbl_fn(list, 16);
+                let to_copy = D3d12ResourceBarrier {
+                    ty: 0,
+                    flags: 0,
+                    p_resource: backbuffer,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: D3D12_RESOURCE_STATE_PRESENT,
+                    state_after: D3D12_RESOURCE_STATE_COPY_DEST,
+                    _pad: 0,
+                };
+                barrier_fn(list, 1, addr_of!(to_copy));
+
+                let dst_loc = D3d12TextureCopyLocation {
+                    p_resource: backbuffer,
+                    ty: 0,
+                    u: D3d12CopyLocationUnion {
+                        subresource_index: 0,
+                    },
+                };
+                let src_loc = D3d12TextureCopyLocation {
+                    p_resource: upload_res,
+                    ty: 1,
+                    u: D3d12CopyLocationUnion {
+                        placed_footprint: D3d12PlacedSubresourceFootprint {
+                            offset: 0,
+                            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            width: dst_w,
+                            height: dst_h,
+                            depth: 1,
+                            row_pitch,
+                        },
+                    },
+                };
+                copy_fn(list, addr_of!(dst_loc), 0, 0, 0, addr_of!(src_loc), null());
+
+                let to_present = D3d12ResourceBarrier {
+                    ty: 0,
+                    flags: 0,
+                    p_resource: backbuffer,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: D3D12_RESOURCE_STATE_COPY_DEST,
+                    state_after: D3D12_RESOURCE_STATE_PRESENT,
+                    _pad: 0,
+                };
+                barrier_fn(list, 1, addr_of!(to_present));
+
+                let lc: ListCloseFn = vtbl_fn(list, 9);
+                let _ = lc(list);
+                let exec: ExecListsFn = vtbl_fn(queue, 10);
+                exec(queue, 1, addr_of!(list));
+
+                let present: PresentFn = vtbl_fn(sc, 8);
+                let sync_interval = u32::from(self.swapchain_vsync);
+                let hr = present(sc, sync_interval, 0);
+                let wait_res = self.wait_for_gpu_idle(next_fence_value);
+                com_release(backbuffer);
+                com_release(upload_res);
+                wait_res?;
+                hr
+            };
+
+            if present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET {
+                return Err(RhiError::DeviceLost);
+            }
+            Ok(next_fence_value)
+        }
     }
 
     impl Drop for Dx12HardwareRuntime {
@@ -706,6 +1104,7 @@ mod imp {
     use super::{DeviceCapabilities, RhiError, SurfaceDesc};
 
     pub(crate) struct Dx12HardwareRuntime {
+        pub(crate) tearing_supported: bool,
         pub(crate) adapter_name: String,
         pub(crate) vendor_id: u32,
         pub(crate) device_id: u32,
@@ -727,6 +1126,16 @@ mod imp {
         }
 
         pub(crate) fn submit_frame(&mut self, next_fence_value: u64) -> Result<u64, RhiError> {
+            Ok(next_fence_value)
+        }
+
+        pub(crate) fn present_rgba8_frame(
+            &mut self,
+            _src_w: u32,
+            _src_h: u32,
+            _rgba8: &[u8],
+            next_fence_value: u64,
+        ) -> Result<u64, RhiError> {
             Ok(next_fence_value)
         }
     }

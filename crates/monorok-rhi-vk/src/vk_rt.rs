@@ -637,6 +637,178 @@ impl VulkanHardwareRuntime {
     }
 
     #[allow(clippy::too_many_lines)]
+    pub(crate) fn render_hardware_rt_frame(
+        &mut self,
+        spirv_bytes: &[u8],
+        entry_point: &str,
+        view_uniform_bytes: &[u8],
+        pixel_count: u32,
+        instance_transforms_and_ids: &[([[f32; 4]; 3], u32)],
+        next_timeline_value: u64,
+    ) -> Result<Vec<u8>, RhiError> {
+        // Canonical unit-cube BLAS (`[-0.5..+0.5]^3`, 12 triangles ordered +Z, -Z, +X, -X, +Y, -Y).
+        const CUBE_VERTS: [[f32; 3]; 8] = [
+            [-0.5, -0.5, 0.5],
+            [0.5, -0.5, 0.5],
+            [0.5, 0.5, 0.5],
+            [-0.5, 0.5, 0.5],
+            [-0.5, -0.5, -0.5],
+            [0.5, -0.5, -0.5],
+            [0.5, 0.5, -0.5],
+            [-0.5, 0.5, -0.5],
+        ];
+        const CUBE_INDICES: [u32; 36] = [
+            0, 1, 2, 0, 2, 3, // +Z
+            5, 4, 7, 5, 7, 6, // -Z
+            1, 5, 6, 1, 6, 2, // +X
+            4, 0, 3, 4, 3, 7, // -X
+            3, 2, 6, 3, 6, 7, // +Y
+            4, 5, 1, 4, 1, 0, // -Y
+        ];
+        let rt = self.load_rt_fns().ok_or(RhiError::BackendInitFailed)?;
+        if spirv_bytes.len() % 4 != 0 || pixel_count == 0 || view_uniform_bytes.is_empty() {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        // SAFETY: `CUBE_VERTS` and `CUBE_INDICES` are static POD arrays.
+        let (vtx_bytes, idx_bytes) = unsafe {
+            (
+                std::slice::from_raw_parts(
+                    CUBE_VERTS.as_ptr().cast::<u8>(),
+                    size_of::<[[f32; 3]; 8]>(),
+                ),
+                std::slice::from_raw_parts(
+                    CUBE_INDICES.as_ptr().cast::<u8>(),
+                    size_of::<[u32; 36]>(),
+                ),
+            )
+        };
+        let (vtx_buf, vtx_mem, vtx_addr) = self.create_bda_buffer(
+            &rt,
+            vtx_bytes.len() as u64,
+            VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            Some(vtx_bytes),
+        )?;
+        let (idx_buf, idx_mem, idx_addr) = self.create_bda_buffer(
+            &rt,
+            idx_bytes.len() as u64,
+            VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            Some(idx_bytes),
+        )?;
+
+        let blas_geom = VkAsGeometryKHR {
+            s_type: STYPE_AS_GEOMETRY_KHR,
+            p_next: null(),
+            geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+            geometry: VkAsGeometryDataKHR {
+                triangles: VkAsGeometryTrianglesDataKHR {
+                    s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
+                    p_next: null(),
+                    vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
+                    vertex_data: vtx_addr,
+                    vertex_stride: 12,
+                    max_vertex: 7,
+                    index_type: VK_INDEX_TYPE_UINT32,
+                    index_data: idx_addr,
+                    transform_data: 0,
+                },
+            },
+            flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
+        };
+        let (blas, blas_buf, blas_mem, blas_addr) =
+            self.build_single_as(&rt, VK_AS_TYPE_BOTTOM_LEVEL_KHR, &blas_geom, 12)?;
+
+        let mut vk_instances = Vec::with_capacity(1 + instance_transforms_and_ids.len());
+        // Instance 0: checkerboard ground slab (`80m x 0.2m x 80m` centered at `y = -0.1`).
+        vk_instances.push(VkAsInstanceKHR {
+            transform: [
+                [80.0, 0.0, 0.0, 0.0],
+                [0.0, 0.2, 0.0, -0.1],
+                [0.0, 0.0, 80.0, 0.0],
+            ],
+            instance_custom_index_and_mask: 0xFF00_0000,
+            instance_sbt_offset_and_flags: VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR
+                << 24,
+            acceleration_structure_reference: blas_addr,
+        });
+        for &(tr3x4, custom_id) in instance_transforms_and_ids {
+            vk_instances.push(VkAsInstanceKHR {
+                transform: tr3x4,
+                instance_custom_index_and_mask: 0xFF00_0000 | (custom_id & 0x00FF_FFFF),
+                instance_sbt_offset_and_flags:
+                    VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR << 24,
+                acceleration_structure_reference: blas_addr,
+            });
+        }
+
+        // SAFETY: `vk_instances` is a contiguous `#[repr(C)]` slice of 64-byte `VkAsInstanceKHR` structs.
+        let inst_bytes = unsafe {
+            std::slice::from_raw_parts(
+                vk_instances.as_ptr().cast::<u8>(),
+                vk_instances.len() * size_of::<VkAsInstanceKHR>(),
+            )
+        };
+        let (inst_buf, inst_mem, inst_addr) = self.create_bda_buffer(
+            &rt,
+            inst_bytes.len() as u64,
+            VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            Some(inst_bytes),
+        )?;
+        let tlas_geom = VkAsGeometryKHR {
+            s_type: STYPE_AS_GEOMETRY_KHR,
+            p_next: null(),
+            geometry_type: VK_GEOMETRY_TYPE_INSTANCES_KHR,
+            geometry: VkAsGeometryDataKHR {
+                instances: VkAsGeometryInstancesDataKHR {
+                    s_type: STYPE_AS_GEOMETRY_INSTANCES_DATA_KHR,
+                    p_next: null(),
+                    array_of_pointers: 0,
+                    data: inst_addr,
+                },
+            },
+            flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
+        };
+        let (tlas, tlas_buf, tlas_mem, _) = self.build_single_as(
+            &rt,
+            VK_AS_TYPE_TOP_LEVEL_KHR,
+            &tlas_geom,
+            vk_instances.len() as u32,
+        )?;
+
+        let packed_res = self.dispatch_ray_query_compute(
+            spirv_bytes,
+            entry_point,
+            tlas,
+            view_uniform_bytes,
+            pixel_count,
+            next_timeline_value,
+        );
+
+        // SAFETY: Waits for GPU idle and destroys TLAS, BLAS, and geometry/instance buffers.
+        unsafe {
+            let _ = (self.dev_fns.device_wait_idle)(self.device);
+            (rt.destroy_as)(self.device, tlas, null());
+            (rt.destroy_as)(self.device, blas, null());
+            for (b, m) in [
+                (tlas_buf, tlas_mem),
+                (inst_buf, inst_mem),
+                (blas_buf, blas_mem),
+                (idx_buf, idx_mem),
+                (vtx_buf, vtx_mem),
+            ] {
+                (self.dev_fns.destroy_buffer)(self.device, b, null());
+                (self.dev_fns.free_memory)(self.device, m, null());
+            }
+        }
+
+        let packed = packed_res?;
+        let mut rgba8 = Vec::with_capacity(packed.len() * 4);
+        for px in packed {
+            rgba8.extend_from_slice(&px.to_le_bytes());
+        }
+        Ok(rgba8)
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn dispatch_ray_query_compute(
         &mut self,
         spirv_bytes: &[u8],
