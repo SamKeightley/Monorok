@@ -6,8 +6,9 @@
 pub mod serialization;
 
 pub use serialization::{
-    deserialize_scene_from_mrks, instantiate_prefab_with_overrides, serialize_scene_to_mrks,
-    PrefabPropertyOverride, SaveGameData, SaveMigrationRegistry,
+    decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload,
+    instantiate_prefab_with_overrides, serialize_scene_to_mrks, PrefabPropertyOverride,
+    SaveGameData, SaveMigrationRegistry,
 };
 
 use std::error::Error;
@@ -508,6 +509,11 @@ mod tests {
         assert_eq!(restored.name, "Sanctuary");
         assert_eq!(restored.nodes().len(), 2);
         assert!((restored.nodes()[1].local_transform.position.x - 3.0).abs() < 1e-3);
+
+        let bin = encode_scene_binary_payload(&scene);
+        let bin_restored = decode_scene_binary_payload(&bin).unwrap();
+        assert_eq!(bin_restored.name, "Sanctuary");
+        assert_eq!(bin_restored.nodes().len(), 2);
 
         let mut reg = SaveMigrationRegistry::new(3);
         reg.register_step(1, |map| {

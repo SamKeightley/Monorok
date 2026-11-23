@@ -5,6 +5,7 @@
 
 pub mod codecs;
 pub mod gltf_mesh;
+pub mod hdr_bc6h;
 pub mod pack_archive;
 pub mod png_bc7;
 
@@ -15,6 +16,10 @@ pub use codecs::{
 pub use gltf_mesh::{
     encode_glb_mesh, extract_glb_mesh, pack_meshlet_set_binary, unpack_meshlet_set_binary,
     ExtractedGlbMesh,
+};
+pub use hdr_bc6h::{
+    compress_hdr_to_bc6h_uf16, decode_radiance_hdr, encode_radiance_hdr, f32_to_uf16_bits,
+    uf16_bits_to_f32,
 };
 pub use pack_archive::{
     lz4_compress, lz4_decompress, AsyncStreamingQueue, MrkPackArchive, MrkPackBuilder,
@@ -47,6 +52,7 @@ pub enum AssetKind {
     CompiledShaderBlob = 3,
     AudioStreamBank = 4,
     SceneBinary = 5,
+    SkeletonClip = 6,
 }
 
 impl AssetKind {
@@ -58,6 +64,7 @@ impl AssetKind {
             3 => Some(Self::CompiledShaderBlob),
             4 => Some(Self::AudioStreamBank),
             5 => Some(Self::SceneBinary),
+            6 => Some(Self::SkeletonClip),
             _ => None,
         }
     }
@@ -713,5 +720,15 @@ mod tests {
         stream_q.enqueue(id_far, 2, 0.05);
         stream_q.enqueue(id_near, 0, 0.85);
         assert_eq!(stream_q.pop_highest_priority().unwrap().asset_id, id_near);
+
+        // 4. Radiance `.hdr` RGBE roundtrip & `BC6H` UF16 HDR skybox compression (`AST-001`, `AST-003`).
+        let hdr_px = vec![Vec3::new(12.5, 4.0, 0.75); 16];
+        let rgbe = encode_radiance_hdr(4, 4, &hdr_px);
+        let (hw, hh, decoded_hdr) = decode_radiance_hdr(&rgbe).unwrap();
+        assert_eq!((hw, hh), (4, 4));
+        assert!((decoded_hdr[0].x - 12.5).abs() < 0.25);
+        let bc6h = compress_hdr_to_bc6h_uf16(4, 4, &decoded_hdr);
+        assert_eq!(bc6h.len(), 16);
+        assert!((uf16_bits_to_f32(f32_to_uf16_bits(12.5)) - 12.5).abs() < 0.02);
     }
 }
