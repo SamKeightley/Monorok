@@ -12,6 +12,7 @@
 //! - Mermaid graph visualization export (`RG-008`).
 
 pub mod high_end;
+pub mod large_world;
 pub mod lighting;
 pub mod modern;
 pub mod software_presenter;
@@ -32,7 +33,8 @@ pub use modern::{
     OverlayTelemetry, VisibilityId64,
 };
 pub use software_presenter::{
-    composite_ui_overlays_rgba8, render_world_rgba8_frame, PresenterViewDesc, UiOverlayQuad,
+    composite_3d_gizmo_axes_rgba8, composite_ui_overlays_rgba8, render_world_rgba8_frame,
+    PresenterViewDesc, UiOverlayQuad,
 };
 pub use svgf::{SvgfDenoiser, SvgfPixelSample};
 pub use upscaler_post::{

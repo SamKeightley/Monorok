@@ -630,6 +630,7 @@ pub struct World {
     entity_stable_ids: SparseSet<StableId>,
     pub transforms: SparseSet<Transform>,
     pub previous_transforms: SparseSet<PreviousTransform>,
+    pub world_positions_64: SparseSet<monorok_core::WorldPos64>,
     pub velocities: SparseSet<Velocity>,
     pub physics_bodies: SparseSet<PhysicsBody>,
     pub renderables: SparseSet<Renderable>,
@@ -732,6 +733,7 @@ impl World {
 
         self.transforms.remove(entity);
         self.previous_transforms.remove(entity);
+        self.world_positions_64.remove(entity);
         self.velocities.remove(entity);
         self.physics_bodies.remove(entity);
         self.renderables.remove(entity);
@@ -970,6 +972,12 @@ impl World {
                 hasher.write_quat(t.rotation);
                 hasher.write_vec3(t.scale);
             }
+            if let Some(wp) = self.world_positions_64.get(entity) {
+                hasher.write_u64(wp.sector_x as u64);
+                hasher.write_u64(wp.sector_y as u64);
+                hasher.write_u64(wp.sector_z as u64);
+                hasher.write_vec3(wp.local);
+            }
             if let Some(v) = self.velocities.get(entity) {
                 hasher.write_vec3(v.linear);
                 hasher.write_quantized_f32(v.angular_y);
@@ -999,6 +1007,7 @@ impl World {
             entity_stable_ids: self.entity_stable_ids.clone(),
             transforms: self.transforms.clone(),
             previous_transforms: self.previous_transforms.clone(),
+            world_positions_64: self.world_positions_64.clone(),
             velocities: self.velocities.clone(),
             physics_bodies: self.physics_bodies.clone(),
             renderables: self.renderables.clone(),
@@ -1020,6 +1029,7 @@ impl World {
         self.entity_stable_ids = snap.entity_stable_ids;
         self.transforms = snap.transforms;
         self.previous_transforms = snap.previous_transforms;
+        self.world_positions_64 = snap.world_positions_64;
         self.velocities = snap.velocities;
         self.physics_bodies = snap.physics_bodies;
         self.renderables = snap.renderables;
@@ -1044,6 +1054,7 @@ pub struct WorldSnapshot {
     entity_stable_ids: SparseSet<StableId>,
     pub transforms: SparseSet<Transform>,
     pub previous_transforms: SparseSet<PreviousTransform>,
+    pub world_positions_64: SparseSet<monorok_core::WorldPos64>,
     pub velocities: SparseSet<Velocity>,
     pub physics_bodies: SparseSet<PhysicsBody>,
     pub renderables: SparseSet<Renderable>,
