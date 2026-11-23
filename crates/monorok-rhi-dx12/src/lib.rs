@@ -232,7 +232,18 @@ impl Dx12Device {
         guard.attach_surface(surface)
     }
 
-    /// Submits and presents an sRGB `rgba8` (`width * height * 4`) frame on the DirectX 12 swapchain (`GPU-002`).
+    /// Returns whether the DXGI display subsystem supports Variable Refresh Rate (`ALLOW_TEARING`, `GPU-010`).
+    #[must_use]
+    pub fn vrr_tearing_supported(&self) -> bool {
+        self.hardware
+            .as_ref()
+            .and_then(|h| h.lock().ok().map(|g| g.tearing_supported))
+            .unwrap_or(false)
+    }
+
+    /// Uploads an sRGB `rgba8` (`width * height * 4`) framebuffer into a 256B-aligned
+    /// `D3D12_HEAP_TYPE_UPLOAD` buffer, copies it into the current `IDXGISwapChain3` backbuffer via
+    /// `ID3D12GraphicsCommandList::CopyTextureRegion`, and presents (`GPU-002`, `GPU-010`).
     ///
     /// # Errors
     /// Returns [`RhiError`] on invalid framebuffer dimensions or `DXGI_ERROR_DEVICE_REMOVED`.
@@ -245,10 +256,17 @@ impl Dx12Device {
         if width == 0 || height == 0 || rgba8.len() < (width * height * 4) as usize {
             return Err(RhiError::InvalidDescriptorSlot);
         }
-        let mut enc = self.begin_frame();
-        enc.begin_pass("Dx12SwapchainBlitPresent", HardwareQueue::Graphics);
-        enc.end_pass();
-        self.submit_and_present(enc)
+        self.fence_counter += 1;
+        self.breadcrumbs.record(
+            self.fence_counter,
+            "Dx12SwapchainCopyPresent",
+            HardwareQueue::Graphics,
+        );
+        if let Some(hw) = &self.hardware {
+            let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+            return guard.present_rgba8_frame(width, height, rgba8, self.fence_counter);
+        }
+        Ok(self.fence_counter)
     }
 }
 
@@ -388,13 +406,12 @@ mod tests {
             })
             .unwrap();
 
+            let sample_fb = vec![180u8; 64 * 36 * 4];
             for expected_fence in 1..=3 {
-                let mut enc = dx12.begin_frame();
-                enc.begin_pass("Dx12SwapchainPresent", HardwareQueue::Graphics);
-                enc.end_pass();
-                let f = dx12.submit_and_present(enc).unwrap();
+                let f = dx12.present_rgba8_frame(64, 36, &sample_fb).unwrap();
                 assert_eq!(f, expected_fence);
             }
+            let _vrr = dx12.vrr_tearing_supported();
             assert_eq!(dx12.device_removed_hresult(), 0);
         }
     }

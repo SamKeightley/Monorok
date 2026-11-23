@@ -16,6 +16,7 @@ pub mod lighting;
 pub mod modern;
 pub mod software_presenter;
 pub mod svgf;
+pub mod upscaler_post;
 
 pub use high_end::{
     AccelStructureManager, BlasId, BlasRecord, GpuDagNode, GpuLightCandidate, LodCutSelection,
@@ -30,8 +31,14 @@ pub use modern::{
     compute_uv_motion_vector, halton_taa_jitter_ndc, DiagnosticOverlay, HiZMipLevel, HiZPyramid,
     OverlayTelemetry, VisibilityId64,
 };
-pub use software_presenter::{render_world_rgba8_frame, PresenterViewDesc, UiOverlayQuad};
+pub use software_presenter::{
+    composite_ui_overlays_rgba8, render_world_rgba8_frame, PresenterViewDesc, UiOverlayQuad,
+};
 pub use svgf::{SvgfDenoiser, SvgfPixelSample};
+pub use upscaler_post::{
+    compute_coc_radius_px, ColorGradingLut3D, FsrTemporalUpscaler, PostProcessSettings,
+    PostProcessStack, TemporalUpscaler, UpscaleInput,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -1151,5 +1158,74 @@ mod tests {
         assert!(p.dirty);
         vsm.mark_clean(64, 64);
         assert_eq!(vsm.invalidate_world_sphere(Vec3::ZERO, 2.5), 1);
+    }
+
+    #[test]
+    fn fsr_temporal_upscaler_clips_ghosting_and_post_process_stack_applies_bloom_dof_lut() {
+        use monorok_core::{Vec2, Vec3};
+
+        // 1. Upscale 8x8 -> 16x16 with YCoCg ghosting rejection (`REN-M06`).
+        let mut fsr = FsrTemporalUpscaler::new(16, 16);
+        let bright_frame = vec![Vec3::new(10.0, 8.0, 6.0); 64];
+        let dark_frame = vec![Vec3::new(0.2, 0.2, 0.2); 64];
+        let zero_mv = vec![Vec2::ZERO; 64];
+
+        let up1 = fsr.upscale_frame(&UpscaleInput {
+            render_width: 8,
+            render_height: 8,
+            linear_hdr: &bright_frame,
+            motion_vectors_uv: &zero_mv,
+            jitter_offset_px: Vec2::new(0.25, -0.25),
+            reset_history: true,
+        });
+        assert_eq!(up1.len(), 256);
+        assert!(up1[120].x > 8.0);
+
+        // Sudden disocclusion to uniform `0.2` must clip stale `10.0` history via 3x3 YCoCg AABB!
+        let up2 = fsr.upscale_frame(&UpscaleInput {
+            render_width: 8,
+            render_height: 8,
+            linear_hdr: &dark_frame,
+            motion_vectors_uv: &zero_mv,
+            jitter_offset_px: Vec2::new(-0.25, 0.25),
+            reset_history: false,
+        });
+        assert!((up2[120].x - 0.2).abs() < 0.05);
+
+        // 2. Full `PostProcessStack`: Bokeh DoF, Motion Blur, Dual-Kawase Bloom, AgX & 3D LUT (`REN-M07`).
+        let mut hdr = vec![Vec3::splat(0.1); 64];
+        hdr[3 * 8 + 3] = Vec3::new(18.0, 12.0, 4.0); // Emissive HDR sun/brazier pixel
+        let mut depths = vec![25.0f32; 64]; // Out-of-focus background (`focus = 5.0`)
+        depths[0] = 5.0; // In-focus foreground
+        let mvs = vec![Vec2::new(0.03, 0.0); 64];
+
+        let settings = PostProcessSettings {
+            bloom_enabled: true,
+            bloom_threshold: 1.0,
+            bloom_intensity: 0.25,
+            bloom_levels: 2,
+            dof_enabled: true,
+            focus_distance_m: 5.0,
+            aperture_f_stops: 1.8,
+            focal_length_mm: 50.0,
+            max_coc_px: 3.0,
+            motion_blur_enabled: true,
+            shutter_scale: 0.5,
+            motion_blur_taps: 5,
+            exposure_ev100: 1.0,
+            tonemap: TonemapOperator::AgX,
+        };
+        assert!(compute_coc_radius_px(5.0, &settings) < 1e-4);
+        assert!(compute_coc_radius_px(25.0, &settings) > 1.0);
+
+        let stack = PostProcessStack::new(
+            settings,
+            ColorGradingLut3D::cinematic_warm_contrast(1.15, 0.5),
+        );
+        let ldr = stack.evaluate(8, 8, &hdr, &depths, &mvs);
+        assert_eq!(ldr.len(), 64);
+        // Neighboring pixel `(4, 3)` receives Dual-Kawase bloom + bokeh + motion blur energy!
+        assert!(ldr[3 * 8 + 4].x > ldr[0].x);
+        assert!(ldr.iter().all(|c| c.x >= 0.0 && c.x <= 1.0));
     }
 }

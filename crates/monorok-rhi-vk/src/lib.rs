@@ -18,6 +18,34 @@ pub struct GpuRayQueryProbe {
     pub t_max: f32,
 }
 
+/// 96-byte `#[repr(C)]` camera/sun uniform matching `FullscreenRtViewUniforms` in
+/// `shaders/solari_fullscreen_rt.slang` (`REN-H06`, `D-014`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuFullscreenRtView {
+    pub width: u32,
+    pub height: u32,
+    pub selected_custom_index: u32,
+    pub fov_tan_half: f32,
+    pub camera_eye: [f32; 3],
+    pub aspect: f32,
+    pub camera_forward: [f32; 3],
+    pub pad0: f32,
+    pub camera_right: [f32; 3],
+    pub pad1: f32,
+    pub camera_up: [f32; 3],
+    pub pad2: f32,
+    pub to_sun: [f32; 3],
+    pub pad3: f32,
+}
+
+/// Row-major `3x4` affine instance transform + custom index for GPU `TLAS` construction (`REN-H06`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuRtInstanceDesc {
+    pub transform_3x4: [[f32; 4]; 3],
+    pub custom_index: u32,
+}
+
 use monorok_core::TypedArena;
 use monorok_rhi::{
     BackendApi, BufferBarrier, BufferDesc, BufferHandle, BufferTag, CommandEncoder,
@@ -307,6 +335,55 @@ impl Vulkan13Device {
         )
     }
 
+    /// Builds a multi-instance hardware `BLAS` + `TLAS` and renders a full-screen primary + shadow
+    /// ray-traced `RGBA8` image directly on the GPU's RT Cores (`shaders/solari_fullscreen_rt.slang`,
+    /// `REN-H06`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if hardware ray tracing is unavailable or dispatch fails.
+    #[cfg(target_os = "windows")]
+    pub fn render_hardware_rt_frame(
+        &mut self,
+        spirv_bytes: &[u8],
+        entry_point: &str,
+        view: &GpuFullscreenRtView,
+        instances: &[GpuRtInstanceDesc],
+    ) -> Result<Vec<u8>, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        let pixel_count = view.width.saturating_mul(view.height);
+        if pixel_count == 0 {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        // SAFETY: `GpuFullscreenRtView` is a 96-byte `#[repr(C, align(16))]` POD struct with explicit pad fields.
+        let view_bytes = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::addr_of!(*view).cast::<u8>(),
+                std::mem::size_of::<GpuFullscreenRtView>(),
+            )
+        };
+        let raw_instances: Vec<([[f32; 4]; 3], u32)> = instances
+            .iter()
+            .map(|i| (i.transform_3x4, i.custom_index))
+            .collect();
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "SolariFullscreenHardwareRt",
+            HardwareQueue::AsyncCompute,
+        );
+        let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        guard.render_hardware_rt_frame(
+            spirv_bytes,
+            entry_point,
+            view_bytes,
+            pixel_count,
+            &raw_instances,
+            self.timeline_semaphore,
+        )
+    }
+
     /// Uploads an sRGB `rgba8` (`width * height * 4`) framebuffer into the acquired `VkSwapchainKHR`
     /// image via `vkCmdCopyBufferToImage` (swizzling `RGBA -> BGRA` automatically when needed) and
     /// presents it (`PLAT-001`, `GPU-001`).
@@ -486,6 +563,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn verify_live_solari_rt_and_svgf(
         gpu: &mut Vulkan13Device,
         compiler: &mut SlangCompiler,
@@ -526,6 +604,26 @@ mod tests {
             .unwrap();
         assert!(denoised[0] > 500 && denoised[1] > 500);
 
+        let fsr_spv = compiler
+            .compile_file(
+                &shaders_dir.join("fsr_post_stack.slang"),
+                Some(shaders_dir),
+                "csFsrAndPostProcess",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        let fsr_rgba = gpu
+            .execute_spirv_cull_pass(
+                &fsr_spv.bytecode,
+                "csFsrAndPostProcess",
+                as_byte_slice(cam),
+                as_byte_slice(&noisy),
+                2,
+            )
+            .unwrap();
+        assert_eq!(fsr_rgba[0] >> 24, 255);
+
         if gpu.capabilities().hardware_ray_tracing {
             let rq_spv = compiler
                 .compile_file(
@@ -563,6 +661,53 @@ mod tests {
                 .unwrap();
             // Probe 0 hits the BLAS/TLAS triangle (0 = occluded), Probe 1 misses (1 = lit sky)!
             assert_eq!(rt_vis, vec![0, 1]);
+
+            let fs_spv = compiler
+                .compile_file(
+                    &shaders_dir.join("solari_fullscreen_rt.slang"),
+                    Some(shaders_dir),
+                    "csSolariFullscreenRt",
+                    ShaderStage::Compute,
+                    ShaderTarget::Spirv1_5,
+                )
+                .unwrap();
+            let fs_view = GpuFullscreenRtView {
+                width: 32,
+                height: 18,
+                selected_custom_index: 1,
+                fov_tan_half: (60.0_f32.to_radians() * 0.5).tan(),
+                camera_eye: [0.0, 1.5, 5.0],
+                aspect: 32.0 / 18.0,
+                camera_forward: [0.0, -0.15, -0.988_686],
+                pad0: 0.0,
+                camera_right: [1.0, 0.0, 0.0],
+                pad1: 0.0,
+                camera_up: [0.0, 0.988_686, -0.15],
+                pad2: 0.0,
+                to_sun: [0.45, 0.78, 0.43],
+                pad3: 0.0,
+            };
+            let fs_inst = [GpuRtInstanceDesc {
+                transform_3x4: [
+                    [1.5, 0.0, 0.0, 0.0],
+                    [0.0, 1.5, 0.0, 1.0],
+                    [0.0, 0.0, 1.5, 0.0],
+                ],
+                custom_index: 1,
+            }];
+            let rt_rgba = gpu
+                .render_hardware_rt_frame(
+                    &fs_spv.bytecode,
+                    "csSolariFullscreenRt",
+                    &fs_view,
+                    &fs_inst,
+                )
+                .unwrap();
+            assert_eq!(rt_rgba.len(), 32 * 18 * 4);
+            // Center pixel hits the orange/gold-highlighted cube; top-left hits blue sky!
+            let center_off = (9 * 32 + 16) * 4;
+            assert!(rt_rgba[center_off] > rt_rgba[center_off + 2]);
+            assert!(rt_rgba[2] > rt_rgba[0]);
         }
     }
 
