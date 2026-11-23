@@ -89,6 +89,8 @@ dependencies = [
  "monorok-scene",
  "monorok-script",
  "monorok-shader",
+ "monorok-studio",
+ "monorok-ui",
 ]
 
 [[package]]
@@ -114,6 +116,7 @@ name = "monorok-jolt"
 version = "0.2.0"
 dependencies = [
  "monorok-core",
+ "monorok-ecs",
 ]
 
 [[package]]

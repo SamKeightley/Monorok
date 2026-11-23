@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | v1.0-rc1 — Complete 22-Crate M0–M4 Implementation: Live DX12U + Vulkan 1.3 + Win32 (`mmap`/Overlapped IO) + WASAPI HALs, Luau DAP + LZ4 `.mrkpak`/BC6H/BC7, `monorok-studio` & PIE, and `Lite`/`Modern`/`HighEnd` (`MeshletLodDag` + `ReSTIR`) |
+| Status | v1.0 — Complete 22-Crate M0–M4 Shipping Specification: Bevy + Solari + Avian Full Replacement (`D-014`), Live Hardware `VK_KHR_ray_query` `BLAS`/`TLAS` + `SVGF` Denoiser, 6-DOF Physics, Luau/C#/WIT Bindings (`D-015`), and `monorok-studio` Live Desktop Window |
 | Owner | Sam |
 | Created | 2026-11-11 |
 | Updated | 2026-11-23 |
@@ -102,6 +102,8 @@ Monorok/
   api/
     engine.schema.toml        Single source of truth for script bindings & docs (SCR-002)
     monorok.d.luau            Generated strict Luau autocomplete declarations (SCR-009)
+    monorok_bindings.cs       Generated C# P/Invoke bindings for Unity/.NET migration (SCR-013)
+    monorok.wit               Generated WebAssembly Component Model WIT interface (SCR-012)
   docs/
     SCRIPT_API.md             Generated script API reference documentation (SCR-002)
   shaders/
@@ -113,6 +115,8 @@ Monorok/
     sky_post.slang            Rayleigh/Mie sky, height fog & AgX/ACES display mapping (REN-M07, REN-M08)
     dag_lod_select.slang      Crack-free monotonic Meshlet DAG LOD cut kernel (REN-H01)
     restir_di_gi.slang        Spatiotemporal ReSTIR DI/GI reservoir resampling kernel (REN-H02..H04)
+    solari_rayquery.slang     Hardware VK_KHR_ray_query BLAS/TLAS inline RT Core visibility pass (REN-H06)
+    solari_svgf_denoise.slang Spatiotemporal Variance-Guided Filtering (SVGF) à-trous denoiser (REN-H06)
   crates/
     monorok-core/             Core: FixedClock, Handle<T>/RawHandle/StableId, FrameArena,
                               FixedPool, JobPool/TaskGraph (RW hazards), Profiler, MemoryBudgetTracker
@@ -569,3 +573,4 @@ Runtime crates currently compile with **zero external crates (`std` only)**. As 
 | 0.5 | 2026-11-23 | Completed M3, M4, and remaining M0–M2 specification goals across all 22 workspace crates: live DirectX 12 Ultimate HAL (`dxgi.dll` + `d3d12.dll` + `CreateSwapChainForHwnd` + DXR/MeshShader/VRS feature queries + `GetDeviceRemovedReason` `GPU-002`, `RES-001`), Luau numeric `for`/`break` + Debug Adapter Protocol `DapDebugSession` (`SCR-001`, `SCR-008`), `InputBuffer` + `CoyoteTimer` + keybinding import/export (`INP-002`, `INP-003`), clean-room LZ4 `.mrkpak` archives + `AsyncStreamingQueue` (`AST-008`, `AST-009`), node-based `MaterialGraph` -> Slang -> SPIR-V (`SHD-006`), `BlendSpace1D` + inertialization + damped Look-At (`ANIM-002`, `ANIM-004`), Daltonization LUTs + `CaptionQueue` (`A11Y-002`), `monorok-studio` visual editor & instant Play-in-Editor (`TOOL-003`..`TOOL-005`), and `HighEnd` crack-free `MeshletLodDag`, `AccelStructureManager`, `WorldRadianceCache`, and live GPU `ReSTIR` compute shaders (`REN-H01`..`REN-H05`). |
 | 1.0-rc1 | 2026-11-23 | Completed full line-by-line specification audit: Win32 `MemoryMappedFile` + `OverlappedFileReader` (`PLAT-006`), `MemoryBudgetTracker` (`MEM-004`), `TaskGraph` read/write hazard wave synthesis (`JOB-002`), `Profiler` Tracy CSV export (`PROF-003`), `GpuHeapSubAllocator` (`GPU-005`), PCI/driver-keyed `.mrkpso` disk shader cache (`GPU-011`), live Vulkan 1.3 `VkQueryPool` hardware GPU timestamps (`PROF-002`), `RenderQualitySettings` + AgX/ACES + `ShProbe9` + `ClusteredLightGrid` + `VirtualShadowMapCache` + sky/fog (`REN-004`..`REN-M08`), `sweep_sphere` + Möller–Trumbore trimesh raycasts (`PHY-001`), UAX #9 `BiDi` runs + nine-slice sprites + pluralization (`TXT-001`, `REN-L01`, `A11Y-001`), `BlendSpace2D` + `BoneMask` + root motion (`ANIM-002`), binary `SceneBinary` `.mrk` scenes (`SER-001`), Radiance `.hdr` + `BC6H` UF16 compression (`AST-001`, `AST-003`), and `world.translate` schema parity (`API-005`). |
 | 1.0-rc2 | 2026-11-23 | Recorded `D-014` & `D-015` (resolving `Q-01` & `Q-02`): Monorok targets full replacement of **Bevy + Bevy Solari + Avian** across Sam's existing games while providing first-class onboarding for **Unreal**, **Unity**, and **Godot** developers; added `ENT-008`..`ENT-010` (Resources, Events, Plugins & States), `REN-H06` (live hardware RT `BLAS`/`TLAS` + inline `RayQuery` Solari replacement), `PHY-004`..`PHY-007` (6-DOF rotational inertia, `CollisionLayers`, `Sensor` events, filtered `SpatialQuery`, hinge/fixed/spherical/prismatic joints, and automatic ECS↔Physics sync), and promoted `SCR-013` (schema-generated C# bindings for Unity/Godot migrants). |
+| 1.0 | 2026-11-23 | Implemented and hardware-verified all `D-014` & `D-015` requirements: typed `World` singleton `ResourceStore` + double-buffered `Events<E>` + `ArchetypeFilter` (`ENT-008`, `ENT-010`), composable `Plugin` + `StateMachine<S>` (`OnEnter`/`OnExit`/`RunIfInState`) + `spawn_glb_bundle` (`ENT-009`, `ENT-010`), full 6-DOF rotational inertia (`Mat3`) + `CollisionLayers` + `Sensor` + `CollisionEvent` + filtered `SpatialQuery` + `Fixed`/`Spherical`/`Revolute`/`Prismatic` joints + `PhysicsSyncBridge` (`PHY-004`..`PHY-007`), `api/monorok_bindings.cs` + `api/monorok.wit` + `CSharpHostBridge` (`SCR-012`, `SCR-013`), live hardware `VkAccelerationStructureKHR` `BLAS`/`TLAS` + `VK_KHR_ray_query` RT Core execution + `SvgfDenoiser` (`REN-H06`), and live swapchain RGBA8 3D/UI framebuffer blitting + `monorok-cli studio` desktop window (`TOOL-003`..`TOOL-005`). |

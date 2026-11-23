@@ -6,7 +6,7 @@
 //! Accessible Flexbox UI + Closed Captions, Luau VM (`for` loops), `HighEnd` Meshlet DAG +
 //! `ReSTIR` GI/DI + `BLAS`/`TLAS`, Vulkan 1.3 + DirectX 12 Ultimate HALs, and FNV-1a Replay.
 
-use monorok::{Engine, EngineContext, Game, SceneEnvironment};
+use monorok::{AppBuilder, Engine, EngineContext, Game, Plugin, SceneEnvironment};
 use monorok_anim::{solve_damped_look_at_quat, solve_two_bone_ik_positions};
 use monorok_assets::{
     build_meshlets, compress_hdr_to_bc6h_uf16, cook_png_to_mipmapped_bc7_mrk, decode_radiance_hdr,
@@ -28,13 +28,13 @@ use monorok_input::{
     ActionId, ActionKind, ActionMap, CoyoteTimer, GamepadAxis, InputBuffer, InputSource, KeyCode,
     MouseButton, RawInputState,
 };
-use monorok_jolt::{BodyHandle, CharacterController, JoltWorld, RigidBodyDesc};
+use monorok_jolt::{BodyHandle, CharacterController, JoltWorld, PhysicsSyncBridge, RigidBodyDesc};
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
 use monorok_render::{
     AccelStructureManager, DiagnosticOverlay, FrameGraph, HiZPyramid, MeshletLodDag,
     OverlayTelemetry, RenderExtractPacket, RenderQualitySettings, RenderTier, RestirReservoir,
-    RestirSample, ShProbe9, TlasInstance, VirtualShadowMapCache, VisibilityId64,
-    WorldRadianceCache,
+    RestirSample, ShProbe9, SvgfDenoiser, SvgfPixelSample, TlasInstance, VirtualShadowMapCache,
+    VisibilityId64, WorldRadianceCache,
 };
 use monorok_replay::ReplayLog;
 use monorok_rhi::{GpuHeapSubAllocator, GraphicsDevice};
@@ -44,7 +44,7 @@ use monorok_scene::{
     decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload, SceneId,
     SceneManager,
 };
-use monorok_script::{LuauValue, LuauVm, SandboxPolicy};
+use monorok_script::{CSharpHostBridge, FfiVec3, LuauValue, LuauVm, SandboxPolicy};
 use monorok_shader::{MaterialAsset, MaterialGraph, MaterialNode};
 use monorok_studio::StudioEditor;
 use monorok_ui::{
@@ -104,6 +104,16 @@ fn configure_action_map() -> ActionMap {
         1.0,
     );
     map
+}
+
+struct BastionTelemetryPlugin;
+impl Plugin for BastionTelemetryPlugin {
+    fn build(&self, app: &mut AppBuilder) {
+        app.add_system(
+            monorok_ecs::ScheduleStage::FixedUpdate,
+            PhysicsSyncBridge::default(),
+        );
+    }
 }
 
 fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
@@ -191,6 +201,30 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
     let _ = RenderQualitySettings::default().scaled_render_extent(3840, 2160);
     let mut vsm_cache = VirtualShadowMapCache::default();
     let _ = vsm_cache.request_page(64, 64);
+
+    // Exercise v1.0 Solari SVGF denoiser, Bevy Plugin/AppBuilder, Avian PhysicsSyncBridge, and C# host bridge.
+    let mut svgf = SvgfDenoiser::new(2, 2);
+    let _ = svgf.denoise_frame(
+        &[SvgfPixelSample {
+            radiance: Vec3::splat(1.2),
+            linear_depth: 4.0,
+            normal: Vec3::Z,
+            roughness: 0.4,
+        }; 4],
+        2,
+    );
+    let mut plugin_app = AppBuilder::new();
+    plugin_app.add_plugin(&BastionTelemetryPlugin);
+    let cs_ent = CSharpHostBridge::world_spawn(
+        &mut plugin_app.world,
+        FfiVec3 {
+            x: 0.0,
+            y: 2.0,
+            z: 0.0,
+        },
+    );
+    let _ = CSharpHostBridge::world_despawn(&mut plugin_app.world, cs_ent);
+    plugin_app.step_frame(1.0 / 60.0);
 
     (clusters.len(), dag.nodes().len())
 }
