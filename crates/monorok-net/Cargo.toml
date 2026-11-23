@@ -1,0 +1,17 @@
+[package]
+name = "monorok-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+monorok-core = { workspace = true }
+monorok-ecs = { workspace = true }
+monorok-input = { workspace = true }
+monorok-jolt = { workspace = true }
+monorok-replay = { workspace = true }

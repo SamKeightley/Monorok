@@ -1,0 +1,283 @@
+//! GGPO-style deterministic rollback & fast-forward re-simulation session (`DET-001`..`DET-004`).
+
+use std::collections::{BTreeMap, VecDeque};
+
+use monorok_core::Fnv64Hasher;
+use monorok_ecs::{World, WorldSnapshot};
+use monorok_input::DeterministicInputFrame;
+use monorok_jolt::JoltWorld;
+use monorok_replay::ReplayLog;
+
+/// Configuration for a [`RollbackSession`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RollbackConfig {
+    pub player_count: u8,
+    pub max_rollback_ticks: usize,
+    pub input_delay_ticks: u64,
+}
+
+impl Default for RollbackConfig {
+    fn default() -> Self {
+        Self {
+            player_count: 2,
+            max_rollback_ticks: 12,
+            input_delay_ticks: 1,
+        }
+    }
+}
+
+/// Peer state-digest mismatch report emitted when two peers diverge on a confirmed tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesyncReport {
+    pub tick: u64,
+    pub local_digest: u64,
+    pub remote_digest: u64,
+}
+
+/// Telemetry returned by [`RollbackSession::advance_frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RollbackStepOutcome {
+    pub simulated_tick: u64,
+    pub rolled_back_from: Option<u64>,
+    pub resimulated_ticks: u64,
+    pub state_digest: u64,
+}
+
+#[derive(Clone, Debug)]
+struct SavedRollbackState {
+    tick: u64,
+    world: WorldSnapshot,
+    jolt: JoltWorld,
+    digest: u64,
+}
+
+/// Deterministic snapshot-ring rollback & input-prediction session over `World` + `JoltWorld`.
+#[derive(Clone, Debug)]
+pub struct RollbackSession {
+    pub config: RollbackConfig,
+    pub current_tick: u64,
+    pub total_rollbacks: u64,
+    pub total_resimulated_ticks: u64,
+    snapshots: VecDeque<SavedRollbackState>,
+    confirmed_inputs: BTreeMap<(u64, u8), DeterministicInputFrame>,
+    predicted_inputs: BTreeMap<(u64, u8), DeterministicInputFrame>,
+    earliest_mispredicted_tick: Option<u64>,
+}
+
+impl RollbackSession {
+    #[must_use]
+    pub fn new(config: RollbackConfig) -> Self {
+        Self {
+            config: RollbackConfig {
+                player_count: config.player_count.max(1),
+                max_rollback_ticks: config.max_rollback_ticks.max(2),
+                input_delay_ticks: config.input_delay_ticks,
+            },
+            current_tick: 0,
+            total_rollbacks: 0,
+            total_resimulated_ticks: 0,
+            snapshots: VecDeque::new(),
+            confirmed_inputs: BTreeMap::new(),
+            predicted_inputs: BTreeMap::new(),
+            earliest_mispredicted_tick: None,
+        }
+    }
+
+    /// Submits local player input, automatically applying `config.input_delay_ticks` and returning
+    /// recent confirmed frames for redundant UDP transmission.
+    pub fn submit_local_input(
+        &mut self,
+        player_id: u8,
+        mut frame: DeterministicInputFrame,
+        redundant_window: usize,
+    ) -> Vec<DeterministicInputFrame> {
+        let target_tick = self.current_tick + self.config.input_delay_ticks;
+        frame.tick = target_tick;
+        self.confirmed_inputs
+            .insert((target_tick, player_id), frame);
+
+        let win = redundant_window.clamp(1, 16) as u64;
+        let start = target_tick.saturating_sub(win - 1);
+        let mut bundle = Vec::new();
+        for t in start..=target_tick {
+            if let Some(f) = self.confirmed_inputs.get(&(t, player_id)) {
+                bundle.push(f.clone());
+            }
+        }
+        bundle
+    }
+
+    /// Integrates authoritative remote inputs; marks `earliest_mispredicted_tick` if any past
+    /// predicted input differed from the newly received authoritative frame.
+    pub fn receive_remote_inputs(&mut self, player_id: u8, frames: &[DeterministicInputFrame]) {
+        for frame in frames {
+            let key = (frame.tick, player_id);
+            if self.confirmed_inputs.contains_key(&key) {
+                continue;
+            }
+            if frame.tick < self.current_tick {
+                let mispredicted = self
+                    .predicted_inputs
+                    .get(&key)
+                    .is_none_or(|pred| !inputs_equivalent(pred, frame));
+                if mispredicted {
+                    self.earliest_mispredicted_tick = Some(
+                        self.earliest_mispredicted_tick
+                            .map_or(frame.tick, |prev| prev.min(frame.tick)),
+                    );
+                }
+            }
+            self.confirmed_inputs.insert(key, frame.clone());
+        }
+    }
+
+    fn gather_tick_inputs(&mut self, tick: u64) -> Vec<DeterministicInputFrame> {
+        let mut out = Vec::with_capacity(self.config.player_count as usize);
+        for pid in 0..self.config.player_count {
+            if let Some(conf) = self.confirmed_inputs.get(&(tick, pid)).cloned() {
+                self.predicted_inputs.insert((tick, pid), conf.clone());
+                out.push(conf);
+            } else {
+                // Predict by repeating the most recent confirmed or predicted frame for `pid`.
+                let mut predicted = (0..tick)
+                    .rev()
+                    .find_map(|prev_t| {
+                        self.confirmed_inputs
+                            .get(&(prev_t, pid))
+                            .or_else(|| self.predicted_inputs.get(&(prev_t, pid)))
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| empty_input_frame(tick));
+                predicted.tick = tick;
+                predicted.just_pressed_actions.clear();
+                predicted.just_released_actions.clear();
+                self.predicted_inputs.insert((tick, pid), predicted.clone());
+                out.push(predicted);
+            }
+        }
+        out
+    }
+
+    fn save_snapshot(&mut self, tick: u64, world: &World, jolt: &JoltWorld) -> u64 {
+        let digest = combined_world_jolt_digest(world, jolt);
+        let entry = SavedRollbackState {
+            tick,
+            world: world.capture_snapshot(),
+            jolt: jolt.clone(),
+            digest,
+        };
+        if let Some(pos) = self.snapshots.iter().position(|s| s.tick == tick) {
+            self.snapshots[pos] = entry;
+        } else {
+            self.snapshots.push_back(entry);
+            while self.snapshots.len() > self.config.max_rollback_ticks + 2 {
+                self.snapshots.pop_front();
+            }
+        }
+        digest
+    }
+
+    /// Executes any required rollback + fast-forward re-simulation, then steps `current_tick`.
+    pub fn advance_frame<F>(
+        &mut self,
+        world: &mut World,
+        jolt: &mut JoltWorld,
+        mut simulate_tick: F,
+    ) -> RollbackStepOutcome
+    where
+        F: FnMut(u64, &[DeterministicInputFrame], &mut World, &mut JoltWorld),
+    {
+        if self.snapshots.is_empty() {
+            self.save_snapshot(self.current_tick, world, jolt);
+        }
+
+        let mut rolled_back_from = None;
+        let mut resim_ticks = 0u64;
+
+        if let Some(rb_tick) = self.earliest_mispredicted_tick.take() {
+            if let Some(snap_idx) = self.snapshots.iter().position(|s| s.tick == rb_tick) {
+                let saved_world = self.snapshots[snap_idx].world.clone();
+                let saved_jolt = self.snapshots[snap_idx].jolt.clone();
+                world.restore_snapshot(saved_world);
+                *jolt = saved_jolt;
+                rolled_back_from = Some(rb_tick);
+                self.total_rollbacks += 1;
+
+                for t in rb_tick..self.current_tick {
+                    let inputs = self.gather_tick_inputs(t);
+                    simulate_tick(t, &inputs, world, jolt);
+                    self.save_snapshot(t + 1, world, jolt);
+                    resim_ticks += 1;
+                }
+                self.total_resimulated_ticks += resim_ticks;
+            }
+        }
+
+        let tick = self.current_tick;
+        let live_inputs = self.gather_tick_inputs(tick);
+        simulate_tick(tick, &live_inputs, world, jolt);
+        self.current_tick += 1;
+        let state_digest = self.save_snapshot(self.current_tick, world, jolt);
+
+        RollbackStepOutcome {
+            simulated_tick: tick,
+            rolled_back_from,
+            resimulated_ticks: resim_ticks,
+            state_digest,
+        }
+    }
+
+    /// Compares a peer's state digest at `tick` against our saved snapshot ring (`DET-003`).
+    ///
+    /// # Errors
+    /// Returns [`DesyncReport`] if both peers have simulated `tick` with differing digests.
+    pub fn verify_peer_digest(&self, tick: u64, remote_digest: u64) -> Result<bool, DesyncReport> {
+        let Some(saved) = self.snapshots.iter().find(|s| s.tick == tick) else {
+            return Ok(false);
+        };
+        if saved.digest == remote_digest {
+            Ok(true)
+        } else {
+            Err(DesyncReport {
+                tick,
+                local_digest: saved.digest,
+                remote_digest,
+            })
+        }
+    }
+
+    /// Exports confirmed inputs and saved snapshot digests into a deterministic [`ReplayLog`].
+    #[must_use]
+    pub fn export_replay_log(&self, seed: u32, player_id: u8) -> ReplayLog {
+        let mut log = ReplayLog::new(seed);
+        for snap in &self.snapshots {
+            if let Some(inp) = self.confirmed_inputs.get(&(snap.tick, player_id)) {
+                log.record_frame(inp.clone(), snap.digest);
+            }
+        }
+        log
+    }
+}
+
+#[must_use]
+pub fn combined_world_jolt_digest(world: &World, jolt: &JoltWorld) -> u64 {
+    let mut h = Fnv64Hasher::new();
+    h.write_u64(world.state_hash());
+    h.write_u64(jolt.state_hash());
+    h.finish()
+}
+
+fn inputs_equivalent(a: &DeterministicInputFrame, b: &DeterministicInputFrame) -> bool {
+    a.values_milli == b.values_milli
+        && a.just_pressed_actions == b.just_pressed_actions
+        && a.just_released_actions == b.just_released_actions
+}
+
+fn empty_input_frame(tick: u64) -> DeterministicInputFrame {
+    DeterministicInputFrame {
+        tick,
+        values_milli: BTreeMap::new(),
+        just_pressed_actions: std::collections::BTreeSet::new(),
+        just_released_actions: std::collections::BTreeSet::new(),
+    }
+}
