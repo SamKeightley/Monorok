@@ -75,9 +75,10 @@ Performance and friendliness only fight each other when an engine forces one lev
 | Engine / Stack | Strengths | Trade-offs Monorok Addresses |
 |---|---|---|
 | Bevy + Solari + Avian | Idiomatic Rust ECS/Plugins/States/Events, Solari ReSTIR DI/GI RT, Avian 6-DOF XPBD/TGS physics | Heavy compile-time trait/macro complexity, 400+ crate dependency tree, Solari experimental instability, frequent cross-crate version churn |
-| Fyrox (1.0) | Mature visual editor, shipped 3D games | Scene-graph-heavy storage model, smaller modern GPU-driven rendering focus |
-| macroquad | Instant 15-line approachability, tiny compile times | Library rather than full 3D engine/pipeline |
-| Unreal 5 / O3DE Atom | Nanite/meshlets, Lumen/RTGI, VSM, declarative FrameGraph | Massive C++ footprint, slow builds, complex licensing (UE5 EULA) |
+| Unreal 5 / O3DE Atom | Nanite/meshlets, Lumen/RTGI, VSM, declarative FrameGraph, rich visual studio | Massive C++ footprint, slow builds, 5% royalty / restrictive EULA lock-in |
+| Unity | Accessible component/inspector + Prefab workflow, broad C# developer familiarity | Runtime/licensing instability, closed-source engine core, split URP/HDRP pipeline fragmentation |
+| Godot (4.x) | Lightweight single-binary editor, fast startup, Git-friendly text scenes, permissive licence | GDScript & scene-tree scaling limits on heavy 3D worlds, lack of visibility-buffer/meshlet/ReSTIR AAA rendering |
+| Fyrox / macroquad | Pure Rust (`Fyrox` 3D editor; `macroquad` 15-line simplicity) | Scene-graph-heavy storage (`Fyrox`) or library-only scope (`macroquad`) |
 
 **Monorok's sweet spot:** macroquad-level 15-line approachability (`monorok::prelude::*` + Luau), deterministic `#![forbid(unsafe_code)]` data-oriented architecture, zero-parse `.mrk` assets, and a declarative GPU-driven renderer scaling to AAA fidelity.
 
@@ -158,7 +159,8 @@ Performance and friendliness only fight each other when an engine forces one lev
 | D-011 | Typed `Handle<T>` in Rust, tagged `RawHandle` in scripts, 128-bit `StableId` on disk | Decided | Eliminates lifetimes in user code, ABA bugs, and save-game handle drift |
 | D-012 | Hybrid data-oriented `SparseSet` columns + `EntityView` object surface | Decided | Cache-friendly linear sweeps with intuitive `entity.position()` ergonomics |
 | D-013 | Engine named **Monorok** (`monorok-*`); right-handed Y-up metres + Reverse-Z standardized; `rustfmt` + pedantic `clippy` enforced workspace-wide | Decided | Resolves `Q-07` & `Q-11`; establishes strict code-quality baseline |
-| D-014 | First-party replacement for **Bevy + Bevy Solari + Avian** across Sam's active Rust games | Decided | Resolves `Q-01` & `Q-02`: prioritizes native Rust `Plugin`/`State`/`Event`/`Resource` ergonomics (`monorok-ecs`), live hardware ray-traced ReSTIR DI/GI + SVGF (`monorok-render` replacing Solari), and full 6-DOF rotational/sensor/layer/joint physics (`monorok-jolt` replacing Avian) with zero third-party crate churn |
+| D-014 | First-party replacement for **Bevy + Bevy Solari + Avian** across Sam's active Rust games | Decided | Resolves `Q-01`: prioritizes native Rust `Plugin`/`State`/`Event`/`Resource` ergonomics (`monorok-ecs`), live hardware ray-traced ReSTIR DI/GI + SVGF (`monorok-render` replacing Solari), and full 6-DOF rotational/sensor/layer/joint physics (`monorok-jolt` replacing Avian) with zero third-party crate churn |
+| D-015 | Multi-ecosystem onboarding targeting **Bevy**, **Unreal**, **Unity**, and **Godot** developers | Decided | Resolves `Q-02`: combines UE5-grade GPU-driven rendering (`MeshletLodDag`, `ReSTIR`, `MaterialGraph`) without EULA lock-in, Unity-familiar Inspector/`Prefab`/`EntityView` ergonomics + schema-generated C# (`SCR-013`), and Godot-like sub-megabyte binary speed, Git-friendly `.mrks` text scenes, and approachable `Luau` scripting under clean independent governance |
 
 ---
 
@@ -179,7 +181,7 @@ Performance and friendliness only fight each other when an engine forces one lev
 | ID | Question | Status / Recommendation |
 |---|---|---|
 | Q-01 | First flagship game genre & scope (`game-bastion` 3D action vertical slice vs 2D/stylized)? | **Resolved (`D-014`)**: Replace **Bevy + Bevy Solari + Avian** across Sam's existing in-development Rust games (3D hardware ray-traced lighting + full 6-DOF rigid-body/character physics) |
-| Q-02 | Primary early audience (indie/modders vs Unity C# migrants)? | **Resolved (`D-014`)**: Native Rust game projects migrating off Bevy/Solari/Avian first (keeping C# `SCR-013` firmly post-v1) |
+| Q-02 | Primary early audience (indie/modders vs Unity C# migrants)? | **Resolved (`D-015`)**: Developers seeking a modern, independent alternative to **Bevy** (zero crate-churn Rust), **Unreal** (AAA meshlet/RTGI fidelity without EULA/C++ weight), **Unity** (clean Inspector/Prefab workflow + schema-generated C# bindings `SCR-013`), and **Godot** (tiny single-binary workflow + `.mrks` text scenes + fast typed `Luau` scaling to high-end 3D) |
 | Q-03 | Minimum supported GPU for v1 games? | **Mitigated by `D-010`/`D-013`**: `HighEnd` targets DX12U/VK1.3 RT, while `Modern`/`Lite` support older GPUs automatically |
 | Q-04 | Which native FFI backend wires real OS swapchain first in M0: DX12 or Vulkan 1.3? | **Resolved (`v0.4`)**: **Both Vulkan 1.3 (`vulkan-1.dll`) and DirectX 12 Ultimate (`dxgi.dll` + `d3d12.dll`)** dynamically bind physical GPUs, query RT/MeshShader/VRS tiers, and present live Win32 `HWND` swapchains with zero SDK link-time dependencies |
 | Q-05 | Final engine distribution licence? | Currently `MIT OR Apache-2.0` in `Cargo.toml`; `deny.toml` preserves full flexibility |
