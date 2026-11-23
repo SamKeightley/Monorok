@@ -124,6 +124,73 @@ where
     (obstruction, cutoff_hz)
 }
 
+/// 3D axis-aligned acoustic reverb volume (`Daggerfall` dungeons, `Noolith` concrete bunkers)
+/// with smooth `blend_margin_m` falloff and priority-weighted mixing (`AUD-006`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReverbZone3D {
+    pub center: Vec3,
+    pub half_extents: Vec3,
+    pub blend_margin_m: f32,
+    pub wet_mix: f32,
+    pub feedback: f32,
+    pub priority: u8,
+}
+
+impl ReverbZone3D {
+    /// Computes `[0.0, 1.0]` listener containment weight (`1.0` inside core box, linear ramp across `blend_margin_m`).
+    #[must_use]
+    pub fn weight_at(&self, listener_pos: Vec3) -> f32 {
+        let d = (listener_pos - self.center).abs() - self.half_extents.max(Vec3::ZERO);
+        let outside_dist = Vec3::new(d.x.max(0.0), d.y.max(0.0), d.z.max(0.0)).length();
+        if outside_dist <= 0.0 {
+            1.0
+        } else if self.blend_margin_m > 1e-4 && outside_dist < self.blend_margin_m {
+            1.0 - (outside_dist / self.blend_margin_m)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Evaluates overlapping [`ReverbZone3D`] volumes around `listener_pos`, blending `(wet_mix, feedback)`
+/// seamlessly from `(outdoor_wet, outdoor_feedback)` into interior rooms/caverns (`AUD-006`).
+#[must_use]
+pub fn evaluate_reverb_zones(
+    zones: &[ReverbZone3D],
+    listener_pos: Vec3,
+    outdoor_wet: f32,
+    outdoor_feedback: f32,
+) -> (f32, f32) {
+    let mut best_weight = 0.0_f32;
+    let mut weighted_wet = 0.0_f32;
+    let mut weighted_fb = 0.0_f32;
+    let mut weight_sum = 0.0_f32;
+    for z in zones {
+        let w = z.weight_at(listener_pos);
+        if w > 0.0 {
+            let prio_scale = 1.0 + f32::from(z.priority) * 0.25;
+            let pw = w * prio_scale;
+            best_weight = best_weight.max(w);
+            weighted_wet += z.wet_mix.clamp(0.0, 1.0) * pw;
+            weighted_fb += z.feedback.clamp(0.0, 0.94) * pw;
+            weight_sum += pw;
+        }
+    }
+    if weight_sum <= 1e-6 {
+        return (
+            outdoor_wet.clamp(0.0, 1.0),
+            outdoor_feedback.clamp(0.0, 0.94),
+        );
+    }
+    let zone_wet = weighted_wet / weight_sum;
+    let zone_fb = weighted_fb / weight_sum;
+    let t = best_weight.clamp(0.0, 1.0);
+    (
+        outdoor_wet + (zone_wet - outdoor_wet) * t,
+        outdoor_feedback + (zone_fb - outdoor_feedback) * t,
+    )
+}
+
 /// Envelope-following sidechain compressor for bus ducking (e.g. `Voice`/`Sfx` ducking `Music`).
 #[derive(Clone, Copy, Debug)]
 pub struct SidechainCompressor {
