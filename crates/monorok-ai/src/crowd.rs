@@ -1,0 +1,340 @@
+//! Deterministic Reciprocal Velocity Obstacles (`ORCA` / `RVO2`, van den Berg et al.) local
+//! crowd avoidance solver operating on the horizontal XZ plane.
+
+use std::collections::BTreeMap;
+
+use monorok_core::{Vec2, Vec3};
+use monorok_ecs::Entity;
+
+/// Individual steering agent inside a [`CrowdSimulator`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrowdAgent {
+    pub id: u32,
+    pub entity: Option<Entity>,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub preferred_velocity: Vec3,
+    pub radius: f32,
+    pub max_speed: f32,
+    pub time_horizon: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OrcaLine {
+    point: Vec2,
+    direction: Vec2,
+}
+
+/// Deterministic spatial-hashed ORCA local collision-avoidance crowd simulator.
+#[derive(Clone, Debug)]
+pub struct CrowdSimulator {
+    pub agents: Vec<CrowdAgent>,
+    pub cell_size: f32,
+}
+
+impl Default for CrowdSimulator {
+    fn default() -> Self {
+        Self::new(4.0)
+    }
+}
+
+impl CrowdSimulator {
+    #[must_use]
+    pub fn new(cell_size: f32) -> Self {
+        Self {
+            agents: Vec::new(),
+            cell_size: cell_size.max(0.5),
+        }
+    }
+
+    pub fn add_agent(
+        &mut self,
+        entity: Option<Entity>,
+        position: Vec3,
+        radius: f32,
+        max_speed: f32,
+    ) -> u32 {
+        let id = self.agents.len() as u32;
+        self.agents.push(CrowdAgent {
+            id,
+            entity,
+            position,
+            velocity: Vec3::ZERO,
+            preferred_velocity: Vec3::ZERO,
+            radius: radius.max(0.1),
+            max_speed: max_speed.max(0.1),
+            time_horizon: 1.5,
+        });
+        id
+    }
+
+    /// Sets an agent's preferred horizontal velocity toward `goal` clamped by `max_speed`.
+    pub fn set_agent_goal(&mut self, agent_idx: usize, goal: Vec3, arrival_radius: f32) {
+        let Some(agent) = self.agents.get_mut(agent_idx) else {
+            return;
+        };
+        let to_goal = Vec3::new(goal.x - agent.position.x, 0.0, goal.z - agent.position.z);
+        let dist = to_goal.length();
+        if dist <= arrival_radius {
+            agent.preferred_velocity = Vec3::ZERO;
+        } else {
+            let speed = agent.max_speed.min(dist * 3.0);
+            agent.preferred_velocity = (to_goal / dist) * speed;
+        }
+    }
+
+    /// Computes collision-free ORCA velocities for all agents and integrates positions over `dt`.
+    pub fn step(&mut self, dt: f32) {
+        if dt <= 0.0 || self.agents.is_empty() {
+            return;
+        }
+        let inv_cell = 1.0 / self.cell_size;
+        let mut grid: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+        for (idx, ag) in self.agents.iter().enumerate() {
+            let cx = (ag.position.x * inv_cell).floor() as i32;
+            let cz = (ag.position.z * inv_cell).floor() as i32;
+            grid.entry((cx, cz)).or_default().push(idx);
+        }
+
+        let mut next_vels = Vec::with_capacity(self.agents.len());
+        let mut lines = Vec::new();
+        let mut neighbors = Vec::new();
+
+        for (idx, ag) in self.agents.iter().enumerate() {
+            lines.clear();
+            neighbors.clear();
+            let search_range = ag.max_speed * ag.time_horizon + ag.radius * 4.0;
+            let cell_rad = ((search_range * inv_cell).ceil() as i32).clamp(1, 6);
+            let cx = (ag.position.x * inv_cell).floor() as i32;
+            let cz = (ag.position.z * inv_cell).floor() as i32;
+
+            for dz in -cell_rad..=cell_rad {
+                for dx in -cell_rad..=cell_rad {
+                    if let Some(bucket) = grid.get(&(cx + dx, cz + dz)) {
+                        for &other_idx in bucket {
+                            if other_idx != idx {
+                                neighbors.push(other_idx);
+                            }
+                        }
+                    }
+                }
+            }
+            neighbors.sort_unstable();
+
+            let pos_a = Vec2::new(ag.position.x, ag.position.z);
+            let vel_a = Vec2::new(ag.velocity.x, ag.velocity.z);
+            let mut pref_a = Vec2::new(ag.preferred_velocity.x, ag.preferred_velocity.z);
+            if !neighbors.is_empty() && pref_a.length_sq() > 1e-4 {
+                // Keep-right pedestrian roundabout bias + deterministic per-ID micro-variation when crowded.
+                let h = ((ag.id.wrapping_mul(0x9E37_79B9)) & 0xFF) as f32 / 255.0;
+                let angle = 0.28 + 0.05 * h;
+                let (s, c) = angle.sin_cos();
+                pref_a = Vec2::new(pref_a.x * c - pref_a.y * s, pref_a.x * s + pref_a.y * c)
+                    * (0.94 + 0.06 * h);
+            }
+
+            for &other_idx in &neighbors {
+                let other = &self.agents[other_idx];
+                let pos_b = Vec2::new(other.position.x, other.position.z);
+                let vel_b = Vec2::new(other.velocity.x, other.velocity.z);
+                let rel_pos = pos_b - pos_a;
+                let dist_sq = rel_pos.length_sq();
+                let combined_r = ag.radius + other.radius;
+                if dist_sq > (search_range + other.radius) * (search_range + other.radius) {
+                    continue;
+                }
+                lines.push(build_orca_halfplane(
+                    rel_pos,
+                    vel_a,
+                    vel_b,
+                    combined_r,
+                    ag.time_horizon.max(dt),
+                    dt,
+                    idx < other_idx,
+                ));
+            }
+
+            let solved_2d = solve_orca_2d(&lines, ag.max_speed, pref_a);
+            next_vels.push(Vec3::new(solved_2d.x, ag.preferred_velocity.y, solved_2d.y));
+        }
+
+        for (ag, nv) in self.agents.iter_mut().zip(next_vels) {
+            ag.velocity = nv;
+            ag.position += nv * dt;
+        }
+    }
+}
+
+#[inline]
+fn det2(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+fn build_orca_halfplane(
+    rel_pos: Vec2,
+    vel_a: Vec2,
+    vel_b: Vec2,
+    combined_r: f32,
+    time_horizon: f32,
+    dt: f32,
+    tie_break_right: bool,
+) -> OrcaLine {
+    let rel_vel = vel_a - vel_b;
+    let dist_sq = rel_pos.length_sq();
+    let comb_sq = combined_r * combined_r;
+
+    let (u, direction) = if dist_sq > comb_sq {
+        let inv_tau = 1.0 / time_horizon;
+        let w = rel_vel - rel_pos * inv_tau;
+        let w_len_sq = w.length_sq();
+        let dot_p = w.dot(rel_pos);
+        if dot_p < 0.0 && dot_p * dot_p > comb_sq * w_len_sq {
+            let w_len = w_len_sq.sqrt().max(1e-6);
+            let unit_w = w / w_len;
+            let dir = Vec2::new(unit_w.y, -unit_w.x);
+            let u_vec = unit_w * (combined_r * inv_tau - w_len);
+            (u_vec, dir)
+        } else {
+            let leg = (dist_sq - comb_sq).max(0.0).sqrt();
+            let dir = if det2(rel_pos, w) > 0.0 {
+                Vec2::new(
+                    rel_pos.x * leg - rel_pos.y * combined_r,
+                    rel_pos.x * combined_r + rel_pos.y * leg,
+                ) / dist_sq
+            } else {
+                Vec2::new(
+                    -(rel_pos.x * leg + rel_pos.y * combined_r),
+                    rel_pos.x * combined_r - rel_pos.y * leg,
+                ) / dist_sq
+            };
+            let proj = rel_vel.dot(dir);
+            (dir * proj - rel_vel, dir)
+        }
+    } else {
+        let inv_dt = 1.0 / dt.max(1e-4);
+        let w = rel_vel - rel_pos * inv_dt;
+        let w_len = w.length();
+        let unit_w = if w_len > 1e-5 {
+            w / w_len
+        } else if tie_break_right {
+            Vec2::new(1.0, 0.0)
+        } else {
+            Vec2::new(-1.0, 0.0)
+        };
+        let dir = Vec2::new(unit_w.y, -unit_w.x);
+        let u_vec = unit_w * (combined_r * inv_dt - w_len);
+        (u_vec, dir)
+    };
+
+    OrcaLine {
+        point: vel_a + u * 0.5,
+        direction,
+    }
+}
+
+fn solve_lp1(
+    lines: &[OrcaLine],
+    line_no: usize,
+    radius: f32,
+    opt_vel: Vec2,
+    direction_opt: bool,
+) -> Option<Vec2> {
+    let line = &lines[line_no];
+    let dot_p = line.point.dot(line.direction);
+    let discriminant = dot_p * dot_p + radius * radius - line.point.length_sq();
+    if discriminant < 0.0 {
+        return None;
+    }
+    let sqrt_disc = discriminant.sqrt();
+    let mut t_left = -dot_p - sqrt_disc;
+    let mut t_right = -dot_p + sqrt_disc;
+
+    for prev in &lines[..line_no] {
+        let denom = det2(line.direction, prev.direction);
+        let numer = det2(prev.direction, line.point - prev.point);
+        if denom.abs() <= 1e-6 {
+            if numer < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let t = numer / denom;
+        if denom >= 0.0 {
+            t_right = t_right.min(t);
+        } else {
+            t_left = t_left.max(t);
+        }
+        if t_left > t_right {
+            return None;
+        }
+    }
+
+    let t_star = if direction_opt {
+        if opt_vel.dot(line.direction) > 0.0 {
+            t_right
+        } else {
+            t_left
+        }
+    } else {
+        (line.direction.dot(opt_vel - line.point)).clamp(t_left, t_right)
+    };
+    Some(line.point + line.direction * t_star)
+}
+
+fn solve_lp2(lines: &[OrcaLine], radius: f32, opt_vel: Vec2, direction_opt: bool) -> (usize, Vec2) {
+    let mut result = if direction_opt {
+        opt_vel * radius
+    } else if opt_vel.length_sq() > radius * radius {
+        opt_vel.normalize_or_zero() * radius
+    } else {
+        opt_vel
+    };
+
+    for (i, line) in lines.iter().enumerate() {
+        if det2(line.direction, line.point - result) > 0.0 {
+            if let Some(updated) = solve_lp1(lines, i, radius, opt_vel, direction_opt) {
+                result = updated;
+            } else {
+                return (i, result);
+            }
+        }
+    }
+    (lines.len(), result)
+}
+
+fn solve_orca_2d(lines: &[OrcaLine], max_speed: f32, pref_vel: Vec2) -> Vec2 {
+    let (fail_line, mut result) = solve_lp2(lines, max_speed, pref_vel, false);
+    if fail_line < lines.len() {
+        let mut distance = 0.0_f32;
+        for i in fail_line..lines.len() {
+            if det2(lines[i].direction, lines[i].point - result) > distance {
+                let mut proj_lines = Vec::with_capacity(i);
+                for prev in &lines[..i] {
+                    let det_d = det2(lines[i].direction, prev.direction);
+                    let pt = if det_d.abs() <= 1e-6 {
+                        if lines[i].direction.dot(prev.direction) > 0.0 {
+                            continue;
+                        }
+                        (lines[i].point + prev.point) * 0.5
+                    } else {
+                        lines[i].point
+                            + lines[i].direction
+                                * (det2(prev.direction, lines[i].point - prev.point) / det_d)
+                    };
+                    let dir = (prev.direction - lines[i].direction).normalize_or_zero();
+                    proj_lines.push(OrcaLine {
+                        point: pt,
+                        direction: dir,
+                    });
+                }
+                let opt_dir = Vec2::new(-lines[i].direction.y, lines[i].direction.x);
+                let (proj_fail, candidate) = solve_lp2(&proj_lines, max_speed, opt_dir, true);
+                if proj_fail == proj_lines.len() {
+                    result = candidate;
+                }
+                distance = det2(lines[i].direction, lines[i].point - result);
+            }
+        }
+    }
+    result
+}

@@ -1,0 +1,617 @@
+//! 3D Walkable Navigation Mesh builder (`TriMesh` + `HeightField`), dynamic obstacle carving,
+//! off-mesh links, and deterministic A* + Simple Stupid Funnel (`SSFA`) pathfinding.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use monorok_core::{Vec2, Vec3};
+use monorok_jolt::{closest_point_on_triangle, Aabb, HeightFieldCollider, TriMeshCollider};
+
+/// Configuration parameters controlling walkable triangle extraction and portal linking.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavMeshBuildConfig {
+    /// Maximum walkable surface slope in degrees from `+Y` (`0..89`).
+    pub max_slope_deg: f32,
+    /// Maximum vertical step difference allowed across shared XZ portal edges (`metres`).
+    pub max_step_height: f32,
+    /// Horizontal XZ distance tolerance when welding shared portal endpoints (`metres`).
+    pub vertex_weld_eps: f32,
+}
+
+impl Default for NavMeshBuildConfig {
+    fn default() -> Self {
+        Self {
+            max_slope_deg: 46.0,
+            max_step_height: 0.45,
+            vertex_weld_eps: 0.05,
+        }
+    }
+}
+
+/// Walkable convex triangle polygon inside a [`NavMesh`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavPoly {
+    pub id: u32,
+    pub vertices: [Vec3; 3],
+    pub neighbors: [Option<u32>; 3],
+    pub center: Vec3,
+    pub normal: Vec3,
+    pub area_cost: f32,
+    pub carved_disabled: bool,
+}
+
+impl NavPoly {
+    #[must_use]
+    pub fn aabb(&self) -> Aabb {
+        let [a, b, c] = self.vertices;
+        Aabb {
+            min: a.min(b).min(c),
+            max: a.max(b).max(c),
+        }
+    }
+}
+
+/// Explicit jump, drop, ladder, or portal traversal link connecting two [`NavPoly`] regions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffMeshLink {
+    pub id: u32,
+    pub from_poly: u32,
+    pub to_poly: u32,
+    pub start_pos: Vec3,
+    pub end_pos: Vec3,
+    pub bidirectional: bool,
+    pub cost_multiplier: f32,
+}
+
+/// Single smoothed 3D waypoint along a string-pulled [`NavPath`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavWaypoint {
+    pub position: Vec3,
+    /// Populated when reaching this waypoint traverses an [`OffMeshLink`].
+    pub off_mesh_link_id: Option<u32>,
+}
+
+/// Complete pathfinding result containing visited polygons, smoothed waypoints, and total cost.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavPath {
+    pub poly_corridor: Vec<u32>,
+    pub waypoints: Vec<NavWaypoint>,
+    pub total_cost: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AStarNode {
+    poly_id: u32,
+    f_score_bits: u32,
+    g_score: f32,
+}
+
+impl PartialEq for AStarNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.poly_id == other.poly_id && self.f_score_bits == other.f_score_bits
+    }
+}
+
+impl Eq for AStarNode {}
+
+impl Ord for AStarNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let fa = f32::from_bits(self.f_score_bits);
+        let fb = f32::from_bits(other.f_score_bits);
+        fb.total_cmp(&fa)
+            .then_with(|| other.poly_id.cmp(&self.poly_id))
+    }
+}
+
+impl PartialOrd for AStarNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StepEdge {
+    Portal { edge_idx: usize },
+    OffMesh { link_idx: usize, forward: bool },
+}
+
+/// Deterministic 3D navigation mesh supporting `TriMesh`/`HeightField` generation, dynamic
+/// obstacle carving, off-mesh links, and A* + funnel string-pulling.
+#[derive(Clone, Debug, Default)]
+pub struct NavMesh {
+    pub polys: Vec<NavPoly>,
+    pub off_mesh_links: Vec<OffMeshLink>,
+}
+
+impl NavMesh {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            polys: Vec::new(),
+            off_mesh_links: Vec::new(),
+        }
+    }
+
+    /// Builds a walkable [`NavMesh`] from raw world-space triangles.
+    #[must_use]
+    pub fn build_from_triangles(triangles: &[[Vec3; 3]], cfg: &NavMeshBuildConfig) -> Self {
+        let min_normal_y = cfg.max_slope_deg.clamp(0.0, 89.0).to_radians().cos();
+        let mut polys = Vec::new();
+        for &[v0, v1, v2] in triangles {
+            let mut n = (v1 - v0).cross(v2 - v0);
+            let len = n.length();
+            if len < 1e-6 {
+                continue;
+            }
+            n = n / len;
+            let verts = if n.y < 0.0 {
+                n = -n;
+                [v0, v2, v1]
+            } else {
+                [v0, v1, v2]
+            };
+            if n.y < min_normal_y {
+                continue;
+            }
+            let id = polys.len() as u32;
+            let center = (verts[0] + verts[1] + verts[2]) / 3.0;
+            polys.push(NavPoly {
+                id,
+                vertices: verts,
+                neighbors: [None; 3],
+                center,
+                normal: n,
+                area_cost: 1.0,
+                carved_disabled: false,
+            });
+        }
+        link_portal_neighbors(&mut polys, cfg.vertex_weld_eps, cfg.max_step_height);
+        Self {
+            polys,
+            off_mesh_links: Vec::new(),
+        }
+    }
+
+    /// Builds a walkable [`NavMesh`] directly from a [`TriMeshCollider`].
+    #[must_use]
+    pub fn build_from_trimesh(mesh: &TriMeshCollider, cfg: &NavMeshBuildConfig) -> Self {
+        let mut tris = Vec::with_capacity(mesh.triangles.len());
+        for &[i0, i1, i2] in &mesh.triangles {
+            tris.push([
+                mesh.vertices[i0 as usize],
+                mesh.vertices[i1 as usize],
+                mesh.vertices[i2 as usize],
+            ]);
+        }
+        Self::build_from_triangles(&tris, cfg)
+    }
+
+    /// Builds a walkable [`NavMesh`] directly from a [`HeightFieldCollider`].
+    #[must_use]
+    pub fn build_from_heightfield(hf: &HeightFieldCollider, cfg: &NavMeshBuildConfig) -> Self {
+        let half_w = ((hf.cols - 1) as f32) * hf.cell_size * 0.5;
+        let half_d = ((hf.rows - 1) as f32) * hf.cell_size * 0.5;
+        let mut tris = Vec::with_capacity((hf.cols - 1) * (hf.rows - 1) * 2);
+        for rz in 0..(hf.rows - 1) {
+            for cx in 0..(hf.cols - 1) {
+                let x0 = (cx as f32) * hf.cell_size - half_w;
+                let x1 = x0 + hf.cell_size;
+                let z0 = (rz as f32) * hf.cell_size - half_d;
+                let z1 = z0 + hf.cell_size;
+                let p00 = Vec3::new(x0, hf.heights[rz * hf.cols + cx], z0);
+                let p10 = Vec3::new(x1, hf.heights[rz * hf.cols + cx + 1], z0);
+                let p01 = Vec3::new(x0, hf.heights[(rz + 1) * hf.cols + cx], z1);
+                let p11 = Vec3::new(x1, hf.heights[(rz + 1) * hf.cols + cx + 1], z1);
+                tris.push([p00, p01, p10]);
+                tris.push([p10, p01, p11]);
+            }
+        }
+        Self::build_from_triangles(&tris, cfg)
+    }
+
+    /// Registers an off-mesh link (jump, drop, ladder, portal) between the nearest walkable
+    /// polygons to `start_pos` and `end_pos`.
+    pub fn add_off_mesh_link(
+        &mut self,
+        start_pos: Vec3,
+        end_pos: Vec3,
+        bidirectional: bool,
+        cost_multiplier: f32,
+    ) -> Option<u32> {
+        let (from_poly, snapped_start) = self.find_nearest_poly(start_pos)?;
+        let (to_poly, snapped_end) = self.find_nearest_poly(end_pos)?;
+        if from_poly == to_poly {
+            return None;
+        }
+        let id = self.off_mesh_links.len() as u32;
+        self.off_mesh_links.push(OffMeshLink {
+            id,
+            from_poly,
+            to_poly,
+            start_pos: snapped_start,
+            end_pos: snapped_end,
+            bidirectional,
+            cost_multiplier: cost_multiplier.max(0.1),
+        });
+        Some(id)
+    }
+
+    /// Dynamically disables walkable polygons intersecting `obstacle_aabb`, returning the count
+    /// of newly carved polygons.
+    pub fn carve_aabb_obstacle(&mut self, obstacle_aabb: &Aabb) -> usize {
+        let mut count = 0;
+        for poly in &mut self.polys {
+            if !poly.carved_disabled && poly.aabb().intersects(obstacle_aabb) {
+                poly.carved_disabled = true;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Restores all dynamically carved polygons back to walkable status.
+    pub fn clear_carved_obstacles(&mut self) {
+        for poly in &mut self.polys {
+            poly.carved_disabled = false;
+        }
+    }
+
+    #[must_use]
+    pub fn active_poly_count(&self) -> usize {
+        self.polys.iter().filter(|p| !p.carved_disabled).count()
+    }
+
+    /// Finds the closest non-carved [`NavPoly`] and clamped surface point to `query`.
+    #[must_use]
+    pub fn find_nearest_poly(&self, query: Vec3) -> Option<(u32, Vec3)> {
+        let mut best: Option<(u32, Vec3, f32)> = None;
+        for poly in &self.polys {
+            if poly.carved_disabled {
+                continue;
+            }
+            let [a, b, c] = poly.vertices;
+            let cp = closest_point_on_triangle(query, a, b, c);
+            let d2 = (query - cp).length_sq();
+            if best.is_none_or(|(_, _, prev_d2)| d2 < prev_d2) {
+                best = Some((poly.id, cp, d2));
+            }
+        }
+        best.map(|(id, pt, _)| (id, pt))
+    }
+
+    /// Computes a deterministic shortest path from `start` to `goal` using A* over polygons/links
+    /// followed by Simple Stupid Funnel (`SSFA`) string-pulling.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn find_path(&self, start: Vec3, goal: Vec3) -> Option<NavPath> {
+        let (start_poly, start_clamped) = self.find_nearest_poly(start)?;
+        let (goal_poly, goal_clamped) = self.find_nearest_poly(goal)?;
+        if start_poly == goal_poly {
+            return Some(NavPath {
+                poly_corridor: vec![start_poly],
+                waypoints: vec![
+                    NavWaypoint {
+                        position: start_clamped,
+                        off_mesh_link_id: None,
+                    },
+                    NavWaypoint {
+                        position: goal_clamped,
+                        off_mesh_link_id: None,
+                    },
+                ],
+                total_cost: (goal_clamped - start_clamped).length(),
+            });
+        }
+
+        let n = self.polys.len();
+        let mut g_scores = vec![f32::INFINITY; n];
+        let mut came_from: Vec<Option<(u32, StepEdge)>> = vec![None; n];
+        let mut closed = vec![false; n];
+        let mut open = BinaryHeap::new();
+
+        g_scores[start_poly as usize] = 0.0;
+        let h0 = (goal_clamped - self.polys[start_poly as usize].center).length();
+        open.push(AStarNode {
+            poly_id: start_poly,
+            f_score_bits: h0.to_bits(),
+            g_score: 0.0,
+        });
+
+        let mut reached = false;
+        while let Some(curr) = open.pop() {
+            let u = curr.poly_id as usize;
+            if closed[u] {
+                continue;
+            }
+            closed[u] = true;
+            if curr.poly_id == goal_poly {
+                reached = true;
+                break;
+            }
+
+            let u_poly = &self.polys[u];
+            for (edge_idx, maybe_nb) in u_poly.neighbors.iter().enumerate() {
+                let Some(nb_id) = *maybe_nb else {
+                    continue;
+                };
+                let v = nb_id as usize;
+                if closed[v] || self.polys[v].carved_disabled {
+                    continue;
+                }
+                let step_dist = (self.polys[v].center - u_poly.center).length();
+                let cost_scale = f32::midpoint(u_poly.area_cost, self.polys[v].area_cost);
+                let tentative_g = curr.g_score + step_dist * cost_scale;
+                if tentative_g < g_scores[v] {
+                    g_scores[v] = tentative_g;
+                    came_from[v] = Some((curr.poly_id, StepEdge::Portal { edge_idx }));
+                    let f = tentative_g + (goal_clamped - self.polys[v].center).length();
+                    open.push(AStarNode {
+                        poly_id: nb_id,
+                        f_score_bits: f.to_bits(),
+                        g_score: tentative_g,
+                    });
+                }
+            }
+
+            for (link_idx, link) in self.off_mesh_links.iter().enumerate() {
+                let (target_opt, forward) = if link.from_poly == curr.poly_id {
+                    (Some(link.to_poly), true)
+                } else if link.bidirectional && link.to_poly == curr.poly_id {
+                    (Some(link.from_poly), false)
+                } else {
+                    (None, false)
+                };
+                let Some(nb_id) = target_opt else {
+                    continue;
+                };
+                let v = nb_id as usize;
+                if closed[v] || self.polys[v].carved_disabled {
+                    continue;
+                }
+                let link_len = (link.end_pos - link.start_pos).length().max(0.1);
+                let tentative_g = curr.g_score + link_len * link.cost_multiplier;
+                if tentative_g < g_scores[v] {
+                    g_scores[v] = tentative_g;
+                    came_from[v] = Some((curr.poly_id, StepEdge::OffMesh { link_idx, forward }));
+                    let f = tentative_g + (goal_clamped - self.polys[v].center).length();
+                    open.push(AStarNode {
+                        poly_id: nb_id,
+                        f_score_bits: f.to_bits(),
+                        g_score: tentative_g,
+                    });
+                }
+            }
+        }
+
+        if !reached {
+            return None;
+        }
+
+        let total_cost = g_scores[goal_poly as usize];
+        let mut rev_steps: Vec<(u32, Option<StepEdge>)> = Vec::new();
+        let mut cursor = goal_poly;
+        rev_steps.push((goal_poly, None));
+        while let Some((prev_id, edge)) = came_from[cursor as usize] {
+            if let Some(last) = rev_steps.last_mut() {
+                last.1 = Some(edge);
+            }
+            rev_steps.push((prev_id, None));
+            cursor = prev_id;
+        }
+        rev_steps.reverse();
+
+        let poly_corridor: Vec<u32> = rev_steps.iter().map(|(pid, _)| *pid).collect();
+        let mut waypoints = vec![NavWaypoint {
+            position: start_clamped,
+            off_mesh_link_id: None,
+        }];
+
+        let mut seg_start_pos = start_clamped;
+        let mut seg_portals: Vec<(Vec3, Vec3)> = Vec::new();
+
+        for window in rev_steps.windows(2) {
+            let from_id = window[0].0;
+            let (_, Some(step_edge)) = window[1] else {
+                continue;
+            };
+            match step_edge {
+                StepEdge::Portal { edge_idx } => {
+                    let p_from = &self.polys[from_id as usize];
+                    let p_to = &self.polys[window[1].0 as usize];
+                    let va = p_from.vertices[edge_idx];
+                    let vb = p_from.vertices[(edge_idx + 1) % 3];
+                    let (left, right) =
+                        orient_portal_left_right(p_from.center, p_to.center, va, vb);
+                    seg_portals.push((left, right));
+                }
+                StepEdge::OffMesh { link_idx, forward } => {
+                    let link = &self.polys;
+                    let _ = link;
+                    let om = &self.off_mesh_links[link_idx];
+                    let (enter_pos, exit_pos) = if forward {
+                        (om.start_pos, om.end_pos)
+                    } else {
+                        (om.end_pos, om.start_pos)
+                    };
+                    let pulled = string_pull_funnel(seg_start_pos, enter_pos, &seg_portals);
+                    for pt in pulled.into_iter().skip(1) {
+                        waypoints.push(NavWaypoint {
+                            position: pt,
+                            off_mesh_link_id: None,
+                        });
+                    }
+                    waypoints.push(NavWaypoint {
+                        position: exit_pos,
+                        off_mesh_link_id: Some(om.id),
+                    });
+                    seg_start_pos = exit_pos;
+                    seg_portals.clear();
+                }
+            }
+        }
+
+        let final_pts = string_pull_funnel(seg_start_pos, goal_clamped, &seg_portals);
+        for pt in final_pts.into_iter().skip(1) {
+            waypoints.push(NavWaypoint {
+                position: pt,
+                off_mesh_link_id: None,
+            });
+        }
+
+        Some(NavPath {
+            poly_corridor,
+            waypoints,
+            total_cost,
+        })
+    }
+}
+
+fn link_portal_neighbors(polys: &mut [NavPoly], weld_eps: f32, max_step_h: f32) {
+    let eps2 = weld_eps * weld_eps;
+    let count = polys.len();
+    for i in 0..count {
+        for ei in 0..3 {
+            if polys[i].neighbors[ei].is_some() {
+                continue;
+            }
+            let a0 = polys[i].vertices[ei];
+            let a1 = polys[i].vertices[(ei + 1) % 3];
+            for j in (i + 1)..count {
+                for ej in 0..3 {
+                    if polys[j].neighbors[ej].is_some() {
+                        continue;
+                    }
+                    let b0 = polys[j].vertices[ej];
+                    let b1 = polys[j].vertices[(ej + 1) % 3];
+                    if edges_match_with_step(a0, a1, b0, b1, eps2, max_step_h) {
+                        polys[i].neighbors[ei] = Some(j as u32);
+                        polys[j].neighbors[ej] = Some(i as u32);
+                        break;
+                    }
+                }
+                if polys[i].neighbors[ei].is_some() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn edges_match_with_step(
+    a0: Vec3,
+    a1: Vec3,
+    b0: Vec3,
+    b1: Vec3,
+    eps2: f32,
+    max_step_h: f32,
+) -> bool {
+    let same_dir = xz_dist_sq(a0, b0) <= eps2
+        && xz_dist_sq(a1, b1) <= eps2
+        && (a0.y - b0.y).abs() <= max_step_h
+        && (a1.y - b1.y).abs() <= max_step_h;
+    let opp_dir = xz_dist_sq(a0, b1) <= eps2
+        && xz_dist_sq(a1, b0) <= eps2
+        && (a0.y - b1.y).abs() <= max_step_h
+        && (a1.y - b0.y).abs() <= max_step_h;
+    same_dir || opp_dir
+}
+
+#[inline]
+fn xz_dist_sq(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x;
+    let dz = a.z - b.z;
+    dx * dx + dz * dz
+}
+
+#[inline]
+fn tri_area_2d(a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z)
+}
+
+fn orient_portal_left_right(from_c: Vec3, to_c: Vec3, va: Vec3, vb: Vec3) -> (Vec3, Vec3) {
+    let dir = Vec2::new(to_c.x - from_c.x, to_c.z - from_c.z);
+    let rel_a = Vec2::new(va.x - from_c.x, va.z - from_c.z);
+    let rel_b = Vec2::new(vb.x - from_c.x, vb.z - from_c.z);
+    // Cross in XZ: `dir.x * rel.y - dir.y * rel.x` is negative on geometric left (`+X` right, `+Z` down)
+    // when matching `tri_area_2d(from_c, left, right) >= 0.0`.
+    let _ = (dir, rel_a, rel_b);
+    if tri_area_2d(from_c, va, vb) >= 0.0 {
+        (va, vb)
+    } else {
+        (vb, va)
+    }
+}
+
+/// Simple Stupid Funnel Algorithm (`SSFA`, Mikko Mononen) computing the shortest taut 3D polyline.
+fn string_pull_funnel(start: Vec3, goal: Vec3, portals: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+    let mut all_portals = Vec::with_capacity(portals.len() + 2);
+    all_portals.push((start, start));
+    all_portals.extend_from_slice(portals);
+    all_portals.push((goal, goal));
+
+    let mut pts = vec![start];
+    let mut portal_apex = start;
+    let mut portal_left = start;
+    let mut portal_right = start;
+    let mut apex_index: usize;
+    let mut left_index = 0usize;
+    let mut right_index = 0usize;
+
+    let mut i = 1usize;
+    while i < all_portals.len() {
+        let (left, right) = all_portals[i];
+
+        // 1. Tighten right side of funnel.
+        if tri_area_2d(portal_apex, portal_right, right) <= 0.0 {
+            if xz_dist_sq(portal_apex, portal_right) < 1e-10
+                || tri_area_2d(portal_apex, portal_left, right) > 0.0
+            {
+                portal_right = right;
+                right_index = i;
+            } else {
+                if xz_dist_sq(*pts.last().unwrap_or(&start), portal_left) > 1e-8 {
+                    pts.push(portal_left);
+                }
+                portal_apex = portal_left;
+                apex_index = left_index;
+                portal_left = portal_apex;
+                portal_right = portal_apex;
+                left_index = apex_index;
+                right_index = apex_index;
+                i = apex_index + 1;
+                continue;
+            }
+        }
+
+        // 2. Tighten left side of funnel.
+        if tri_area_2d(portal_apex, portal_left, left) >= 0.0 {
+            if xz_dist_sq(portal_apex, portal_left) < 1e-10
+                || tri_area_2d(portal_apex, portal_right, left) < 0.0
+            {
+                portal_left = left;
+                left_index = i;
+            } else {
+                if xz_dist_sq(*pts.last().unwrap_or(&start), portal_right) > 1e-8 {
+                    pts.push(portal_right);
+                }
+                portal_apex = portal_right;
+                apex_index = right_index;
+                portal_left = portal_apex;
+                portal_right = portal_apex;
+                left_index = apex_index;
+                right_index = apex_index;
+                i = apex_index + 1;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    if xz_dist_sq(*pts.last().unwrap_or(&start), goal) > 1e-8 {
+        pts.push(goal);
+    } else if let Some(last) = pts.last_mut() {
+        *last = goal;
+    }
+    pts
+}
