@@ -13,7 +13,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fmt;
 
-use monorok_core::{Fnv64Hasher, GenerationId, Mat4, Quat, StableId, Vec3};
+use monorok_core::{Fnv64Hasher, GenerationId, JobPool, Mat4, Quat, StableId, Vec3};
 
 /// Generational entity handle (`HND-001`, `ENT-002`).
 pub type Entity = GenerationId;
@@ -195,6 +195,39 @@ impl<T> SparseSet<T> {
                 (tick > since_tick).then_some((entity, value))
             })
     }
+}
+
+/// Zero-allocation 2-column join yielding `(Entity, &A, &B)` in canonical ascending `Entity` order (`ENT-003`).
+pub fn query_join_2<'a, A, B>(
+    col_a: &'a SparseSet<A>,
+    col_b: &'a SparseSet<B>,
+) -> impl Iterator<Item = (Entity, &'a A, &'a B)> + 'a {
+    col_a
+        .iter()
+        .filter_map(move |(e, a)| col_b.get(e).map(|b| (e, a, b)))
+}
+
+/// Zero-allocation mutable 2-column join yielding `(Entity, &mut A, &B)` (`ENT-003`).
+pub fn query_join_2_mut<'a, A, B>(
+    col_a: &'a mut SparseSet<A>,
+    col_b: &'a SparseSet<B>,
+) -> impl Iterator<Item = (Entity, &'a mut A, &'a B)> + 'a {
+    col_a
+        .iter_mut()
+        .filter_map(move |(e, a)| col_b.get(e).map(|b| (e, a, b)))
+}
+
+/// Zero-allocation 3-column join yielding `(Entity, &A, &B, &C)` in canonical ascending `Entity` order (`ENT-003`).
+pub fn query_join_3<'a, A, B, C>(
+    col_a: &'a SparseSet<A>,
+    col_b: &'a SparseSet<B>,
+    col_c: &'a SparseSet<C>,
+) -> impl Iterator<Item = (Entity, &'a A, &'a B, &'a C)> + 'a {
+    col_a.iter().filter_map(move |(e, a)| {
+        let b = col_b.get(e)?;
+        let c = col_c.get(e)?;
+        Some((e, a, b, c))
+    })
 }
 
 trait ErasedColumn: fmt::Debug + Send + Sync {
@@ -833,6 +866,53 @@ impl World {
             .filter(move |&e| filter.matches(self.entity_archetype_mask(e)))
     }
 
+    /// Zero-allocation 2-component query over arbitrary custom `Component` columns (`ENT-003`).
+    pub fn query_custom_2<A: Component, B: Component>(
+        &self,
+    ) -> impl Iterator<Item = (Entity, &A, &B)> + '_ {
+        let opt_a = self.custom_column::<A>();
+        let opt_b = self.custom_column::<B>();
+        opt_a.into_iter().flat_map(move |ca| {
+            ca.iter()
+                .filter_map(move |(e, a)| opt_b?.get(e).map(|b| (e, a, b)))
+        })
+    }
+
+    /// Evaluates linear + angular velocity integration across `pool` worker threads in chunks of
+    /// `chunk_size` and commits results in canonical entity-index order (`ENT-003`, `DET-004`).
+    pub fn par_integrate_velocities(
+        &mut self,
+        pool: &JobPool,
+        dt: f32,
+        chunk_size: usize,
+    ) -> usize {
+        let vel_entities = self.velocities.entities();
+        let vel_values = self.velocities.values();
+        let transforms_ref = &self.transforms;
+
+        let updates: Vec<Option<(Entity, Transform)>> =
+            pool.parallel_map_deterministic(vel_entities, chunk_size.max(1), |idx, &entity| {
+                let mut tr = *transforms_ref.get(entity)?;
+                let vel = vel_values[idx];
+                tr.position += vel.linear * dt;
+                if vel.angular_y.abs() > 1e-6 {
+                    tr.rotation =
+                        (tr.rotation * Quat::from_rotation_y(vel.angular_y * dt)).normalize();
+                }
+                Some((entity, tr))
+            });
+
+        let tick = self.tick;
+        let mut count = 0usize;
+        for (entity, new_tr) in updates.into_iter().flatten() {
+            if let Some(slot) = self.transforms.get_mut_tracked(entity, tick) {
+                *slot = new_tr;
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Inserts or overwrites a singleton resource `R` on `self` (`ENT-008`).
     pub fn insert_resource<R: Resource>(&mut self, resource: R) {
         self.resources.insert(resource);
@@ -1393,5 +1473,38 @@ mod tests {
             .with(ArchetypeMask::TRANSFORM | ArchetypeMask::RENDERABLE)
             .without(ArchetypeMask::AUDIO);
         assert_eq!(world.query_filtered(filter).count(), 1);
+
+        // Verify zero-alloc `query_join_2` / `query_join_3` & deterministic `JobPool` parallel ECS integration (`ENT-003`, `DET-004`).
+        assert_eq!(
+            query_join_3(&world.transforms, &world.velocities, &world.renderables).count(),
+            1
+        );
+        let (mut w_single, _) = build_seeded_world();
+        let (mut w_multi, _) = build_seeded_world();
+        for i in 0..40 {
+            let ea = w_single.spawn();
+            let eb = w_multi.spawn();
+            w_single
+                .transforms
+                .insert(ea, Transform::from_xyz(i as f32, 1.0, 0.0));
+            w_multi
+                .transforms
+                .insert(eb, Transform::from_xyz(i as f32, 1.0, 0.0));
+            w_single
+                .velocities
+                .insert(ea, Velocity::from_linear(Vec3::new(1.5, 0.25, -0.5)));
+            w_multi
+                .velocities
+                .insert(eb, Velocity::from_linear(Vec3::new(1.5, 0.25, -0.5)));
+        }
+        assert_eq!(
+            w_single.par_integrate_velocities(&JobPool::new(1), 1.0 / 60.0, 8),
+            41
+        );
+        assert_eq!(
+            w_multi.par_integrate_velocities(&JobPool::new(4), 1.0 / 60.0, 8),
+            41
+        );
+        assert_eq!(w_single.state_hash(), w_multi.state_hash());
     }
 }

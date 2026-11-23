@@ -9,10 +9,11 @@
 use monorok::{AppBuilder, Engine, EngineContext, Game, Plugin, SceneEnvironment};
 use monorok_anim::{solve_damped_look_at_quat, solve_two_bone_ik_positions};
 use monorok_assets::{
-    build_meshlets, compress_hdr_to_bc6h_uf16, cook_png_to_mipmapped_bc7_mrk, decode_radiance_hdr,
-    encode_glb_mesh, encode_radiance_hdr, encode_rgba8_to_png, extract_glb_mesh,
-    pack_meshlet_set_binary, pack_mrk_container, AssetKind, ExtractedGlbMesh, MrkPackArchive,
-    MrkPackBuilder,
+    build_meshlets, compress_hdr_to_bc6h_uf16, cook_png_to_mipmapped_bc7_mrk, decode_jpeg_to_rgba8,
+    decode_ogg_audio, decode_radiance_hdr, encode_glb_skinned_scene, encode_ogg_adpcm,
+    encode_radiance_hdr, encode_rgba8_to_jpeg, encode_rgba8_to_png, extract_glb_mesh,
+    extract_glb_scene, pack_meshlet_set_binary, pack_mrk_container, AssetKind, ExtractedGlbMesh,
+    GlbPbrMaterial, MrkPackArchive, MrkPackBuilder,
 };
 use monorok_audio::{spatialize_emitter_3d, SpatialAudioMixer, DEFAULT_SAMPLE_RATE};
 use monorok_core::{
@@ -20,9 +21,9 @@ use monorok_core::{
     SubsystemTag, Vec2, Vec3,
 };
 use monorok_ecs::{
-    AcousticOcclusionSystem, AudioEmitter, CapturePreviousTransformSystem, DeterministicSchedule,
-    Entity, PhysicsBody, PhysicsIntegrationSystem, RenderCullAndSortSystem, Renderable,
-    RigidBodyMode, Transform, Velocity, World,
+    query_join_2, AcousticOcclusionSystem, AudioEmitter, CapturePreviousTransformSystem,
+    DeterministicSchedule, Entity, PhysicsBody, PhysicsIntegrationSystem, RenderCullAndSortSystem,
+    Renderable, RigidBodyMode, Transform, Velocity, World,
 };
 use monorok_input::{
     ActionId, ActionKind, ActionMap, CoyoteTimer, GamepadAxis, InputBuffer, InputSource, KeyCode,
@@ -31,10 +32,11 @@ use monorok_input::{
 use monorok_jolt::{BodyHandle, CharacterController, JoltWorld, PhysicsSyncBridge, RigidBodyDesc};
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
 use monorok_render::{
-    AccelStructureManager, DiagnosticOverlay, FrameGraph, HiZPyramid, MeshletLodDag,
-    OverlayTelemetry, RenderExtractPacket, RenderQualitySettings, RenderTier, RestirReservoir,
-    RestirSample, ShProbe9, SvgfDenoiser, SvgfPixelSample, TlasInstance, VirtualShadowMapCache,
-    VisibilityId64, WorldRadianceCache,
+    AccelStructureManager, ColorGradingLut3D, DiagnosticOverlay, FrameGraph, FsrTemporalUpscaler,
+    HiZPyramid, MeshletLodDag, OverlayTelemetry, PostProcessSettings, PostProcessStack,
+    RenderExtractPacket, RenderQualitySettings, RenderTier, RestirReservoir, RestirSample,
+    ShProbe9, SvgfDenoiser, SvgfPixelSample, TemporalUpscaler, TlasInstance, UpscaleInput,
+    VirtualShadowMapCache, VisibilityId64, WorldRadianceCache,
 };
 use monorok_replay::ReplayLog;
 use monorok_rhi::{GpuHeapSubAllocator, GraphicsDevice};
@@ -48,8 +50,8 @@ use monorok_script::{CSharpHostBridge, FfiVec3, LuauValue, LuauVm, SandboxPolicy
 use monorok_shader::{MaterialAsset, MaterialGraph, MaterialNode};
 use monorok_studio::StudioEditor;
 use monorok_ui::{
-    shape_bidi_runs, AccessRole, AccessibilitySettings, CaptionQueue, ColorBlindMode,
-    FontFallbackChain, TextDirection, UiNodeId, UiStyle, UiTree,
+    build_default_msdf_atlas, shape_bidi_runs, AccessRole, AccessibilitySettings, CaptionQueue,
+    ColorBlindMode, FontFallbackChain, TextDirection, UiNodeId, UiStyle, UiTree,
 };
 
 const BASTION_DIRECTOR_LUAU: &str = include_str!("../scripts/bastion_director.luau");
@@ -116,20 +118,25 @@ impl Plugin for BastionTelemetryPlugin {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
-    let glb = encode_glb_mesh(&ExtractedGlbMesh {
-        positions: vec![
-            Vec3::new(-0.5, 0.0, -0.5),
-            Vec3::new(0.5, 0.0, -0.5),
-            Vec3::new(0.5, 3.0, -0.5),
-            Vec3::new(-0.5, 3.0, -0.5),
-        ],
-        normals: vec![Vec3::Z; 4],
-        uvs: vec![Vec2::ZERO; 4],
-        joint_indices: Vec::new(),
-        joint_weights: Vec::new(),
-        indices: vec![0, 1, 2, 0, 2, 3],
-    });
+    let glb = encode_glb_skinned_scene(
+        &ExtractedGlbMesh {
+            positions: vec![
+                Vec3::new(-0.5, 0.0, -0.5),
+                Vec3::new(0.5, 0.0, -0.5),
+                Vec3::new(0.5, 3.0, -0.5),
+                Vec3::new(-0.5, 3.0, -0.5),
+            ],
+            normals: vec![Vec3::Z; 4],
+            uvs: vec![Vec2::ZERO; 4],
+            joint_indices: Vec::new(),
+            joint_weights: Vec::new(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+        },
+        &GlbPbrMaterial::default(),
+    );
+    let _scene_glb = extract_glb_scene(&glb).expect("valid skinned animated .glb scene");
     let mesh = extract_glb_mesh(&glb).expect("valid procedural .glb mesh");
     let clusters = build_meshlets(&mesh.positions, &mesh.indices).expect("valid quad mesh");
     let pillar_id = StableId::from_path("meshes/bastion_pillar.glb");
@@ -225,6 +232,28 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
     );
     let _ = CSharpHostBridge::world_despawn(&mut plugin_app.world, cs_ent);
     plugin_app.step_frame(1.0 / 60.0);
+
+    // Exercise v1.1 JPEG + Ogg/ADPCM codecs, 3-channel MSDF atlas, FSR upscaler, and PostProcessStack.
+    let jpg = encode_rgba8_to_jpeg(8, 8, &[180u8; 8 * 8 * 4], 90).expect("encode JPEG");
+    let _ = decode_jpeg_to_rgba8(&jpg).expect("decode JPEG");
+    let ogg = encode_ogg_adpcm(48_000, 1, &[0.25f32; 64], 0xBA57);
+    let _ = decode_ogg_audio(&ogg).expect("decode OggS ADPCM");
+    let msdf = build_default_msdf_atlas(16, 4.0);
+    let _ = msdf.sample_coverage('L', Vec2::new(0.25, 0.40), 12.0);
+    let mut fsr = FsrTemporalUpscaler::new(4, 4);
+    let up_hdr = fsr.upscale_frame(&UpscaleInput {
+        render_width: 2,
+        render_height: 2,
+        linear_hdr: &[Vec3::splat(1.5); 4],
+        motion_vectors_uv: &[Vec2::ZERO; 4],
+        jitter_offset_px: Vec2::ZERO,
+        reset_history: true,
+    });
+    let post = PostProcessStack::new(
+        PostProcessSettings::default(),
+        ColorGradingLut3D::identity(),
+    );
+    let _ = post.evaluate(4, 4, &up_hdr, &[5.0; 16], &[Vec2::ZERO; 16]);
 
     (clusters.len(), dag.nodes().len())
 }
@@ -567,6 +596,7 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
             player_pos,
         );
 
+        let _joined_active = query_join_2(&world.transforms, &world.velocities).count();
         update_bastion_spatial_audio(&jolt, crate_body, player_pos, &mut audio_mixer);
         audio_mixer.process_mono_to_stereo(&mono_block, &mut stereo_block);
         extract_packet.extract_from_world(&world, clock.alpha());

@@ -10,19 +10,20 @@ use std::path::{Path, PathBuf};
 
 use monorok::prelude::*;
 use monorok_assets::{
-    build_meshlets, cook_png_to_mipmapped_bc7_mrk, decode_wav_pcm16, extract_glb_mesh,
-    pack_meshlet_set_binary, pack_mrk_container, AssetKind, CookManifest, MrkPackBuilder,
+    build_meshlets, cook_jpeg_to_mipmapped_bc7_mrk, cook_png_to_mipmapped_bc7_mrk,
+    decode_ogg_audio, decode_wav_pcm16, extract_glb_mesh, pack_meshlet_set_binary,
+    pack_mrk_container, AssetKind, CookManifest, MrkPackBuilder,
 };
 use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, RawInputState};
 use monorok_platform::{
     AudioStreamConfig, HardwareClock, SpscSampleRing, WasapiAudioStream, Win32Window, WindowConfig,
 };
 use monorok_render::{
-    render_world_rgba8_frame, FrameGraph, PassResourceAccess, PresenterViewDesc, RenderPassNode,
-    UiOverlayQuad,
+    composite_ui_overlays_rgba8, render_world_rgba8_frame, FrameGraph, PassResourceAccess,
+    PresenterViewDesc, RenderPassNode, RenderTier, UiOverlayQuad,
 };
 use monorok_rhi::{GraphicsDevice, HardwareQueue, ResourceState, SurfaceDesc, TextureDesc};
-use monorok_rhi_vk::Vulkan13Device;
+use monorok_rhi_vk::{GpuFullscreenRtView, GpuRtInstanceDesc, Vulkan13Device};
 use monorok_scene::{deserialize_scene_from_mrks, serialize_scene_to_mrks};
 use monorok_script::{EngineApiSchema, LuauValue, LuauVm, SandboxPolicy};
 use monorok_shader::{ShaderStage, ShaderTarget, SlangCompiler};
@@ -138,6 +139,7 @@ pub struct CookSummary {
     pub skipped_up_to_date: usize,
 }
 
+#[allow(clippy::too_many_lines)]
 fn cook_single_asset(
     path: &Path,
     src_dir: &Path,
@@ -156,6 +158,18 @@ fn cook_single_asset(
             let wav = decode_wav_pcm16(raw_bytes).map_err(|e| map_err(e.to_string()))?;
             let mut pcm_bytes = Vec::with_capacity(wav.samples.len() * 4);
             for s in wav.samples {
+                pcm_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            Ok(Some(pack_mrk_container(
+                AssetKind::AudioStreamBank,
+                stable_id,
+                &pcm_bytes,
+            )))
+        }
+        "ogg" => {
+            let ogg = decode_ogg_audio(raw_bytes).map_err(|e| map_err(e.to_string()))?;
+            let mut pcm_bytes = Vec::with_capacity(ogg.samples.len() * 4);
+            for s in ogg.samples {
                 pcm_bytes.extend_from_slice(&s.to_le_bytes());
             }
             Ok(Some(pack_mrk_container(
@@ -190,6 +204,11 @@ fn cook_single_asset(
                 .map_err(|e| map_err(e.to_string()))?;
             Ok(Some(mrk_blob))
         }
+        "jpg" | "jpeg" => {
+            let (mrk_blob, _mips) = cook_jpeg_to_mipmapped_bc7_mrk(stable_id, raw_bytes)
+                .map_err(|e| map_err(e.to_string()))?;
+            Ok(Some(mrk_blob))
+        }
         "slang" if key_path != "common.slang" && compiler.is_available() => {
             let entry = if key_path.contains("cull") {
                 "csCullMeshlets"
@@ -203,6 +222,10 @@ fn cook_single_asset(
                 "csRestirResample"
             } else if key_path.contains("svgf") {
                 "csSvgfAtrousDenoise"
+            } else if key_path.contains("fsr_post") {
+                "csFsrAndPostProcess"
+            } else if key_path.contains("fullscreen_rt") {
+                "csSolariFullscreenRt"
             } else if key_path.contains("rayquery") {
                 "csSolariRayQuery"
             } else if key_path.contains("sky") {
@@ -462,12 +485,40 @@ pub fn run_studio_window(
     });
 
     let profiler = monorok_core::Profiler::default();
+    let fg_report = FrameGraph::build_tiered_pipeline(&mut gpu, RenderTier::HighEnd, 1280, 720, 64)
+        .ok()
+        .map(|(fg, _)| fg.compile_with_report().1);
+    let rt_spirv = if gpu.capabilities().hardware_ray_tracing {
+        let mut sc = SlangCompiler::discover();
+        let sh = Path::new("shaders/solari_fullscreen_rt.slang");
+        if sc.is_available() && sh.is_file() {
+            sc.compile_file(
+                sh,
+                sh.parent(),
+                "csSolariFullscreenRt",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .ok()
+            .map(|c| c.bytecode)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut actions = ActionMap::new();
     actions.register_action(ActionId(1), "OrbitYaw", ActionKind::Axis, 0.1);
     actions.bind(ActionId(1), InputSource::Key(KeyCode::KeyD), 1.0);
     actions.bind(ActionId(1), InputSource::Key(KeyCode::KeyA), -1.0);
     actions.register_action(ActionId(2), "TogglePie", ActionKind::Digital, 0.1);
     actions.bind(ActionId(2), InputSource::Key(KeyCode::Space), 1.0);
+    actions.register_action(ActionId(3), "CycleGizmo", ActionKind::Digital, 0.1);
+    actions.bind(ActionId(3), InputSource::Key(KeyCode::KeyQ), 1.0);
+    actions.register_action(ActionId(4), "GizmoNudge", ActionKind::Axis, 0.1);
+    actions.bind(ActionId(4), InputSource::Key(KeyCode::KeyE), 1.0);
+    actions.bind(ActionId(4), InputSource::Key(KeyCode::KeyF), -1.0);
     let mut raw_input = RawInputState::new();
     let mut frames = 0u64;
 
@@ -482,13 +533,38 @@ pub fn run_studio_window(
                 .camera
                 .orbit_around(pivot, 8.5, yaw_input * 0.03, 0.0);
         }
-        if inp.just_pressed(ActionId(2)) && !studio.is_playing_in_editor() {
-            let _ = studio.enter_play_in_editor(&scene, &world);
+        if inp.just_pressed(ActionId(2)) {
+            if studio.is_playing_in_editor() {
+                let _ = studio.stop_play_in_editor(&mut scene, &mut world);
+            } else {
+                let _ = studio.enter_play_in_editor(&scene, &world);
+            }
+        }
+        if inp.just_pressed(ActionId(3)) {
+            let _ = studio.cycle_gizmo_mode();
+        }
+        let gizmo_delta = inp.axis_f32(ActionId(4));
+        if gizmo_delta.abs() > 0.01 && !studio.is_playing_in_editor() {
+            let _ = studio.apply_gizmo_delta(&mut scene, Some(&mut world), gizmo_delta * 0.05);
+        }
+        if raw_input.keys_down.contains(&KeyCode::ControlLeft)
+            && raw_input.keys_down.contains(&KeyCode::KeyS)
+        {
+            if let Some(save_p) = scene_path {
+                let _ = studio.save_scene_to_mrks_file(&scene, save_p);
+            }
         }
 
         let fb_w = 480u32;
         let fb_h = 270u32;
-        let ui = studio.build_dock_ui(&scene, &profiler, None, fb_w as f32, fb_h as f32, 1.0);
+        let ui = studio.build_dock_ui(
+            &scene,
+            &profiler,
+            fg_report.as_ref(),
+            fb_w as f32,
+            fb_h as f32,
+            1.0,
+        );
         let overlays: Vec<UiOverlayQuad> = ui
             .export_accessibility_tree()
             .into_iter()
@@ -512,16 +588,66 @@ pub fn run_studio_window(
             })
             .collect();
 
+        let selected_ent = studio
+            .selected_node
+            .and_then(|nid| scene.nodes().get(nid as usize))
+            .and_then(|n| n.entity);
         let view = PresenterViewDesc {
             width: fb_w,
             height: fb_h,
             camera_eye: studio.camera.eye,
             camera_target: pivot,
             sun_direction: Vec3::new(-0.45, -0.78, -0.42).normalize_or_zero(),
-            selected_entity: world.entities().next(),
+            selected_entity: selected_ent,
         };
-        let rgba = render_world_rgba8_frame(&world, &view, &overlays);
-        let _ = gpu.present_rgba8_frame(fb_w, fb_h, &rgba);
+        let mut rgba = None;
+        #[cfg(target_os = "windows")]
+        if let Some(spv) = rt_spirv.as_deref() {
+            let fwd = (view.camera_target - view.camera_eye).normalize_or_zero();
+            let right = fwd.cross(Vec3::Y).normalize_or_zero();
+            let up = right.cross(fwd).normalize_or_zero();
+            let to_sun = (-view.sun_direction).normalize_or_zero();
+            let gpu_view = GpuFullscreenRtView {
+                width: fb_w,
+                height: fb_h,
+                selected_custom_index: studio.selected_node.unwrap_or(0),
+                fov_tan_half: (60.0_f32.to_radians() * 0.5).tan(),
+                camera_eye: [view.camera_eye.x, view.camera_eye.y, view.camera_eye.z],
+                aspect: (fb_w as f32) / (fb_h as f32),
+                camera_forward: [fwd.x, fwd.y, fwd.z],
+                pad0: 0.0,
+                camera_right: [right.x, right.y, right.z],
+                pad1: 0.0,
+                camera_up: [up.x, up.y, up.z],
+                pad2: 0.0,
+                to_sun: [to_sun.x, to_sun.y, to_sun.z],
+                pad3: 0.0,
+            };
+            let mut insts = Vec::new();
+            for (e, r) in world.renderables.iter() {
+                if r.visible && !r.culled {
+                    if let Some(tr) = world.transforms.get(e) {
+                        let m = tr.to_matrix();
+                        insts.push(GpuRtInstanceDesc {
+                            transform_3x4: [
+                                [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
+                                [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
+                                [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
+                            ],
+                            custom_index: r.material_slot.max(1),
+                        });
+                    }
+                }
+            }
+            if let Ok(mut hw_px) =
+                gpu.render_hardware_rt_frame(spv, "csSolariFullscreenRt", &gpu_view, &insts)
+            {
+                composite_ui_overlays_rgba8(&mut hw_px, fb_w, fb_h, &overlays);
+                rgba = Some(hw_px);
+            }
+        }
+        let final_rgba = rgba.unwrap_or_else(|| render_world_rgba8_frame(&world, &view, &overlays));
+        let _ = gpu.present_rgba8_frame(fb_w, fb_h, &final_rgba);
         frames += 1;
     }
 

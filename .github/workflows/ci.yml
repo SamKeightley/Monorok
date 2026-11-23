@@ -40,6 +40,11 @@ jobs:
           cargo test --workspace --all-features
           cargo test -p monorok --no-default-features
 
+      - name: Verify Zero Schema Drift Across Luau, C#, WIT & Docs (SCR-002, SCR-012, SCR-013)
+        run: |
+          cargo run -p monorok-cli -- verify-schemas .
+          git diff --exit-code api/ docs/
+
       - name: Measure Release Binary Size & FrameGraph Budgets (GEN-007, BUD-001, BUD-008)
         shell: pwsh
         run: |
