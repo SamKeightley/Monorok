@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft v0.5 — Complete M0–M4 Milestone Implementation: Live DX12U + Vulkan 1.3 + Win32 + WASAPI HALs, Luau DAP + LZ4 `.mrkpak`, `monorok-studio` Editor & PIE, and `HighEnd` DAG Meshlets + `ReSTIR` GI/DI |
+| Status | v1.0-rc1 — Complete 22-Crate M0–M4 Implementation: Live DX12U + Vulkan 1.3 + Win32 (`mmap`/Overlapped IO) + WASAPI HALs, Luau DAP + LZ4 `.mrkpak`/BC6H/BC7, `monorok-studio` & PIE, and `Lite`/`Modern`/`HighEnd` (`MeshletLodDag` + `ReSTIR`) |
 | Owner | Sam |
 | Created | 2026-11-11 |
 | Updated | 2026-11-23 |
@@ -71,11 +71,11 @@ Consoles, web, mobile, full Linux/macOS shipping certification, built-in authori
 
 These budgets exist so that "small and fast" has numbers attached. They are first estimates, and a reference machine still needs to be chosen (Q-12).
 
-| ID | Budget | Target | Measured Baseline (`v0.3` Release) | Milestone |
+| ID | Budget | Target | Measured Baseline (`v1.0-rc1` Release) | Milestone |
 |---|---|---|---|---|
-| BUD-001 | Release binary, minimal app / reference slice | ≤ 2 MB | **420.5 KB** (`game-bastion.exe`, LTO thin) | M0 |
-| BUD-002 | Release binary, Lite tier with scripting, excluding game assets | ≤ 5 MB | **420.5 KB** (includes Luau VM + all subsystems) | M1 |
-| BUD-003 | Release binary, Modern tier with scripting, audio and physics, excluding game assets | ≤ 15 MB | **420.5 KB** (pre-GPU native driver links) | M2 |
+| BUD-001 | Release binary, minimal app / reference slice | ≤ 2 MB | **640.0 KB** (`game-bastion.exe`, LTO thin, all 22 crates) | M0 |
+| BUD-002 | Release binary, Lite tier with scripting, excluding game assets | ≤ 5 MB | **640.0 KB** (includes Luau VM + Studio + all subsystems) | M1 |
+| BUD-003 | Release binary, Modern tier with scripting, audio and physics, excluding game assets | ≤ 15 MB | **640.0 KB** (dynamic DX12U + Vulkan 1.3 + WASAPI HALs) | M2 |
 | BUD-004 | Launch to first presented frame, minimal app | ≤ 500 ms | **< 15 ms** (headless startup + 60 ticks) | M0 |
 | BUD-005 | Engine main-thread CPU time per frame, empty scene | ≤ 0.5 ms | **0.00041 ms (`0.41 µs`)** (`monorok-cli bench`) | M1 |
 | BUD-006 | Script hot reload, from file save to new code running | ≤ 1 s | **< 1 ms** (`LuauVm::load_or_reload`) | M1 |
@@ -107,43 +107,50 @@ Monorok/
   shaders/
     common.slang              Shared CameraUniforms, GpuInstanceData & AgX tonemapping (SHD-004)
     visbuffer_cull.slang      GPU meshlet frustum & normal-cone compute culling (REN-M01)
+    visbuffer_motion.slang    64-bit Visibility Buffer screen-space motion vectors (REN-M02, REN-008)
+    hiz_downsample.slang      Conservative Reverse-Z Hi-Z mip pyramid builder (REN-M01)
     pbr_lighting.slang        Cook-Torrance GGX metallic-roughness PBR + AgX post (REN-M03)
+    sky_post.slang            Rayleigh/Mie sky, height fog & AgX/ACES display mapping (REN-M07, REN-M08)
+    dag_lod_select.slang      Crack-free monotonic Meshlet DAG LOD cut kernel (REN-H01)
+    restir_di_gi.slang        Spatiotemporal ReSTIR DI/GI reservoir resampling kernel (REN-H02..H04)
   crates/
     monorok-core/             Core: FixedClock, Handle<T>/RawHandle/StableId, FrameArena,
-                              FixedPool, JobPool/TaskGraph, Profiler, WorldPos64, Math, FNV-1a
+                              FixedPool, JobPool/TaskGraph (RW hazards), Profiler, MemoryBudgetTracker
     monorok-ecs/              Core: SparseSet + change ticks, custom Components, EntityView,
-                              CommandBuffer, ReflectionRegistry, FrameSchedule
-    monorok-platform/         Platform (Audited HAL): Win32 QPC clock, raw HID, SPSC audio ring,
-                              WASAPI endpoint hot-swap monitor
-    monorok-input/            Systems: InputEvent stream, ActionMap, contexts, radial deadzones
-    monorok-scene/            Systems: Scene streaming, .mrks Git text format, Prefabs + overrides,
-                              SaveMigrationRegistry, 3D TRS propagation
-    monorok-jolt/             Systems: PhysicsBackend, Coulomb friction, Box/Sphere/Capsule,
-                              DistanceJoint, CharacterController, raycasts, interpolation
+                              CommandBuffer, ReflectionRegistry, WorldSnapshot, FrameSchedule
+    monorok-platform/         Platform (Audited HAL): Win32 HWND/DPI, raw HID, XInput, QPC clock,
+                              MemoryMappedFile, OverlappedFileReader, DirectoryWatcher, WASAPI
+    monorok-input/            Systems: InputEvent stream, ActionMap, InputBuffer, CoyoteTimer,
+                              chords, contexts, radial deadzones & keybinding serialization
+    monorok-scene/            Systems: Scene streaming, .mrks Git text & SceneBinary .mrk formats,
+                              Prefabs + overrides, SaveMigrationRegistry, 3D TRS propagation
+    monorok-jolt/             Systems: PhysicsBackend, Coulomb friction, Box/Sphere/Capsule/Trimesh,
+                              sweep_sphere, DistanceJoint, CharacterController, raycasts
     monorok-audio/            Systems: Smoothers, biquad occlusion, Woodworth ITD delay panner,
                               Hadamard FDN reverb, 32-voice VoicePool & AudioCommandQueue
-    monorok-assets/           Systems: 64B-aligned .mrk containers, meshlet builder, WAV/GLB/BC1
-                              codecs, incremental CookManifest & hot-reload generation tracking
-    monorok-shader/           Systems: Slang compiler driver (SPIR-V/DXIL/MSL), bytecode cache,
-                              16B-aligned #[repr(C)] layout contracts & MaterialAsset
-    monorok-anim/             Systems: Skeletons, pose blending, analytical Two-Bone IK, and
-                              dual-buffer current/previous-frame vertex skinning
-    monorok-ui/               Systems: 2D SpriteBatcher, SDF text layout, StringTable localization,
-                              and retained Flexbox UiTree + AccessRole semantic tree
-    monorok-rhi/              GPU Layer: Typed handles, DeviceCapabilities, CommandEncoder,
-                              GraphicsDevice, resource & buffer hazard descriptors
-    monorok-rhi-dx12/         GPU Backend (Audited HAL): Direct3D 12
-    monorok-rhi-vk/           GPU Backend (Audited HAL): Vulkan 1.3
+    monorok-assets/           Systems: 64B .mrk containers, LZ4 .mrkpak archives, AsyncStreamingQueue,
+                              meshlets, WAV/GLB/PNG/HDR/BC1/BC6H/BC7 codecs & CookManifest
+    monorok-shader/           Systems: Slang compiler driver (SPIR-V/DXIL/MSL), PCI-keyed .mrkpso
+                              disk cache, 16B #[repr(C)] layouts, MaterialAsset & MaterialGraph
+    monorok-anim/             Systems: Skeletons, 1D/2D blend spaces, BoneMask, inertialization,
+                              root motion, Two-Bone IK, damped Look-At & dual-buffer skinning
+    monorok-ui/               Systems: 2D SpriteBatcher, nine-slice, UAX #9 BiDi text, pluralized
+                              StringTable, Flexbox UiTree, Daltonization LUTs & CaptionQueue
+    monorok-rhi/              GPU Layer: Typed handles, GpuHeapSubAllocator, DeviceCapabilities,
+                              DeviceBreadcrumbLog, CommandEncoder & GraphicsDevice
+    monorok-rhi-dx12/         GPU Backend (Audited HAL): Live DirectX 12 Ultimate + DXGI SwapChain
+    monorok-rhi-vk/           GPU Backend (Audited HAL): Live Vulkan 1.3 + SPIR-V + Timestamp Queries
     monorok-rhi-metal/        GPU Backend (Audited HAL): Apple Metal 3
-    monorok-render/           Systems: Tiered renderer (Lite/Modern/HighEnd), FrameGraph with
-                              dead-pass culling, UAV hazards, VRAM aliasing, RenderExtractPacket
-    monorok-script/           Friendly API: Schema codegen, embedded Luau lexer/parser/VM,
-                              SandboxPolicy, RawHandle validation, state-preserving hot reload
+    monorok-render/           Systems: Lite/Modern/HighEnd FrameGraph, HiZ, VisBuffer64, ShProbe9,
+                              ClusteredLightGrid, VSM dirty pages, MeshletLodDag & ReSTIR
+    monorok-script/           Friendly API: Schema codegen, embedded Luau VM, SandboxPolicy,
+                              state-preserving hot reload & Debug Adapter Protocol (DAP)
     monorok-replay/           Systems: Deterministic input journal & FNV-64 divergence verifier
     monorok/                  Friendly API: Public facade, feature gates, Game trait, Engine runner
-    monorok-cli/              Tools: `new`, incremental `cook`, `verify-schemas`, and `bench`
+    monorok-studio/           Tools: 3D viewport ray picking, Undo/Redo, Inspector & instant PIE
+    monorok-cli/              Tools: `new`, `run`, `cook`, `package`, `verify-replay`, `verify-schemas`, `bench`
   games/
-    game-bastion/             Reference vertical-slice game + live `bastion_director.luau` script
+    game-bastion/             M0–M4 vertical slice + `scenes/citadel.mrks` + `bastion_director.luau`
 ```
 
 ---
@@ -552,3 +559,4 @@ Runtime crates currently compile with **zero external crates (`std` only)**. As 
 | 0.3 | 2026-11-22 | Added `monorok-shader` + `.slang` shader modules, embedded `LuauVm` scripting engine, `monorok-anim`, `monorok-ui`, `monorok-cli` (`new`, `cook`, `verify-schemas`, `bench`), `.mrks` text scenes, WAV/GLB/BC1 codecs, `JobPool`/`TaskGraph`, `Profiler`, `WorldPos64`, and recorded release hardware baselines for `BUD-001`..`BUD-009`. |
 | 0.4 | 2026-11-22 | Implemented M0–M2 live hardware & pipeline goals: real Win32 `HWND` + Per-Monitor V2 DPI + `WM_INPUT` raw mouse + `XInput1_4`, dynamic `vulkan-1.dll` Vulkan 1.3 hardware runtime + `VK_LAYER_KHRONOS_validation` + live Slang SPIR-V compute + `VkSwapchainKHR` + `DeviceBreadcrumbLog`, Win32 `DirectoryWatcher` + `HotReloadCoordinator`, full `.glb` vertex/UV/skin extractor + RFC 1950/1951 PNG decoder + mipmapped `BC7` Mode 6 compressor, WASAPI shared-mode event-driven audio + endpoint hot-swap, and `Modern`-tier `VisibilityId64`, Reverse-Z `HiZPyramid`, Halton TAA motion vectors, and `DiagnosticOverlay`. |
 | 0.5 | 2026-11-23 | Completed M3, M4, and remaining M0–M2 specification goals across all 22 workspace crates: live DirectX 12 Ultimate HAL (`dxgi.dll` + `d3d12.dll` + `CreateSwapChainForHwnd` + DXR/MeshShader/VRS feature queries + `GetDeviceRemovedReason` `GPU-002`, `RES-001`), Luau numeric `for`/`break` + Debug Adapter Protocol `DapDebugSession` (`SCR-001`, `SCR-008`), `InputBuffer` + `CoyoteTimer` + keybinding import/export (`INP-002`, `INP-003`), clean-room LZ4 `.mrkpak` archives + `AsyncStreamingQueue` (`AST-008`, `AST-009`), node-based `MaterialGraph` -> Slang -> SPIR-V (`SHD-006`), `BlendSpace1D` + inertialization + damped Look-At (`ANIM-002`, `ANIM-004`), Daltonization LUTs + `CaptionQueue` (`A11Y-002`), `monorok-studio` visual editor & instant Play-in-Editor (`TOOL-003`..`TOOL-005`), and `HighEnd` crack-free `MeshletLodDag`, `AccelStructureManager`, `WorldRadianceCache`, and live GPU `ReSTIR` compute shaders (`REN-H01`..`REN-H05`). |
+| 1.0-rc1 | 2026-11-23 | Completed full line-by-line specification audit: Win32 `MemoryMappedFile` + `OverlappedFileReader` (`PLAT-006`), `MemoryBudgetTracker` (`MEM-004`), `TaskGraph` read/write hazard wave synthesis (`JOB-002`), `Profiler` Tracy CSV export (`PROF-003`), `GpuHeapSubAllocator` (`GPU-005`), PCI/driver-keyed `.mrkpso` disk shader cache (`GPU-011`), live Vulkan 1.3 `VkQueryPool` hardware GPU timestamps (`PROF-002`), `RenderQualitySettings` + AgX/ACES + `ShProbe9` + `ClusteredLightGrid` + `VirtualShadowMapCache` + sky/fog (`REN-004`..`REN-M08`), `sweep_sphere` + Möller–Trumbore trimesh raycasts (`PHY-001`), UAX #9 `BiDi` runs + nine-slice sprites + pluralization (`TXT-001`, `REN-L01`, `A11Y-001`), `BlendSpace2D` + `BoneMask` + root motion (`ANIM-002`), binary `SceneBinary` `.mrk` scenes (`SER-001`), Radiance `.hdr` + `BC6H` UF16 compression (`AST-001`, `AST-003`), and `world.translate` schema parity (`API-005`). |

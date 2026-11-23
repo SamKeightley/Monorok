@@ -74,6 +74,14 @@ impl EngineApiSchema {
                 },
                 SchemaFunction {
                     module: "world",
+                    name: "translate",
+                    params: vec![("entity", "Entity"), ("delta", "Vec3")],
+                    return_type: "boolean",
+                    is_bulk: false,
+                    doc: "Translates an alive entity's position by delta.",
+                },
+                SchemaFunction {
+                    module: "world",
                     name: "integrate_velocities_batch",
                     params: vec![("dt", "number")],
                     return_type: "number",

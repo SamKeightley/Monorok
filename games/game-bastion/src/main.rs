@@ -9,12 +9,16 @@
 use monorok::{Engine, EngineContext, Game, SceneEnvironment};
 use monorok_anim::{solve_damped_look_at_quat, solve_two_bone_ik_positions};
 use monorok_assets::{
-    build_meshlets, cook_png_to_mipmapped_bc7_mrk, encode_glb_mesh, encode_rgba8_to_png,
-    extract_glb_mesh, pack_meshlet_set_binary, pack_mrk_container, AssetKind, ExtractedGlbMesh,
-    MrkPackArchive, MrkPackBuilder,
+    build_meshlets, compress_hdr_to_bc6h_uf16, cook_png_to_mipmapped_bc7_mrk, decode_radiance_hdr,
+    encode_glb_mesh, encode_radiance_hdr, encode_rgba8_to_png, extract_glb_mesh,
+    pack_meshlet_set_binary, pack_mrk_container, AssetKind, ExtractedGlbMesh, MrkPackArchive,
+    MrkPackBuilder,
 };
 use monorok_audio::{spatialize_emitter_3d, SpatialAudioMixer, DEFAULT_SAMPLE_RATE};
-use monorok_core::{DeterministicRng, FixedClock, Fnv64Hasher, Mat4, Quat, StableId, Vec2, Vec3};
+use monorok_core::{
+    DeterministicRng, FixedClock, Fnv64Hasher, Mat4, MemoryBudgetTracker, Quat, StableId,
+    SubsystemTag, Vec2, Vec3,
+};
 use monorok_ecs::{
     AcousticOcclusionSystem, AudioEmitter, CapturePreviousTransformSystem, DeterministicSchedule,
     Entity, PhysicsBody, PhysicsIntegrationSystem, RenderCullAndSortSystem, Renderable,
@@ -28,19 +32,24 @@ use monorok_jolt::{BodyHandle, CharacterController, JoltWorld, RigidBodyDesc};
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
 use monorok_render::{
     AccelStructureManager, DiagnosticOverlay, FrameGraph, HiZPyramid, MeshletLodDag,
-    OverlayTelemetry, RenderExtractPacket, RenderTier, RestirReservoir, RestirSample, TlasInstance,
-    VisibilityId64, WorldRadianceCache,
+    OverlayTelemetry, RenderExtractPacket, RenderQualitySettings, RenderTier, RestirReservoir,
+    RestirSample, ShProbe9, TlasInstance, VirtualShadowMapCache, VisibilityId64,
+    WorldRadianceCache,
 };
 use monorok_replay::ReplayLog;
-use monorok_rhi::GraphicsDevice;
+use monorok_rhi::{GpuHeapSubAllocator, GraphicsDevice};
 use monorok_rhi_dx12::Dx12Device;
 use monorok_rhi_vk::Vulkan13Device;
-use monorok_scene::{deserialize_scene_from_mrks, SceneId, SceneManager};
+use monorok_scene::{
+    decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload, SceneId,
+    SceneManager,
+};
 use monorok_script::{LuauValue, LuauVm, SandboxPolicy};
 use monorok_shader::{MaterialAsset, MaterialGraph, MaterialNode};
 use monorok_studio::StudioEditor;
 use monorok_ui::{
-    AccessRole, AccessibilitySettings, CaptionQueue, ColorBlindMode, UiNodeId, UiStyle, UiTree,
+    shape_bidi_runs, AccessRole, AccessibilitySettings, CaptionQueue, ColorBlindMode,
+    FontFallbackChain, TextDirection, UiNodeId, UiStyle, UiTree,
 };
 
 const BASTION_DIRECTOR_LUAU: &str = include_str!("../scripts/bastion_director.luau");
@@ -167,6 +176,22 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
     let _vis_sample = VisibilityId64::pack(0, 0, 1);
     let _hiz = HiZPyramid::build_from_reverse_z(4, 4, &[0.5_f32; 16]);
 
+    // Cook Radiance `.hdr` skybox into `BC6H` UF16 blocks & sub-allocate on `GpuHeapSubAllocator` (`AST-003`, `GPU-005`).
+    let sky_rgbe = encode_radiance_hdr(4, 4, &[Vec3::new(8.0, 5.0, 2.0); 16]);
+    let (sw, sh, sky_hdr) = decode_radiance_hdr(&sky_rgbe).expect("valid Radiance .hdr");
+    let sky_bc6h = compress_hdr_to_bc6h_uf16(sw, sh, &sky_hdr);
+    let mut gpu_heap = GpuHeapSubAllocator::new(16 * 1024 * 1024, 32 * 1024 * 1024);
+    let _sky_alloc = gpu_heap
+        .allocate(sky_bc6h.len() as u64)
+        .expect("sub-allocate sky BC6H");
+
+    let mut sh_probe = ShProbe9::default();
+    sh_probe.accumulate_directional(Vec3::Y, Vec3::splat(1.5));
+    let _ = sh_probe.evaluate_irradiance(Vec3::Y);
+    let _ = RenderQualitySettings::default().scaled_render_extent(3840, 2160);
+    let mut vsm_cache = VirtualShadowMapCache::default();
+    let _ = vsm_cache.request_page(64, 64);
+
     (clusters.len(), dag.nodes().len())
 }
 
@@ -185,6 +210,11 @@ fn build_bastion_accessible_hud(meshlet_count: usize) -> usize {
         "The obsidian braziers awaken.",
         false,
         4.0,
+    );
+    let _bidi_runs = shape_bidi_runs(
+        "Bastion Citadel",
+        TextDirection::Ltr,
+        &FontFallbackChain::default(),
     );
 
     let mut hud = UiTree::new(a11y.ui_scale);
@@ -259,9 +289,15 @@ fn seed_bastion_world_and_studio_pie() -> (World, Entity, DeterministicSchedule)
 
     let mut citadel =
         deserialize_scene_from_mrks(CITADEL_SCENE_MRKS).expect("valid citadel.mrks text scene");
+    let citadel_bin = encode_scene_binary_payload(&citadel);
+    let _citadel_from_bin =
+        decode_scene_binary_payload(&citadel_bin).expect("valid SceneBinary roundtrip");
 
     // Verify M3 `StudioEditor` instant Play-in-Editor (`PIE`) snapshot & bit-exact restore (`TOOL-004`).
     let mut studio = StudioEditor::new();
+    let mut mem_tracker = MemoryBudgetTracker::new();
+    mem_tracker.record_alloc(SubsystemTag::Scene, citadel_bin.len() as u64);
+    studio.memory_budgets = mem_tracker;
     let baseline_hash = world.state_hash();
     assert!(studio.enter_play_in_editor(&citadel, &world));
     let temp_probe = world.spawn();

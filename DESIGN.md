@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft v0.4 |
+| Status | v1.0-rc1 |
 | Owner | Sam |
 | Created | 2026-11-11 |
 | Updated | 2026-11-23 |
