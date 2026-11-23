@@ -18,7 +18,7 @@ use monorok_assets::{
 use monorok_audio::{spatialize_emitter_3d, SpatialAudioMixer, DEFAULT_SAMPLE_RATE};
 use monorok_core::{
     DeterministicRng, FixedClock, Fnv64Hasher, Mat4, MemoryBudgetTracker, Quat, StableId,
-    SubsystemTag, Vec2, Vec3,
+    SubsystemTag, Vec2, Vec3, WorldPos64,
 };
 use monorok_ecs::{
     query_join_2, AcousticOcclusionSystem, AudioEmitter, CapturePreviousTransformSystem,
@@ -46,7 +46,10 @@ use monorok_scene::{
     decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload, SceneId,
     SceneManager,
 };
-use monorok_script::{CSharpHostBridge, FfiVec3, LuauValue, LuauVm, SandboxPolicy};
+use monorok_script::{
+    with_csharp_host_context, CSharpHostBridge, CSharpNativeApiTable, FfiVec3, LuauValue, LuauVm,
+    SandboxPolicy,
+};
 use monorok_shader::{MaterialAsset, MaterialGraph, MaterialNode};
 use monorok_studio::StudioEditor;
 use monorok_ui::{
@@ -254,6 +257,40 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
         ColorGradingLut3D::identity(),
     );
     let _ = post.evaluate(4, 4, &up_hdr, &[5.0; 16], &[Vec2::ZERO; 16]);
+
+    // Exercise v1.2 `WorldPos64` camera-relative extraction (`MATH-003`) & safe `extern "C"` C# ABI (`SCR-013`).
+    let beacon = plugin_app.world.spawn();
+    plugin_app
+        .world
+        .transforms
+        .insert(beacon, Transform::IDENTITY);
+    plugin_app
+        .world
+        .world_positions_64
+        .insert(beacon, WorldPos64::from_f64(1_000_000.5, 2.0, -1_000_004.0));
+    plugin_app.world.renderables.insert(
+        beacon,
+        Renderable {
+            meshlet_asset_id: 1,
+            material_slot: 0,
+            cast_shadows: true,
+            visible: true,
+            culled: false,
+        },
+    );
+    let cam64 = WorldPos64::from_f64(1_000_000.0, 0.0, -1_000_000.0);
+    let mut rel_pkt = RenderExtractPacket::default();
+    rel_pkt.extract_camera_relative(&plugin_app.world, cam64, cam64, 1.0);
+    let cs_api = CSharpNativeApiTable::canonical();
+    let empty_inp = configure_action_map().sample_frame(&RawInputState::new(), 0);
+    with_csharp_host_context(&mut plugin_app.world, &empty_inp, || {
+        let e = (cs_api.world_spawn)(FfiVec3 {
+            x: 1.0,
+            y: 1.0,
+            z: -2.0,
+        });
+        let _ = (cs_api.world_despawn)(e);
+    });
 
     (clusters.len(), dag.nodes().len())
 }

@@ -3,6 +3,12 @@
 //! shader cooker (`cook`), API schema binding generator (`verify-schemas`), and `SPEC.md` §2.2
 //! performance budget benchmark suite (`bench`) (`TOOL-001`, `TOOL-002`, `BUD-005`, `BUD-008`, `SCR-010`).
 
+pub mod migrate_bevy;
+
+pub use migrate_bevy::{
+    scan_bevy_project_directory, BevyMigrationReport, MappedConstruct, MigrationDomain,
+};
+
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -14,13 +20,15 @@ use monorok_assets::{
     decode_ogg_audio, decode_wav_pcm16, extract_glb_mesh, pack_meshlet_set_binary,
     pack_mrk_container, AssetKind, CookManifest, MrkPackBuilder,
 };
-use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, RawInputState};
+use monorok_input::{
+    ActionId, ActionKind, ActionMap, InputSource, KeyCode, MouseButton, RawInputState,
+};
 use monorok_platform::{
     AudioStreamConfig, HardwareClock, SpscSampleRing, WasapiAudioStream, Win32Window, WindowConfig,
 };
 use monorok_render::{
-    composite_ui_overlays_rgba8, render_world_rgba8_frame, FrameGraph, PassResourceAccess,
-    PresenterViewDesc, RenderPassNode, RenderTier, UiOverlayQuad,
+    composite_3d_gizmo_axes_rgba8, composite_ui_overlays_rgba8, render_world_rgba8_frame,
+    FrameGraph, PassResourceAccess, PresenterViewDesc, RenderPassNode, RenderTier, UiOverlayQuad,
 };
 use monorok_rhi::{GraphicsDevice, HardwareQueue, ResourceState, SurfaceDesc, TextureDesc};
 use monorok_rhi_vk::{GpuFullscreenRtView, GpuRtInstanceDesc, Vulkan13Device};
@@ -92,31 +100,38 @@ pub fn scaffold_project(root_dir: &Path, project_name: &str) -> Result<PathBuf, 
 
     let proj_dir = root_dir.join(project_name);
     let cargo_toml = format!(
-        "[package]\nname = \"{project_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-         [dependencies]\nmonorok = {{ path = \"../../crates/monorok\" }}\n"
+        concat!(
+            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n",
+            "[dependencies]\nmonorok = {{ path = \"../../crates/monorok\" }}\n"
+        ),
+        project_name
     );
-    let main_rs = "#![forbid(unsafe_code)]\nuse monorok::prelude::*;\n\n\
-        struct StarterGame { hero: Entity }\n\
-        impl Game for StarterGame {\n    \
-            fn setup(ctx: &mut EngineContext) -> Self {\n        \
-                Self { hero: ctx.spawn_lit_mesh(Vec3::new(0.0, 1.0, -5.0), 1) }\n    \
-            }\n    \
-            fn fixed_update(&mut self, ctx: &mut EngineContext, dt: f32) {\n        \
-                ctx.translate(self.hero, Vec3::new(ctx.axis(ActionId(1)) * 5.0 * dt, 0.0, 0.0));\n    \
-            }\n\
-        }\n\n\
-        fn main() {\n    \
-            let summary = Engine::default().with_title(\"Monorok Starter\").run_headless::<StarterGame>(60);\n    \
-            println!(\"Simulated {} deterministic ticks (hash 0x{:016X})\", summary.fixed_ticks_run, summary.world_state_hash);\n\
-        }\n";
-    let main_luau = "-- Hot-reloadable Monorok Luau gameplay script\n\
-        function on_setup()\n    \
-            state.hero = world.spawn(vec3(0.0, 1.0, -5.0))\n\
-        end\n\n\
-        function on_fixed_update(dt: number)\n    \
-            local dx: number = input.axis(1) * 5.0 * dt\n    \
-            world.translate(state.hero, vec3(dx, 0.0, 0.0))\n\
-        end\n";
+    let main_rs = concat!(
+        "#![forbid(unsafe_code)]\nuse monorok::prelude::*;\n\n",
+        "struct StarterGame { hero: Entity }\n",
+        "impl Game for StarterGame {\n",
+        "    fn setup(ctx: &mut EngineContext) -> Self {\n",
+        "        Self { hero: ctx.spawn_lit_mesh(Vec3::new(0.0, 1.0, -5.0), 1) }\n",
+        "    }\n",
+        "    fn fixed_update(&mut self, ctx: &mut EngineContext, dt: f32) {\n",
+        "        ctx.translate(self.hero, Vec3::new(ctx.axis(ActionId(1)) * 5.0 * dt, 0.0, 0.0));\n",
+        "    }\n",
+        "}\n\n",
+        "fn main() {\n",
+        "    let summary = Engine::default().with_title(\"Monorok Starter\").run_headless::<StarterGame>(60);\n",
+        "    println!(\"Simulated {} deterministic ticks (hash 0x{:016X})\", summary.fixed_ticks_run, summary.world_state_hash);\n",
+        "}\n"
+    );
+    let main_luau = concat!(
+        "-- Hot-reloadable Monorok Luau gameplay script\n",
+        "function on_setup()\n",
+        "    state.hero = world.spawn(vec3(0.0, 1.0, -5.0))\n",
+        "end\n\n",
+        "function on_fixed_update(dt: number)\n",
+        "    local dx: number = input.axis(1) * 5.0 * dt\n",
+        "    world.translate(state.hero, vec3(dx, 0.0, 0.0))\n",
+        "end\n"
+    );
 
     let mut starter_scene = Scene::new(SceneId(1), "MainLevel", "scenes/main.mrk");
     let _ = starter_scene.add_child_node(0, "HeroSpawn", Transform::from_xyz(0.0, 1.0, -5.0), None);
@@ -520,12 +535,43 @@ pub fn run_studio_window(
     actions.bind(ActionId(4), InputSource::Key(KeyCode::KeyE), 1.0);
     actions.bind(ActionId(4), InputSource::Key(KeyCode::KeyF), -1.0);
     let mut raw_input = RawInputState::new();
+    let mut was_left_down = false;
     let mut frames = 0u64;
 
     while window.pump_messages(&mut raw_input) {
         if max_frames.is_some_and(|limit| frames >= limit) {
             break;
         }
+        let (cur_cw, cur_ch) = window.client_size();
+        let (fb_w, fb_h) = if visible && max_frames.is_none() {
+            (cur_cw.clamp(640, 960), cur_ch.clamp(360, 540))
+        } else {
+            (480, 270)
+        };
+        let ui_pre = studio.build_dock_ui(
+            &scene,
+            &profiler,
+            fg_report.as_ref(),
+            fb_w as f32,
+            fb_h as f32,
+            1.0,
+        );
+        let left_now = raw_input.mouse_buttons_down.contains(&MouseButton::Left);
+        let left_just = left_now && !was_left_down;
+        was_left_down = left_now;
+        let _ = studio.handle_pointer_frame(
+            &ui_pre,
+            &mut scene,
+            Some(&mut world),
+            raw_input.cursor_uv.0 * (fb_w as f32),
+            raw_input.cursor_uv.1 * (fb_h as f32),
+            fb_w as f32,
+            fb_h as f32,
+            left_just,
+            left_now,
+            raw_input.mouse_delta.0,
+        );
+
         let inp = actions.sample_frame_stateful(&raw_input, frames);
         let yaw_input = inp.axis_f32(ActionId(1));
         if yaw_input.abs() > 0.01 {
@@ -555,8 +601,6 @@ pub fn run_studio_window(
             }
         }
 
-        let fb_w = 480u32;
-        let fb_h = 270u32;
         let ui = studio.build_dock_ui(
             &scene,
             &profiler,
@@ -642,6 +686,11 @@ pub fn run_studio_window(
             if let Ok(mut hw_px) =
                 gpu.render_hardware_rt_frame(spv, "csSolariFullscreenRt", &gpu_view, &insts)
             {
+                if let Some(sel) = selected_ent {
+                    if let Some(tr) = world.transforms.get(sel) {
+                        composite_3d_gizmo_axes_rgba8(&mut hw_px, &view, tr.position, 1.35);
+                    }
+                }
                 composite_ui_overlays_rgba8(&mut hw_px, fb_w, fb_h, &overlays);
                 rgba = Some(hw_px);
             }
@@ -764,8 +813,10 @@ pub fn run_budget_benchmarks() -> BudgetBenchmarkReport {
     let mut vm = LuauVm::new(SandboxPolicy::default());
     vm.load_or_reload(
         "bench.luau",
-        "function on_setup() state.e = world.spawn(vec3(0.0, 0.0, 0.0)) end\n\
-         function on_tick(dt: number) world.translate(state.e, vec3(dt, 0.0, 0.0)) end",
+        concat!(
+            "function on_setup() state.e = world.spawn(vec3(0.0, 0.0, 0.0)) end\n",
+            "function on_tick(dt: number) world.translate(state.e, vec3(dt, 0.0, 0.0)) end"
+        ),
         &mut world,
         &input,
     )
@@ -840,5 +891,27 @@ mod tests {
 
         let studio_frames = run_studio_window(None, false, Some(2)).unwrap();
         assert_eq!(studio_frames, 2);
+
+        // Verify `migrate-bevy` scanner across Bevy ECS + Avian + Solari constructs (`D-014`).
+        let bevy_tmp = std::env::temp_dir().join("monorok_bevy_migrate_test");
+        let _ = fs::remove_dir_all(&bevy_tmp);
+        fs::create_dir_all(bevy_tmp.join("src")).unwrap();
+        fs::write(
+            bevy_tmp.join("src/lib.rs"),
+            concat!(
+                "fn build_app() { App::new(); }\n",
+                "fn spawn_phys(q: SpatialQuery) { let _ = (RigidBody::Dynamic, Collider::cuboid(1.0,1.0,1.0), Sensor, SolariPlugin); }\n"
+            ),
+        )
+        .unwrap();
+        let mig_out = bevy_tmp.join("migrated");
+        let mig = scan_bevy_project_directory(&bevy_tmp.join("src"), Some(&mig_out)).unwrap();
+        assert_eq!(mig.files_scanned, 1);
+        assert!(mig.count_by_domain(MigrationDomain::BevyEcs) >= 1);
+        assert!(mig.count_by_domain(MigrationDomain::AvianPhysics) >= 4);
+        assert!(mig.count_by_domain(MigrationDomain::BevySolariRender) >= 1);
+        assert!(mig_out.join("MIGRATION_REPORT.md").is_file());
+        assert!(mig_out.join("src/migrated_plugin.rs").is_file());
+        let _ = fs::remove_dir_all(&bevy_tmp);
     }
 }

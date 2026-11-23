@@ -8,13 +8,14 @@ use std::process::ExitCode;
 use monorok_assets::CookManifest;
 use monorok_cli::{
     cook_directory, generate_schema_bindings, package_cooked_directory, run_budget_benchmarks,
-    run_studio_window, scaffold_project, verify_deterministic_replay,
+    run_studio_window, scaffold_project, scan_bevy_project_directory, verify_deterministic_replay,
 };
 
 fn print_usage() {
     println!("Monorok Engine CLI (TOOL-001..TOOL-005)");
     println!("Usage:");
     println!("  monorok-cli new <project-name> [target-dir]");
+    println!("  monorok-cli migrate-bevy <bevy-src-dir> [out-scaffold-dir]");
     println!("  monorok-cli studio [scene.mrks] [--frames N]");
     println!("  monorok-cli run [ticks]");
     println!("  monorok-cli cook <source-dir> <output-dir>");
@@ -147,6 +148,23 @@ fn main() -> ExitCode {
 
     match cmd {
         "new" => cmd_new(&args),
+        "migrate-bevy" => {
+            let Some(src) = args.get(1) else {
+                eprintln!("error: usage: monorok-cli migrate-bevy <bevy-src-dir> [out-dir]");
+                return ExitCode::FAILURE;
+            };
+            let out = args.get(2).map(Path::new);
+            match scan_bevy_project_directory(Path::new(src), out) {
+                Ok(rep) => {
+                    println!("{}", rep.format_markdown_report());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         "studio" => cmd_studio(&args),
         "cook" => cmd_cook(&args),
         "package" => cmd_package(&args),
