@@ -124,7 +124,17 @@ pub fn compute_local_inv_inertia(shape: ColliderShape, inv_mass: f32) -> Vec3 {
             let ixz = ((mass / 12.0) * (3.0 * r2 + h_total * h_total)).max(1e-5);
             Vec3::new(1.0 / ixz, 1.0 / iy, 1.0 / ixz)
         }
-        ColliderShape::ConvexHull { .. } => {
+        ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => {
+            let r2 = (radius * radius).max(1e-4);
+            let h_total = 2.0 * half_height;
+            let iy = (0.5 * mass * r2).max(1e-5);
+            let ixz = ((mass / 12.0) * (3.0 * r2 + h_total * h_total)).max(1e-5);
+            Vec3::new(1.0 / ixz, 1.0 / iy, 1.0 / ixz)
+        }
+        ColliderShape::ConvexHull { .. } | ColliderShape::Compound { .. } => {
             let inertia = (0.4 * mass * 0.25).max(1e-5);
             Vec3::splat(1.0 / inertia)
         }
@@ -336,6 +346,17 @@ pub enum JointConstraint {
         min_distance: f32,
         max_distance: f32,
     },
+    /// Jolt `SwingTwistConstraint` for ragdoll shoulders, hips, spines, and necks (`PHY-007`).
+    SwingTwist {
+        body_a: BodyHandle,
+        body_b: BodyHandle,
+        anchor_a: Vec3,
+        anchor_b: Vec3,
+        twist_axis: Vec3,
+        max_swing_rad: f32,
+        min_twist_rad: f32,
+        max_twist_rad: f32,
+    },
 }
 
 impl JointConstraint {
@@ -345,7 +366,8 @@ impl JointConstraint {
             Self::Fixed { body_a, body_b, .. }
             | Self::Spherical { body_a, body_b, .. }
             | Self::Revolute { body_a, body_b, .. }
-            | Self::Prismatic { body_a, body_b, .. } => (body_a, body_b),
+            | Self::Prismatic { body_a, body_b, .. }
+            | Self::SwingTwist { body_a, body_b, .. } => (body_a, body_b),
         }
     }
 }
@@ -591,6 +613,7 @@ fn solve_revolute_joint(
 }
 
 /// Applies positional and angular impulses for a [`JointConstraint`] (`PHY-007`).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn solve_joint_pair(
     joint: &JointConstraint,
     a: &mut RigidBodyState,
@@ -663,5 +686,138 @@ pub(crate) fn solve_joint_pair(
             a.position += a.locked_axes.filter_linear(corr * a.inv_mass);
             b.position -= b.locked_axes.filter_linear(corr * b.inv_mass);
         }
+        JointConstraint::SwingTwist {
+            anchor_a,
+            anchor_b,
+            twist_axis,
+            max_swing_rad,
+            min_twist_rad,
+            max_twist_rad,
+            ..
+        } => {
+            let world_a = a.position + (a.orientation * anchor_a);
+            let world_b = b.position + (b.orientation * anchor_b);
+            let err = (world_b - world_a) / inv_sum;
+            a.position += a.locked_axes.filter_linear(err * a.inv_mass);
+            b.position -= b.locked_axes.filter_linear(err * b.inv_mass);
+
+            // Decompose relative orientation `q_rel = conj(q_a) * q_b` into Swing * Twist around `twist_axis`!
+            let axis_local = twist_axis.normalize_or_zero();
+            if axis_local != Vec3::ZERO && b.inv_mass > 0.0 {
+                let q_rel = (a.orientation.conjugate() * b.orientation).normalize();
+                let q_vec = Vec3::new(q_rel.x, q_rel.y, q_rel.z);
+                let proj = axis_local * q_vec.dot(axis_local);
+                let mut twist_q = Quat {
+                    x: proj.x,
+                    y: proj.y,
+                    z: proj.z,
+                    w: q_rel.w,
+                };
+                let twist_len = (twist_q.x * twist_q.x
+                    + twist_q.y * twist_q.y
+                    + twist_q.z * twist_q.z
+                    + twist_q.w * twist_q.w)
+                    .sqrt();
+                twist_q = if twist_len > 1e-6 {
+                    Quat {
+                        x: twist_q.x / twist_len,
+                        y: twist_q.y / twist_len,
+                        z: twist_q.z / twist_len,
+                        w: twist_q.w / twist_len,
+                    }
+                } else {
+                    Quat::IDENTITY
+                };
+                let mut swing_q = (q_rel * twist_q.conjugate()).normalize();
+                if swing_q.w < 0.0 {
+                    swing_q = Quat {
+                        x: -swing_q.x,
+                        y: -swing_q.y,
+                        z: -swing_q.z,
+                        w: -swing_q.w,
+                    };
+                }
+                let swing_vec = Vec3::new(swing_q.x, swing_q.y, swing_q.z);
+                let swing_sin = swing_vec.length();
+                let swing_angle = 2.0 * swing_sin.atan2(swing_q.w);
+                if swing_angle > max_swing_rad && swing_sin > 1e-6 {
+                    let s_axis = swing_vec / swing_sin;
+                    swing_q = Quat::from_axis_angle(s_axis, max_swing_rad);
+                    b.angular_velocity *= 0.6;
+                }
+
+                let signed_twist = 2.0
+                    * Vec3::new(twist_q.x, twist_q.y, twist_q.z)
+                        .dot(axis_local)
+                        .atan2(twist_q.w);
+                if signed_twist < min_twist_rad || signed_twist > max_twist_rad {
+                    let clamped_t = signed_twist.clamp(min_twist_rad, max_twist_rad);
+                    twist_q = Quat::from_axis_angle(axis_local, clamped_t);
+                    b.angular_velocity *= 0.6;
+                }
+                b.orientation = (a.orientation * (swing_q * twist_q)).normalize();
+            }
+        }
+    }
+}
+
+/// Jolt Physics Nonlinear Gauss-Seidel (`NGS`) split-impulse position solver (`PHY-002`, `PHY-004`):
+/// resolves contact penetration directly on `(position, orientation)` using lever-arm angular
+/// effective mass without injecting energy into rigid-body velocities.
+pub(crate) fn solve_6dof_position_ngs(
+    m: &ContactManifold,
+    already_resolved: &mut f32,
+    a: &mut RigidBodyState,
+    b: &mut RigidBodyState,
+    baumgarte: f32,
+) {
+    let inv_mass_sum = a.inv_mass + b.inv_mass;
+    if inv_mass_sum <= 0.0 {
+        return;
+    }
+    let slop = 0.004;
+    let remaining_pen = (m.penetration - *already_resolved - slop).max(0.0);
+    if remaining_pen <= 0.0 {
+        return;
+    }
+    let pt = m.contact_point;
+    let r_a = pt - a.position;
+    let r_b = pt - b.position;
+    let i_a = world_inv_inertia_tensor(
+        a.orientation,
+        a.locked_axes.filter_angular(a.inv_inertia_local),
+    );
+    let i_b = world_inv_inertia_tensor(
+        b.orientation,
+        b.locked_axes.filter_angular(b.inv_inertia_local),
+    );
+    let use_angular = m.point_count >= 2;
+    let ang_n = if use_angular {
+        let ra_cn = r_a.cross(m.normal);
+        let rb_cn = r_b.cross(m.normal);
+        (i_a.mul_vec3(ra_cn).cross(r_a).dot(m.normal)
+            + i_b.mul_vec3(rb_cn).cross(r_b).dot(m.normal))
+            * 0.25
+    } else {
+        0.0
+    };
+    let eff_mass = (inv_mass_sum + ang_n).max(1e-6);
+    let step_corr = remaining_pen * baumgarte;
+    let lambda = step_corr / eff_mass;
+    let impulse = m.normal * lambda;
+    *already_resolved += lambda * inv_mass_sum;
+
+    a.position -= a.locked_axes.filter_linear(impulse * a.inv_mass);
+    b.position += b.locked_axes.filter_linear(impulse * b.inv_mass);
+
+    if use_angular {
+        let rot_a = a
+            .locked_axes
+            .filter_angular(-i_a.mul_vec3(r_a.cross(impulse)) * 0.15);
+        let rot_b = b
+            .locked_axes
+            .filter_angular(i_b.mul_vec3(r_b.cross(impulse)) * 0.15);
+        a.orientation = integrate_orientation(a.orientation, rot_a, 1.0);
+        b.orientation = integrate_orientation(b.orientation, rot_b, 1.0);
     }
 }

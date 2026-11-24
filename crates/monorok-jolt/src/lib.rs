@@ -9,26 +9,42 @@ pub mod bvh;
 pub mod character;
 pub mod dynamics6dof;
 pub mod ecs_sync;
+pub mod islands;
 pub mod narrowphase;
+pub mod ragdoll;
 pub mod spaceflight;
+pub mod vehicle;
 
 pub use bvh::{closest_point_on_triangle, BvhAabbTree, HeightFieldCollider, TriMeshCollider};
-pub use character::{CharacterController, CharacterMoveResult, DistanceJoint};
+pub use character::{
+    CharacterController, CharacterMoveResult, CharacterVirtual, CharacterVirtualMoveResult,
+    DistanceJoint,
+};
 pub use dynamics6dof::{
     compute_local_inv_inertia, integrate_orientation, world_inv_inertia_tensor, CollisionEvent,
     CollisionLayers, JointConstraint, LockedAxes, Mat3, SpatialQueryFilter,
 };
 pub use ecs_sync::{PhysicsBodyLink, PhysicsSyncBridge, Sensor};
-pub use narrowphase::{closest_points_segment_segment, ConvexHullCollider, NarrowphaseManifold};
+pub use islands::{evaluate_island_sleep, IslandBuilder, IslandSleepAction, SimulationIsland};
+pub use narrowphase::{
+    closest_points_segment_segment, CompoundCollider, CompoundSubShape, ConvexHullCollider,
+    NarrowphaseManifold,
+};
+pub use ragdoll::{Ragdoll, RagdollPartDesc};
 pub use spaceflight::{
     compute_ballistic_lead_intercept, SpaceflightConfig6Dof, SpaceflightInput, SpaceflightState6Dof,
+};
+pub use vehicle::{
+    VehicleConstraint, VehicleControlInput, VehicleDriveMode, WheelSettings, WheelState,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use monorok_core::{Arena, Fnv64Hasher, GenerationId, Quat, Vec2, Vec3};
+use monorok_core::{Arena, Fnv64Hasher, GenerationId, JobPool, Quat, Vec2, Vec3};
 
-use dynamics6dof::{apply_manifold_warmstart, solve_6dof_contact_impulse, solve_joint_pair};
+use dynamics6dof::{
+    apply_manifold_warmstart, solve_6dof_contact_impulse, solve_6dof_position_ngs, solve_joint_pair,
+};
 use narrowphase::{cast_ray_oriented_shape, collide_oriented_shapes, compute_world_aabb};
 
 pub type BodyHandle = GenerationId;
@@ -155,7 +171,9 @@ pub enum ColliderShape {
     Box { half_extents: Vec3 },
     Sphere { radius: f32 },
     Capsule { half_height: f32, radius: f32 },
+    Cylinder { half_height: f32, radius: f32 },
     ConvexHull { hull_id: u32 },
+    Compound { compound_id: u32 },
     TriMesh { mesh_id: u32 },
     HeightField { field_id: u32 },
 }
@@ -170,9 +188,14 @@ impl ColliderShape {
                 half_height,
                 radius,
             } => Vec3::new(radius, half_height + radius, radius),
-            Self::ConvexHull { .. } | Self::TriMesh { .. } | Self::HeightField { .. } => {
-                Vec3::splat(0.5)
-            }
+            Self::Cylinder {
+                half_height,
+                radius,
+            } => Vec3::new(radius, half_height, radius),
+            Self::ConvexHull { .. }
+            | Self::Compound { .. }
+            | Self::TriMesh { .. }
+            | Self::HeightField { .. } => Vec3::splat(0.5),
         }
     }
 
@@ -185,7 +208,14 @@ impl ColliderShape {
                 half_height,
                 radius,
             } => half_height + radius,
-            Self::ConvexHull { .. } | Self::TriMesh { .. } | Self::HeightField { .. } => 0.5,
+            Self::Cylinder {
+                half_height,
+                radius,
+            } => (half_height * half_height + radius * radius).sqrt(),
+            Self::ConvexHull { .. }
+            | Self::Compound { .. }
+            | Self::TriMesh { .. }
+            | Self::HeightField { .. } => 0.5,
         }
     }
 
@@ -193,8 +223,15 @@ impl ColliderShape {
     pub fn ccd_core_radius(self) -> f32 {
         match self {
             Self::Sphere { radius } | Self::Capsule { radius, .. } => radius,
+            Self::Cylinder {
+                half_height,
+                radius,
+            } => half_height.min(radius),
             Self::Box { half_extents } => half_extents.x.min(half_extents.y).min(half_extents.z),
-            Self::ConvexHull { .. } | Self::TriMesh { .. } | Self::HeightField { .. } => 0.25,
+            Self::ConvexHull { .. }
+            | Self::Compound { .. }
+            | Self::TriMesh { .. }
+            | Self::HeightField { .. } => 0.25,
         }
     }
 
@@ -307,19 +344,30 @@ pub trait PhysicsBackend {
     fn interpolated_position(&self, handle: BodyHandle, alpha: f32) -> Option<Vec3>;
 }
 
-/// Safe Rust deterministic 6-DOF physics world inspired by Jolt Physics and Avian (`PHY-001`..`PHY-007`).
+/// Safe Rust deterministic 6-DOF physics world porting Jolt Physics's dual `NonMoving`/`Moving`
+/// broadphase BVHs, `IslandBuilder` connected-component sleeping & parallel solving, multi-point
+/// warm-started Sequential Impulses + split-impulse `NGS` position solver, `Compound`/`Cylinder`
+/// shapes, `CharacterVirtual`, `VehicleConstraint`, and `Ragdoll` (`PHY-001`..`PHY-007`).
 #[derive(Clone, Debug)]
 pub struct JoltWorld {
     pub frame: u64,
     pub gravity: Vec3,
     pub solver_iterations: usize,
+    pub position_iterations: usize,
     pub substeps: usize,
+    pub sleep_frames_threshold: u16,
     bodies: Arena<RigidBodyState>,
     convex_hulls: Vec<ConvexHullCollider>,
+    compounds: Vec<CompoundCollider>,
     trimeshes: Vec<TriMeshCollider>,
     heightfields: Vec<HeightFieldCollider>,
-    broadphase: BvhAabbTree,
-    broadphase_dirty: bool,
+    non_moving_broadphase: BvhAabbTree,
+    moving_broadphase: BvhAabbTree,
+    non_moving_dirty: bool,
+    moving_dirty: bool,
+    static_bvh_rebuilds: u64,
+    island_builder: IslandBuilder,
+    last_island_count: u32,
     pairs_scratch: Vec<(BodyHandle, BodyHandle)>,
     warm_cache: BTreeMap<(BodyHandle, BodyHandle), CachedManifold>,
     joints: Vec<DistanceJoint>,
@@ -344,13 +392,21 @@ impl JoltWorld {
             frame: 0,
             gravity: Vec3::new(0.0, -9.81, 0.0),
             solver_iterations: 8,
+            position_iterations: 2,
             substeps: 1,
+            sleep_frames_threshold: 30,
             bodies: Arena::new(),
             convex_hulls: Vec::new(),
+            compounds: Vec::new(),
             trimeshes: Vec::new(),
             heightfields: Vec::new(),
-            broadphase: BvhAabbTree::new(),
-            broadphase_dirty: false,
+            non_moving_broadphase: BvhAabbTree::new(),
+            moving_broadphase: BvhAabbTree::new(),
+            non_moving_dirty: false,
+            moving_dirty: false,
+            static_bvh_rebuilds: 0,
+            island_builder: IslandBuilder::new(),
+            last_island_count: 0,
             pairs_scratch: Vec::with_capacity(128),
             warm_cache: BTreeMap::new(),
             joints: Vec::new(),
@@ -361,6 +417,23 @@ impl JoltWorld {
             curr_contacts: BTreeSet::new(),
             events: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub const fn last_island_count(&self) -> u32 {
+        self.last_island_count
+    }
+
+    #[must_use]
+    pub const fn static_broadphase_rebuilds(&self) -> u64 {
+        self.static_bvh_rebuilds
+    }
+
+    /// Registers a multi-part Jolt [`CompoundCollider`] (`StaticCompoundShape`) (`PHY-001`).
+    pub fn register_compound(&mut self, children: Vec<CompoundSubShape>) -> ColliderShape {
+        let compound_id = self.compounds.len() as u32;
+        self.compounds.push(CompoundCollider::new(children));
+        ColliderShape::Compound { compound_id }
     }
 
     /// Registers a convex polyhedral hull collider and returns its `ColliderShape::ConvexHull` (`PHY-001`).
@@ -394,27 +467,160 @@ impl JoltWorld {
 
     #[must_use]
     pub fn body_world_aabb(&self, body: &RigidBodyState) -> Aabb {
+        self.shape_world_aabb(body.shape, body.position, body.orientation)
+    }
+
+    fn shape_world_aabb(&self, shape: ColliderShape, pos: Vec3, rot: Quat) -> Aabb {
+        if let ColliderShape::Compound { compound_id } = shape {
+            if let Some(comp) = self.compounds.get(compound_id as usize) {
+                let lb = comp.local_bounds();
+                let lc = lb.center();
+                let le = (lb.max - lb.min) * 0.5;
+                let ax = (rot * Vec3::X).abs();
+                let ay = (rot * Vec3::Y).abs();
+                let az = (rot * Vec3::Z).abs();
+                return Aabb::from_center_extents(
+                    pos + rot * lc,
+                    ax * le.x + ay * le.y + az * le.z,
+                );
+            }
+        }
         compute_world_aabb(
-            body.shape,
-            body.position,
-            body.orientation,
+            shape,
+            pos,
+            rot,
             &self.convex_hulls,
             &self.trimeshes,
             &self.heightfields,
         )
     }
 
+    fn cast_ray_shape_full(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        shape: ColliderShape,
+        pos: Vec3,
+        rot: Quat,
+    ) -> Option<(f32, Vec3)> {
+        if let ColliderShape::Compound { compound_id } = shape {
+            let comp = self.compounds.get(compound_id as usize)?;
+            let mut best: Option<(f32, Vec3)> = None;
+            let mut limit = max_t;
+            for child in &comp.children {
+                let cp = pos + rot * child.local_position;
+                let cr = (rot * child.local_rotation).normalize();
+                if let Some((t, n)) = cast_ray_oriented_shape(
+                    origin,
+                    dir,
+                    limit,
+                    child.shape,
+                    cp,
+                    cr,
+                    &self.convex_hulls,
+                    &self.trimeshes,
+                    &self.heightfields,
+                ) {
+                    limit = t;
+                    best = Some((t, n));
+                }
+            }
+            return best;
+        }
+        cast_ray_oriented_shape(
+            origin,
+            dir,
+            max_t,
+            shape,
+            pos,
+            rot,
+            &self.convex_hulls,
+            &self.trimeshes,
+            &self.heightfields,
+        )
+    }
+
+    fn collide_shapes_full(
+        &self,
+        shape_a: ColliderShape,
+        pos_a: Vec3,
+        rot_a: Quat,
+        shape_b: ColliderShape,
+        pos_b: Vec3,
+        rot_b: Quat,
+    ) -> Option<NarrowphaseManifold> {
+        match (shape_a, shape_b) {
+            (ColliderShape::Compound { compound_id }, other) => {
+                let comp = self.compounds.get(compound_id as usize)?;
+                let mut best: Option<NarrowphaseManifold> = None;
+                let mut max_p = 0.0_f32;
+                for child in &comp.children {
+                    let cp = pos_a + rot_a * child.local_position;
+                    let cr = (rot_a * child.local_rotation).normalize();
+                    if let Some(m) =
+                        self.collide_shapes_full(child.shape, cp, cr, other, pos_b, rot_b)
+                    {
+                        let p = m.penetrations[..m.point_count]
+                            .iter()
+                            .copied()
+                            .fold(0.0_f32, f32::max);
+                        if p > max_p {
+                            max_p = p;
+                            best = Some(m);
+                        }
+                    }
+                }
+                best
+            }
+            (other, ColliderShape::Compound { compound_id }) => self
+                .collide_shapes_full(
+                    ColliderShape::Compound { compound_id },
+                    pos_b,
+                    rot_b,
+                    other,
+                    pos_a,
+                    rot_a,
+                )
+                .map(NarrowphaseManifold::flipped),
+            _ => collide_oriented_shapes(
+                shape_a,
+                pos_a,
+                rot_a,
+                shape_b,
+                pos_b,
+                rot_b,
+                &self.convex_hulls,
+                &self.trimeshes,
+                &self.heightfields,
+            ),
+        }
+    }
+
+    /// Updates Jolt's Dual `BroadPhase` (`NonMoving` static BVH rebuilt ONLY when static geometry
+    /// changes; `Moving` dynamic BVH rebuilt over active/moving bodies).
     pub fn rebuild_broadphase(&mut self) {
-        let hulls = &self.convex_hulls;
-        let meshes = &self.trimeshes;
-        let fields = &self.heightfields;
-        self.broadphase.rebuild(self.bodies.iter().map(|(h, b)| {
-            let aabb =
-                compute_world_aabb(b.shape, b.position, b.orientation, hulls, meshes, fields)
-                    .expanded(0.02);
-            (h, aabb)
-        }));
-        self.broadphase_dirty = false;
+        if self.non_moving_dirty {
+            let static_entries: Vec<(BodyHandle, Aabb)> = self
+                .bodies
+                .iter()
+                .filter(|(_, b)| b.inv_mass == 0.0)
+                .map(|(h, b)| (h, self.body_world_aabb(b).expanded(0.02)))
+                .collect();
+            self.non_moving_broadphase.rebuild(static_entries);
+            self.non_moving_dirty = false;
+            self.static_bvh_rebuilds += 1;
+        }
+        if self.moving_dirty {
+            let moving_entries: Vec<(BodyHandle, Aabb)> = self
+                .bodies
+                .iter()
+                .filter(|(_, b)| b.inv_mass > 0.0)
+                .map(|(h, b)| (h, self.body_world_aabb(b).expanded(0.02)))
+                .collect();
+            self.moving_broadphase.rebuild(moving_entries);
+            self.moving_dirty = false;
+        }
     }
 
     pub fn add_body(&mut self, desc: RigidBodyDesc) -> BodyHandle {
@@ -430,6 +636,14 @@ impl JoltWorld {
         let inv_mass = desc.inv_mass.max(0.0);
         let is_static = inv_mass == 0.0;
         let half_extents = shape.half_extents();
+        let inv_inertia_local = if let ColliderShape::Compound { compound_id } = shape {
+            self.compounds.get(compound_id as usize).map_or_else(
+                || compute_local_inv_inertia(shape, inv_mass),
+                |c| c.compute_local_inv_inertia(inv_mass),
+            )
+        } else {
+            compute_local_inv_inertia(shape, inv_mass)
+        };
         let handle = self.bodies.insert(RigidBodyState {
             prev_position: desc.position,
             position: desc.position,
@@ -437,7 +651,7 @@ impl JoltWorld {
             orientation: Quat::IDENTITY,
             velocity: if is_static { Vec3::ZERO } else { desc.velocity },
             angular_velocity: Vec3::ZERO,
-            inv_inertia_local: compute_local_inv_inertia(shape, inv_mass),
+            inv_inertia_local,
             shape,
             half_extents,
             inv_mass,
@@ -453,7 +667,11 @@ impl JoltWorld {
             sleeping: is_static,
             sleep_frames: if is_static { 60 } else { 0 },
         });
-        self.broadphase_dirty = true;
+        if is_static {
+            self.non_moving_dirty = true;
+        } else {
+            self.moving_dirty = true;
+        }
         handle
     }
 
@@ -478,7 +696,13 @@ impl JoltWorld {
 
     #[must_use]
     pub fn body_mut(&mut self, handle: BodyHandle) -> Option<&mut RigidBodyState> {
-        self.broadphase_dirty = true;
+        if let Some(b) = self.bodies.get(handle) {
+            if b.inv_mass == 0.0 {
+                self.non_moving_dirty = true;
+            } else {
+                self.moving_dirty = true;
+            }
+        }
         self.bodies.get_mut(handle)
     }
 
@@ -595,16 +819,13 @@ impl JoltWorld {
             if !filter.matches(handle, body.layers) {
                 return;
             }
-            if let Some((dist, normal)) = cast_ray_oriented_shape(
+            if let Some((dist, normal)) = self.cast_ray_shape_full(
                 origin,
                 dir,
                 best_dist,
                 body.shape,
                 body.position,
                 body.orientation,
-                &self.convex_hulls,
-                &self.trimeshes,
-                &self.heightfields,
             ) {
                 if dist <= best_dist {
                     best_dist = dist;
@@ -618,17 +839,24 @@ impl JoltWorld {
             }
         };
 
-        if self.broadphase_dirty {
+        if self.non_moving_dirty || self.moving_dirty {
             for (handle, body) in self.bodies.iter() {
                 test_handle(handle, body);
             }
         } else {
             let mut candidates = Vec::new();
-            self.broadphase
+            self.non_moving_broadphase
                 .query_ray(origin, dir, max_distance, &mut candidates);
-            for h in candidates {
-                if let Some(b) = self.bodies.get(h) {
-                    test_handle(h, b);
+            for h in &candidates {
+                if let Some(b) = self.bodies.get(*h) {
+                    test_handle(*h, b);
+                }
+            }
+            self.moving_broadphase
+                .query_ray(origin, dir, max_distance, &mut candidates);
+            for h in &candidates {
+                if let Some(b) = self.bodies.get(*h) {
+                    test_handle(*h, b);
                 }
             }
         }
@@ -771,9 +999,14 @@ impl JoltWorld {
         query_aabb: Aabb,
         filter: SpatialQueryFilter,
     ) -> Vec<BodyHandle> {
-        if !self.broadphase_dirty {
+        if !self.non_moving_dirty && !self.moving_dirty {
             let mut raw = Vec::new();
-            self.broadphase.query_aabb(query_aabb, &mut raw);
+            let mut mov = Vec::new();
+            self.non_moving_broadphase.query_aabb(query_aabb, &mut raw);
+            self.moving_broadphase.query_aabb(query_aabb, &mut mov);
+            raw.extend(mov);
+            raw.sort_by_key(|h| (h.index, h.generation));
+            raw.dedup();
             return raw
                 .into_iter()
                 .filter(|&h| {
@@ -826,10 +1059,21 @@ impl JoltWorld {
         best
     }
 
+    #[allow(clippy::too_many_lines)]
     fn collect_manifolds(&mut self) {
         self.rebuild_broadphase();
-        self.broadphase
+        self.moving_broadphase
             .query_overlapping_pairs(&mut self.pairs_scratch);
+        self.moving_broadphase
+            .append_overlapping_pairs_against(&self.non_moving_broadphase, &mut self.pairs_scratch);
+        self.pairs_scratch.sort_by(|(a0, a1), (b0, b1)| {
+            a0.index
+                .cmp(&b0.index)
+                .then_with(|| a0.generation.cmp(&b0.generation))
+                .then_with(|| a1.index.cmp(&b1.index))
+                .then_with(|| a1.generation.cmp(&b1.generation))
+        });
+        self.pairs_scratch.dedup();
         self.manifolds_scratch.clear();
 
         for p_idx in 0..self.pairs_scratch.len() {
@@ -842,16 +1086,13 @@ impl JoltWorld {
             {
                 continue;
             }
-            let Some(np) = collide_oriented_shapes(
+            let Some(np) = self.collide_shapes_full(
                 a.shape,
                 a.position,
                 a.orientation,
                 b.shape,
                 b.position,
                 b.orientation,
-                &self.convex_hulls,
-                &self.trimeshes,
-                &self.heightfields,
             ) else {
                 continue;
             };
@@ -933,46 +1174,236 @@ impl JoltWorld {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn solve_velocity_and_position_constraints(&mut self, sub_dt: f32) {
-        for _ in 0..self.solver_iterations {
-            for idx in 0..self.manifolds_scratch.len() {
-                let mut m = self.manifolds_scratch[idx];
+    fn build_current_islands(&mut self) -> Vec<SimulationIsland> {
+        let dynamic_handles: Vec<BodyHandle> = self
+            .handles_scratch
+            .iter()
+            .copied()
+            .filter(|&h| self.bodies.get(h).is_some_and(|b| b.inv_mass > 0.0))
+            .collect();
+        let bodies_ref = &self.bodies;
+        let islands = self.island_builder.build_islands(
+            &dynamic_handles,
+            |h| bodies_ref.get(h).is_some_and(|b| b.inv_mass > 0.0),
+            &self.manifolds_scratch,
+            &self.constraints,
+            &self.joints,
+        );
+        self.last_island_count = islands.len() as u32;
+        islands
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::type_complexity
+    )]
+    fn solve_single_island_on_local_map(
+        island: &SimulationIsland,
+        mut local_bodies: BTreeMap<(u32, u32), RigidBodyState>,
+        mut local_manifolds: Vec<(usize, ContactManifold)>,
+        constraints: &[JointConstraint],
+        joints: &[DistanceJoint],
+        solver_iterations: usize,
+        position_iterations: usize,
+        sub_dt: f32,
+    ) -> (
+        BTreeMap<(u32, u32), RigidBodyState>,
+        Vec<(usize, ContactManifold)>,
+    ) {
+        for _ in 0..solver_iterations {
+            for (_, m) in &mut local_manifolds {
                 if m.body_a == m.body_b {
                     continue;
                 }
+                let ka = (m.body_a.index, m.body_a.generation);
+                let kb = (m.body_b.index, m.body_b.generation);
                 let (Some(mut a), Some(mut b)) = (
-                    self.bodies.get(m.body_a).copied(),
-                    self.bodies.get(m.body_b).copied(),
+                    local_bodies.get(&ka).copied(),
+                    local_bodies.get(&kb).copied(),
                 ) else {
                     continue;
                 };
-                solve_6dof_contact_impulse(&mut m, &mut a, &mut b);
-                self.manifolds_scratch[idx] = m;
-                if let Some(sa) = self.bodies.get_mut(m.body_a) {
-                    *sa = a;
+                solve_6dof_contact_impulse(m, &mut a, &mut b);
+                if a.inv_mass > 0.0 {
+                    local_bodies.insert(ka, a);
                 }
-                if let Some(sb) = self.bodies.get_mut(m.body_b) {
-                    *sb = b;
+                if b.inv_mass > 0.0 {
+                    local_bodies.insert(kb, b);
                 }
             }
-            for c_idx in 0..self.constraints.len() {
-                let joint = self.constraints[c_idx];
+            for &c_idx in &island.constraint_indices {
+                let joint = constraints[c_idx];
                 let (ha, hb) = joint.bodies();
                 if ha == hb {
                     continue;
                 }
-                let (Some(mut a), Some(mut b)) =
-                    (self.bodies.get(ha).copied(), self.bodies.get(hb).copied())
-                else {
+                let ka = (ha.index, ha.generation);
+                let kb = (hb.index, hb.generation);
+                let (Some(mut a), Some(mut b)) = (
+                    local_bodies.get(&ka).copied(),
+                    local_bodies.get(&kb).copied(),
+                ) else {
                     continue;
                 };
                 solve_joint_pair(&joint, &mut a, &mut b, sub_dt);
-                if let Some(sa) = self.bodies.get_mut(ha) {
-                    *sa = a;
+                if a.inv_mass > 0.0 {
+                    local_bodies.insert(ka, a);
                 }
-                if let Some(sb) = self.bodies.get_mut(hb) {
-                    *sb = b;
+                if b.inv_mass > 0.0 {
+                    local_bodies.insert(kb, b);
                 }
+            }
+        }
+
+        let pos_iters = position_iterations.max(1);
+        let mut resolved_pen = vec![0.0_f32; local_manifolds.len()];
+        for _ in 0..pos_iters {
+            for (mi_local, (_, m)) in local_manifolds.iter().enumerate() {
+                let ka = (m.body_a.index, m.body_a.generation);
+                let kb = (m.body_b.index, m.body_b.generation);
+                let (Some(mut a), Some(mut b)) = (
+                    local_bodies.get(&ka).copied(),
+                    local_bodies.get(&kb).copied(),
+                ) else {
+                    continue;
+                };
+                solve_6dof_position_ngs(m, &mut resolved_pen[mi_local], &mut a, &mut b, 0.45);
+                if a.inv_mass > 0.0 {
+                    local_bodies.insert(ka, a);
+                }
+                if b.inv_mass > 0.0 {
+                    local_bodies.insert(kb, b);
+                }
+            }
+            for &j_idx in &island.distance_joint_indices {
+                let j = joints[j_idx];
+                let ka = (j.body_a.index, j.body_a.generation);
+                let kb = (j.body_b.index, j.body_b.generation);
+                let (Some(mut a), Some(mut b)) = (
+                    local_bodies.get(&ka).copied(),
+                    local_bodies.get(&kb).copied(),
+                ) else {
+                    continue;
+                };
+                let inv_sum = a.inv_mass + b.inv_mass;
+                if inv_sum <= 0.0 {
+                    continue;
+                }
+                let delta = b.position - a.position;
+                let dist = delta.length();
+                if dist > 1e-6 {
+                    let n = delta / dist;
+                    let err = dist - j.target_distance;
+                    let corr = n * ((err / inv_sum) * j.stiffness.clamp(0.0, 1.0));
+                    if a.inv_mass > 0.0 {
+                        a.position += a.locked_axes.filter_linear(corr * a.inv_mass);
+                        local_bodies.insert(ka, a);
+                    }
+                    if b.inv_mass > 0.0 {
+                        b.position -= b.locked_axes.filter_linear(corr * b.inv_mass);
+                        local_bodies.insert(kb, b);
+                    }
+                }
+            }
+        }
+        (local_bodies, local_manifolds)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn solve_velocity_and_position_constraints(&mut self, sub_dt: f32, pool: Option<&JobPool>) {
+        let islands = self.build_current_islands();
+        let solver_iters = self.solver_iterations;
+        let pos_iters = self.position_iterations;
+
+        let gather_island_inputs = |isl: &SimulationIsland, world: &Self| {
+            let mut local_bodies: BTreeMap<(u32, u32), RigidBodyState> = BTreeMap::new();
+            for &h in &isl.dynamic_bodies {
+                if let Some(&b) = world.bodies.get(h) {
+                    local_bodies.insert((h.index, h.generation), b);
+                }
+            }
+            let mut local_manifolds = Vec::with_capacity(isl.manifold_indices.len());
+            for &m_idx in &isl.manifold_indices {
+                let m = world.manifolds_scratch[m_idx];
+                for h in [m.body_a, m.body_b] {
+                    if let Some(&b) = world.bodies.get(h) {
+                        local_bodies.entry((h.index, h.generation)).or_insert(b);
+                    }
+                }
+                local_manifolds.push((m_idx, m));
+            }
+            for &c_idx in &isl.constraint_indices {
+                let (ha, hb) = world.constraints[c_idx].bodies();
+                for h in [ha, hb] {
+                    if let Some(&b) = world.bodies.get(h) {
+                        local_bodies.entry((h.index, h.generation)).or_insert(b);
+                    }
+                }
+            }
+            for &j_idx in &isl.distance_joint_indices {
+                let dj = world.joints[j_idx];
+                for h in [dj.body_a, dj.body_b] {
+                    if let Some(&b) = world.bodies.get(h) {
+                        local_bodies.entry((h.index, h.generation)).or_insert(b);
+                    }
+                }
+            }
+            (local_bodies, local_manifolds)
+        };
+
+        let results: Vec<(
+            BTreeMap<(u32, u32), RigidBodyState>,
+            Vec<(usize, ContactManifold)>,
+        )> = if let Some(job_pool) = pool {
+            let inputs: Vec<_> = islands
+                .iter()
+                .map(|isl| (isl.clone(), gather_island_inputs(isl, self)))
+                .collect();
+            let constraints_ref = &self.constraints;
+            let joints_ref = &self.joints;
+            job_pool.parallel_map_deterministic(&inputs, 1, |_i, (isl, (lb, lm))| {
+                Self::solve_single_island_on_local_map(
+                    isl,
+                    lb.clone(),
+                    lm.clone(),
+                    constraints_ref,
+                    joints_ref,
+                    solver_iters,
+                    pos_iters,
+                    sub_dt,
+                )
+            })
+        } else {
+            islands
+                .iter()
+                .map(|isl| {
+                    let (lb, lm) = gather_island_inputs(isl, self);
+                    Self::solve_single_island_on_local_map(
+                        isl,
+                        lb,
+                        lm,
+                        &self.constraints,
+                        &self.joints,
+                        solver_iters,
+                        pos_iters,
+                        sub_dt,
+                    )
+                })
+                .collect()
+        };
+
+        // Deterministically commit solved island bodies & manifolds in canonical island order (`DET-004`).
+        for (isl, (solved_bodies, solved_manifolds)) in islands.iter().zip(results) {
+            for &h in &isl.dynamic_bodies {
+                if let Some(&updated) = solved_bodies.get(&(h.index, h.generation)) {
+                    if let Some(slot) = self.bodies.get_mut(h) {
+                        *slot = updated;
+                    }
+                }
+            }
+            for (m_idx, m) in solved_manifolds {
+                self.manifolds_scratch[m_idx] = m;
             }
         }
 
@@ -998,45 +1429,6 @@ impl JoltWorld {
                     count: m.point_count,
                 },
             );
-
-            let (Some(&a), Some(&b)) = (self.bodies.get(m.body_a), self.bodies.get(m.body_b))
-            else {
-                continue;
-            };
-            let inv_mass_sum = a.inv_mass + b.inv_mass;
-            if inv_mass_sum == 0.0 {
-                continue;
-            }
-            let correction = m.normal * (((m.penetration - 0.004).max(0.0) / inv_mass_sum) * 0.45);
-            if let Some(ba) = self.bodies.get_mut(m.body_a) {
-                ba.position -= ba.locked_axes.filter_linear(correction * ba.inv_mass);
-            }
-            if let Some(bb) = self.bodies.get_mut(m.body_b) {
-                bb.position += bb.locked_axes.filter_linear(correction * bb.inv_mass);
-            }
-        }
-        for j in &self.joints {
-            let (Some(&a), Some(&b)) = (self.bodies.get(j.body_a), self.bodies.get(j.body_b))
-            else {
-                continue;
-            };
-            let inv_sum = a.inv_mass + b.inv_mass;
-            if inv_sum == 0.0 {
-                continue;
-            }
-            let delta = b.position - a.position;
-            let dist = delta.length();
-            if dist > 1e-6 {
-                let n = delta / dist;
-                let err = dist - j.target_distance;
-                let corr = n * ((err / inv_sum) * j.stiffness.clamp(0.0, 1.0));
-                if let Some(ba) = self.bodies.get_mut(j.body_a) {
-                    ba.position += ba.locked_axes.filter_linear(corr * ba.inv_mass);
-                }
-                if let Some(bb) = self.bodies.get_mut(j.body_b) {
-                    bb.position -= bb.locked_axes.filter_linear(corr * bb.inv_mass);
-                }
-            }
         }
     }
 
@@ -1112,7 +1504,7 @@ impl JoltWorld {
                 }
             }
         }
-        self.broadphase_dirty = true;
+        self.moving_dirty = true;
     }
 
     fn emit_contact_lifecycle_events(&mut self) {
@@ -1134,6 +1526,17 @@ impl JoltWorld {
 
     /// Advances the physics world by one fixed timestep `dt` across `self.substeps` sub-steps.
     pub fn step_deterministic(&mut self, dt: f32) -> StepTelemetry {
+        self.step_internal(dt, None)
+    }
+
+    /// Advances the physics world deterministically while solving independent [`SimulationIsland`]s
+    /// in parallel across `pool` worker threads (`DET-004`, Jolt `PhysicsSystem::Update` job graph).
+    pub fn step_deterministic_parallel(&mut self, pool: &JobPool, dt: f32) -> StepTelemetry {
+        self.step_internal(dt, Some(pool))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn step_internal(&mut self, dt: f32, pool: Option<&JobPool>) -> StepTelemetry {
         self.handles_scratch.clear();
         self.handles_scratch
             .extend(self.bodies.iter().map(|(h, _)| h));
@@ -1151,7 +1554,37 @@ impl JoltWorld {
         for _ in 0..sub_count {
             self.integrate_substep(sub_dt);
             self.collect_manifolds();
-            self.solve_velocity_and_position_constraints(sub_dt);
+            self.solve_velocity_and_position_constraints(sub_dt, pool);
+        }
+
+        // Atomic Jolt per-island sleep/wake evaluation!
+        let final_islands = self.build_current_islands();
+        let sleep_thresh = self.sleep_frames_threshold;
+        for isl in &final_islands {
+            let bodies_ref = &self.bodies;
+            let action =
+                evaluate_island_sleep(isl, 0.004, sleep_thresh, |h| bodies_ref.get(h).copied());
+            for &h in &isl.dynamic_bodies {
+                if let Some(body) = self.bodies.get_mut(h) {
+                    body.external_force = Vec3::ZERO;
+                    body.external_torque = Vec3::ZERO;
+                    match action {
+                        IslandSleepAction::WakeAll => {
+                            body.sleep_frames = 0;
+                            body.sleeping = false;
+                        }
+                        IslandSleepAction::IncrementQuietFrames => {
+                            body.sleep_frames = body.sleep_frames.saturating_add(1);
+                        }
+                        IslandSleepAction::PutIslandToSleep => {
+                            body.sleep_frames = sleep_thresh;
+                            body.sleeping = true;
+                            body.velocity = Vec3::ZERO;
+                            body.angular_velocity = Vec3::ZERO;
+                        }
+                    }
+                }
+            }
         }
 
         let mut active_bodies = 0;
@@ -1162,17 +1595,6 @@ impl JoltWorld {
                 body.external_torque = Vec3::ZERO;
                 if body.inv_mass == 0.0 {
                     continue;
-                }
-                if body.velocity.length_sq() < 0.004 && body.angular_velocity.length_sq() < 0.004 {
-                    body.sleep_frames = body.sleep_frames.saturating_add(1);
-                    if body.sleep_frames >= 30 {
-                        body.sleeping = true;
-                        body.velocity = Vec3::ZERO;
-                        body.angular_velocity = Vec3::ZERO;
-                    }
-                } else {
-                    body.sleep_frames = 0;
-                    body.sleeping = false;
                 }
                 if body.sleeping {
                     sleeping_bodies += 1;
@@ -1660,5 +2082,142 @@ mod tests {
         assert!((tti - 1.0).abs() < 1e-4 && (lead_pt.x - 60.0).abs() < 1e-3);
         assert!(!step_mv.hit_wall);
         assert!(step_mv.new_position.y > 1.50);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn jolt_dual_bvh_parallel_islands_compound_cylinder_vehicle_ragdoll_and_character_virtual_work()
+    {
+        let mut world = JoltWorld::new();
+        // 1. Static ground in `NonMoving` BVH is built ONCE across 40 simulation steps!
+        let _floor = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -1.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(60.0, 1.0, 60.0),
+            inv_mass: 0.0,
+            restitution: 0.05,
+            friction: 0.8,
+        });
+
+        // Island 1: Compound spacecraft/table + Cylinder barrel at `x = -15`.
+        let comp_shape = world.register_compound(vec![
+            CompoundSubShape {
+                local_position: Vec3::new(-0.8, 0.0, 0.0),
+                local_rotation: Quat::IDENTITY,
+                shape: ColliderShape::Box {
+                    half_extents: Vec3::splat(0.4),
+                },
+            },
+            CompoundSubShape {
+                local_position: Vec3::new(0.8, 0.0, 0.0),
+                local_rotation: Quat::IDENTITY,
+                shape: ColliderShape::Cylinder {
+                    half_height: 0.4,
+                    radius: 0.35,
+                },
+            },
+        ]);
+        let comp_body = world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(-15.0, 1.2, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(1.0),
+                inv_mass: 0.25,
+                restitution: 0.1,
+                friction: 0.8,
+            },
+            comp_shape,
+        );
+        // Raycast hits the Cylinder sub-shape inside CompoundCollider!
+        let comp_hit = world
+            .cast_ray(Vec3::new(-14.2, 5.0, 0.0), Vec3::NEG_Y, 10.0)
+            .unwrap();
+        assert_eq!(comp_hit.body, comp_body);
+
+        // Island 2: 4-roller Tracked Tank (`VehicleConstraint` `TrackedTank`) at `x = 0`.
+        let tank_chassis = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 0.9, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(1.1, 0.4, 1.8),
+            inv_mass: 1.0 / 800.0,
+            restitution: 0.05,
+            friction: 0.6,
+        });
+        let mut tank = VehicleConstraint::new(
+            tank_chassis,
+            VehicleDriveMode::TrackedTank {
+                turn_torque_scale: 1.0,
+            },
+            18_000.0,
+            12_000.0,
+            vec![
+                WheelSettings::standard_corner(Vec3::new(-1.0, -0.1, -1.3), false, true),
+                WheelSettings::standard_corner(Vec3::new(1.0, -0.1, -1.3), false, true),
+                WheelSettings::standard_corner(Vec3::new(-1.0, -0.1, 1.3), false, true),
+                WheelSettings::standard_corner(Vec3::new(1.0, -0.1, 1.3), false, true),
+            ],
+        );
+
+        // Island 3: Humanoid `Ragdoll` (`SwingTwist` joints) at `x = +15`.
+        let ragdoll = Ragdoll::spawn(
+            &mut world,
+            &Ragdoll::humanoid_preset(),
+            Vec3::new(15.0, 0.5, 0.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+        );
+        ragdoll.apply_explosion_impulse(&mut world, Vec3::new(14.0, 0.5, 0.0), 4.0, 18.0);
+
+        // Verify single-thread vs `JobPool` multi-threaded parallel island solving are BIT-IDENTICAL!
+        let mut world_parallel = world.clone();
+        let mut tank_parallel = tank.clone();
+        let pool = JobPool::new(4);
+        let ctrl_in = VehicleControlInput {
+            forward_input: 1.0,
+            right_input: 0.35,
+            brake_input: 0.0,
+        };
+
+        for _ in 0..35 {
+            tank.step(&mut world, &ctrl_in, 1.0 / 60.0);
+            tank_parallel.step(&mut world_parallel, &ctrl_in, 1.0 / 60.0);
+            let t_seq = world.step_deterministic(1.0 / 60.0);
+            let t_par = world_parallel.step_deterministic_parallel(&pool, 1.0 / 60.0);
+            assert_eq!(t_seq.state_hash, t_par.state_hash);
+        }
+        // Static `NonMoving` BVH was built exactly ONCE across all 35 ticks!
+        assert_eq!(world.static_broadphase_rebuilds(), 1);
+        assert!(world.last_island_count() >= 3);
+        assert!(tank.grounded_wheel_count() >= 2);
+        // Tank accelerated forward along -Z and turned right!
+        assert!(world.body(tank_chassis).unwrap().position.z < -0.2);
+        assert_eq!(ragdoll.sample_limb_poses(&world).len(), 5);
+
+        // CharacterVirtual: pushes dynamic crate AND sticks to descending slope!
+        let push_crate = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 0.5, 12.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 0.5,
+            restitution: 0.1,
+            friction: 0.5,
+        });
+        let cv = CharacterVirtual::default();
+        let cv_res = cv.extended_update(
+            &mut world,
+            Vec3::new(-1.1, 1.3, 12.0),
+            Vec3::new(0.25, 0.0, 0.0),
+            true,
+            1.0 / 60.0,
+            SpatialQueryFilter::DEFAULT,
+        );
+        assert_eq!(cv_res.pushed_body, Some(push_crate));
+        assert!(world.body(push_crate).unwrap().velocity.x > 0.05);
+        assert!(cv.can_stand_up(
+            &world,
+            Vec3::new(-1.1, 0.9, 12.0),
+            1.1,
+            SpatialQueryFilter::DEFAULT
+        ));
     }
 }

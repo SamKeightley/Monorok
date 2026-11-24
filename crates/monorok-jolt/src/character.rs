@@ -201,3 +201,162 @@ impl CharacterController {
         }
     }
 }
+
+/// Jolt Physics `CharacterVirtual` extended controller (`PHY-001`, `PHY-004`):
+/// - Downward stair/ramp `stick_to_floor_step_down` preventing airborne micro-bounces on slopes.
+/// - Full **rotating + moving platform** point velocity (`v + ω × r`) and yaw rotation delta.
+/// - **Dynamic body pushing** (`max_push_force_newtons`) when walking into crates, barrels, or doors.
+/// - Ceiling clearance query (`can_stand_up`) for crouch-to-stand transitions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterVirtual {
+    pub base: CharacterController,
+    pub stick_to_floor_step_down: f32,
+    pub max_push_force_newtons: f32,
+    pub character_mass_kg: f32,
+}
+
+impl Default for CharacterVirtual {
+    fn default() -> Self {
+        Self {
+            base: CharacterController::default(),
+            stick_to_floor_step_down: 0.40,
+            max_push_force_newtons: 650.0,
+            character_mass_kg: 80.0,
+        }
+    }
+}
+
+/// Extended movement telemetry returned by [`CharacterVirtual::extended_update`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterVirtualMoveResult {
+    pub new_position: Vec3,
+    pub grounded: bool,
+    pub hit_wall: bool,
+    pub stepped_up: bool,
+    pub stuck_to_floor: bool,
+    pub ground_body: Option<BodyHandle>,
+    /// Linear + rotational (`ω × r`) surface velocity of the supporting platform at the character's feet.
+    pub platform_point_velocity: Vec3,
+    /// Platform yaw delta (radians around `+Y`) over `dt` for rotating turntables/ships.
+    pub platform_yaw_delta_rad: f32,
+    pub pushed_body: Option<BodyHandle>,
+}
+
+impl CharacterVirtual {
+    /// Checks whether resizing the character capsule upward to `standing_half_height` from
+    /// `crouched_pos` has unobstructed overhead clearance (`Noolith` crouch/vent system).
+    #[must_use]
+    pub fn can_stand_up(
+        &self,
+        world: &JoltWorld,
+        crouched_pos: Vec3,
+        standing_half_height: f32,
+        filter: SpatialQueryFilter,
+    ) -> bool {
+        let extra = (standing_half_height - self.base.half_height) * 2.0;
+        if extra <= 1e-4 {
+            return true;
+        }
+        let probe = ColliderShape::Sphere {
+            radius: (self.base.radius - self.base.skin_width).max(0.05),
+        };
+        let head_start = crouched_pos + Vec3::Y * self.base.half_height;
+        world
+            .cast_shape_filtered(head_start, probe, Vec3::Y, extra, filter)
+            .is_none()
+    }
+
+    /// Executes Jolt's `CharacterVirtual::ExtendedUpdate`:
+    /// 1. Applies dynamic rigid-body push impulses when horizontal motion collides with a dynamic body,
+    /// 2. Runs stair step-up + collide-and-slide,
+    /// 3. Snaps downward up to `stick_to_floor_step_down` if `was_grounded && desired_delta.y <= 0.0`,
+    /// 4. Computes full linear + rotational (`ω × r`) moving-platform velocity!
+    #[allow(clippy::too_many_lines)]
+    pub fn extended_update(
+        &self,
+        world: &mut JoltWorld,
+        current_pos: Vec3,
+        desired_delta: Vec3,
+        was_grounded: bool,
+        dt: f32,
+        filter: SpatialQueryFilter,
+    ) -> CharacterVirtualMoveResult {
+        let mut pushed_body = None;
+        let horiz = Vec3::new(desired_delta.x, 0.0, desired_delta.z);
+        let horiz_len = horiz.length();
+
+        if horiz_len > 1e-5 && dt > 0.0 && self.max_push_force_newtons > 0.0 {
+            let dir = horiz / horiz_len;
+            let probe = ColliderShape::Capsule {
+                half_height: (self.base.half_height - self.base.skin_width).max(0.05),
+                radius: (self.base.radius - self.base.skin_width).max(0.05),
+            };
+            if let Some(hit) =
+                world.cast_shape_filtered(current_pos, probe, dir, horiz_len + 0.04, filter)
+            {
+                if hit.normal.y < self.base.max_slope_cos {
+                    let is_pushable = world
+                        .body(hit.body)
+                        .is_some_and(|b| b.inv_mass > 0.0 && !b.is_sensor);
+                    if is_pushable {
+                        let push_dir =
+                            Vec3::new(-hit.normal.x, 0.0, -hit.normal.z).normalize_or_zero();
+                        let imp_mag = self.max_push_force_newtons * dt;
+                        world.apply_impulse_at_point(hit.body, push_dir * imp_mag, hit.point);
+                        pushed_body = Some(hit.body);
+                    }
+                }
+            }
+        }
+
+        let mv = self
+            .base
+            .move_and_slide_filtered(world, current_pos, desired_delta, filter);
+        let mut final_pos = mv.new_position;
+        let mut grounded = mv.grounded;
+        let mut stuck_to_floor = false;
+        let mut ground_body = mv.ground_body;
+
+        // `StickToFloor`: if previously grounded and not jumping (`desired_delta.y <= 0.0`), probe down!
+        if !grounded
+            && was_grounded
+            && desired_delta.y <= 0.0
+            && self.stick_to_floor_step_down > 1e-3
+        {
+            let foot_dist = self.base.half_height + self.base.radius;
+            let max_probe = foot_dist + self.stick_to_floor_step_down;
+            if let Some(down_hit) =
+                world.cast_ray_filtered(final_pos, Vec3::NEG_Y, max_probe, filter)
+            {
+                if down_hit.normal.y >= self.base.max_slope_cos {
+                    final_pos.y = down_hit.point.y + foot_dist;
+                    grounded = true;
+                    stuck_to_floor = true;
+                    ground_body = Some(down_hit.body);
+                }
+            }
+        }
+
+        let mut platform_point_velocity = Vec3::ZERO;
+        let mut platform_yaw_delta_rad = 0.0;
+        if let Some(gb) = ground_body.and_then(|h| world.body(h)) {
+            let foot_world = final_pos - Vec3::Y * (self.base.half_height + self.base.radius);
+            let r_plat = foot_world - gb.position;
+            platform_point_velocity = gb.velocity + gb.angular_velocity.cross(r_plat);
+            platform_yaw_delta_rad = gb.angular_velocity.y * dt.max(0.0);
+        }
+
+        CharacterVirtualMoveResult {
+            new_position: final_pos,
+            grounded,
+            hit_wall: mv.hit_wall,
+            stepped_up: mv.stepped_up,
+            stuck_to_floor,
+            ground_body,
+            platform_point_velocity,
+            platform_yaw_delta_rad,
+            pushed_body,
+        }
+    }
+}

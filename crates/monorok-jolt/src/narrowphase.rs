@@ -10,6 +10,90 @@ use monorok_core::{Quat, Vec3};
 use crate::bvh::{HeightFieldCollider, TriMeshCollider};
 use crate::{Aabb, ColliderShape};
 
+/// Child primitive inside a Jolt-style [`CompoundCollider`] (`StaticCompoundShape`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompoundSubShape {
+    pub local_position: Vec3,
+    pub local_rotation: Quat,
+    pub shape: ColliderShape,
+}
+
+/// Multi-part composite rigid-body collider (`Freeport-7` spacecraft hulls, tables, L-brackets)
+/// computing exact world AABBs, per-child raycasts, and multi-child narrowphase contacts (`PHY-001`).
+#[derive(Clone, Debug)]
+pub struct CompoundCollider {
+    pub children: Vec<CompoundSubShape>,
+    bounds: Aabb,
+}
+
+impl CompoundCollider {
+    #[must_use]
+    pub fn new(children: Vec<CompoundSubShape>) -> Self {
+        if children.is_empty() {
+            return Self {
+                children,
+                bounds: Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.25)),
+            };
+        }
+        let mut bounds: Option<Aabb> = None;
+        for child in &children {
+            let cb = compute_world_aabb(
+                child.shape,
+                child.local_position,
+                child.local_rotation,
+                &[],
+                &[],
+                &[],
+            );
+            bounds = Some(bounds.map_or(cb, |acc| acc.union(cb)));
+        }
+        Self {
+            children,
+            bounds: bounds
+                .unwrap_or_else(|| Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.25))),
+        }
+    }
+
+    #[must_use]
+    pub const fn local_bounds(&self) -> Aabb {
+        self.bounds
+    }
+
+    /// Computes principal local inverse inertia `(1/Ix, 1/Iy, 1/Iz)` via the **Parallel Axis Theorem**
+    /// (`I_axis += m_child * (r^2 - r_axis^2)`).
+    #[must_use]
+    pub fn compute_local_inv_inertia(&self, total_inv_mass: f32) -> Vec3 {
+        if total_inv_mass <= 0.0 || self.children.is_empty() {
+            return Vec3::ZERO;
+        }
+        let total_mass = 1.0 / total_inv_mass;
+        let child_mass = total_mass / (self.children.len() as f32);
+        let child_inv_m = 1.0 / child_mass.max(1e-5);
+        let mut diag_i = Vec3::ZERO;
+        for c in &self.children {
+            let ci_inv = crate::dynamics6dof::compute_local_inv_inertia(c.shape, child_inv_m);
+            let ci = Vec3::new(
+                if ci_inv.x > 0.0 { 1.0 / ci_inv.x } else { 0.0 },
+                if ci_inv.y > 0.0 { 1.0 / ci_inv.y } else { 0.0 },
+                if ci_inv.z > 0.0 { 1.0 / ci_inv.z } else { 0.0 },
+            );
+            let p = c.local_position;
+            let r2 = p.length_sq();
+            diag_i += ci
+                + Vec3::new(
+                    child_mass * (r2 - p.x * p.x),
+                    child_mass * (r2 - p.y * p.y),
+                    child_mass * (r2 - p.z * p.z),
+                );
+        }
+        Vec3::new(
+            1.0 / diag_i.x.max(1e-5),
+            1.0 / diag_i.y.max(1e-5),
+            1.0 / diag_i.z.max(1e-5),
+        )
+    }
+}
+
 /// Convex polyhedral point cloud supporting `GJK + EPA` collision (`PHY-001`).
 #[derive(Clone, Debug)]
 pub struct ConvexHullCollider {
@@ -108,6 +192,10 @@ pub fn compute_world_aabb(
         ColliderShape::Capsule {
             half_height,
             radius,
+        }
+        | ColliderShape::Cylinder {
+            half_height,
+            radius,
         } => {
             let up = rot * Vec3::Y;
             let p0 = pos - up * half_height;
@@ -118,6 +206,7 @@ pub fn compute_world_aabb(
                 max: p0.max(p1) + r,
             }
         }
+        ColliderShape::Compound { .. } => Aabb::from_center_extents(pos, Vec3::splat(1.0)),
         ColliderShape::ConvexHull { hull_id } => {
             let Some(hull) = hulls.get(hull_id as usize) else {
                 return Aabb::from_center_extents(pos, Vec3::splat(0.5));
@@ -242,6 +331,11 @@ pub fn cast_ray_oriented_shape(
             half_height,
             radius,
         } => cast_ray_capsule(origin, dir, max_t, pos, rot, half_height, radius),
+        ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => cast_ray_cylinder(origin, dir, max_t, pos, rot, half_height, radius),
+        ColliderShape::Compound { .. } => None,
         ColliderShape::ConvexHull { hull_id } => {
             let hull = hulls.get(hull_id as usize)?;
             let inv_r = rot.conjugate();
@@ -321,6 +415,50 @@ fn cast_ray_capsule(
             if (0.0..=max_t).contains(&t) && best.is_none_or(|(bt, _)| t < bt) {
                 let ln = (ro + rd * t - center).normalize_or_zero();
                 best = Some((t, (rot * ln).normalize_or_zero()));
+            }
+        }
+    }
+    best
+}
+
+fn cast_ray_cylinder(
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+    pos: Vec3,
+    rot: Quat,
+    half_height: f32,
+    radius: f32,
+) -> Option<(f32, Vec3)> {
+    let inv_r = rot.conjugate();
+    let ro = inv_r * (origin - pos);
+    let rd = inv_r * dir;
+    let mut best: Option<(f32, Vec3)> = None;
+
+    let a = rd.x * rd.x + rd.z * rd.z;
+    let b = ro.x * rd.x + ro.z * rd.z;
+    let c = ro.x * ro.x + ro.z * ro.z - radius * radius;
+    if a > 1e-8 {
+        let disc = b * b - a * c;
+        if disc >= 0.0 {
+            let t = (-b - disc.sqrt()) / a;
+            if (0.0..=max_t).contains(&t) {
+                let hit = ro + rd * t;
+                if hit.y.abs() <= half_height {
+                    let ln = Vec3::new(hit.x, 0.0, hit.z).normalize_or_zero();
+                    best = Some((t, (rot * ln).normalize_or_zero()));
+                }
+            }
+        }
+    }
+    if rd.y.abs() > 1e-7 {
+        for (cap_y, cap_n) in [(-half_height, Vec3::NEG_Y), (half_height, Vec3::Y)] {
+            let t = (cap_y - ro.y) / rd.y;
+            if (0.0..=max_t).contains(&t) && best.is_none_or(|(bt, _)| t < bt) {
+                let hit = ro + rd * t;
+                if hit.x * hit.x + hit.z * hit.z <= radius * radius {
+                    best = Some((t, (rot * cap_n).normalize_or_zero()));
+                }
             }
         }
     }
@@ -878,10 +1016,30 @@ fn shape_support_world(
             };
             end + d * radius
         }
+        ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => {
+            let ld = rot.conjugate() * d;
+            let radial_len = (ld.x * ld.x + ld.z * ld.z).sqrt();
+            let (lx, lz) = if radial_len > 1e-6 {
+                (ld.x / radial_len * radius, ld.z / radial_len * radius)
+            } else {
+                (0.0, 0.0)
+            };
+            let ly = if ld.y >= 0.0 {
+                half_height
+            } else {
+                -half_height
+            };
+            pos + rot * Vec3::new(lx, ly, lz)
+        }
         ColliderShape::ConvexHull { hull_id } => hulls
             .get(hull_id as usize)
             .map_or(pos, |h| h.support_world(pos, rot, d)),
-        ColliderShape::TriMesh { .. } | ColliderShape::HeightField { .. } => pos,
+        ColliderShape::Compound { .. }
+        | ColliderShape::TriMesh { .. }
+        | ColliderShape::HeightField { .. } => pos,
     }
 }
 

@@ -150,6 +150,58 @@ impl BvhAabbTree {
         });
     }
 
+    /// Appends overlapping `(BodyHandle, BodyHandle)` leaf pairs between `self` (`Moving`) and
+    /// `other` (`NonMoving` static BVH) without rebuilding `other` (`PHY-001`, `DET-001`).
+    pub fn append_overlapping_pairs_against(
+        &self,
+        other: &Self,
+        out_pairs: &mut Vec<(BodyHandle, BodyHandle)>,
+    ) {
+        let (Some(ra), Some(rb)) = (self.root, other.root) else {
+            return;
+        };
+        Self::cross_traverse(&self.nodes, ra, &other.nodes, rb, out_pairs);
+    }
+
+    fn cross_traverse(
+        nodes_a: &[BvhNode],
+        a: u32,
+        nodes_b: &[BvhNode],
+        b: u32,
+        out: &mut Vec<(BodyHandle, BodyHandle)>,
+    ) {
+        let na = &nodes_a[a as usize];
+        let nb = &nodes_b[b as usize];
+        if !na.aabb.intersects(&nb.aabb) {
+            return;
+        }
+        match (na.leaf_handle, nb.leaf_handle) {
+            (Some(ha), Some(hb)) if ha != hb => {
+                let ordered = if (ha.index, ha.generation) < (hb.index, hb.generation) {
+                    (ha, hb)
+                } else {
+                    (hb, ha)
+                };
+                out.push(ordered);
+            }
+            (Some(_), Some(_)) => {}
+            (Some(_), None) => {
+                Self::cross_traverse(nodes_a, a, nodes_b, nb.left, out);
+                Self::cross_traverse(nodes_a, a, nodes_b, nb.right, out);
+            }
+            (None, Some(_)) => {
+                Self::cross_traverse(nodes_a, na.left, nodes_b, b, out);
+                Self::cross_traverse(nodes_a, na.right, nodes_b, b, out);
+            }
+            (None, None) => {
+                Self::cross_traverse(nodes_a, na.left, nodes_b, nb.left, out);
+                Self::cross_traverse(nodes_a, na.left, nodes_b, nb.right, out);
+                Self::cross_traverse(nodes_a, na.right, nodes_b, nb.left, out);
+                Self::cross_traverse(nodes_a, na.right, nodes_b, nb.right, out);
+            }
+        }
+    }
+
     fn pair_traverse(&self, a: u32, b: u32, out: &mut Vec<(BodyHandle, BodyHandle)>) {
         let na = &self.nodes[a as usize];
         let nb = &self.nodes[b as usize];
@@ -305,11 +357,13 @@ struct TriBvhNode {
     tri_index: Option<u32>,
 }
 
-/// BVH-accelerated static triangle mesh collider (`PHY-001`).
+/// BVH-accelerated static triangle mesh collider with Jolt-style internal-edge ghost-collision
+/// elimination (`active_edge_masks` bitmask per triangle: bit `0 = AB`, bit `1 = BC`, bit `2 = CA`).
 #[derive(Clone, Debug)]
 pub struct TriMeshCollider {
     pub vertices: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,
+    active_edge_masks: Vec<u8>,
     nodes: Vec<TriBvhNode>,
     root: Option<u32>,
     bounds: Aabb,
@@ -331,11 +385,13 @@ impl TriMeshCollider {
             return Self {
                 vertices,
                 triangles,
+                active_edge_masks: Vec::new(),
                 nodes: Vec::new(),
                 root: None,
                 bounds: Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.1)),
             };
         }
+        let active_edge_masks = Self::compute_active_edge_masks(&vertices, &triangles);
         let mut order: Vec<(u32, Aabb)> = triangles
             .iter()
             .enumerate()
@@ -357,10 +413,38 @@ impl TriMeshCollider {
         Self {
             vertices,
             triangles,
+            active_edge_masks,
             nodes,
             root: Some(root),
             bounds,
         }
+    }
+
+    fn compute_active_edge_masks(vertices: &[Vec3], triangles: &[[u32; 3]]) -> Vec<u8> {
+        let mut edge_map: std::collections::BTreeMap<(u32, u32), (usize, u8, Vec3)> =
+            std::collections::BTreeMap::new();
+        let mut masks = vec![0b111u8; triangles.len()];
+
+        for (ti, &[i0, i1, i2]) in triangles.iter().enumerate() {
+            let (a, b, c) = (
+                vertices[i0 as usize],
+                vertices[i1 as usize],
+                vertices[i2 as usize],
+            );
+            let n = (b - a).cross(c - a).normalize_or_zero();
+            for (bit, (u, v)) in [(0u8, (i0, i1)), (1u8, (i1, i2)), (2u8, (i2, i0))] {
+                let key = if u < v { (u, v) } else { (v, u) };
+                if let Some(&(other_ti, other_bit, other_n)) = edge_map.get(&key) {
+                    if n.dot(other_n) > 0.995 {
+                        masks[ti] &= !(1 << bit);
+                        masks[other_ti] &= !(1 << other_bit);
+                    }
+                } else {
+                    edge_map.insert(key, (ti, bit, n));
+                }
+            }
+        }
+        masks
     }
 
     fn build_tri_nodes(
@@ -513,11 +597,22 @@ impl TriMeshCollider {
             if d < radius {
                 let pen = radius - d;
                 if pen > *best_pen {
-                    let normal = if d > 1e-6 {
-                        diff / d
-                    } else {
-                        (b - a).cross(c - a).normalize_or_zero()
-                    };
+                    let mut face_n = (b - a).cross(c - a).normalize_or_zero();
+                    if face_n.dot(diff) < 0.0 {
+                        face_n = -face_n;
+                    }
+                    let mask = self
+                        .active_edge_masks
+                        .get(ti as usize)
+                        .copied()
+                        .unwrap_or(0b111);
+                    let raw_n = if d > 1e-6 { diff / d } else { face_n };
+                    let normal =
+                        if mask != 0b111 && face_n != Vec3::ZERO && raw_n.dot(face_n) < 0.999 {
+                            face_n
+                        } else {
+                            raw_n
+                        };
                     *best_pen = pen;
                     *best_hit = Some((normal, pen, cp));
                 }
