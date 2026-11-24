@@ -1,5 +1,5 @@
-//! Interactive 5-Scene AAAA Ray-Tracing, Refractive Caustics, Multi-Bounce Mirror, Weather,
-//! Lighting & Cinematic Post-Processing Showcase (`Monorok v5.1`).
+//! Interactive 5-Scene AAAA Ray-Tracing, Photon-Splatted Spectral Caustics, Thin-Film Iridescence,
+//! Coupled `monorok-physics` Ripples/Snow Tracks & Signature Art-Style Showcase (`Monorok v6.0`).
 //!
 //! Launch live on desktop with:
 //! `cargo run --release -p game-bastion -- --showcase`
@@ -7,10 +7,12 @@
 use std::f32::consts::{PI, TAU};
 
 use monorok::{
-    prelude::*, AudioClipId, EngineContext, RuntimeMaterialDesc, RuntimeMeshAsset, WeatherMode,
+    prelude::*, ArtStyleMode, AudioClipId, EngineContext, RuntimeMaterialDesc, RuntimeMeshAsset,
+    SurfaceInteractionStamp, WeatherMode,
 };
 use monorok_assets::{encode_glb_skinned_scene, ExtractedGlbMesh, GlbPbrMaterial};
 use monorok_input::InputEvent;
+use monorok_physics::{BodyHandle, ColliderShape, JoltWorld, RigidBodyDesc};
 use monorok_ui::{AccessRole, FlexDirection, Sprite, UiNodeId, UiStyle};
 
 /// Five curated showcase scenes inspired by classic ray-tracing optical benches & dynamic weather.
@@ -63,6 +65,8 @@ enum SliderParam {
     SunLuxKilo,
     LightPowerScale,
     GlassIor,
+    SpectralDispersion,
+    ThinFilmIridescence,
     GlassRoughness,
     FogDensity,
     GodRayIntensity,
@@ -77,12 +81,14 @@ enum SliderParam {
 }
 
 impl SliderParam {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::WeatherIntensity,
         Self::SunElevationDeg,
         Self::SunLuxKilo,
         Self::LightPowerScale,
         Self::GlassIor,
+        Self::SpectralDispersion,
+        Self::ThinFilmIridescence,
         Self::GlassRoughness,
         Self::FogDensity,
         Self::GodRayIntensity,
@@ -98,7 +104,11 @@ impl SliderParam {
 
     const fn range(self) -> (f32, f32) {
         match self {
-            Self::WeatherIntensity | Self::BloomIntensity | Self::MotionBlur => (0.0, 1.0),
+            Self::WeatherIntensity
+            | Self::SpectralDispersion
+            | Self::ThinFilmIridescence
+            | Self::BloomIntensity
+            | Self::MotionBlur => (0.0, 1.0),
             Self::SunElevationDeg => (2.0, 82.0),
             Self::SunLuxKilo => (0.0, 160.0),
             Self::LightPowerScale => (0.0, 3.0),
@@ -128,6 +138,7 @@ struct ShowcaseMaterials {
     copper_reflector: u32,
     sculpted_gold: u32,
     brushed_steel: u32,
+    iridescent_scarab: u32,
     crimson_clearcoat: u32,
     emerald_velvet: u32,
     subsurface_wax: u32,
@@ -154,21 +165,31 @@ struct DynamicLightEntry {
     is_spot: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PhysicsOrbEntry {
+    entity: Entity,
+    body: BodyHandle,
+    radius: f32,
+    prev_vy: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 struct HudWidgetMap {
     btn_scene: Option<UiNodeId>,
     btn_weather: Option<UiNodeId>,
+    btn_art_style: Option<UiNodeId>,
     btn_tonemap: Option<UiNodeId>,
     btn_auto_exp: Option<UiNodeId>,
     btn_rt_refl: Option<UiNodeId>,
     btn_god_rays: Option<UiNodeId>,
+    btn_drop_orb: Option<UiNodeId>,
     btn_orbit: Option<UiNodeId>,
     btn_reset: Option<UiNodeId>,
     btn_screenshot: Option<UiNodeId>,
     sliders: Vec<(UiNodeId, SliderParam)>,
 }
 
-/// Interactive 5-scene AAAA Renderer Showcase & Live Visual Settings Lab (`Game` implementation).
+/// Interactive 5-scene Monorok v6.0 AAAA Renderer Showcase & Live Visual/Physics Settings Lab (`Game`).
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AaaaInteractiveShowcase {
@@ -178,6 +199,8 @@ pub struct AaaaInteractiveShowcase {
     scene_entities: Vec<Entity>,
     floating_optics: Vec<(Entity, Vec3, f32)>,
     dynamic_lights: Vec<DynamicLightEntry>,
+    physics_world: JoltWorld,
+    physics_orbs: Vec<PhysicsOrbEntry>,
     hud_visible: bool,
     orbit_lights_and_sun: bool,
     sun_azimuth_rad: f32,
@@ -185,6 +208,8 @@ pub struct AaaaInteractiveShowcase {
     light_power_scale: f32,
     glass_ior: f32,
     glass_roughness: f32,
+    spectral_dispersion: f32,
+    thin_film_iridescence: f32,
     cam_yaw: f32,
     cam_pitch: f32,
     fly_speed: f32,
@@ -253,7 +278,6 @@ pub fn build_biconvex_lens_mesh(
     let r_cnt = rings.max(5);
     let s_cnt = sectors.max(12);
     let half_t = (thickness * 0.5).max(0.04);
-    // Spherical cap curvature radius `R_cap = (r^2 + h^2) / (2h)`.
     let r_cap = (radius * radius + half_t * half_t) / (2.0 * half_t);
     let center_offset = r_cap - half_t;
 
@@ -306,7 +330,7 @@ pub fn build_biconvex_lens_mesh(
     }
 }
 
-/// Generates a hollow fluted glass goblet/tumbler with outer facets & inner cavity (Top-Left reference!).
+/// Generates a hollow fluted glass goblet/tumbler with outer facets & inner cavity.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn build_fluted_goblet_mesh(
@@ -323,7 +347,6 @@ pub fn build_fluted_goblet_mesh(
     let mut uvs = Vec::new();
     let mut indices = Vec::new();
 
-    // Outer fluted wall (`y: -half_h .. +half_h`).
     let outer_base = positions.len() as u32;
     for r in 0..=r_cnt {
         let vt = (r as f32) / (r_cnt as f32);
@@ -360,7 +383,6 @@ pub fn build_fluted_goblet_mesh(
         }
     }
 
-    // Inner smooth cavity (`y: -half_h * 0.62 .. +half_h`) with inward-pointing normals.
     let inner_base = positions.len() as u32;
     let floor_y = -half_h * 0.62;
     for r in 0..=r_cnt {
@@ -387,7 +409,6 @@ pub fn build_fluted_goblet_mesh(
         }
     }
 
-    // Top rim annulus + bottom base cap + inner cavity floor cap.
     let rim_base = positions.len() as u32;
     for s in 0..=s_cnt {
         let ut = (s as f32) / (s_cnt as f32);
@@ -538,6 +559,11 @@ impl AaaaInteractiveShowcase {
         self.glass_ior
     }
 
+    #[must_use]
+    pub fn physics_orb_count(&self) -> usize {
+        self.physics_orbs.len()
+    }
+
     fn spawn_prop(
         &mut self,
         ctx: &mut EngineContext,
@@ -557,6 +583,64 @@ impl AaaaInteractiveShowcase {
         }
         self.scene_entities.push(e);
         e
+    }
+
+    /// Spawns a live 6-DOF `monorok-physics` rigid-body sphere coupled to GPU water ripples & snow tracks!
+    pub fn spawn_physics_orb(
+        &mut self,
+        ctx: &mut EngineContext,
+        pos: Vec3,
+        velocity: Vec3,
+        radius: f32,
+        mat_slot: u32,
+    ) {
+        let r = radius.clamp(0.18, 1.2);
+        let e = self.spawn_prop(
+            ctx,
+            pos,
+            Quat::IDENTITY,
+            Vec3::splat(r * 2.0),
+            self.meshes.sphere,
+            mat_slot,
+        );
+        let body = self.physics_world.add_shaped_body(
+            RigidBodyDesc {
+                position: pos,
+                velocity,
+                half_extents: Vec3::splat(r),
+                inv_mass: 1.0 / 6.5,
+                restitution: 0.62,
+                friction: 0.28,
+            },
+            ColliderShape::Sphere { radius: r },
+        );
+        self.physics_orbs.push(PhysicsOrbEntry {
+            entity: e,
+            body,
+            radius: r,
+            prev_vy: velocity.y,
+        });
+    }
+
+    fn drop_interactive_orb(&mut self, ctx: &mut EngineContext) {
+        let (sin_p, cos_p) = self.cam_pitch.sin_cos();
+        let (sin_y, cos_y) = self.cam_yaw.sin_cos();
+        let fwd = Vec3::new(sin_y * cos_p, sin_p, -cos_y * cos_p).normalize_or_zero();
+        let spawn_pos = (ctx.environment.camera_eye + fwd * 2.6 + Vec3::Y * 0.9)
+            .max(Vec3::new(-9.0, 0.8, -10.0));
+        let mat = if (self.physics_orbs.len() & 1) == 0 {
+            self.mats.iridescent_scarab
+        } else {
+            self.mats.clear_glass
+        };
+        self.spawn_physics_orb(
+            ctx,
+            spawn_pos,
+            Vec3::new(fwd.x * 3.4, -1.4, fwd.z * 3.4),
+            0.42,
+            mat,
+        );
+        ctx.play_sfx_3d(AudioClipId::CHIME_PING, spawn_pos, Vec3::ZERO, -6.0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -636,36 +720,67 @@ impl AaaaInteractiveShowcase {
         }
         self.floating_optics.clear();
         self.dynamic_lights.clear();
+        self.physics_orbs.clear();
+        ctx.assets.clear_surface_stamps();
+
+        let mut jolt = JoltWorld::new();
+        // Static ground slab with top surface at `y = 0.0`.
+        let _ = jolt.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -1.0, -2.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(28.0, 1.0, 28.0),
+            inv_mass: 0.0,
+            restitution: 0.55,
+            friction: 0.35,
+        });
+        self.physics_world = jolt;
     }
 
-    fn sync_glass_materials(&self, ctx: &mut EngineContext) {
+    fn sync_optical_materials(&self, ctx: &mut EngineContext) {
+        let mut clear = RuntimeMaterialDesc::dielectric_glass(
+            [0.96, 0.99, 1.0],
+            self.glass_ior,
+            self.glass_roughness,
+            0.05,
+        );
+        clear.spectral_dispersion = self.spectral_dispersion;
+        clear.thin_film_iridescence = (self.thin_film_iridescence * 0.25).clamp(0.0, 0.45);
+        clear.thin_film_thickness_nm = 440.0;
+        let _ = ctx.assets.update_material(self.mats.clear_glass, clear);
+
+        let mut water = RuntimeMaterialDesc::dielectric_glass(
+            [0.84, 0.96, 1.0],
+            (self.glass_ior * 0.88).clamp(1.03, 2.40),
+            self.glass_roughness,
+            0.06,
+        );
+        water.spectral_dispersion = (self.spectral_dispersion * 0.78).clamp(0.0, 1.0);
+        let _ = ctx.assets.update_material(self.mats.water_glass, water);
+
+        let mut amber = RuntimeMaterialDesc::dielectric_glass(
+            [1.0, 0.80, 0.52],
+            (self.glass_ior * 1.03).clamp(1.05, 2.50),
+            (self.glass_roughness + 0.01).min(0.50),
+            0.08,
+        );
+        amber.spectral_dispersion = (self.spectral_dispersion * 1.1).clamp(0.0, 1.0);
+        let _ = ctx.assets.update_material(self.mats.amber_goblet, amber);
+
         let _ = ctx.assets.update_material(
-            self.mats.clear_glass,
-            RuntimeMaterialDesc::dielectric_glass(
-                [0.96, 0.99, 1.0],
-                self.glass_ior,
-                self.glass_roughness,
-                0.05,
+            self.mats.iridescent_scarab,
+            RuntimeMaterialDesc::iridescent_metal(
+                [0.86, 0.92, 0.98],
+                0.065,
+                self.thin_film_iridescence,
+                475.0,
             ),
         );
-        let _ = ctx.assets.update_material(
-            self.mats.water_glass,
-            RuntimeMaterialDesc::dielectric_glass(
-                [0.84, 0.96, 1.0],
-                (self.glass_ior * 0.88).clamp(1.03, 2.40),
-                self.glass_roughness,
-                0.06,
-            ),
-        );
-        let _ = ctx.assets.update_material(
-            self.mats.amber_goblet,
-            RuntimeMaterialDesc::dielectric_glass(
-                [1.0, 0.80, 0.52],
-                (self.glass_ior * 1.03).clamp(1.05, 2.50),
-                (self.glass_roughness + 0.01).min(0.50),
-                0.08,
-            ),
-        );
+        let mut copper = RuntimeMaterialDesc::mirror_metal([0.96, 0.62, 0.40], 0.085);
+        copper.thin_film_iridescence = (self.thin_film_iridescence * 0.42).clamp(0.0, 1.0);
+        copper.thin_film_thickness_nm = 530.0;
+        let _ = ctx
+            .assets
+            .update_material(self.mats.copper_reflector, copper);
     }
 
     fn update_sun_vector(&self, ctx: &mut EngineContext) {
@@ -697,7 +812,6 @@ impl AaaaInteractiveShowcase {
                 self.cam_yaw = 0.0;
                 self.cam_pitch = -0.24;
 
-                // Checkerboard optical floor + white caustic bench + Cornell Red/Green walls + Standing Mirror!
                 self.spawn_prop(
                     ctx,
                     Vec3::new(0.0, -0.25, -2.5),
@@ -739,7 +853,7 @@ impl AaaaInteractiveShowcase {
                     self.mats.standing_mirror,
                 );
 
-                // Floating optical row casting focused caustics onto the white bench (Top-Center & Top-Left!).
+                // Floating dispersive optical row casting true photon-splatted spectral caustics!
                 let s_ent = self.spawn_prop(
                     ctx,
                     Vec3::new(-2.1, 1.35, -2.1),
@@ -764,7 +878,7 @@ impl AaaaInteractiveShowcase {
                     self.meshes.lens,
                     self.mats.clear_glass,
                 );
-                let g_ent = self.spawn_prop(
+                let _ = self.spawn_prop(
                     ctx,
                     Vec3::new(2.15, 0.68, -2.0),
                     Quat::IDENTITY,
@@ -778,9 +892,8 @@ impl AaaaInteractiveShowcase {
                     .push((c_ent, Vec3::new(-0.7, 1.35, -2.1), 1.4));
                 self.floating_optics
                     .push((l_ent, Vec3::new(0.75, 1.35, -2.1), 2.8));
-                let _ = g_ent;
 
-                // Foreground multi-lobe showcase: Crimson Clearcoat Dome, Velvet Sheen Orb, Gold Pedestal, & Subsurface Candle in Glass Box!
+                // Foreground multi-lobe + Belcour-Barla Airy Thin-Film Iridescent Scarab Orb!
                 self.spawn_prop(
                     ctx,
                     Vec3::new(-3.2, 0.55, -0.5),
@@ -788,6 +901,14 @@ impl AaaaInteractiveShowcase {
                     Vec3::splat(1.05),
                     self.meshes.sphere,
                     self.mats.crimson_clearcoat,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 0.52, -0.15),
+                    Quat::IDENTITY,
+                    Vec3::splat(0.96),
+                    self.meshes.sphere,
+                    self.mats.iridescent_scarab,
                 );
                 self.spawn_prop(
                     ctx,
@@ -814,7 +935,6 @@ impl AaaaInteractiveShowcase {
                     self.mats.clear_glass,
                 );
 
-                // Wax candle inside glass display cube (Middle-Right!).
                 self.spawn_prop(
                     ctx,
                     Vec3::new(3.3, 0.42, -4.4),
@@ -982,7 +1102,6 @@ impl AaaaInteractiveShowcase {
                 self.cam_yaw = 0.08;
                 self.cam_pitch = -0.06;
 
-                // Corridor floor, ceiling, walls, and facing parallel standing mirrors!
                 self.spawn_prop(
                     ctx,
                     Vec3::new(0.0, -0.25, -1.5),
@@ -1015,7 +1134,6 @@ impl AaaaInteractiveShowcase {
                     self.meshes.cube,
                     self.mats.matte_white,
                 );
-                // Front & rear mirrors + side standing mirror panels!
                 self.spawn_prop(
                     ctx,
                     Vec3::new(0.0, 2.0, -8.8),
@@ -1057,7 +1175,11 @@ impl AaaaInteractiveShowcase {
                         Quat::IDENTITY,
                         Vec3::splat(0.75),
                         self.meshes.sphere,
-                        self.mats.sculpted_gold,
+                        if i == 1 {
+                            self.mats.iridescent_scarab
+                        } else {
+                            self.mats.sculpted_gold
+                        },
                     );
                     let orb = self.spawn_prop(
                         ctx,
@@ -1113,7 +1235,6 @@ impl AaaaInteractiveShowcase {
                 self.cam_yaw = 0.0;
                 self.cam_pitch = -0.16;
 
-                // Honey-oak wood tabletop + background Cornell color walls so twin spheres invert them!
                 self.spawn_prop(
                     ctx,
                     Vec3::new(0.0, -0.25, -1.8),
@@ -1147,7 +1268,7 @@ impl AaaaInteractiveShowcase {
                     self.mats.copper_reflector,
                 );
 
-                // Twin large foreground refractive spheres (Bottom-Left!).
+                // Twin large foreground Cauchy-dispersive refractive spheres!
                 self.spawn_prop(
                     ctx,
                     Vec3::new(-1.12, 1.02, 0.35),
@@ -1165,7 +1286,6 @@ impl AaaaInteractiveShowcase {
                     self.mats.clear_glass,
                 );
 
-                // Background Emissive Bulb + Crimson Clearcoat Dome + Brushed Steel Cylinder + Wax Candle in Glass Cube!
                 self.spawn_prop(
                     ctx,
                     Vec3::new(0.0, 0.65, -3.6),
@@ -1181,6 +1301,14 @@ impl AaaaInteractiveShowcase {
                     Vec3::splat(1.15),
                     self.meshes.sphere,
                     self.mats.crimson_clearcoat,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(1.45, 0.55, -1.55),
+                    Quat::IDENTITY,
+                    Vec3::splat(0.88),
+                    self.meshes.sphere,
+                    self.mats.iridescent_scarab,
                 );
                 self.spawn_prop(
                     ctx,
@@ -1248,7 +1376,6 @@ impl AaaaInteractiveShowcase {
                 self.cam_yaw = 0.0;
                 self.cam_pitch = -0.22;
 
-                // Wide stone plaza (shows animated rain puddle ripples & upward snow accumulation!) + colonnade!
                 self.spawn_prop(
                     ctx,
                     Vec3::new(0.0, -0.25, -2.5),
@@ -1278,7 +1405,6 @@ impl AaaaInteractiveShowcase {
                         self.mats.matte_white,
                     );
                 }
-                // Central courtyard sculpture + glass orbs + shelter roof!
                 self.spawn_prop(
                     ctx,
                     Vec3::new(0.0, 0.55, -2.8),
@@ -1299,7 +1425,7 @@ impl AaaaInteractiveShowcase {
                     .push((centerpiece, Vec3::new(0.0, 2.05, -2.8), 0.0));
                 self.spawn_prop(
                     ctx,
-                    Vec3::new(-2.4, 0.72, -1.2),
+                    Vec3::new(-2.6, 0.72, -1.6),
                     Quat::IDENTITY,
                     Vec3::splat(1.15),
                     self.meshes.sphere,
@@ -1307,7 +1433,7 @@ impl AaaaInteractiveShowcase {
                 );
                 self.spawn_prop(
                     ctx,
-                    Vec3::new(2.4, 0.72, -1.2),
+                    Vec3::new(2.6, 0.72, -1.6),
                     Quat::IDENTITY,
                     Vec3::splat(1.15),
                     self.meshes.sphere,
@@ -1320,6 +1446,30 @@ impl AaaaInteractiveShowcase {
                     Vec3::new(7.5, 4.4, 0.25),
                     self.meshes.cube,
                     self.mats.standing_mirror,
+                );
+
+                // Live `monorok-physics` bouncing & rolling spheres generating real 3D water wave
+                // packets in HeavyRain and carving compressed glazed tracks in SnowBlizzard!
+                self.spawn_physics_orb(
+                    ctx,
+                    Vec3::new(-1.8, 1.45, 1.3),
+                    Vec3::new(2.8, -2.6, -1.4),
+                    0.46,
+                    self.mats.iridescent_scarab,
+                );
+                self.spawn_physics_orb(
+                    ctx,
+                    Vec3::new(1.6, 1.95, 0.8),
+                    Vec3::new(-2.4, -2.2, 1.5),
+                    0.48,
+                    self.mats.clear_glass,
+                );
+                self.spawn_physics_orb(
+                    ctx,
+                    Vec3::new(-0.35, 0.50, 2.6),
+                    Vec3::new(3.6, -0.5, -2.1),
+                    0.44,
+                    self.mats.sculpted_gold,
                 );
 
                 self.add_point_light(
@@ -1380,7 +1530,7 @@ impl AaaaInteractiveShowcase {
             self.scene_entities.extend(spawned.entities);
         }
 
-        self.sync_glass_materials(ctx);
+        self.sync_optical_materials(ctx);
         self.update_sun_vector(ctx);
         self.sync_camera_target(ctx);
     }
@@ -1389,6 +1539,8 @@ impl AaaaInteractiveShowcase {
         self.light_power_scale = 1.0;
         self.glass_ior = 1.52;
         self.glass_roughness = 0.025;
+        self.spectral_dispersion = 0.62;
+        self.thin_film_iridescence = 0.78;
         self.orbit_lights_and_sun = true;
         ctx.environment.auto_exposure = true;
         ctx.environment.exposure_ev100 = 0.30;
@@ -1402,6 +1554,7 @@ impl AaaaInteractiveShowcase {
         ctx.environment.film_grain = 0.005;
         ctx.environment.motion_blur_strength = 0.25;
         ctx.environment.tonemap_mode = DisplayTonemap::AgxPunchy;
+        ctx.environment.art_style = ArtStyleMode::Physical;
         let current = self.preset;
         self.load_preset(ctx, current);
     }
@@ -1413,6 +1566,61 @@ impl AaaaInteractiveShowcase {
         ctx.environment.camera_target = ctx.environment.camera_eye + fwd * 8.0;
     }
 
+    fn step_coupled_physics_stamps(&mut self, ctx: &mut EngineContext, dt: f32) {
+        if self.physics_orbs.is_empty() {
+            return;
+        }
+        let _ = self.physics_world.step_deterministic(dt);
+        let is_snow = ctx.environment.weather_mode == WeatherMode::SnowBlizzard;
+        let is_wet = matches!(
+            ctx.environment.weather_mode,
+            WeatherMode::HeavyRain | WeatherMode::Thunderstorm
+        );
+
+        for orb in &mut self.physics_orbs {
+            let Some(st) = self.physics_world.body(orb.body).copied() else {
+                continue;
+            };
+            if let Some(tr) = ctx.world.transforms.get_mut(orb.entity) {
+                tr.position = st.position;
+                tr.rotation = st.orientation;
+            }
+            let near_ground = st.position.y <= orb.radius + 0.22;
+            let bounced = orb.prev_vy < -0.55 && st.velocity.y > 0.08 && near_ground;
+            let horiz_speed = Vec2::new(st.velocity.x, st.velocity.z).length();
+
+            if bounced {
+                let impact_strength = ((-orb.prev_vy) * 0.24).clamp(0.42, 1.0);
+                ctx.push_surface_stamp(SurfaceInteractionStamp {
+                    position: Vec3::new(st.position.x, 0.0, st.position.z),
+                    radius_m: if is_snow { orb.radius * 1.65 } else { 3.6 },
+                    age_sec: 0.0,
+                    strength: impact_strength,
+                    is_snow_track: is_snow,
+                });
+            } else if near_ground && horiz_speed > 0.18 {
+                if is_snow {
+                    ctx.push_surface_stamp(SurfaceInteractionStamp {
+                        position: Vec3::new(st.position.x, 0.0, st.position.z),
+                        radius_m: orb.radius * 1.45,
+                        age_sec: 0.0,
+                        strength: 0.94,
+                        is_snow_track: true,
+                    });
+                } else if is_wet {
+                    ctx.push_surface_stamp(SurfaceInteractionStamp {
+                        position: Vec3::new(st.position.x, 0.0, st.position.z),
+                        radius_m: 2.4,
+                        age_sec: 0.0,
+                        strength: (horiz_speed * 0.18).clamp(0.32, 0.85),
+                        is_snow_track: false,
+                    });
+                }
+            }
+            orb.prev_vy = st.velocity.y;
+        }
+    }
+
     fn slider_value(&self, env: &SceneEnvironment, param: SliderParam) -> f32 {
         match param {
             SliderParam::WeatherIntensity => env.weather_intensity,
@@ -1420,6 +1628,8 @@ impl AaaaInteractiveShowcase {
             SliderParam::SunLuxKilo => env.sun_illuminance_lux / 1_000.0,
             SliderParam::LightPowerScale => self.light_power_scale,
             SliderParam::GlassIor => self.glass_ior,
+            SliderParam::SpectralDispersion => self.spectral_dispersion,
+            SliderParam::ThinFilmIridescence => self.thin_film_iridescence,
             SliderParam::GlassRoughness => self.glass_roughness,
             SliderParam::FogDensity => env.volumetric_fog_density,
             SliderParam::GodRayIntensity => env.god_ray_intensity,
@@ -1457,11 +1667,19 @@ impl AaaaInteractiveShowcase {
             SliderParam::LightPowerScale => self.light_power_scale = val,
             SliderParam::GlassIor => {
                 self.glass_ior = val;
-                self.sync_glass_materials(ctx);
+                self.sync_optical_materials(ctx);
+            }
+            SliderParam::SpectralDispersion => {
+                self.spectral_dispersion = val;
+                self.sync_optical_materials(ctx);
+            }
+            SliderParam::ThinFilmIridescence => {
+                self.thin_film_iridescence = val;
+                self.sync_optical_materials(ctx);
             }
             SliderParam::GlassRoughness => {
                 self.glass_roughness = val;
-                self.sync_glass_materials(ctx);
+                self.sync_optical_materials(ctx);
             }
             SliderParam::FogDensity => ctx.environment.volumetric_fog_density = val,
             SliderParam::GodRayIntensity => ctx.environment.god_ray_intensity = val,
@@ -1488,6 +1706,8 @@ impl AaaaInteractiveShowcase {
             SliderParam::SunLuxKilo => format!("SUN LUX: {v:.0} KLUX"),
             SliderParam::LightPowerScale => format!("LIGHT POWER: {v:.2}X"),
             SliderParam::GlassIor => format!("GLASS IOR: {v:.2}"),
+            SliderParam::SpectralDispersion => format!("DISPERSION: {pct:.0}%"),
+            SliderParam::ThinFilmIridescence => format!("IRIDESCENCE: {pct:.0}%"),
             SliderParam::GlassRoughness => format!("GLASS ROUGH: {v:.2}"),
             SliderParam::FogDensity => format!("FOG DENSITY: {v:.3}"),
             SliderParam::GodRayIntensity => format!("GODRAY SHAFT: {v:.2}"),
@@ -1513,7 +1733,6 @@ impl AaaaInteractiveShowcase {
             self.active_drag_slider = None;
         }
 
-        // Process previous-frame laid-out widget clicks & live slider drags!
         if self.hud_visible && (lmb_just_pressed || lmb_down) {
             if lmb_just_pressed {
                 let pt = Vec2::new(mx, my);
@@ -1528,6 +1747,8 @@ impl AaaaInteractiveShowcase {
                     {
                         ctx.environment.weather_intensity = 0.78;
                     }
+                } else if hit.is_some() && hit == self.hud_map.btn_art_style {
+                    ctx.environment.art_style = ctx.environment.art_style.next();
                 } else if hit.is_some() && hit == self.hud_map.btn_tonemap {
                     ctx.environment.tonemap_mode = ctx.environment.tonemap_mode.next();
                 } else if hit.is_some() && hit == self.hud_map.btn_auto_exp {
@@ -1537,6 +1758,8 @@ impl AaaaInteractiveShowcase {
                 } else if hit.is_some() && hit == self.hud_map.btn_god_rays {
                     ctx.environment.enable_volumetric_god_rays =
                         !ctx.environment.enable_volumetric_god_rays;
+                } else if hit.is_some() && hit == self.hud_map.btn_drop_orb {
+                    self.drop_interactive_orb(ctx);
                 } else if hit.is_some() && hit == self.hud_map.btn_orbit {
                     self.orbit_lights_and_sun = !self.orbit_lights_and_sun;
                 } else if hit.is_some() && hit == self.hud_map.btn_reset {
@@ -1588,8 +1811,8 @@ impl AaaaInteractiveShowcase {
                 direction: FlexDirection::Column,
                 padding: 6.0,
                 gap: 3.0,
-                fixed_width: Some(308.0),
-                fixed_height: Some(508.0),
+                fixed_width: Some(314.0),
+                fixed_height: Some(554.0),
                 flex_grow: 0.0,
             },
             false,
@@ -1598,16 +1821,16 @@ impl AaaaInteractiveShowcase {
         let _ = ctx.ui_tree.add_child(
             panel,
             AccessRole::Heading,
-            "MONOROK V5.1 AAAA RENDER LAB",
+            "MONOROK V6.0 AAAA RENDER LAB",
             UiStyle {
-                fixed_height: Some(22.0),
+                fixed_height: Some(21.0),
                 ..UiStyle::default()
             },
             false,
         );
 
         let btn_style = UiStyle {
-            fixed_height: Some(20.0),
+            fixed_height: Some(19.0),
             ..UiStyle::default()
         };
         self.hud_map.btn_scene = Some(ctx.ui_tree.add_child(
@@ -1624,6 +1847,13 @@ impl AaaaInteractiveShowcase {
             btn_style,
             true,
         ));
+        self.hud_map.btn_art_style = Some(ctx.ui_tree.add_child(
+            panel,
+            AccessRole::Button,
+            format!("ART (Y): {}", ctx.environment.art_style.label()),
+            btn_style,
+            true,
+        ));
         self.hud_map.btn_tonemap = Some(ctx.ui_tree.add_child(
             panel,
             AccessRole::Button,
@@ -1636,12 +1866,12 @@ impl AaaaInteractiveShowcase {
             direction: FlexDirection::Row,
             padding: 0.0,
             gap: 4.0,
-            fixed_height: Some(20.0),
+            fixed_height: Some(19.0),
             flex_grow: 0.0,
             ..UiStyle::default()
         };
         let pill_style = UiStyle {
-            fixed_height: Some(20.0),
+            fixed_height: Some(19.0),
             flex_grow: 1.0,
             ..UiStyle::default()
         };
@@ -1685,32 +1915,35 @@ impl AaaaInteractiveShowcase {
         let util_row = ctx
             .ui_tree
             .add_child(panel, AccessRole::Panel, "", row_style, false);
+        self.hud_map.btn_drop_orb =
+            Some(
+                ctx.ui_tree
+                    .add_child(util_row, AccessRole::Button, "ORB (B)", pill_style, true),
+            );
         self.hud_map.btn_orbit = Some(ctx.ui_tree.add_child(
             util_row,
             AccessRole::Button,
             if self.orbit_lights_and_sun {
-                "ORBIT ON"
+                "ORBIT"
             } else {
-                "ORBIT OFF"
+                "PAUSED"
             },
             pill_style,
             true,
         ));
-        self.hud_map.btn_reset = Some(ctx.ui_tree.add_child(
-            util_row,
-            AccessRole::Button,
-            "RESET (R)",
-            pill_style,
-            true,
-        ));
+        self.hud_map.btn_reset =
+            Some(
+                ctx.ui_tree
+                    .add_child(util_row, AccessRole::Button, "RESET", pill_style, true),
+            );
         self.hud_map.btn_screenshot =
             Some(
                 ctx.ui_tree
-                    .add_child(util_row, AccessRole::Button, "PNG (P)", pill_style, true),
+                    .add_child(util_row, AccessRole::Button, "PNG", pill_style, true),
             );
 
         let slider_style = UiStyle {
-            fixed_height: Some(18.0),
+            fixed_height: Some(17.0),
             ..UiStyle::default()
         };
         for param in SliderParam::ALL {
@@ -1724,15 +1957,14 @@ impl AaaaInteractiveShowcase {
         let _ = ctx.ui_tree.add_child(
             panel,
             AccessRole::Label,
-            "RMB LOOK | WASD+QE FLY | H UI",
+            "RMB LOOK | WASD FLY | B ORB | Y ART",
             UiStyle {
-                fixed_height: Some(18.0),
+                fixed_height: Some(17.0),
                 ..UiStyle::default()
             },
             false,
         );
 
-        // Compute exact layout and emit colored `SpriteBatcher` progress fill bars under the MSDF text!
         ctx.ui_tree.compute_layout(vw as f32, vh as f32);
         let hovered = if rmb_down {
             None
@@ -1750,9 +1982,9 @@ impl AaaaInteractiveShowcase {
                 if fill_w > 0.5 {
                     let tint = if self.active_drag_slider == Some(param) {
                         Vec4::new(0.96, 0.52, 0.18, 0.78)
-                    } else if idx < 6 {
-                        Vec4::new(0.18, 0.58, 0.88, 0.62)
                     } else if idx < 8 {
+                        Vec4::new(0.18, 0.58, 0.88, 0.62)
+                    } else if idx < 10 {
                         Vec4::new(0.20, 0.72, 0.62, 0.62)
                     } else {
                         Vec4::new(0.46, 0.42, 0.86, 0.62)
@@ -1793,111 +2025,118 @@ impl Game for AaaaInteractiveShowcase {
             .assets
             .register_mesh(build_smooth_cylinder_mesh(28, 0.5, 1.0));
 
-        let mats = ShowcaseMaterials {
-            checker_floor: ctx.assets.register_material(RuntimeMaterialDesc {
-                base_color: [0.96, 0.95, 0.93, 1.0],
-                roughness: 0.42,
-                metallic: 0.04,
-                uv_scale: 5.0,
-                clearcoat: 0.14,
-                clearcoat_roughness: 0.12,
-                albedo_texture: Some(checker_tex),
-                ..RuntimeMaterialDesc::default()
-            }),
-            wood_table: ctx.assets.register_material(RuntimeMaterialDesc {
-                base_color: [0.95, 0.90, 0.84, 1.0],
-                roughness: 0.34,
-                metallic: 0.02,
-                uv_scale: 3.0,
-                clearcoat: 0.28,
-                clearcoat_roughness: 0.10,
-                albedo_texture: Some(wood_tex),
-                ..RuntimeMaterialDesc::default()
-            }),
-            matte_white: ctx.assets.register_material(RuntimeMaterialDesc {
-                base_color: [0.90, 0.89, 0.86, 1.0],
-                roughness: 0.78,
-                metallic: 0.02,
-                ..RuntimeMaterialDesc::default()
-            }),
-            cornell_red: ctx.assets.register_material(RuntimeMaterialDesc {
-                base_color: [0.85, 0.12, 0.10, 1.0],
-                roughness: 0.72,
-                metallic: 0.02,
-                ..RuntimeMaterialDesc::default()
-            }),
-            cornell_green: ctx.assets.register_material(RuntimeMaterialDesc {
-                base_color: [0.14, 0.75, 0.18, 1.0],
-                roughness: 0.72,
-                metallic: 0.02,
-                ..RuntimeMaterialDesc::default()
-            }),
-            clear_glass: ctx
-                .assets
-                .register_material(RuntimeMaterialDesc::dielectric_glass(
-                    [0.96, 0.99, 1.0],
-                    1.52,
-                    0.025,
-                    0.05,
-                )),
-            water_glass: ctx
-                .assets
-                .register_material(RuntimeMaterialDesc::dielectric_glass(
-                    [0.84, 0.96, 1.0],
-                    1.33,
-                    0.025,
-                    0.06,
-                )),
-            amber_goblet: ctx
-                .assets
-                .register_material(RuntimeMaterialDesc::dielectric_glass(
-                    [1.0, 0.80, 0.52],
-                    1.56,
-                    0.035,
-                    0.08,
-                )),
-            standing_mirror: ctx
-                .assets
-                .register_material(RuntimeMaterialDesc::mirror_metal([0.96, 0.97, 0.99], 0.03)),
-            copper_reflector: ctx
-                .assets
-                .register_material(RuntimeMaterialDesc::mirror_metal([0.96, 0.62, 0.40], 0.085)),
-            sculpted_gold: ctx
-                .assets
-                .register_material(RuntimeMaterialDesc::mirror_metal([0.98, 0.79, 0.30], 0.16)),
-            brushed_steel: ctx
-                .assets
-                .register_material(RuntimeMaterialDesc::mirror_metal([0.80, 0.83, 0.88], 0.22)),
-            crimson_clearcoat: ctx.assets.register_material(RuntimeMaterialDesc {
-                base_color: [0.82, 0.06, 0.08, 1.0],
-                roughness: 0.34,
-                metallic: 0.08,
-                clearcoat: 1.0,
-                clearcoat_roughness: 0.035,
-                ..RuntimeMaterialDesc::default()
-            }),
-            emerald_velvet: ctx.assets.register_material(RuntimeMaterialDesc {
-                base_color: [0.08, 0.48, 0.24, 1.0],
-                roughness: 0.82,
-                metallic: 0.0,
-                sheen_intensity: 0.95,
-                sheen_roughness: 0.28,
-                ..RuntimeMaterialDesc::default()
-            }),
-            subsurface_wax: ctx
-                .assets
-                .register_material(RuntimeMaterialDesc::subsurface_wax(
-                    [0.98, 0.90, 0.76],
-                    [0.52, 0.24, 0.06],
-                    0.92,
-                )),
-            emissive_orb: ctx.assets.register_material(RuntimeMaterialDesc {
-                base_color: [1.0, 0.96, 0.88, 1.0],
-                emissive: [9.5, 7.2, 4.2],
-                roughness: 0.15,
-                ..RuntimeMaterialDesc::default()
-            }),
-        };
+        let mats =
+            ShowcaseMaterials {
+                checker_floor: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [0.96, 0.95, 0.93, 1.0],
+                    roughness: 0.42,
+                    metallic: 0.04,
+                    uv_scale: 5.0,
+                    clearcoat: 0.14,
+                    clearcoat_roughness: 0.12,
+                    albedo_texture: Some(checker_tex),
+                    ..RuntimeMaterialDesc::default()
+                }),
+                wood_table: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [0.95, 0.90, 0.84, 1.0],
+                    roughness: 0.34,
+                    metallic: 0.02,
+                    uv_scale: 3.0,
+                    clearcoat: 0.28,
+                    clearcoat_roughness: 0.10,
+                    albedo_texture: Some(wood_tex),
+                    ..RuntimeMaterialDesc::default()
+                }),
+                matte_white: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [0.90, 0.89, 0.86, 1.0],
+                    roughness: 0.78,
+                    metallic: 0.02,
+                    ..RuntimeMaterialDesc::default()
+                }),
+                cornell_red: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [0.85, 0.12, 0.10, 1.0],
+                    roughness: 0.72,
+                    metallic: 0.02,
+                    ..RuntimeMaterialDesc::default()
+                }),
+                cornell_green: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [0.14, 0.75, 0.18, 1.0],
+                    roughness: 0.72,
+                    metallic: 0.02,
+                    ..RuntimeMaterialDesc::default()
+                }),
+                clear_glass: ctx
+                    .assets
+                    .register_material(RuntimeMaterialDesc::dielectric_glass(
+                        [0.96, 0.99, 1.0],
+                        1.52,
+                        0.025,
+                        0.05,
+                    )),
+                water_glass: ctx
+                    .assets
+                    .register_material(RuntimeMaterialDesc::dielectric_glass(
+                        [0.84, 0.96, 1.0],
+                        1.33,
+                        0.025,
+                        0.06,
+                    )),
+                amber_goblet: ctx
+                    .assets
+                    .register_material(RuntimeMaterialDesc::dielectric_glass(
+                        [1.0, 0.80, 0.52],
+                        1.56,
+                        0.035,
+                        0.08,
+                    )),
+                standing_mirror: ctx
+                    .assets
+                    .register_material(RuntimeMaterialDesc::mirror_metal([0.96, 0.97, 0.99], 0.03)),
+                copper_reflector: ctx
+                    .assets
+                    .register_material(RuntimeMaterialDesc::mirror_metal(
+                        [0.96, 0.62, 0.40],
+                        0.085,
+                    )),
+                sculpted_gold: ctx
+                    .assets
+                    .register_material(RuntimeMaterialDesc::mirror_metal([0.98, 0.79, 0.30], 0.16)),
+                brushed_steel: ctx
+                    .assets
+                    .register_material(RuntimeMaterialDesc::mirror_metal([0.80, 0.83, 0.88], 0.22)),
+                iridescent_scarab: ctx.assets.register_material(
+                    RuntimeMaterialDesc::iridescent_metal([0.86, 0.92, 0.98], 0.065, 0.78, 475.0),
+                ),
+                crimson_clearcoat: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [0.82, 0.06, 0.08, 1.0],
+                    roughness: 0.34,
+                    metallic: 0.08,
+                    clearcoat: 1.0,
+                    clearcoat_roughness: 0.035,
+                    ..RuntimeMaterialDesc::default()
+                }),
+                emerald_velvet: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [0.08, 0.48, 0.24, 1.0],
+                    roughness: 0.82,
+                    metallic: 0.0,
+                    sheen_intensity: 0.95,
+                    sheen_roughness: 0.28,
+                    ..RuntimeMaterialDesc::default()
+                }),
+                subsurface_wax: ctx
+                    .assets
+                    .register_material(RuntimeMaterialDesc::subsurface_wax(
+                        [0.98, 0.90, 0.76],
+                        [0.52, 0.24, 0.06],
+                        0.92,
+                    )),
+                emissive_orb: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [1.0, 0.96, 0.88, 1.0],
+                    emissive: [9.5, 7.2, 4.2],
+                    roughness: 0.15,
+                    ..RuntimeMaterialDesc::default()
+                }),
+            };
 
         ctx.play_music_loop(AudioClipId::WARM_PAD_LOOP, -10.0, 0.8);
 
@@ -1914,6 +2153,8 @@ impl Game for AaaaInteractiveShowcase {
             scene_entities: Vec::new(),
             floating_optics: Vec::new(),
             dynamic_lights: Vec::new(),
+            physics_world: JoltWorld::new(),
+            physics_orbs: Vec::new(),
             hud_visible: true,
             orbit_lights_and_sun: true,
             sun_azimuth_rad: 0.52,
@@ -1921,6 +2162,8 @@ impl Game for AaaaInteractiveShowcase {
             light_power_scale: 1.0,
             glass_ior: 1.52,
             glass_roughness: 0.025,
+            spectral_dispersion: 0.62,
+            thin_film_iridescence: 0.78,
             cam_yaw: 0.0,
             cam_pitch: -0.24,
             fly_speed: 5.5,
@@ -1945,7 +2188,6 @@ impl Game for AaaaInteractiveShowcase {
             return;
         }
 
-        // Keyboard shortcuts via `WM_CHAR` (`1`..=`5` scenes, `H`/`Tab` HUD, `M` weather, `T` tonemap, `O` orbit, `R` reset, `P` PNG)!
         let mut pending_chars = Vec::new();
         for ev in ctx.input_events() {
             if let InputEvent::TextInput(ch) = *ev {
@@ -1968,6 +2210,8 @@ impl Game for AaaaInteractiveShowcase {
                         ctx.environment.weather_intensity = 0.78;
                     }
                 }
+                'y' => ctx.environment.art_style = ctx.environment.art_style.next(),
+                'b' => self.drop_interactive_orb(ctx),
                 't' => ctx.environment.tonemap_mode = ctx.environment.tonemap_mode.next(),
                 'o' => self.orbit_lights_and_sun = !self.orbit_lights_and_sun,
                 'r' => self.reset_visual_defaults(ctx),
@@ -1980,7 +2224,6 @@ impl Game for AaaaInteractiveShowcase {
             }
         }
 
-        // Right-mouse-button free-look + WASD/QE 6-DOF fly camera!
         let rmb_down = ctx.is_mouse_down(MouseButton::Right);
         ctx.set_cursor_locked(rmb_down);
         if rmb_down {
@@ -2025,10 +2268,24 @@ impl Game for AaaaInteractiveShowcase {
             };
             ctx.environment.camera_eye +=
                 move_vec.normalize_or_zero() * (self.fly_speed * boost * clamped_dt);
+            if ctx.environment.camera_eye.y < 2.25 {
+                let is_snow = ctx.environment.weather_mode == WeatherMode::SnowBlizzard;
+                ctx.push_surface_stamp(SurfaceInteractionStamp {
+                    position: Vec3::new(
+                        ctx.environment.camera_eye.x,
+                        0.0,
+                        ctx.environment.camera_eye.z,
+                    ),
+                    radius_m: if is_snow { 0.72 } else { 2.6 },
+                    age_sec: 0.0,
+                    strength: 0.88,
+                    is_snow_track: is_snow,
+                });
+            }
         }
         self.sync_camera_target(ctx);
+        self.step_coupled_physics_stamps(ctx, clamped_dt);
 
-        // Animate gentle floating optics & orbiting dynamic lights/sun!
         if self.orbit_lights_and_sun {
             self.sun_azimuth_rad = (self.sun_azimuth_rad + clamped_dt * 0.16) % TAU;
             self.update_sun_vector(ctx);
@@ -2056,10 +2313,10 @@ impl Game for AaaaInteractiveShowcase {
         }
 
         ctx.set_window_title(format!(
-            "Monorok v5.1 AAAA Showcase — {} | {} | IOR {:.2} | [1-5] Scene [M] Weather [H] UI [RMB+WASD] Fly",
+            "Monorok v6.0 AAAA Showcase — {} | {} | {} | [1-5] Scene [M] Weather [Y] Art [B] Orb",
             self.preset.label(),
             ctx.environment.weather_mode.label(),
-            self.glass_ior
+            ctx.environment.art_style.label(),
         ));
 
         self.rebuild_hud_and_handle_ui_input(ctx);
@@ -2070,8 +2327,10 @@ impl Game for AaaaInteractiveShowcase {
 struct GalleryCaptureConfig {
     preset: ShowcasePreset,
     weather_override: Option<(WeatherMode, f32)>,
+    art_style: ArtStyleMode,
     dof_override: Option<(f32, f32)>,
     show_hud: bool,
+    warmup_frames: u32,
     out_path: std::path::PathBuf,
 }
 
@@ -2081,6 +2340,7 @@ static ACTIVE_GALLERY_CFG: std::sync::Mutex<Option<GalleryCaptureConfig>> =
 struct GalleryCaptureRunner {
     inner: AaaaInteractiveShowcase,
     frame_idx: u32,
+    warmup_frames: u32,
     out_path: std::path::PathBuf,
 }
 
@@ -2093,14 +2353,17 @@ impl Game for GalleryCaptureRunner {
             .unwrap_or(GalleryCaptureConfig {
                 preset: ShowcasePreset::OpticsAndCornellLab,
                 weather_override: None,
+                art_style: ArtStyleMode::Physical,
                 dof_override: None,
                 show_hud: true,
+                warmup_frames: 24,
                 out_path: std::path::PathBuf::from("showcase_shot.png"),
             });
         let mut inner = AaaaInteractiveShowcase::setup(ctx);
         inner.orbit_lights_and_sun = false;
         inner.hud_visible = cfg.show_hud;
         inner.load_preset(ctx, cfg.preset);
+        ctx.environment.art_style = cfg.art_style;
         if let Some((w_mode, w_int)) = cfg.weather_override {
             ctx.environment.weather_mode = w_mode;
             ctx.environment.weather_intensity = w_int;
@@ -2113,6 +2376,7 @@ impl Game for GalleryCaptureRunner {
         Self {
             inner,
             frame_idx: 0,
+            warmup_frames: cfg.warmup_frames,
             out_path: cfg.out_path,
         }
     }
@@ -2120,17 +2384,17 @@ impl Game for GalleryCaptureRunner {
     fn update(&mut self, ctx: &mut EngineContext, dt: f32) {
         self.inner.update(ctx, dt);
         self.frame_idx += 1;
-        // Capture after 15 temporal SVGF + World-Space `SHARC` GI + Auto-Exposure convergence frames!
-        if self.frame_idx == 15 {
+        if self.frame_idx == self.warmup_frames {
             ctx.request_screenshot(self.out_path.clone());
         }
     }
 }
 
-/// Renders a 6-image `1600×900` hardware ray-traced PNG showcase gallery to `out_dir`.
+/// Renders an 8-image `1600×900` hardware ray-traced Monorok v6.0 PNG showcase gallery to `out_dir`.
 ///
 /// # Errors
 /// Returns an error string if off-screen window creation or PNG writing fails.
+#[allow(clippy::too_many_lines)]
 pub fn render_showcase_gallery(
     out_dir: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>, String> {
@@ -2146,49 +2410,79 @@ pub fn render_showcase_gallery(
             "showcase_1_optics_cornell_hud.png",
             ShowcasePreset::OpticsAndCornellLab,
             None,
+            ArtStyleMode::Physical,
             None,
             true,
+            24u32,
         ),
         (
             "showcase_2_volumetric_lens_beams.png",
             ShowcasePreset::VolumetricLensBeams,
             None,
+            ArtStyleMode::Physical,
             None,
             false,
+            24,
         ),
         (
             "showcase_3_infinite_mirrors.png",
             ShowcasePreset::InfiniteMirrorHall,
             None,
+            ArtStyleMode::Physical,
             None,
             false,
+            24,
         ),
         (
             "showcase_4_twin_spheres_candle.png",
             ShowcasePreset::TwinSpheresAndCandle,
             None,
+            ArtStyleMode::Physical,
             None,
             false,
+            24,
         ),
         (
             "showcase_5_weather_heavy_rain.png",
             ShowcasePreset::WeatherCourtyard,
             Some((WeatherMode::HeavyRain, 0.88)),
+            ArtStyleMode::Physical,
             None,
             true,
+            44,
         ),
         (
             "showcase_6_weather_snow_blizzard.png",
             ShowcasePreset::WeatherCourtyard,
-            Some((WeatherMode::SnowBlizzard, 0.92)),
-            Some((1.15, 6.2)),
+            Some((WeatherMode::SnowBlizzard, 0.94)),
+            ArtStyleMode::Physical,
+            Some((1.10, 6.2)),
             false,
+            52,
+        ),
+        (
+            "showcase_7_art_painterly_kuwahara.png",
+            ShowcasePreset::OpticsAndCornellLab,
+            None,
+            ArtStyleMode::PainterlyKuwahara,
+            None,
+            false,
+            24,
+        ),
+        (
+            "showcase_8_art_physical_cel_ink.png",
+            ShowcasePreset::TwinSpheresAndCandle,
+            None,
+            ArtStyleMode::PhysicalCelInk,
+            None,
+            false,
+            24,
         ),
     ];
 
     let engine = Engine {
         window: monorok_platform::WindowConfig {
-            title: "Monorok v5.1 — Gallery Capture".to_string(),
+            title: "Monorok v6.0 — Gallery Capture".to_string(),
             width: 1600,
             height: 900,
             borderless_fullscreen: false,
@@ -2199,18 +2493,20 @@ pub fn render_showcase_gallery(
     };
 
     let mut written = Vec::with_capacity(shots.len());
-    for (filename, preset, weather_override, dof_override, show_hud) in shots {
+    for (filename, preset, weather_override, art_style, dof_override, show_hud, warmup) in shots {
         let out_path = out_dir.join(filename);
         if let Ok(mut slot) = ACTIVE_GALLERY_CFG.lock() {
             *slot = Some(GalleryCaptureConfig {
                 preset,
                 weather_override,
+                art_style,
                 dof_override,
                 show_hud,
+                warmup_frames: warmup,
                 out_path: out_path.clone(),
             });
         }
-        let _ = engine.run_windowed::<GalleryCaptureRunner>(false, Some(16))?;
+        let _ = engine.run_windowed::<GalleryCaptureRunner>(false, Some(u64::from(warmup) + 1))?;
         written.push(out_path);
     }
     Ok(written)

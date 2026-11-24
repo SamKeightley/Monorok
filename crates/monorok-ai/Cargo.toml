@@ -12,4 +12,4 @@ workspace = true
 [dependencies]
 monorok-core = { workspace = true }
 monorok-ecs = { workspace = true }
-monorok-jolt = { workspace = true }
+monorok-physics = { workspace = true }

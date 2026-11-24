@@ -427,7 +427,7 @@ mod tests {
 
     #[test]
     fn csharp_extern_c_abi_table_executes_all_10_schema_entrypoints_safely() {
-        use monorok_jolt::{JoltWorld, RigidBodyDesc};
+        use monorok_physics::{JoltWorld, RigidBodyDesc};
 
         let mut world = World::new();
         let mut jolt = JoltWorld::new();

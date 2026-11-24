@@ -45,7 +45,7 @@ use monorok_input::{
     ActionId, ActionKind, ActionMap, CoyoteTimer, GamepadAxis, InputBuffer, InputSource, KeyCode,
     MouseButton, RawInputState,
 };
-use monorok_jolt::{
+use monorok_physics::{
     compute_ballistic_lead_intercept, BodyHandle, CharacterController, CharacterVirtual,
     ColliderShape, CompoundSubShape, JoltWorld, PhysicsSyncBridge, Ragdoll, RigidBodyDesc,
     SpaceflightConfig6Dof, SpaceflightInput, SpaceflightState6Dof, VehicleConstraint,
@@ -346,7 +346,7 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
     let foliage = FoliageScatterField::scatter_from_terrain(&terrain, 4.0, 0.35, 0xBA57);
     let _foliage_vis =
         foliage.cull_and_animate(Vec3::new(0.0, 3.0, 12.0), Vec3::NEG_Z, 40.0, Vec2::ONE, 0.5);
-    let hf = monorok_jolt::HeightFieldCollider::new(
+    let hf = monorok_physics::HeightFieldCollider::new(
         terrain.cols,
         terrain.rows,
         terrain.base_cell_size,
@@ -541,7 +541,7 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
         Vec3::new(0.1, 0.0, 0.0),
         true,
         1.0 / 60.0,
-        monorok_jolt::SpatialQueryFilter::DEFAULT,
+        monorok_physics::SpatialQueryFilter::DEFAULT,
     );
 
     (clusters.len(), dag.nodes().len())
@@ -1185,7 +1185,7 @@ fn main() {
     if want_showcase {
         let engine = Engine {
             window: WindowConfig {
-                title: "Monorok v5.1 — Interactive AAAA Renderer Showcase".to_string(),
+                title: "Monorok v6.0 — Interactive AAAA Renderer Showcase".to_string(),
                 width: 1600,
                 height: 900,
                 borderless_fullscreen: false,
@@ -1307,6 +1307,18 @@ mod tests {
         for mode in monorok::WeatherMode::ALL {
             ctx.environment.weather_mode = mode;
             ctx.environment.weather_intensity = 0.85;
+            sc.update(&mut ctx, 1.0 / 60.0);
+        }
+        sc.load_preset(&mut ctx, showcase::ShowcasePreset::WeatherCourtyard);
+        ctx.environment.weather_mode = monorok::WeatherMode::SnowBlizzard;
+        ctx.environment.weather_intensity = 0.92;
+        assert!(sc.physics_orb_count() >= 3);
+        for _ in 0..24 {
+            sc.update(&mut ctx, 1.0 / 60.0);
+        }
+        assert_ne!(ctx.assets.surface_stamps(), []);
+        for style in monorok::ArtStyleMode::ALL {
+            ctx.environment.art_style = style;
             sc.update(&mut ctx, 1.0 / 60.0);
         }
 

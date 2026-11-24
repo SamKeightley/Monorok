@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use monorok_core::{Vec2, Vec3};
-use monorok_jolt::{closest_point_on_triangle, Aabb, HeightFieldCollider, TriMeshCollider};
+use monorok_physics::{closest_point_on_triangle, Aabb, HeightFieldCollider, TriMeshCollider};
 
 /// Configuration parameters controlling walkable triangle extraction and portal linking.
 #[derive(Clone, Copy, Debug, PartialEq)]

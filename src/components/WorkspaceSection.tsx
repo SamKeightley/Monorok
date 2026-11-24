@@ -336,7 +336,7 @@ export function WorkspaceSection() {
                     }
                     className="accent-[#E85D2A]"
                   />
-                  <span>monorok-jolt (Physics)</span>
+                  <span>monorok-physics (Physics)</span>
                 </label>
                 <label className="inline-flex items-center gap-2 cursor-pointer">
                   <input

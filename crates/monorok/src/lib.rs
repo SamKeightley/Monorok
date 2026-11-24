@@ -40,6 +40,7 @@ pub use plugins::{AppBuilder, AppState, Plugin, RunIfInState, State, StateMachin
 pub use runtime_store::RuntimeSkinnedRig;
 pub use runtime_store::{
     EngineAssetStore, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
+    SurfaceInteractionStamp,
 };
 
 #[cfg(feature = "ai")]
@@ -50,10 +51,10 @@ pub use monorok_anim as anim;
 pub use monorok_assets as assets;
 #[cfg(feature = "audio")]
 pub use monorok_audio as audio;
-#[cfg(feature = "physics")]
-pub use monorok_jolt as physics;
 #[cfg(feature = "net")]
 pub use monorok_net as net;
+#[cfg(feature = "physics")]
+pub use monorok_physics as physics;
 #[cfg(feature = "render")]
 pub use monorok_render as render;
 #[cfg(feature = "replay")]
@@ -130,8 +131,9 @@ use monorok_platform::{
 /// Ergonomic single-import prelude without lifetime juggling (`API-003`).
 pub mod prelude {
     pub use crate::{
-        AppBuilder, AppState, DisplayTonemap, Engine, EngineContext, EngineRunSummary, Game,
-        Plugin, RunIfInState, SceneEnvironment, State, StateMachine, WeatherMode,
+        AppBuilder, AppState, ArtStyleMode, DisplayTonemap, Engine, EngineContext,
+        EngineRunSummary, Game, Plugin, RunIfInState, SceneEnvironment, State, StateMachine,
+        SurfaceInteractionStamp, WeatherMode,
     };
     pub use monorok_core::{FixedClock, Handle, Mat4, Quat, StableId, Vec2, Vec3, Vec4};
     pub use monorok_ecs::{
@@ -140,11 +142,50 @@ pub mod prelude {
     };
     pub use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, MouseButton};
     #[cfg(feature = "physics")]
-    pub use monorok_jolt::{
+    pub use monorok_physics::{
         ColliderShape, CollisionEvent, CollisionLayers, JointConstraint, LockedAxes,
         PhysicsSyncBridge, Sensor, SpatialQueryFilter,
     };
     pub use monorok_scene::{Prefab, Scene, SceneId, SceneManager};
+}
+
+/// Signature Monorok v6.0 Art-Direction Resolve Mode on [`SceneEnvironment`] (`REN-M09`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArtStyleMode {
+    #[default]
+    Physical = 0,
+    PainterlyKuwahara = 1,
+    PhysicalCelInk = 2,
+    RetroBlueNoiseDither = 3,
+}
+
+impl ArtStyleMode {
+    pub const ALL: [Self; 4] = [
+        Self::Physical,
+        Self::PainterlyKuwahara,
+        Self::PhysicalCelInk,
+        Self::RetroBlueNoiseDither,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Physical => "PHYSICAL RT",
+            Self::PainterlyKuwahara => "PAINTERLY OIL",
+            Self::PhysicalCelInk => "PHYSICAL CEL+INK",
+            Self::RetroBlueNoiseDither => "16-BIT DITHER",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Physical => Self::PainterlyKuwahara,
+            Self::PainterlyKuwahara => Self::PhysicalCelInk,
+            Self::PhysicalCelInk => Self::RetroBlueNoiseDither,
+            Self::RetroBlueNoiseDither => Self::Physical,
+        }
+    }
 }
 
 /// Display tonemapping curve selected on [`SceneEnvironment`] (`REN-004`).
@@ -260,6 +301,7 @@ pub struct SceneEnvironment {
     pub aperture_coc_scale: f32,
     pub motion_blur_strength: f32,
     pub tonemap_mode: DisplayTonemap,
+    pub art_style: ArtStyleMode,
 }
 
 impl Default for SceneEnvironment {
@@ -290,6 +332,7 @@ impl Default for SceneEnvironment {
             aperture_coc_scale: 0.0,
             motion_blur_strength: 0.30,
             tonemap_mode: DisplayTonemap::AgxPunchy,
+            art_style: ArtStyleMode::Physical,
         }
     }
 }
@@ -931,6 +974,12 @@ impl EngineContext {
         self.pending_screenshot = Some(path.into());
     }
 
+    /// Emits a coupled physics -> GPU surface interaction stamp (3D expanding water wave packet
+    /// in rain or compressed glazed track in snow) evaluated by hardware ray tracing (`REN-M10`).
+    pub fn push_surface_stamp(&mut self, stamp: SurfaceInteractionStamp) {
+        self.assets.push_surface_stamp(stamp);
+    }
+
     /// Decodes a PNG image and registers it into `self.assets` for 3D PBR materials and 2D
     /// [`monorok_ui::SpriteBatcher`] / [`monorok_ui::TilemapLayer`] quads (`AST-001`).
     ///
@@ -1173,6 +1222,7 @@ impl Engine {
             game.late_update(&mut ctx, fixed_dt);
             #[cfg(feature = "animation")]
             let _ = ctx.assets.step_all_skinned_rigs(fixed_dt);
+            ctx.assets.step_surface_stamps(fixed_dt);
 
             #[cfg(feature = "render")]
             extract_packet.extract_from_world(&ctx.world, clock.alpha());
@@ -1304,6 +1354,7 @@ impl Engine {
             game.late_update(&mut ctx, frame_dt);
             #[cfg(feature = "animation")]
             let _ = ctx.assets.step_all_skinned_rigs(frame_dt);
+            ctx.assets.step_surface_stamps(frame_dt);
 
             window.set_cursor_locked(ctx.cursor_locked);
             if let Some(new_title) = ctx.pending_window_title.take() {

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use monorok_core::Fnv64Hasher;
 use monorok_ecs::{World, WorldSnapshot};
 use monorok_input::DeterministicInputFrame;
-use monorok_jolt::JoltWorld;
+use monorok_physics::JoltWorld;
 use monorok_replay::ReplayLog;
 
 /// Configuration for a [`RollbackSession`].

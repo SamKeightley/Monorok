@@ -115,6 +115,12 @@ pub struct RuntimeMaterialDesc {
     /// Physical Index of Refraction (`1.01..=2.65`, e.g. `1.33` water, `1.52` crown glass, `2.42` diamond)
     /// active whenever `base_color[3] < 0.98 && alpha_cutoff <= 0.0`.
     pub ior: f32,
+    /// Belcour-Barla (SIGGRAPH 2017) Airy thin-film soap-bubble / oil-slick / tempered-metal iridescence (`[0.0, 1.0]`).
+    pub thin_film_iridescence: f32,
+    /// Thin-film optical layer thickness in nanometers (`200.0..=800.0`).
+    pub thin_film_thickness_nm: f32,
+    /// Wilkie Hero-Wavelength Cauchy spectral dispersion strength (`[0.0, 1.0]`) splitting glass refraction & caustics into RGB spectra.
+    pub spectral_dispersion: f32,
     /// Optional custom `RGBA8` texture slots returned by [`EngineAssetStore::register_rgba8_texture`].
     pub albedo_texture: Option<u32>,
     pub normal_texture: Option<u32>,
@@ -136,6 +142,9 @@ impl Default for RuntimeMaterialDesc {
             sheen_roughness: 0.45,
             subsurface: 0.0,
             ior: 1.52,
+            thin_film_iridescence: 0.0,
+            thin_film_thickness_nm: 420.0,
+            spectral_dispersion: 0.0,
             albedo_texture: None,
             normal_texture: None,
             metallic_roughness_texture: None,
@@ -145,7 +154,7 @@ impl Default for RuntimeMaterialDesc {
 
 impl RuntimeMaterialDesc {
     /// Builds a ray-traced dielectric glass / water / crystal material with Beer-Lambert tint,
-    /// Snell entry/exit refraction, Total Internal Reflection, and focused refractive shadow caustics!
+    /// Snell entry/exit refraction, Cauchy spectral dispersion, and focused photon caustics!
     #[must_use]
     pub fn dielectric_glass(tint_rgb: [f32; 3], ior: f32, roughness: f32, opacity: f32) -> Self {
         Self {
@@ -161,6 +170,27 @@ impl RuntimeMaterialDesc {
             clearcoat: 1.0,
             clearcoat_roughness: roughness.clamp(0.02, 0.35),
             ior: ior.clamp(1.01, 2.65),
+            spectral_dispersion: 0.38,
+            ..Self::default()
+        }
+    }
+
+    /// Builds a Belcour-Barla Airy thin-film iridescent metal or pearlescent scarab shell (`SIGGRAPH 2017`).
+    #[must_use]
+    pub fn iridescent_metal(
+        tint_rgb: [f32; 3],
+        roughness: f32,
+        iridescence: f32,
+        thickness_nm: f32,
+    ) -> Self {
+        Self {
+            base_color: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
+            metallic: 0.92,
+            roughness: roughness.clamp(0.03, 0.45),
+            clearcoat: 0.85,
+            clearcoat_roughness: 0.04,
+            thin_film_iridescence: iridescence.clamp(0.0, 1.0),
+            thin_film_thickness_nm: thickness_nm.clamp(200.0, 800.0),
             ..Self::default()
         }
     }
@@ -220,14 +250,28 @@ pub struct RuntimeSkinnedRig {
     pub dual_buffer: monorok_anim::DualSkinnedMeshBuffer,
 }
 
-/// Retains runtime meshes, Disney PBR materials, decoded `RGBA8` textures, and skeletal rigs
-/// registered via `EngineContext` so `Engine::run_windowed` and `Engine::run_app_windowed` upload,
-/// deform, and ray-trace real game content automatically.
+/// Coupled `monorok-physics` -> GPU surface interaction stamp (`REN-M10`).
+///
+/// In `HeavyRain`/`Thunderstorm`, `is_snow_track = false` spawns a physical expanding 3D water wave
+/// packet that bends mirror/sky reflections AND focuses caustic photons. In `SnowBlizzard`,
+/// `is_snow_track = true` carves a persistent compressed glazed snow track.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SurfaceInteractionStamp {
+    pub position: monorok_core::Vec3,
+    pub radius_m: f32,
+    pub age_sec: f32,
+    pub strength: f32,
+    pub is_snow_track: bool,
+}
+
+/// Retains runtime meshes, Disney PBR materials, decoded `RGBA8` textures, skeletal rigs, and
+/// coupled physics surface interaction stamps registered via `EngineContext`.
 #[derive(Clone, Debug)]
 pub struct EngineAssetStore {
     meshes: BTreeMap<u32, RuntimeMeshAsset>,
     materials: Vec<RuntimeMaterialDesc>,
     textures: Vec<RuntimeTextureAsset>,
+    surface_stamps: Vec<SurfaceInteractionStamp>,
     #[cfg(feature = "animation")]
     skinned_rigs: BTreeMap<u32, RuntimeSkinnedRig>,
     dirty_deformable_meshes: Vec<u32>,
@@ -257,6 +301,7 @@ impl Default for EngineAssetStore {
             meshes,
             materials,
             textures: Vec::new(),
+            surface_stamps: Vec::new(),
             #[cfg(feature = "animation")]
             skinned_rigs: BTreeMap::new(),
             dirty_deformable_meshes: Vec::new(),
@@ -364,15 +409,66 @@ impl EngineAssetStore {
     }
 
     /// Updates an existing `material_slot` in place so live shader/material sliders (`Glass IOR`,
-    /// `Roughness`, `Clearcoat`, `Emissive`) update on the GPU without rebuilding `BLAS`es or
-    /// resetting temporal GI history (`REN-M03`, `REN-H06`).
+    /// `Dispersion`, `Iridescence`, `Roughness`) update via `memcpy` without rebuilding `BLAS`es (`REN-M03`, `REN-H06`).
     pub fn update_material(&mut self, slot: u32, mat: RuntimeMaterialDesc) -> bool {
         let Some(dst) = self.materials.get_mut(slot as usize) else {
             return false;
         };
+        let cutout_changed = (dst.alpha_cutoff > 0.0) != (mat.alpha_cutoff > 0.0);
         *dst = mat;
-        self.materials_dirty = true;
+        if cutout_changed {
+            self.topology_generation = self.topology_generation.wrapping_add(1);
+        } else {
+            self.materials_dirty = true;
+        }
         true
+    }
+
+    #[must_use]
+    pub fn surface_stamps(&self) -> &[SurfaceInteractionStamp] {
+        &self.surface_stamps
+    }
+
+    pub fn clear_surface_stamps(&mut self) {
+        self.surface_stamps.clear();
+    }
+
+    /// Emits or refreshes a coupled physics -> GPU surface interaction stamp (ring-capped at `32`).
+    pub fn push_surface_stamp(&mut self, stamp: SurfaceInteractionStamp) {
+        if stamp.is_snow_track {
+            if let Some(existing) = self
+                .surface_stamps
+                .iter_mut()
+                .rev()
+                .find(|s| s.is_snow_track && (s.position - stamp.position).length_sq() < 0.12)
+            {
+                existing.strength = existing.strength.max(stamp.strength);
+                existing.radius_m = existing.radius_m.max(stamp.radius_m);
+                existing.age_sec = existing.age_sec.min(stamp.age_sec);
+                return;
+            }
+        } else if let Some(existing) = self.surface_stamps.iter_mut().rev().find(|s| {
+            !s.is_snow_track && s.age_sec < 0.16 && (s.position - stamp.position).length_sq() < 0.16
+        }) {
+            existing.strength = existing.strength.max(stamp.strength);
+            return;
+        }
+        if self.surface_stamps.len() >= 32 {
+            self.surface_stamps.remove(0);
+        }
+        self.surface_stamps.push(stamp);
+    }
+
+    /// Advances active water ripples (`<= 4.2s`) and snow tracks (`<= 18.0s`) by `dt_sec`.
+    pub fn step_surface_stamps(&mut self, dt_sec: f32) {
+        if self.surface_stamps.is_empty() || dt_sec <= 0.0 {
+            return;
+        }
+        for s in &mut self.surface_stamps {
+            s.age_sec += dt_sec;
+        }
+        self.surface_stamps
+            .retain(|s| s.age_sec < if s.is_snow_track { 18.0 } else { 4.2 });
     }
 
     #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
@@ -559,7 +655,17 @@ fn encode_store_gpu_materials(
                     mat.sheen_intensity,
                     slot_w,
                 ],
-                tiles: [albedo_tile, normal_tile, mr_tile, 0],
+                tiles: [
+                    albedo_tile,
+                    normal_tile,
+                    mr_tile,
+                    monorok_rhi_vk::pack_material_optical_flags(
+                        false,
+                        mat.thin_film_iridescence,
+                        mat.thin_film_thickness_nm,
+                        mat.spectral_dispersion,
+                    ),
+                ],
             }
         })
         .collect()
@@ -567,8 +673,12 @@ fn encode_store_gpu_materials(
 
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
 pub(crate) struct WindowedPersistentGpuCache {
+    photon_spirv: Option<Vec<u8>>,
     rt_spirv: Option<Vec<u8>>,
+    hist_build_spirv: Option<Vec<u8>>,
+    hist_resolve_spirv: Option<Vec<u8>>,
     post_spirv: Option<Vec<u8>>,
+    ui_bin_spirv: Option<Vec<u8>>,
     ui_spirv: Option<Vec<u8>>,
     msdf_atlas_w: u32,
     msdf_atlas_h: u32,
@@ -590,46 +700,45 @@ impl WindowedPersistentGpuCache {
         let shaders_dir = crate::engine_shaders_dir();
         let has_rt = monorok_rhi::GraphicsDevice::capabilities(vk_gpu).hardware_ray_tracing;
 
-        let (rt_spirv, post_spirv, ui_spirv) = if has_rt && sc.is_available() {
+        let compile_entry =
+            |sc: &mut monorok_shader::SlangCompiler, path: &std::path::Path, entry: &str| {
+                sc.compile_file(
+                    path,
+                    Some(&shaders_dir),
+                    entry,
+                    monorok_shader::ShaderStage::Compute,
+                    monorok_shader::ShaderTarget::Spirv1_5,
+                )
+                .ok()
+                .map(|c| c.bytecode)
+            };
+
+        let (
+            photon_spirv,
+            rt_spirv,
+            hist_build_spirv,
+            hist_resolve_spirv,
+            post_spirv,
+            ui_bin_spirv,
+            ui_spirv,
+        ) = if has_rt && sc.is_available() {
             let aaaa_path = shaders_dir.join("aaaa_pbr_gi_post.slang");
             let ui_path = shaders_dir.join("ui_msdf_composite.slang");
             if aaaa_path.is_file() && ui_path.is_file() {
-                let p1 = sc
-                    .compile_file(
-                        &aaaa_path,
-                        Some(&shaders_dir),
-                        "csAaaaPrimaryReStirGiVolumetrics",
-                        monorok_shader::ShaderStage::Compute,
-                        monorok_shader::ShaderTarget::Spirv1_5,
-                    )
-                    .ok()
-                    .map(|c| c.bytecode);
-                let p2 = sc
-                    .compile_file(
-                        &aaaa_path,
-                        Some(&shaders_dir),
-                        "csAaaaSvgfTemporalAndCinematicPost",
-                        monorok_shader::ShaderStage::Compute,
-                        monorok_shader::ShaderTarget::Spirv1_5,
-                    )
-                    .ok()
-                    .map(|c| c.bytecode);
-                let p3 = sc
-                    .compile_file(
-                        &ui_path,
-                        Some(&shaders_dir),
-                        "csCompositeUiSpritesAndMsdf",
-                        monorok_shader::ShaderStage::Compute,
-                        monorok_shader::ShaderTarget::Spirv1_5,
-                    )
-                    .ok()
-                    .map(|c| c.bytecode);
-                (p1, p2, p3)
+                (
+                    compile_entry(&mut sc, &aaaa_path, "csEmitCausticPhotons"),
+                    compile_entry(&mut sc, &aaaa_path, "csAaaaPrimaryReStirGiVolumetrics"),
+                    compile_entry(&mut sc, &aaaa_path, "csBuildLuminanceHistogram"),
+                    compile_entry(&mut sc, &aaaa_path, "csResolveLuminanceHistogram"),
+                    compile_entry(&mut sc, &aaaa_path, "csAaaaSvgfTemporalAndCinematicPost"),
+                    compile_entry(&mut sc, &ui_path, "csBinUiTiles"),
+                    compile_entry(&mut sc, &ui_path, "csCompositeUiSpritesAndMsdf"),
+                )
             } else {
-                (None, None, None)
+                (None, None, None, None, None, None, None)
             }
         } else {
-            (None, None, None)
+            (None, None, None, None, None, None, None)
         };
 
         #[cfg(feature = "ui")]
@@ -643,8 +752,12 @@ impl WindowedPersistentGpuCache {
         let (msdf_atlas_w, msdf_atlas_h, msdf_atlas_rgba) = (16, 16, vec![255u8; 16 * 16 * 4]);
 
         Self {
+            photon_spirv,
             rt_spirv,
+            hist_build_spirv,
+            hist_resolve_spirv,
             post_spirv,
+            ui_bin_spirv,
             ui_spirv,
             msdf_atlas_w,
             msdf_atlas_h,
@@ -675,11 +788,24 @@ impl WindowedPersistentGpuCache {
         present_to_swapchain: bool,
         readback_rgba: bool,
     ) -> AaaaFrameOutcome {
-        let (Some(rt_spv), Some(post_spv), Some(ui_spv)) = (
+        let (
+            Some(photon_spv),
+            Some(rt_spv),
+            Some(hb_spv),
+            Some(hr_spv),
+            Some(post_spv),
+            Some(ui_bin_spv),
+            Some(ui_spv),
+        ) = (
+            self.photon_spirv.as_deref(),
             self.rt_spirv.as_deref(),
+            self.hist_build_spirv.as_deref(),
+            self.hist_resolve_spirv.as_deref(),
             self.post_spirv.as_deref(),
+            self.ui_bin_spirv.as_deref(),
             self.ui_spirv.as_deref(),
-        ) else {
+        )
+        else {
             return AaaaFrameOutcome::Unavailable;
         };
 
@@ -701,8 +827,10 @@ impl WindowedPersistentGpuCache {
             }
             let (pbr_w, pbr_h, pbr_rgba8) = packer.build_atlas_rgba8();
 
+            let all_opaque = store.materials().iter().all(|m| m.alpha_cutoff <= 0.0);
             let mut gpu_meshes = Vec::with_capacity(store.meshes().len());
             let mut deform_flags = Vec::with_capacity(store.meshes().len());
+            let mut opaque_flags = Vec::with_capacity(store.meshes().len());
             let mut id_map = BTreeMap::new();
             for (&mesh_id, m) in store.meshes() {
                 let slot = gpu_meshes.len() as u32;
@@ -714,22 +842,32 @@ impl WindowedPersistentGpuCache {
                     indices: m.indices.clone(),
                 });
                 deform_flags.push(m.deformable);
+                opaque_flags.push(all_opaque);
             }
 
             let gpu_mats = encode_store_gpu_materials(store, &tex_slot_to_tile);
 
             self.pipeline = vk_gpu
                 .create_aaaa_pipeline(&monorok_rhi_vk::AaaaPipelineInitDesc {
+                    photon_spirv: photon_spv,
+                    photon_entry: "csEmitCausticPhotons",
                     rt_spirv: rt_spv,
                     rt_entry: "csAaaaPrimaryReStirGiVolumetrics",
+                    hist_build_spirv: hb_spv,
+                    hist_build_entry: "csBuildLuminanceHistogram",
+                    hist_resolve_spirv: hr_spv,
+                    hist_resolve_entry: "csResolveLuminanceHistogram",
                     post_spirv: post_spv,
                     post_entry: "csAaaaSvgfTemporalAndCinematicPost",
+                    ui_bin_spirv: ui_bin_spv,
+                    ui_bin_entry: "csBinUiTiles",
                     ui_spirv: ui_spv,
                     ui_entry: "csCompositeUiSpritesAndMsdf",
                     width,
                     height,
                     meshes: &gpu_meshes,
                     deformable_flags: &deform_flags,
+                    opaque_flags: &opaque_flags,
                     materials: &gpu_mats,
                     pbr_atlas_w: pbr_w,
                     pbr_atlas_h: pbr_h,
@@ -968,15 +1106,30 @@ impl WindowedPersistentGpuCache {
                 env.focus_distance_m,
                 env.aperture_coc_scale,
                 env.motion_blur_strength,
-                env.tonemap_mode as u32 as f32,
+                ((env.tonemap_mode as u32) + (env.art_style as u32) * 4) as f32,
             ],
             counts_and_flags: [width, height, 0, flags],
         };
+
+        let gpu_stamps: Vec<monorok_rhi_vk::GpuPhysicsSurfaceStamp> = store
+            .surface_stamps()
+            .iter()
+            .map(|s| monorok_rhi_vk::GpuPhysicsSurfaceStamp {
+                pos_radius: [s.position.x, s.position.y, s.position.z, s.radius_m],
+                age_strength_kind: [
+                    s.age_sec,
+                    s.strength,
+                    if s.is_snow_track { 1.0 } else { 0.0 },
+                    0.0,
+                ],
+            })
+            .collect();
 
         match pipeline.render_frame(&monorok_rhi_vk::AaaaFrameDesc {
             uniforms: &uniforms,
             instances: &instances,
             lights: &gpu_lights,
+            surface_stamps: &gpu_stamps,
             ui_quad_count,
             ui_quads_bytes: &ui_quads_bytes,
             ui_glyph_count,

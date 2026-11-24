@@ -13,7 +13,7 @@ dependencies = [
  "monorok-core",
  "monorok-ecs",
  "monorok-input",
- "monorok-jolt",
+ "monorok-physics",
  "monorok-platform",
  "monorok-render",
  "monorok-replay",
@@ -38,8 +38,8 @@ dependencies = [
  "monorok-core",
  "monorok-ecs",
  "monorok-input",
- "monorok-jolt",
  "monorok-net",
+ "monorok-physics",
  "monorok-platform",
  "monorok-render",
  "monorok-replay",
@@ -60,7 +60,7 @@ version = "0.2.0"
 dependencies = [
  "monorok-core",
  "monorok-ecs",
- "monorok-jolt",
+ "monorok-physics",
 ]
 
 [[package]]
@@ -124,22 +124,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "monorok-jolt"
-version = "0.2.0"
-dependencies = [
- "monorok-core",
- "monorok-ecs",
-]
-
-[[package]]
 name = "monorok-net"
 version = "0.2.0"
 dependencies = [
  "monorok-core",
  "monorok-ecs",
  "monorok-input",
- "monorok-jolt",
+ "monorok-physics",
  "monorok-replay",
+]
+
+[[package]]
+name = "monorok-physics"
+version = "0.2.0"
+dependencies = [
+ "monorok-core",
+ "monorok-ecs",
 ]
 
 [[package]]
@@ -221,7 +221,7 @@ dependencies = [
  "monorok-core",
  "monorok-ecs",
  "monorok-input",
- "monorok-jolt",
+ "monorok-physics",
 ]
 
 [[package]]

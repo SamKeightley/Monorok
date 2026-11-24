@@ -311,7 +311,7 @@ impl LiveAudioBridge {
                 .map_or(Vec3::ZERO, |v| v.linear);
 
             #[cfg(feature = "physics")]
-            let obstruction = if let Some(jolt) = world.resource::<monorok_jolt::JoltWorld>() {
+            let obstruction = if let Some(jolt) = world.resource::<monorok_physics::JoltWorld>() {
                 let (obs, _fc) = compute_multi_ray_obstruction(camera_eye, right, pos, |o, d| {
                     let delta = d - o;
                     let dist = delta.length();
@@ -433,8 +433,8 @@ mod tests {
         let mut world = World::new();
         #[cfg(feature = "physics")]
         {
-            let mut jolt = monorok_jolt::JoltWorld::new();
-            let _wall = jolt.add_body(monorok_jolt::RigidBodyDesc {
+            let mut jolt = monorok_physics::JoltWorld::new();
+            let _wall = jolt.add_body(monorok_physics::RigidBodyDesc {
                 position: Vec3::new(0.0, 1.5, -3.0),
                 velocity: Vec3::ZERO,
                 half_extents: Vec3::new(4.0, 4.0, 0.3),

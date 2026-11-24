@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `monorok-jolt`: Clean-room Safe Rust 6-DOF rigid-body physics engine (`PHY-001`..`PHY-007`).
+//! `monorok-physics`: Clean-room Safe Rust 6-DOF rigid-body physics engine (`PHY-001`..`PHY-007`).
 //! Implements box/sphere/capsule colliders, full 3D rotational inertia & quaternion integration,
 //! `CollisionLayers` + `Sensor` triggers + `CollisionEvent`s, filtered `SpatialQuery` casts/overlaps,
 //! articulated joints (`Fixed`, `Spherical`, `Revolute`, `Prismatic`), ECS `PhysicsSyncBridge`,

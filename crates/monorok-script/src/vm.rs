@@ -8,7 +8,9 @@ use monorok_ai::NavMesh;
 use monorok_core::{RawHandle, Vec3};
 use monorok_ecs::{AudioEmitter, Transform, Velocity, World};
 use monorok_input::{ActionId, DeterministicInputFrame};
-use monorok_jolt::{world_inv_inertia_tensor, Aabb, JoltWorld, PhysicsBodyLink, PhysicsSyncBridge};
+use monorok_physics::{
+    world_inv_inertia_tensor, Aabb, JoltWorld, PhysicsBodyLink, PhysicsSyncBridge,
+};
 
 use crate::dap::DapDebugSession;
 use crate::lexer::{tokenize_luau, Token, TokenKind};

@@ -241,7 +241,7 @@ export function PhysicsSection() {
               03. Jolt Physics Ported to Safe Rust
             </h2>
             <p className="mt-3 text-base leading-relaxed text-[#9CA3AF]">
-              <code className="text-[#F4F4F6]">monorok-jolt</code> ports Jolt Physics&apos;
+              <code className="text-[#F4F4F6]">monorok-physics</code> ports Jolt Physics&apos;
               dual-tree broadphase and island sequential-impulse solver into{' '}
               <code className="text-[#F4F4F6]">#![forbid(unsafe_code)]</code> Rust—guaranteeing
               bit-exact deterministic replays across desktop CPUs.
