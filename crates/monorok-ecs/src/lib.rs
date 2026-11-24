@@ -414,6 +414,54 @@ pub struct AudioEmitter {
     pub attenuation: f32,
 }
 
+/// Dynamic omnidirectional punctual light consumed by `monorok-render` and hardware RT `ReSTIR DI` (`REN-003`, `REN-M04`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointLight {
+    pub color: Vec3,
+    pub intensity_lumens: f32,
+    pub range_m: f32,
+    pub source_radius_m: f32,
+    pub cast_shadows: bool,
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        Self {
+            color: Vec3::new(1.0, 0.94, 0.84),
+            intensity_lumens: 12.0,
+            range_m: 16.0,
+            source_radius_m: 0.06,
+            cast_shadows: true,
+        }
+    }
+}
+
+/// Dynamic cone spotlight (`Transform::forward()` = `-Z` axis) consumed by hardware RT `ReSTIR DI` & volumetrics (`REN-003`, `REN-M04`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpotLight {
+    pub color: Vec3,
+    pub intensity_lumens: f32,
+    pub range_m: f32,
+    pub inner_cone_rad: f32,
+    pub outer_cone_rad: f32,
+    pub source_radius_m: f32,
+    pub cast_shadows: bool,
+}
+
+impl Default for SpotLight {
+    fn default() -> Self {
+        Self {
+            color: Vec3::new(1.0, 0.96, 0.90),
+            intensity_lumens: 24.0,
+            range_m: 25.0,
+            inner_cone_rad: 0.30,
+            outer_cone_rad: 0.55,
+            source_radius_m: 0.08,
+            cast_shadows: true,
+        }
+    }
+}
+
 // ============================================================================
 // Component Reflection Metadata (`ENT-005`)
 // ============================================================================
@@ -512,6 +560,44 @@ impl ReflectionRegistry {
                 },
             ],
         );
+        reg.register(
+            "PointLight",
+            vec![
+                FieldMeta {
+                    name: "color",
+                    kind: ReflectedFieldKind::Vec3,
+                },
+                FieldMeta {
+                    name: "intensity_lumens",
+                    kind: ReflectedFieldKind::F32,
+                },
+                FieldMeta {
+                    name: "range_m",
+                    kind: ReflectedFieldKind::F32,
+                },
+            ],
+        );
+        reg.register(
+            "SpotLight",
+            vec![
+                FieldMeta {
+                    name: "color",
+                    kind: ReflectedFieldKind::Vec3,
+                },
+                FieldMeta {
+                    name: "intensity_lumens",
+                    kind: ReflectedFieldKind::F32,
+                },
+                FieldMeta {
+                    name: "range_m",
+                    kind: ReflectedFieldKind::F32,
+                },
+                FieldMeta {
+                    name: "outer_cone_rad",
+                    kind: ReflectedFieldKind::F32,
+                },
+            ],
+        );
         reg
     }
 
@@ -564,6 +650,7 @@ impl ArchetypeMask {
     pub const AUDIO: u16 = 1 << 4;
     pub const HIERARCHY: u16 = 1 << 5;
     pub const CUSTOM: u16 = 1 << 6;
+    pub const LIGHT: u16 = 1 << 7;
 }
 
 /// Object-like read-only entity view (`DESIGN.md` §6.1, `ENT-002`, `API-003`).
@@ -635,6 +722,8 @@ pub struct World {
     pub physics_bodies: SparseSet<PhysicsBody>,
     pub renderables: SparseSet<Renderable>,
     pub audio_emitters: SparseSet<AudioEmitter>,
+    pub point_lights: SparseSet<PointLight>,
+    pub spot_lights: SparseSet<SpotLight>,
     pub parents: SparseSet<Parent>,
     pub children: SparseSet<Children>,
     custom_columns: BTreeMap<TypeId, Box<dyn ErasedColumn>>,
@@ -738,6 +827,8 @@ impl World {
         self.physics_bodies.remove(entity);
         self.renderables.remove(entity);
         self.audio_emitters.remove(entity);
+        self.point_lights.remove(entity);
+        self.spot_lights.remove(entity);
         for col in self.custom_columns.values_mut() {
             col.remove_entity(entity);
         }
@@ -836,6 +927,9 @@ impl World {
         }
         if self.audio_emitters.contains(entity) {
             bits |= ArchetypeMask::AUDIO;
+        }
+        if self.point_lights.contains(entity) || self.spot_lights.contains(entity) {
+            bits |= ArchetypeMask::LIGHT;
         }
         if self.parents.contains(entity) || self.children.contains(entity) {
             bits |= ArchetypeMask::HIERARCHY;
@@ -990,6 +1084,16 @@ impl World {
                 hasher.write_u32(u32::from(r.visible));
                 hasher.write_u32(u32::from(r.culled));
             }
+            if let Some(pl) = self.point_lights.get(entity) {
+                hasher.write_vec3(pl.color);
+                hasher.write_quantized_f32(pl.intensity_lumens);
+                hasher.write_quantized_f32(pl.range_m);
+            }
+            if let Some(sl) = self.spot_lights.get(entity) {
+                hasher.write_vec3(sl.color);
+                hasher.write_quantized_f32(sl.intensity_lumens);
+                hasher.write_quantized_f32(sl.range_m);
+            }
         }
         hasher.finish()
     }
@@ -1012,6 +1116,8 @@ impl World {
             physics_bodies: self.physics_bodies.clone(),
             renderables: self.renderables.clone(),
             audio_emitters: self.audio_emitters.clone(),
+            point_lights: self.point_lights.clone(),
+            spot_lights: self.spot_lights.clone(),
             parents: self.parents.clone(),
             children: self.children.clone(),
             reflection: self.reflection.clone(),
@@ -1034,6 +1140,8 @@ impl World {
         self.physics_bodies = snap.physics_bodies;
         self.renderables = snap.renderables;
         self.audio_emitters = snap.audio_emitters;
+        self.point_lights = snap.point_lights;
+        self.spot_lights = snap.spot_lights;
         self.parents = snap.parents;
         self.children = snap.children;
         self.reflection = snap.reflection;
@@ -1059,6 +1167,8 @@ pub struct WorldSnapshot {
     pub physics_bodies: SparseSet<PhysicsBody>,
     pub renderables: SparseSet<Renderable>,
     pub audio_emitters: SparseSet<AudioEmitter>,
+    pub point_lights: SparseSet<PointLight>,
+    pub spot_lights: SparseSet<SpotLight>,
     pub parents: SparseSet<Parent>,
     pub children: SparseSet<Children>,
     pub reflection: ReflectionRegistry,

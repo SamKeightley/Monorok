@@ -11,6 +11,7 @@
 //! - Interpolated ECS render extraction (`API-006`, `PHY-003`).
 //! - Mermaid graph visualization export (`RG-008`).
 
+pub mod aaaa;
 pub mod billboards;
 pub mod high_end;
 pub mod large_world;
@@ -22,6 +23,10 @@ pub mod terrain;
 pub mod upscaler_post;
 pub mod vfx;
 
+pub use aaaa::{
+    build_camera_view_proj_matrix, AaaaPostProcessConfig, AaaaTonemapMode, GpuAaaaFrameUniforms,
+    GpuAaaaMaterial, GpuAaaaPunctualLight, VolumetricAtmosphereConfig,
+};
 pub use billboards::{
     build_3d_billboard_quad, select_8way_sprite_angle, Billboard3dVertex, BillboardLockMode,
 };

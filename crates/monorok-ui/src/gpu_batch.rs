@@ -40,6 +40,27 @@ pub struct GpuMsdfGlyphCmd {
 const _: () = assert!(size_of::<GpuMsdfGlyphCmd>() == 48);
 
 impl GpuUiPassUniforms {
+    /// Packs UI/sprite pass dimensions, quad/glyph counts, sprite atlas `tile_px`, and optional
+    /// direct-to-swapchain `BGRA8` swizzle flag into the 16-byte uniform header (`SHD-004`).
+    #[must_use]
+    pub fn with_sprite_flags(
+        width: u32,
+        height: u32,
+        quad_count: u32,
+        glyph_count: u32,
+        sprite_tile_px: u32,
+        bgra_swizzle: bool,
+    ) -> Self {
+        let tile_div16 = (sprite_tile_px.max(16) / 16).min(127);
+        let swiz_bit = if bgra_swizzle { 0x8000_0000 } else { 0 };
+        Self {
+            width,
+            height,
+            quad_count: (quad_count & 0x00FF_FFFF) | (tile_div16 << 24) | swiz_bit,
+            glyph_count,
+        }
+    }
+
     #[must_use]
     pub fn to_le_bytes(self) -> [u8; 16] {
         let mut out = [0u8; 16];
@@ -48,6 +69,25 @@ impl GpuUiPassUniforms {
         out[8..12].copy_from_slice(&self.quad_count.to_le_bytes());
         out[12..16].copy_from_slice(&self.glyph_count.to_le_bytes());
         out
+    }
+}
+
+impl GpuUiQuadCmd {
+    /// Builds a textured 2D sprite / tilemap GPU command (`corner_border_pad.z = 1.0`) sampling
+    /// `uv_rect` (`[u_min, v_min, u_max, v_max]`) from `atlas_tile_index` in `gSpriteAtlas`.
+    #[must_use]
+    pub const fn textured_sprite(
+        rect_px: [f32; 4],
+        uv_rect: [f32; 4],
+        tint_rgba: [f32; 4],
+        atlas_tile_index: f32,
+    ) -> Self {
+        Self {
+            rect_px,
+            fill_rgba: tint_rgba,
+            border_rgba: uv_rect,
+            corner_border_pad: [0.0, 0.0, 1.0, atlas_tile_index],
+        }
     }
 }
 

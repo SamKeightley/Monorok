@@ -2,12 +2,17 @@
 //! `monorok-rhi-vk`: Audited Vulkan 1.3 Hardware Abstraction Layer (`VK_KHR_dynamic_rendering`,
 //! `VK_KHR_synchronization2`, `VK_EXT_descriptor_buffer`, `VK_EXT_mesh_shader`, `RES-001`).
 
+#[cfg(target_os = "windows")]
+mod vk_aaaa;
 mod vk_hal;
 #[cfg(target_os = "windows")]
 mod vk_persistent_rt;
 #[cfg(target_os = "windows")]
 mod vk_rt;
 
+pub use monorok_rhi::{GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight};
+#[cfg(target_os = "windows")]
+pub use vk_aaaa::{AaaaFrameDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline};
 #[cfg(target_os = "windows")]
 pub use vk_persistent_rt::{
     build_default_pbr_atlas_rgba8, GpuRtTexturedMaterial, PbrAtlasPacker, VulkanPersistentRtScene,
@@ -296,6 +301,47 @@ impl Vulkan13Device {
         };
         let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         guard.attach_surface(surface)
+    }
+
+    /// Returns the currently attached `VkSwapchainKHR` pixel extent `(width, height)`, if any.
+    #[must_use]
+    pub fn swapchain_extent(&self) -> Option<(u32, u32)> {
+        #[cfg(target_os = "windows")]
+        {
+            self.hardware.as_ref().and_then(|hw| {
+                let guard = hw.lock().ok()?;
+                let sc = guard.swapchain.as_ref()?;
+                Some((sc.extent.width, sc.extent.height))
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    /// Creates a complete GPU-resident [`VulkanAaaaPipeline`] (`shaders/aaaa_pbr_gi_post.slang` +
+    /// `shaders/ui_msdf_composite.slang`) with persistent `BLAS`es, high-res `256×256` PBR/sprite
+    /// atlas, persistent MSDF atlas, 64 KiB World-Space GI Radiance Cache, double-buffered motion
+    /// history, and zero-copy `VkSwapchainKHR` presentation (`REN-H02`..`REN-H06`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if hardware ray tracing is unavailable or pipeline creation fails.
+    #[cfg(target_os = "windows")]
+    pub fn create_aaaa_pipeline(
+        &mut self,
+        desc: &AaaaPipelineInitDesc<'_>,
+    ) -> Result<VulkanAaaaPipeline, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "CreateVulkanAaaaPipeline",
+            HardwareQueue::Graphics,
+        );
+        VulkanAaaaPipeline::create(Arc::clone(hw), desc)
     }
 
     /// Executes a compiled Slang SPIR-V meshlet culling compute shader (`visbuffer_cull.slang`)
@@ -1343,6 +1389,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn live_vulkan13_gpu_executes_slang_spirv_cull_and_presents_win32_swapchain() {
         let Some(mut gpu) = Vulkan13Device::try_new_hardware(true) else {
             return;
@@ -1443,6 +1490,211 @@ mod tests {
             for _ in 0..2 {
                 let fence = gpu.present_rgba8_frame(64, 36, &sample_fb).unwrap();
                 assert!(fence >= 1);
+            }
+
+            // 3. Complete AAAA GPU Pipeline + Zero-Copy Swapchain Presentation (`VulkanAaaaPipeline`)!
+            if gpu.capabilities().hardware_ray_tracing && compiler.is_available() {
+                let shaders_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("shaders");
+                let aaaa_rt = compiler
+                    .compile_file(
+                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        Some(&shaders_dir),
+                        "csAaaaPrimaryReStirGiVolumetrics",
+                        ShaderStage::Compute,
+                        ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let aaaa_post = compiler
+                    .compile_file(
+                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        Some(&shaders_dir),
+                        "csAaaaSvgfTemporalAndCinematicPost",
+                        ShaderStage::Compute,
+                        ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let aaaa_ui = compiler
+                    .compile_file(
+                        &shaders_dir.join("ui_msdf_composite.slang"),
+                        Some(&shaders_dir),
+                        "csCompositeUiSpritesAndMsdf",
+                        ShaderStage::Compute,
+                        ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+
+                let mut hi_packer = PbrAtlasPacker::new_high_res_256();
+                // Add a bright cyan 2D HUD sprite texture into the high-res 256×256 atlas (`tile 7`)!
+                let cyan_tex = [0u8, 230, 255, 255].repeat(16 * 16);
+                let sprite_tile = hi_packer.add_rgba8_texture(16, 16, &cyan_tex);
+                assert_eq!(hi_packer.tile_px(), 256);
+                let (pbr_w, pbr_h, pbr_rgba) = hi_packer.build_atlas_rgba8();
+                assert_eq!((pbr_w, pbr_h), (1024, 1024));
+
+                let (sc_w, sc_h) = gpu.swapchain_extent().unwrap_or((64, 36));
+                let floor_mesh = GpuRtMeshAsset {
+                    positions: vec![
+                        [-8.0, 0.0, 8.0],
+                        [8.0, 0.0, 8.0],
+                        [8.0, 0.0, -8.0],
+                        [-8.0, 0.0, -8.0],
+                    ],
+                    normals: vec![[0.0, 1.0, 0.0]; 4],
+                    uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                    indices: vec![0, 1, 2, 0, 2, 3],
+                };
+                let clearcoat_gold = GpuAaaaMaterial {
+                    base_color: [0.95, 0.78, 0.32, 1.0],
+                    emissive_metallic: [0.02, 0.01, 0.0, 0.85],
+                    rough_uv_cutoff_coat: [0.22, 2.0, 0.0, 0.80],
+                    coat_rough_sheen_subsurf: [0.08, 0.35, 0.15, 0.10],
+                    tiles: [3, 1, 2, 0],
+                };
+                let msdf_dummy = vec![220u8; 16 * 16 * 4];
+                let mut aaaa_pipe = gpu
+                    .create_aaaa_pipeline(&AaaaPipelineInitDesc {
+                        rt_spirv: &aaaa_rt.bytecode,
+                        rt_entry: "csAaaaPrimaryReStirGiVolumetrics",
+                        post_spirv: &aaaa_post.bytecode,
+                        post_entry: "csAaaaSvgfTemporalAndCinematicPost",
+                        ui_spirv: &aaaa_ui.bytecode,
+                        ui_entry: "csCompositeUiSpritesAndMsdf",
+                        width: sc_w,
+                        height: sc_h,
+                        meshes: &[floor_mesh],
+                        deformable_flags: &[false],
+                        materials: &[clearcoat_gold],
+                        pbr_atlas_w: pbr_w,
+                        pbr_atlas_h: pbr_h,
+                        pbr_atlas_tile_px: hi_packer.tile_px(),
+                        pbr_atlas_rgba8: &pbr_rgba,
+                        msdf_atlas_w: 16,
+                        msdf_atlas_h: 16,
+                        msdf_atlas_rgba8: &msdf_dummy,
+                    })
+                    .unwrap();
+
+                let vp = Mat4::perspective_infinite_reverse_z_rh(
+                    60.0_f32.to_radians(),
+                    (sc_w as f32) / (sc_h as f32),
+                    0.05,
+                );
+                let aaaa_uni = GpuAaaaFrameUniforms {
+                    view_proj: vp.cols,
+                    prev_view_proj: vp.cols,
+                    camera_eye_fov: [0.0, 2.2, 5.0, (60.0_f32.to_radians() * 0.5).tan()],
+                    camera_forward_aspect: [0.0, -0.38, -0.925, (sc_w as f32) / (sc_h as f32)],
+                    camera_right_exposure: [1.0, 0.0, 0.0, 0.25],
+                    camera_up_time: [0.0, 0.925, -0.38, 0.5],
+                    sun_dir_lux: [0.35, 0.82, 0.45, 2.8],
+                    sun_color_fog_density: [1.0, 0.95, 0.86, 0.005],
+                    fog_params: [0.08, 0.62, 0.85, 1.0],
+                    post_params0: [0.22, 0.001, 0.20, 0.004],
+                    post_params1: [5.0, 0.15, 0.25, 1.0],
+                    counts_and_flags: [
+                        sc_w,
+                        sc_h,
+                        0,
+                        GpuAaaaFrameUniforms::FLAG_ENABLE_RT_REFLECTIONS
+                            | GpuAaaaFrameUniforms::FLAG_ENABLE_VOLUMETRIC_GOD_RAYS
+                            | GpuAaaaFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE
+                            | GpuAaaaFrameUniforms::FLAG_ENABLE_TAA_JITTER,
+                    ],
+                };
+                let aaaa_lights = [
+                    GpuAaaaPunctualLight::point(
+                        Vec3::new(-1.5, 2.0, 0.0),
+                        Vec3::new(1.0, 0.6, 0.2),
+                        18.0,
+                        14.0,
+                        0.08,
+                        true,
+                    ),
+                    GpuAaaaPunctualLight::spot(
+                        Vec3::new(1.5, 3.0, 1.0),
+                        Vec3::new(-0.3, -0.9, -0.2),
+                        Vec3::new(0.3, 0.7, 1.0),
+                        28.0,
+                        18.0,
+                        0.25,
+                        0.55,
+                        0.06,
+                        true,
+                    ),
+                ];
+                let sprite_quad: [f32; 16] = [
+                    4.0,
+                    4.0,
+                    24.0,
+                    24.0, // rectPx
+                    1.0,
+                    1.0,
+                    1.0,
+                    1.0, // tint
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0, // uvRect
+                    0.0,
+                    0.0,
+                    1.0,
+                    sprite_tile as f32, // mode = 1.0 (textured sprite), tile = sprite_tile
+                ];
+                let aaaa_inst = [GpuRtMeshInstance {
+                    mesh_index: 0,
+                    material_index: 0,
+                    custom_id: 1,
+                    transform_3x4: [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                    ],
+                }];
+
+                // Frame 0: Zero-copy present (`readback_rgba: false` -> `Ok(None)`, zero CPU pixel copy!).
+                let zero_copy_res = aaaa_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &aaaa_uni,
+                        instances: &aaaa_inst,
+                        lights: &aaaa_lights,
+                        ui_quad_count: 1,
+                        ui_quads_bytes: as_byte_slice(&sprite_quad),
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        present_to_swapchain: true,
+                        readback_rgba: false,
+                    })
+                    .unwrap();
+                assert!(zero_copy_res.is_none());
+                assert_eq!(aaaa_pipe.zero_copy_presents(), 1);
+
+                // Frame 1: Temporal reprojection + World-Space GI cache warm read + screenshot readback!
+                let readback_rgba = aaaa_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &aaaa_uni,
+                        instances: &aaaa_inst,
+                        lights: &aaaa_lights,
+                        ui_quad_count: 1,
+                        ui_quads_bytes: as_byte_slice(&sprite_quad),
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        present_to_swapchain: true,
+                        readback_rgba: true,
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(readback_rgba.len(), (sc_w * sc_h * 4) as usize);
+                // Pixel `(12, 12)` inside the `(4..28, 4..28)` cyan textured sprite has high B & G and low R!
+                let sp_off = ((12 * sc_w + 12) as usize) * 4;
+                assert!(readback_rgba[sp_off + 2] > 200 && readback_rgba[sp_off + 1] > 180);
+                assert!(readback_rgba[sp_off] < 40);
+                assert_eq!(aaaa_pipe.frames_rendered(), 2);
+                assert_eq!(aaaa_pipe.zero_copy_presents(), 2);
             }
         }
     }
