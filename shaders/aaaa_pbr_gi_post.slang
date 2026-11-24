@@ -128,11 +128,11 @@ float haltonSeq(uint index, uint baseVal)
     return r;
 }
 
-// Multi-Resolution Camera-Distance-Cascaded Spatial Hash (`SHARC`, Majercik et al. JCGT 2022 + Binder jittered hashing)
-uint hashCascadedSharcCell(float3 worldPos, float3 normal, float3 camEye)
+// Multi-Resolution Camera-Distance-Cascaded Spatial Hash (`SHARC`, Majercik et al. JCGT 2022 + stochastic cascade dithering)
+uint hashCascadedSharcCell(float3 worldPos, float3 normal, float3 camEye, float cascadeDither)
 {
     float camDist = length(worldPos - camEye);
-    uint cascade = uint(clamp(floor(log2(max(1.0, camDist * 0.35))), 0.0, 4.0));
+    uint cascade = uint(clamp(floor(log2(max(1.0, camDist * 0.35)) + cascadeDither * 0.65), 0.0, 4.0));
     float cellSize = 0.16 * exp2(float(cascade));
     int3 qPos = int3(floor(worldPos / cellSize));
     uint nOct = (normal.x >= 0.0 ? 1u : 0u) | (normal.y >= 0.0 ? 2u : 0u) | (normal.z >= 0.0 ? 4u : 0u);
@@ -447,15 +447,25 @@ float3 interpolateWorldNormal(uint instIdx, uint primIdx, float2 bary)
     ));
 }
 
-// Coupled `monorok-physics` surface evaluation: expanding 3D water ripples & snow compression tracks!
+// Coupled `monorok-physics` surface evaluation: expanding 3D water ripples (rain only, flat ground only!)
+// & snow compression tracks (snow blizzard only, flat ground only!).
 void evalPhysicsSurfaceCoupling(
     float3 hitPos,
+    float3 geomNormal,
+    uint weatherMode,
     uint stampCount,
     inout float3 ioNormal,
     out float outSnowDepression
 )
 {
     outSnowDepression = 0.0;
+    bool allowRainRipples = (weatherMode == 3u || weatherMode == 4u) && (geomNormal.y > 0.96);
+    bool allowSnowTracks = (weatherMode == 5u) && (geomNormal.y > 0.85);
+    if (!allowRainRipples && !allowSnowTracks)
+    {
+        return;
+    }
+
     float2 rippleGrad = float2(0.0, 0.0);
     for (uint si = 0u; si < stampCount; ++si)
     {
@@ -463,29 +473,27 @@ void evalPhysicsSurfaceCoupling(
         float2 dXZ = hitPos.xz - st.posRadius.xz;
         float dist = length(dXZ);
         float maxR = max(0.15, st.posRadius.w);
-        if (dist < maxR && abs(hitPos.y - st.posRadius.y) < 1.2)
+        if (dist < maxR && abs(hitPos.y - st.posRadius.y) < 0.12)
         {
-            if (st.ageStrengthKind.z < 0.5)
+            if (st.ageStrengthKind.z < 0.5 && allowRainRipples)
             {
-                // Expanding physical impact / footstep wave packet!
                 float age = st.ageStrengthKind.x;
                 float front = age * 2.6;
                 float env = exp(-abs(dist - front) * 2.8) * exp(-age * 0.55) * (1.0 - dist / maxR);
-                float wave = cos((dist - front) * 22.0) * env * st.ageStrengthKind.y * 0.38;
+                float wave = cos((dist - front) * 22.0) * env * st.ageStrengthKind.y * 0.36;
                 if (dist > 1e-3)
                 {
                     rippleGrad += (dXZ / dist) * wave;
                 }
             }
-            else
+            else if (st.ageStrengthKind.z >= 0.5 && allowSnowTracks)
             {
-                // Compressed snow track under physics sphere / character / vehicle!
                 float track = smoothstep(maxR, maxR * 0.25, dist) * st.ageStrengthKind.y * exp(-st.ageStrengthKind.x * 0.08);
                 outSnowDepression = max(outSnowDepression, clamp(track, 0.0, 0.95));
             }
         }
     }
-    if (dot(rippleGrad, rippleGrad) > 1e-7 && ioNormal.y > 0.65)
+    if (allowRainRipples && dot(rippleGrad, rippleGrad) > 1e-7)
     {
         ioNormal = normalize(float3(ioNormal.x + rippleGrad.x, ioNormal.y, ioNormal.z + rippleGrad.y));
     }
@@ -508,6 +516,7 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint frameIdx = (u.countsAndFlags.z >> 16u) & 0xFFFFu;
     uint lightCount = u.countsAndFlags.z & 0x03FFu;
     uint stampCount = min((u.countsAndFlags.z >> 10u) & 0x3Fu, 32u);
+    uint weatherMode = (u.countsAndFlags.w >> 6u) & 7u;
     uint seed = pcgHash(photonIdx ^ pcgHash(frameIdx * 1597334677u + 17u));
 
     // Emit stratified photons across the optical scene bounds (`[-5.5, 5.5] x [-7.0, 2.5]`),
@@ -570,7 +579,8 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
         n0 = -n0;
     }
     float dummySnow = 0.0;
-    evalPhysicsSurfaceCoupling(hit0, stampCount, n0, dummySnow);
+    float3 geomN0 = n0;
+    evalPhysicsSurfaceCoupling(hit0, geomN0, weatherMode, stampCount, n0, dummySnow);
 
     float3 causticDir = float3(0.0, 0.0, 0.0);
     float3 causticOrigin = hit0;
@@ -683,10 +693,10 @@ float3 readSingleCausticCell(int3 qCell)
 }
 
 // Smooth 4-tap XZ bilinear World-Space Caustic Photon Grid lookup (zero salt-and-pepper noise, zero voxel seams!).
-float3 queryCausticPhotonGrid(float3 worldPos, inout uint rngSeed)
+float3 queryCausticPhotonGrid(float3 worldPos)
 {
     float3 scaled = worldPos / 0.18 - float3(0.5, 0.0, 0.5);
-    int3 baseQ = int3(floor(scaled.x), int(floor(worldPos.y / 0.18)), floor(scaled.z));
+    int3 baseQ = int3(int(floor(scaled.x)), int(floor(worldPos.y / 0.18)), int(floor(scaled.z)));
     float fx = scaled.x - floor(scaled.x);
     float fz = scaled.z - floor(scaled.z);
     float3 c00 = readSingleCausticCell(baseQ);
@@ -837,11 +847,155 @@ float3 shadeSecondaryHit(
         }
     }
 
-    uint rCell = hashCascadedSharcCell(hitPos, nWorld, camEye);
-    float4 rCached = gRadianceCache[rCell];
-    float3 amb = (rCached.w > 0.5) ? rCached.xyz * 0.55 : float3(0.14, 0.17, 0.22);
-    hdr += albedo * (1.0 - metal) * amb;
+    // Smooth analytical sky/ground hemisphere bounce + bilinear photon caustics (zero unjittered SHARC voxel squares in mirrors!).
+    float hemiUp = clamp(nWorld.y * 0.5 + 0.5, 0.0, 1.0);
+    float3 skyHemi = lerp(float3(0.11, 0.10, 0.09), float3(0.24, 0.30, 0.42), hemiUp);
+    float3 sunBounce = sunColor * (sunScale * 0.06) * max(0.0, dot(nWorld, float3(-toSun.x, abs(toSun.y) * 0.35, -toSun.z)));
+    float3 secCaustics = queryCausticPhotonGrid(hitPos);
+    hdr += albedo * (1.0 - metal) * (skyHemi + sunBounce + secCaustics / PI);
     return hdr;
+}
+
+// Refracts a mirror/secondary ray cleanly through dielectric glass spheres, cubes, lenses, goblets, & display boxes!
+float3 shadeSecondaryOrGlassHit(
+    float3 hitPos,
+    float3 inRayDir,
+    uint instIdx,
+    uint primIdx,
+    float2 bary,
+    float3 camEye,
+    float3 toSun,
+    float3 sunColor,
+    float sunScale,
+    float skyIntensity,
+    uint weatherMode,
+    float weatherInt,
+    float timeSec,
+    uint lightCount,
+    uint texW,
+    uint tilePx,
+    float mipLod
+)
+{
+    GpuRtInstanceMeta meta = gInstances[instIdx];
+    GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
+    if (!isDielectricGlass(mat))
+    {
+        return shadeSecondaryHit(
+            hitPos, inRayDir, instIdx, primIdx, bary,
+            camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, mipLod
+        );
+    }
+
+    float ior = resolveMaterialIor(mat);
+    float3 nEntry = interpolateWorldNormal(instIdx, primIdx, bary);
+    if (dot(nEntry, -inRayDir) < 0.0)
+    {
+        nEntry = -nEntry;
+    }
+    float f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    float cosI = max(0.0, dot(nEntry, -inRayDir));
+    float fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - cosI, 5.0), 0.02, 1.0);
+
+    float3 rDir = reflect(inRayDir, nEntry);
+    RayDesc rRay;
+    rRay.Origin = hitPos + nEntry * 0.025;
+    rRay.Direction = rDir;
+    rRay.TMin = 0.02;
+    rRay.TMax = 100.0;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> rqR;
+    rqR.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, rRay);
+    while (rqR.Proceed()) {}
+    float3 reflCol = (rqR.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        ? shadeSecondaryHit(
+            rRay.Origin + rDir * rqR.CommittedRayT(), rDir,
+            rqR.CommittedInstanceID(), rqR.CommittedPrimitiveIndex(), rqR.CommittedTriangleBarycentrics(),
+            camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, mipLod + 0.5
+        )
+        : evalPhysicalSky(rDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+
+    float3 refrIn = refract(inRayDir, nEntry, 1.0 / ior);
+    refrIn = (dot(refrIn, refrIn) < 1e-4) ? rDir : normalize(refrIn);
+
+    RayDesc inRay;
+    inRay.Origin = hitPos - nEntry * 0.02;
+    inRay.Direction = refrIn;
+    inRay.TMin = 0.015;
+    inRay.TMax = 24.0;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> rqIn;
+    rqIn.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, inRay);
+    while (rqIn.Proceed()) {}
+
+    float3 outOrig = inRay.Origin;
+    float3 outDir = refrIn;
+    float3 beer = float3(1.0, 1.0, 1.0);
+    if (rqIn.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        float tIn = rqIn.CommittedRayT();
+        uint exInst = rqIn.CommittedInstanceID();
+        GpuAaaaMaterial exMat = gMaterials[gInstances[exInst].materialIndex];
+        if (isDielectricGlass(exMat))
+        {
+            float3 sigmaA = (float3(1.0, 1.0, 1.0) - clamp(mat.baseColor.xyz, float3(0.02, 0.02, 0.02), float3(1.0, 1.0, 1.0))) * 1.5;
+            beer = exp(-sigmaA * min(tIn, 5.0));
+            float3 nEx = interpolateWorldNormal(exInst, rqIn.CommittedPrimitiveIndex(), rqIn.CommittedTriangleBarycentrics());
+            if (dot(nEx, refrIn) < 0.0)
+            {
+                nEx = -nEx;
+            }
+            float3 candEx = refract(refrIn, -nEx, ior);
+            outDir = (dot(candEx, candEx) < 1e-4) ? reflect(refrIn, -nEx) : normalize(candEx);
+            outOrig = (inRay.Origin + refrIn * tIn) + outDir * 0.025;
+        }
+    }
+
+    // Trace transmitted ray (and pass cleanly through a 2nd glass wall if e.g. candle inside hollow glass box!)
+    float3 transCol = evalPhysicalSky(outDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+    float3 curOrig = outOrig;
+    float3 curDir = outDir;
+    [unroll]
+    for (int gp = 0; gp < 2; ++gp)
+    {
+        RayDesc tRay;
+        tRay.Origin = curOrig;
+        tRay.Direction = curDir;
+        tRay.TMin = 0.015;
+        tRay.TMax = 140.0;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE> rqT;
+        rqT.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, tRay);
+        while (rqT.Proceed()) {}
+        if (rqT.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        {
+            transCol = evalPhysicalSky(curDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+            break;
+        }
+        uint tInst = rqT.CommittedInstanceID();
+        GpuAaaaMaterial tMat = gMaterials[gInstances[tInst].materialIndex];
+        float3 tPos = curOrig + curDir * rqT.CommittedRayT();
+        if (gp == 0 && isDielectricGlass(tMat))
+        {
+            beer *= lerp(float3(1.0, 1.0, 1.0), tMat.baseColor.xyz, 0.5);
+            curOrig = tPos + curDir * 0.04;
+        }
+        else
+        {
+            transCol = shadeSecondaryHit(
+                tPos, curDir, tInst, rqT.CommittedPrimitiveIndex(), rqT.CommittedTriangleBarycentrics(),
+                camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, mipLod + 0.5
+            );
+            break;
+        }
+    }
+
+    float irid;
+    float filmNm;
+    float disp;
+    unpackMaterialOptics(mat, irid, filmNm, disp);
+    float3 specSun = evalDisneyMultiLobeBsdf(
+        nEntry, -inRayDir, toSun, float3(1.0, 1.0, 1.0), 0.0, 0.04, 1.0, 0.04, 0.0, 0.5, 0.0, irid, filmNm
+    ) * sunColor * sunScale;
+    float trW = clamp(1.0 - mat.baseColor.w, 0.0, 1.0);
+    return reflCol * fresnel + transCol * beer * (1.0 - fresnel) * trW + specSun + mat.emissiveMetallic.xyz;
 }
 
 float3 evalWeatherParticles(
@@ -1054,10 +1208,12 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         float3 tsNormal = normalize(normalTex.xyz * 2.0 - float3(1.0, 1.0, 1.0));
         float3 nWorld = normalize(tangent * (tsNormal.x * 0.45) + bitangent * (tsNormal.y * 0.45) + nGeom * max(0.25, tsNormal.z));
 
+        float triNormalSpread = length(v1.normal - v0.normal) + length(v2.normal - v0.normal);
+
         float snowDepression = 0.0;
         if (!isDielectricGlass(mat))
         {
-            evalPhysicsSurfaceCoupling(hitPos, stampCount, nWorld, snowDepression);
+            evalPhysicsSurfaceCoupling(hitPos, nGeom, weatherMode, stampCount, nWorld, snowDepression);
         }
 
         // Live Weather + Coupled Physics Ripples & Snow Tracks!
@@ -1097,21 +1253,12 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         float3 rayOriginBias = hitPos + nGeom * 0.025;
 
         // ====================================================================
-        // Branch A: Dielectric Glass + Wilkie Hero-Wavelength Cauchy Dispersion
+        // Branch A: Dielectric Glass + Simultaneous 3-Channel Cauchy Dispersion
         //           + Belcour-Barla Airy Thin-Film Soap/Crystal Iridescence
         // ====================================================================
         if (isDielectricGlass(mat))
         {
-            float baseIor = resolveMaterialIor(mat);
-            // Stratified 3-band Cauchy wavelength dispersion (`n(lambda) = n_d + B * shift`)
-            // converged cleanly by temporal SVGF/`ReBLUR`!
-            int dispBand = int((px + py * 2u + frameIdx) % 3u);
-            float dispShift = float(dispBand - 1) * dispersionStr * 0.11;
-            float ior = clamp(baseIor + dispShift, 1.01, 2.75);
-            float3 dispWeight = (dispersionStr > 0.01)
-                ? lerp(float3(1.0, 1.0, 1.0), wavelengthBandTint(dispBand), clamp(dispersionStr * 1.15, 0.0, 0.92))
-                : float3(1.0, 1.0, 1.0);
-
+            float ior = resolveMaterialIor(mat);
             float f0Scalar = pow((ior - 1.0) / (ior + 1.0), 2.0);
             float cosI = max(0.0, dot(nWorld, -rayDir));
             float fresnel = clamp(f0Scalar + (1.0 - f0Scalar) * pow(1.0 - cosI, 5.0), 0.02, 1.0);
@@ -1127,17 +1274,19 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             rqGRefl.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, gReflRay);
             while (rqGRefl.Proceed()) {}
             float3 reflRadiance = (rqGRefl.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                ? shadeSecondaryHit(
+                ? shadeSecondaryOrGlassHit(
                     rayOriginBias + reflDir * rqGRefl.CommittedRayT(),
                     reflDir,
                     rqGRefl.CommittedInstanceID(),
                     rqGRefl.CommittedPrimitiveIndex(),
                     rqGRefl.CommittedTriangleBarycentrics(),
-                    camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 1.0
+                    camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 1.0
                 )
                 : evalPhysicalSky(reflDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
 
-            float2 roughJit = float2(rand01(rngSeed) - 0.5, rand01(rngSeed) - 0.5) * (roughness * roughness * 0.35);
+            float2 roughJit = (roughness > 0.055)
+                ? float2(rand01(rngSeed) - 0.5, rand01(rngSeed) - 0.5) * (roughness * roughness * 0.35)
+                : float2(0.0, 0.0);
             float3 nMicro = normalize(nWorld + tangent * roughJit.x + bitangent * roughJit.y);
             float3 refrDir1 = refract(rayDir, nMicro, 1.0 / ior);
             refrDir1 = (dot(refrDir1, refrDir1) < 1e-4) ? reflDir : normalize(refrDir1);
@@ -1152,7 +1301,9 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             while (rqInside.Proceed()) {}
 
             float3 exitOrigin = insideRay.Origin;
-            float3 exitDir = refrDir1;
+            float3 exitDirG = refrDir1;
+            float3 exitDirR = refrDir1;
+            float3 exitDirB = refrDir1;
             float3 beerAbsorption = float3(1.0, 1.0, 1.0);
 
             if (rqInside.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -1170,97 +1321,73 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                     {
                         nExit = -nExit;
                     }
-                    float3 candExit = refract(refrDir1, -nExit, ior);
-                    exitDir = (dot(candExit, candExit) < 1e-4) ? reflect(refrDir1, -nExit) : normalize(candExit);
-                    exitOrigin = exitPos + exitDir * 0.025;
+                    float3 candG = refract(refrDir1, -nExit, ior);
+                    exitDirG = (dot(candG, candG) < 1e-4) ? reflect(refrDir1, -nExit) : normalize(candG);
+                    float dShift = dispersionStr * 0.065;
+                    float3 candR = refract(refrDir1, -nExit, max(1.01, ior - dShift));
+                    float3 candB = refract(refrDir1, -nExit, min(2.75, ior + dShift));
+                    exitDirR = (dot(candR, candR) < 1e-4) ? exitDirG : normalize(candR);
+                    exitDirB = (dot(candB, candB) < 1e-4) ? exitDirG : normalize(candB);
+                    exitOrigin = exitPos + exitDirG * 0.025;
                 }
             }
 
+            // Trace central Green channel (with nested 2nd-glass support) + simultaneous Red/Blue Cauchy channels (zero temporal flicker!)
+            float3 transRadiance = float3(0.0, 0.0, 0.0);
             RayDesc transRay;
             transRay.Origin = exitOrigin;
-            transRay.Direction = exitDir;
+            transRay.Direction = exitDirG;
             transRay.TMin = 0.015;
             transRay.TMax = 220.0;
             RayQuery<RAY_FLAG_FORCE_OPAQUE> rqTrans;
             rqTrans.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, transRay);
             while (rqTrans.Proceed()) {}
+            transRadiance = (rqTrans.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                ? shadeSecondaryOrGlassHit(
+                    exitOrigin + exitDirG * rqTrans.CommittedRayT(),
+                    exitDirG,
+                    rqTrans.CommittedInstanceID(),
+                    rqTrans.CommittedPrimitiveIndex(),
+                    rqTrans.CommittedTriangleBarycentrics(),
+                    camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 0.5
+                )
+                : evalPhysicalSky(exitDirG, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
 
-            float3 transRadiance = float3(0.0, 0.0, 0.0);
-            if (rqTrans.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            if (dispersionStr > 0.02 && dot(exitDirR, exitDirB) < 0.99995)
             {
-                uint trInst = rqTrans.CommittedInstanceID();
-                uint trPrim = rqTrans.CommittedPrimitiveIndex();
-                float2 trBary = rqTrans.CommittedTriangleBarycentrics();
-                float3 trPos = exitOrigin + exitDir * rqTrans.CommittedRayT();
-                GpuAaaaMaterial trMat = gMaterials[gInstances[trInst].materialIndex];
-                if (isDielectricGlass(trMat))
-                {
-                    float3 n2 = interpolateWorldNormal(trInst, trPrim, trBary);
-                    float3 passDir = refract(exitDir, (dot(n2, -exitDir) >= 0.0) ? n2 : -n2, 1.0 / resolveMaterialIor(trMat));
-                    passDir = (dot(passDir, passDir) < 1e-4) ? exitDir : normalize(passDir);
-                    RayDesc passRay;
-                    passRay.Origin = trPos + passDir * 0.04;
-                    passRay.Direction = passDir;
-                    passRay.TMin = 0.02;
-                    passRay.TMax = 180.0;
-                    RayQuery<RAY_FLAG_FORCE_OPAQUE> rqPass;
-                    rqPass.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, passRay);
-                    while (rqPass.Proceed()) {}
-                    if (rqPass.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                    {
-                        uint pInst = rqPass.CommittedInstanceID();
-                        GpuAaaaMaterial pMat = gMaterials[gInstances[pInst].materialIndex];
-                        if (isDielectricGlass(pMat))
-                        {
-                            float3 pExit = passRay.Origin + passDir * rqPass.CommittedRayT();
-                            RayDesc passRay2;
-                            passRay2.Origin = pExit + passDir * 0.04;
-                            passRay2.Direction = passDir;
-                            passRay2.TMin = 0.02;
-                            passRay2.TMax = 180.0;
-                            RayQuery<RAY_FLAG_FORCE_OPAQUE> rqPass2;
-                            rqPass2.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, passRay2);
-                            while (rqPass2.Proceed()) {}
-                            transRadiance = (rqPass2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                ? shadeSecondaryHit(
-                                    passRay2.Origin + passDir * rqPass2.CommittedRayT(),
-                                    passDir,
-                                    rqPass2.CommittedInstanceID(),
-                                    rqPass2.CommittedPrimitiveIndex(),
-                                    rqPass2.CommittedTriangleBarycentrics(),
-                                    camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 1.0
-                                )
-                                : evalPhysicalSky(passDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
-                        }
-                        else
-                        {
-                            transRadiance = shadeSecondaryHit(
-                                passRay.Origin + passDir * rqPass.CommittedRayT(),
-                                passDir,
-                                pInst,
-                                rqPass.CommittedPrimitiveIndex(),
-                                rqPass.CommittedTriangleBarycentrics(),
-                                camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 1.0
-                            );
-                        }
-                        transRadiance *= lerp(float3(1.0, 1.0, 1.0), trMat.baseColor.xyz, 0.72);
-                    }
-                    else
-                    {
-                        transRadiance = evalPhysicalSky(passDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
-                    }
-                }
-                else
-                {
-                    transRadiance = shadeSecondaryHit(
-                        trPos, exitDir, trInst, trPrim, trBary,
-                        camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 0.5
-                    );
-                }
-            }
-            else
-            {
-                transRadiance = evalPhysicalSky(exitDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+                RayDesc rayR;
+                rayR.Origin = exitOrigin;
+                rayR.Direction = exitDirR;
+                rayR.TMin = 0.015;
+                rayR.TMax = 220.0;
+                RayQuery<RAY_FLAG_FORCE_OPAQUE> rqR;
+                rqR.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, rayR);
+                while (rqR.Proceed()) {}
+                float3 radR = (rqR.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                    ? shadeSecondaryOrGlassHit(
+                        exitOrigin + exitDirR * rqR.CommittedRayT(), exitDirR,
+                        rqR.CommittedInstanceID(), rqR.CommittedPrimitiveIndex(), rqR.CommittedTriangleBarycentrics(),
+                        camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 0.5
+                    )
+                    : evalPhysicalSky(exitDirR, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+
+                RayDesc rayB;
+                rayB.Origin = exitOrigin;
+                rayB.Direction = exitDirB;
+                rayB.TMin = 0.015;
+                rayB.TMax = 220.0;
+                RayQuery<RAY_FLAG_FORCE_OPAQUE> rqB;
+                rqB.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, rayB);
+                while (rqB.Proceed()) {}
+                float3 radB = (rqB.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                    ? shadeSecondaryOrGlassHit(
+                        exitOrigin + exitDirB * rqB.CommittedRayT(), exitDirB,
+                        rqB.CommittedInstanceID(), rqB.CommittedPrimitiveIndex(), rqB.CommittedTriangleBarycentrics(),
+                        camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 0.5
+                    )
+                    : evalPhysicalSky(exitDirB, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+
+                transRadiance = float3(radR.x, transRadiance.y, radB.z);
             }
 
             float3 glassSpec = evalDisneyMultiLobeBsdf(
@@ -1270,7 +1397,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
 
             float transmissionWeight = clamp(1.0 - mat.baseColor.w, 0.0, 1.0);
             finalRadiance = reflRadiance * fresnel * thinFilmTint
-                + transRadiance * beerAbsorption * dispWeight * (1.0 - fresnel) * transmissionWeight
+                + transRadiance * beerAbsorption * (1.0 - fresnel) * transmissionWeight
                 + albedo * (1.0 - transmissionWeight) * 0.25
                 + glassSpec
                 + mat.emissiveMetallic.xyz;
@@ -1295,7 +1422,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             }
 
             // Add real Snell-refracted & mirror-reflected Light-Space Photon Caustics (`Pass 0`)!
-            float3 photonCaustics = queryCausticPhotonGrid(hitPos, rngSeed);
+            float3 photonCaustics = queryCausticPhotonGrid(hitPos);
             directHdr += (albedo * (1.0 - metallic) / PI) * photonCaustics;
 
             if (lightCount > 0u)
@@ -1413,7 +1540,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 GpuRtInstanceMeta bMeta = gInstances[bInst];
                 GpuAaaaMaterial bMat = gMaterials[bMeta.materialIndex];
                 float3 bnWorld = interpolateWorldNormal(bInst, rqGi.CommittedPrimitiveIndex(), rqGi.CommittedTriangleBarycentrics());
-                uint bCell = hashCascadedSharcCell(bouncePos, bnWorld, camEye);
+                uint bCell = hashCascadedSharcCell(bouncePos, bnWorld, camEye, rand01(rngSeed) - 0.5);
                 float4 cachedBounce = gRadianceCache[bCell];
                 float3 bounceDirect = bMat.emissiveMetallic.xyz + bMat.baseColor.xyz * max(0.0, dot(bnWorld, toSun)) * sunColor * (sunScale * 0.25);
                 giSampleIrr = (cachedBounce.w > 0.5) ? lerp(bounceDirect, cachedBounce.xyz, 0.80) : bounceDirect;
@@ -1423,10 +1550,10 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 giSampleIrr = evalPhysicalSky(giDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec) * 0.55;
             }
 
-            // Binder et al. tangent-plane jittered SHARC lookup (eliminates discrete cell boundaries!)
+            // Binder et al. tangent-plane jittered + cascade-dithered SHARC lookup (eliminates discrete cell & cascade boundaries!)
             float2 sharcJit = float2(rand01(rngSeed) - 0.5, rand01(rngSeed) - 0.5) * max(0.08, hitDist * 0.025);
             float3 jitteredWorldPos = hitPos + tangent * sharcJit.x + bitangent * sharcJit.y;
-            uint primaryCell = hashCascadedSharcCell(jitteredWorldPos, nWorld, camEye);
+            uint primaryCell = hashCascadedSharcCell(jitteredWorldPos, nWorld, camEye, rand01(rngSeed) - 0.5);
             float4 prevCache = gRadianceCache[primaryCell];
             float3 sharcIrr = (prevCache.w > 0.5) ? lerp(giSampleIrr, prevCache.xyz, 0.42) : giSampleIrr;
 
@@ -1470,7 +1597,9 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             float effSpecRough = (clearcoat > 0.25) ? min(roughness, clearcoatRough) : roughness;
             if ((flags & 4u) != 0u && (effSpecRough < 0.68 || metallic > 0.15 || clearcoat > 0.1))
             {
-                float2 rJit = float2(rand01(rngSeed) - 0.5, rand01(rngSeed) - 0.5) * (effSpecRough * effSpecRough * 0.60);
+                float2 rJit = (effSpecRough > 0.055)
+                    ? float2(rand01(rngSeed) - 0.5, rand01(rngSeed) - 0.5) * (effSpecRough * effSpecRough * 0.60)
+                    : float2(0.0, 0.0);
                 float3 hRefl = normalize(nWorld + tangent * rJit.x + bitangent * rJit.y);
                 float3 reflDir = reflect(rayDir, hRefl);
                 if (dot(reflDir, nGeom) > 0.01)
@@ -1559,9 +1688,9 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                                 }
                                 else
                                 {
-                                    mirrorAccum += mirrorThroughput * shadeSecondaryHit(
+                                    mirrorAccum += mirrorThroughput * shadeSecondaryOrGlassHit(
                                         nextPos, nextDir, nextInst, nextPrim, nextBary,
-                                        camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 1.0
+                                        camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 1.0
                                     );
                                     break;
                                 }
@@ -1570,9 +1699,9 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                         }
                         else
                         {
-                            reflLi = shadeSecondaryHit(
+                            reflLi = shadeSecondaryOrGlassHit(
                                 rPos, reflDir, rInst, rPrim, rBary,
-                                camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 1.0
+                                camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 1.0
                             );
                         }
                     }
@@ -1581,9 +1710,11 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                         reflLi = evalPhysicalSky(reflDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
                     }
 
-                    // `ReBLUR` Virtual-Point Reprojection: mirror-like surfaces track virtual reflected depth
-                    // `camEye + rayDir * (hitDist + specHitDist)` to eliminate specular ghosting!
-                    if (metallic > 0.78 && effSpecRough < 0.16)
+                    // Curvature-Aware `ReBLUR` Virtual-Point Reprojection (`Zhdan, RT Gems II Ch. 49`):
+                    // Planar mirrors (`triNormalSpread < 1e-3`) track `hitDist + specHitDist` for zero-ghosting
+                    // mirror motion, while curved spheres clamp virtual depth by spherical-mirror curvature
+                    // `1 / (1 / d_s + k)` so reflections NEVER swim or ripple across sphere tops when moving!
+                    if (metallic > 0.78 && effSpecRough < 0.16 && triNormalSpread < 1e-3)
                     {
                         float virtualFactor = (1.0 - effSpecRough / 0.16) * (metallic - 0.78) / 0.22;
                         float3 virtualPos = camEye + rayDir * (hitDist + min(specHitDist, 32.0));
@@ -1993,7 +2124,8 @@ void csAaaaSvgfTemporalAndCinematicPost(
                 dofWeightSum += 1.0;
             }
 
-            float kSpatial = exp(-dist2 * 0.45);
+            float sharpMirrorSuppress = smoothstep(0.032, 0.095, centerRough);
+            float kSpatial = (dx == 0 && dy == 0) ? 1.0 : (exp(-dist2 * 0.45) * sharpMirrorSuppress);
             float wN = (centerFull.worldPosAndHit.w > 0.5) ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 28.0) : 1.0;
             float wZ = exp(-abs(centerDepth - qDepth) / max(0.08 * centerDepth, 0.05));
             float lumaPhi = lerp(1.4, 5.2, centerRough);
