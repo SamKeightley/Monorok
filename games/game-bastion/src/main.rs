@@ -38,8 +38,8 @@ use monorok_core::{
 };
 use monorok_ecs::{
     query_join_2, AcousticOcclusionSystem, AudioEmitter, CapturePreviousTransformSystem,
-    DeterministicSchedule, Entity, PhysicsBody, PhysicsIntegrationSystem, RenderCullAndSortSystem,
-    Renderable, RigidBodyMode, Transform, Velocity, World,
+    DeterministicSchedule, Entity, PhysicsBody, PhysicsIntegrationSystem, PointLight,
+    RenderCullAndSortSystem, Renderable, RigidBodyMode, SpotLight, Transform, Velocity, World,
 };
 use monorok_input::{
     ActionId, ActionKind, ActionMap, CoyoteTimer, GamepadAxis, InputBuffer, InputSource, KeyCode,
@@ -53,13 +53,14 @@ use monorok_jolt::{
 };
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
 use monorok_render::{
-    adapt_exposure_ev100_temporal, build_3d_billboard_quad, select_8way_sprite_angle,
-    AccelStructureManager, BillboardLockMode, ClipmapTerrain, ColorGradingLut3D, DiagnosticOverlay,
-    FoliageScatterField, FrameGraph, FsrTemporalUpscaler, HiZPyramid, MeshletLodDag,
-    OverlayTelemetry, ParticleEmitterDesc, PostProcessSettings, PostProcessStack,
-    RenderExtractPacket, RenderQualitySettings, RenderTier, RestirReservoir, RestirSample,
-    ShProbe9, SvgfDenoiser, SvgfPixelSample, TemporalUpscaler, TlasInstance, UpscaleInput,
-    VfxSimulation, VirtualShadowMapCache, VisibilityId64, WorldRadianceCache,
+    adapt_exposure_ev100_temporal, build_3d_billboard_quad, build_camera_view_proj_matrix,
+    select_8way_sprite_angle, AaaaPostProcessConfig, AccelStructureManager, BillboardLockMode,
+    ClipmapTerrain, ColorGradingLut3D, DiagnosticOverlay, FoliageScatterField, FrameGraph,
+    FsrTemporalUpscaler, GpuAaaaPunctualLight, HiZPyramid, MeshletLodDag, OverlayTelemetry,
+    ParticleEmitterDesc, PostProcessSettings, PostProcessStack, RenderExtractPacket,
+    RenderQualitySettings, RenderTier, RestirReservoir, RestirSample, ShProbe9, SvgfDenoiser,
+    SvgfPixelSample, TemporalUpscaler, TlasInstance, UpscaleInput, VfxSimulation,
+    VirtualShadowMapCache, VisibilityId64, VolumetricAtmosphereConfig, WorldRadianceCache,
 };
 use monorok_replay::ReplayLog;
 use monorok_rhi::{GpuHeapSubAllocator, GraphicsDevice};
@@ -233,6 +234,18 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
     sh_probe.accumulate_directional(Vec3::Y, Vec3::splat(1.5));
     let _ = sh_probe.evaluate_irradiance(Vec3::Y);
     let _ = RenderQualitySettings::default().scaled_render_extent(3840, 2160);
+    let _ = VolumetricAtmosphereConfig::default();
+    let _ = AaaaPostProcessConfig::default();
+    let _ = GpuAaaaPunctualLight::point(Vec3::Y * 3.0, Vec3::ONE, 20.0, 15.0, 0.08, true);
+    let _ = build_camera_view_proj_matrix(
+        Vec3::new(0.0, 2.0, 5.0),
+        Vec3::NEG_Z,
+        Vec3::X,
+        Vec3::Y,
+        60.0_f32.to_radians(),
+        16.0 / 9.0,
+        0.05,
+    );
     let mut vsm_cache = VirtualShadowMapCache::default();
     let _ = vsm_cache.request_page(64, 64);
 
@@ -1054,19 +1067,97 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
 
 struct InteractiveBastionWindow {
     hero: monorok_ecs::Entity,
+    torch_light: monorok_ecs::Entity,
+    time_sec: f32,
 }
 
 impl Game for InteractiveBastionWindow {
     fn setup(ctx: &mut EngineContext) -> Self {
+        // Courtyard stone floor slab.
+        let floor = ctx.spawn_lit_mesh(Vec3::new(0.0, -0.25, -4.0), 0);
+        if let Some(tr) = ctx.world.transforms.get_mut(floor) {
+            tr.scale = Vec3::new(24.0, 0.5, 24.0);
+        }
+        // Clearcoat gilded monolith hero.
+        let hero = ctx.spawn_lit_mesh(Vec3::new(0.0, 1.0, -4.5), 1);
+        if let Some(r) = ctx.world.renderables.get_mut(hero) {
+            r.material_slot = 1;
+        }
+        // Animated skinned `.glb` sentinel automatically deforming & refitting its GPU BLAS!
+        let skinned_glb = encode_glb_skinned_scene(
+            &ExtractedGlbMesh {
+                positions: vec![
+                    Vec3::new(-0.4, 0.0, 0.0),
+                    Vec3::new(0.4, 0.0, 0.0),
+                    Vec3::new(0.0, 1.8, 0.0),
+                ],
+                normals: vec![Vec3::Z; 3],
+                uvs: vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(0.5, 1.0)],
+                joint_indices: Vec::new(),
+                joint_weights: Vec::new(),
+                indices: vec![0, 1, 2],
+            },
+            &GlbPbrMaterial::default(),
+        );
+        let _ = ctx.spawn_glb_scene_hierarchy(
+            &skinned_glb,
+            Transform::from_xyz(-2.2, 0.0, -5.0),
+            20,
+            None,
+        );
+
+        let torch_light = ctx.spawn_point_light(
+            Vec3::new(2.0, 2.2, -3.2),
+            PointLight {
+                color: Vec3::new(1.0, 0.62, 0.24),
+                intensity_lumens: 22.0,
+                range_m: 16.0,
+                source_radius_m: 0.08,
+                cast_shadows: true,
+            },
+        );
+        let _ = ctx.spawn_spot_light(
+            Vec3::new(-2.5, 4.0, -2.0),
+            Vec3::new(0.45, -0.8, -0.4),
+            SpotLight {
+                color: Vec3::new(0.45, 0.75, 1.0),
+                intensity_lumens: 32.0,
+                range_m: 22.0,
+                inner_cone_rad: 0.25,
+                outer_cone_rad: 0.55,
+                source_radius_m: 0.06,
+                cast_shadows: true,
+            },
+        );
+        ctx.play_music_loop(monorok::AudioClipId::WARM_PAD_LOOP, -8.0, 0.5);
+        let _ = ctx.ui_tree.add_child(
+            UiNodeId(0),
+            AccessRole::Heading,
+            "MONOROK V5 AAAA RT + RESTIR + GI + VOLUMETRICS",
+            UiStyle {
+                fixed_width: Some(420.0),
+                fixed_height: Some(28.0),
+                padding: 6.0,
+                ..UiStyle::default()
+            },
+            false,
+        );
         Self {
-            hero: ctx.spawn_lit_mesh(Vec3::new(0.0, 1.5, -5.0), 101),
+            hero,
+            torch_light,
+            time_sec: 0.0,
         }
     }
 
     fn fixed_update(&mut self, ctx: &mut EngineContext, dt: f32) {
+        self.time_sec += dt;
         let dx = ctx.axis(ActionId(1)) * 5.0 * dt;
         let dz = -ctx.axis(ActionId(2)) * 5.0 * dt;
         ctx.translate(self.hero, Vec3::new(dx, 0.0, dz));
+        if let Some(tr) = ctx.world.transforms.get_mut(self.torch_light) {
+            tr.position.x = (self.time_sec * 1.4).cos() * 2.4;
+            tr.position.z = -4.5 + (self.time_sec * 1.4).sin() * 2.4;
+        }
     }
 }
 

@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use monorok_ecs::{DeterministicSystem, Event, FrameSchedule, Resource, ScheduleStage, World};
+use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode};
+
+use crate::{EngineAssetStore, SceneEnvironment};
 
 /// Blanket trait implemented for enum/unit game states (`ENT-009`).
 pub trait AppState: Copy + Eq + Ord + fmt::Debug + Send + Sync + 'static {}
@@ -62,7 +65,7 @@ impl<S: AppState> fmt::Debug for StateMachine<S> {
         f.debug_struct("StateMachine")
             .field("enter_states", &self.on_enter.len())
             .field("exit_states", &self.on_exit.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -163,12 +166,39 @@ pub trait Plugin {
     fn build(&self, app: &mut AppBuilder);
 }
 
-/// Composable application builder assembling [`Plugin`]s, resources, states, and systems (`ENT-009`).
-#[derive(Debug, Default)]
+fn default_app_actions() -> ActionMap {
+    let mut actions = ActionMap::new();
+    actions.register_action(ActionId(1), "MoveHorizontal", ActionKind::Axis, 0.12);
+    actions.bind(ActionId(1), InputSource::Key(KeyCode::KeyD), 1.0);
+    actions.bind(ActionId(1), InputSource::Key(KeyCode::KeyA), -1.0);
+    actions.register_action(ActionId(2), "MoveVertical", ActionKind::Axis, 0.12);
+    actions.bind(ActionId(2), InputSource::Key(KeyCode::KeyW), 1.0);
+    actions.bind(ActionId(2), InputSource::Key(KeyCode::KeyS), -1.0);
+    actions.register_action(ActionId(3), "Jump", ActionKind::Digital, 0.10);
+    actions.bind(ActionId(3), InputSource::Key(KeyCode::Space), 1.0);
+    actions
+}
+
+/// Composable application builder assembling [`Plugin`]s, resources, states, assets, UI, and systems
+/// with full `Engine::run_app_windowed` AAAA rendering parity (`ENT-009`, `D-014`).
+#[derive(Debug)]
 pub struct AppBuilder {
     pub world: World,
     pub schedule: FrameSchedule,
+    pub environment: SceneEnvironment,
+    pub assets: EngineAssetStore,
+    pub actions: ActionMap,
+    #[cfg(feature = "ui")]
+    pub ui_tree: monorok_ui::UiTree,
+    #[cfg(feature = "ui")]
+    pub sprite_batcher: monorok_ui::SpriteBatcher,
     plugin_count: usize,
+}
+
+impl Default for AppBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AppBuilder {
@@ -177,6 +207,13 @@ impl AppBuilder {
         Self {
             world: World::new(),
             schedule: FrameSchedule::new(),
+            environment: SceneEnvironment::default(),
+            assets: EngineAssetStore::default(),
+            actions: default_app_actions(),
+            #[cfg(feature = "ui")]
+            ui_tree: monorok_ui::UiTree::new(1.0),
+            #[cfg(feature = "ui")]
+            sprite_batcher: monorok_ui::SpriteBatcher::default(),
             plugin_count: 0,
         }
     }
@@ -227,8 +264,8 @@ impl AppBuilder {
         self.plugin_count
     }
 
-    /// Steps one frame through `Input -> FixedUpdate -> Update -> LateUpdate -> RenderExtract`
-    /// and rotates double-buffered events (`API-006`, `ENT-008`).
+    /// Steps one frame through `Input -> FixedUpdate -> Update -> LateUpdate -> RenderExtract`,
+    /// advances skeletal animation rigs, and rotates double-buffered events (`API-006`, `ENT-008`).
     pub fn step_frame(&mut self, dt: f32) {
         for stage in [
             ScheduleStage::Input,
@@ -239,6 +276,8 @@ impl AppBuilder {
         ] {
             self.schedule.run_stage(stage, &mut self.world, dt);
         }
+        #[cfg(feature = "animation")]
+        let _ = self.assets.step_all_skinned_rigs(dt);
         self.world.tick += 1;
         self.world.swap_event_buffers();
     }

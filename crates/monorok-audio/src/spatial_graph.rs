@@ -473,6 +473,28 @@ impl SpatialAudioGraph {
             .and_then(|v| v.active.then_some(v.effective_pitch))
     }
 
+    #[must_use]
+    pub fn is_voice_active(&self, slot: usize) -> bool {
+        self.voices.get(slot).is_some_and(|v| v.active)
+    }
+
+    /// Smoothly updates a live voice's target gain in decibels (`OnePoleSmoother`, click-free).
+    pub fn set_voice_gain_db(&mut self, slot: usize, gain_db: f32) {
+        if let Some(v) = self.voices.get_mut(slot) {
+            if v.active {
+                v.desc.gain_db = gain_db;
+                self.refresh_voice_spatial_params(slot);
+            }
+        }
+    }
+
+    /// Immediately deactivates `slot` so it stops mixing and becomes reusable.
+    pub fn stop_voice(&mut self, slot: usize) {
+        if let Some(v) = self.voices.get_mut(slot) {
+            v.active = false;
+        }
+    }
+
     pub fn update_voice_kinematics(
         &mut self,
         slot: usize,
