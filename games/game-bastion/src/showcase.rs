@@ -1523,7 +1523,7 @@ impl AaaaInteractiveShowcase {
         );
         if let Ok(spawned) = ctx.spawn_glb_scene_hierarchy(
             &skinned_glb,
-            Transform::from_xyz(-4.3, 0.0, -5.6),
+            Transform::from_xyz(0.0, -6.0, -18.0),
             90,
             None,
         ) {
@@ -2268,20 +2268,6 @@ impl Game for AaaaInteractiveShowcase {
             };
             ctx.environment.camera_eye +=
                 move_vec.normalize_or_zero() * (self.fly_speed * boost * clamped_dt);
-            if ctx.environment.camera_eye.y < 2.25 {
-                let is_snow = ctx.environment.weather_mode == WeatherMode::SnowBlizzard;
-                ctx.push_surface_stamp(SurfaceInteractionStamp {
-                    position: Vec3::new(
-                        ctx.environment.camera_eye.x,
-                        0.0,
-                        ctx.environment.camera_eye.z,
-                    ),
-                    radius_m: if is_snow { 0.72 } else { 2.6 },
-                    age_sec: 0.0,
-                    strength: 0.88,
-                    is_snow_track: is_snow,
-                });
-            }
         }
         self.sync_camera_target(ctx);
         self.step_coupled_physics_stamps(ctx, clamped_dt);
