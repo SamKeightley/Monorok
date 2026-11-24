@@ -7,15 +7,17 @@
 use std::f32::consts::{PI, TAU};
 
 use monorok::{
-    prelude::*, ArtStyleMode, AudioClipId, EngineContext, RuntimeMaterialDesc, RuntimeMeshAsset,
-    SurfaceInteractionStamp, WeatherMode,
+    prelude::*, ArtStyleMode, AudioClipBinding, AudioClipId, EngineContext, RuntimeMaterialDesc,
+    RuntimeMeshAsset, SurfaceInteractionStamp, WeatherMode,
 };
 use monorok_assets::{encode_glb_skinned_scene, ExtractedGlbMesh, GlbPbrMaterial};
+use monorok_audio::{AcousticPortal, AcousticPortalGraph, ReverbZone3D, DEFAULT_SAMPLE_RATE};
+use monorok_ecs::AudioEmitter;
 use monorok_input::InputEvent;
 use monorok_physics::{BodyHandle, ColliderShape, JoltWorld, RigidBodyDesc};
 use monorok_ui::{AccessRole, FlexDirection, Sprite, UiNodeId, UiStyle};
 
-/// Five curated showcase scenes inspired by classic ray-tracing optical benches & dynamic weather.
+/// Six curated showcase scenes: 5 ray-tracing optical/weather benches + 1 subterranean acoustic tunnel lab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShowcasePreset {
     #[default]
@@ -24,15 +26,17 @@ pub enum ShowcasePreset {
     InfiniteMirrorHall = 2,
     TwinSpheresAndCandle = 3,
     WeatherCourtyard = 4,
+    AcousticTunnels = 5,
 }
 
 impl ShowcasePreset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::OpticsAndCornellLab,
         Self::VolumetricLensBeams,
         Self::InfiniteMirrorHall,
         Self::TwinSpheresAndCandle,
         Self::WeatherCourtyard,
+        Self::AcousticTunnels,
     ];
 
     #[must_use]
@@ -43,6 +47,7 @@ impl ShowcasePreset {
             Self::InfiniteMirrorHall => "3 INFINITE MIRRORS",
             Self::TwinSpheresAndCandle => "4 TWIN GLASS & WAX",
             Self::WeatherCourtyard => "5 WEATHER COURTYARD",
+            Self::AcousticTunnels => "6 ACOUSTIC TUNNELS",
         }
     }
 
@@ -53,7 +58,8 @@ impl ShowcasePreset {
             Self::VolumetricLensBeams => Self::InfiniteMirrorHall,
             Self::InfiniteMirrorHall => Self::TwinSpheresAndCandle,
             Self::TwinSpheresAndCandle => Self::WeatherCourtyard,
-            Self::WeatherCourtyard => Self::OpticsAndCornellLab,
+            Self::WeatherCourtyard => Self::AcousticTunnels,
+            Self::AcousticTunnels => Self::OpticsAndCornellLab,
         }
     }
 }
@@ -143,6 +149,18 @@ struct ShowcaseMaterials {
     emerald_velvet: u32,
     subsurface_wax: u32,
     emissive_orb: u32,
+    stone_wall: u32,
+    emissive_cyan: u32,
+    emissive_magenta: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShowcaseAudioClips {
+    steam_hiss: AudioClipId,
+    footstep_cadence: AudioClipId,
+    sonar_beacon: AudioClipId,
+    doppler_drone: AudioClipId,
+    sonar_clap: AudioClipId,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -183,24 +201,36 @@ struct HudWidgetMap {
     btn_rt_refl: Option<UiNodeId>,
     btn_god_rays: Option<UiNodeId>,
     btn_drop_orb: Option<UiNodeId>,
+    btn_door_or_ping: Option<UiNodeId>,
     btn_orbit: Option<UiNodeId>,
     btn_reset: Option<UiNodeId>,
     btn_screenshot: Option<UiNodeId>,
     sliders: Vec<(UiNodeId, SliderParam)>,
 }
 
-/// Interactive 5-scene Monorok v6.0 AAAA Renderer Showcase & Live Visual/Physics Settings Lab (`Game`).
+/// Interactive 6-scene Monorok v6.1 AAAA Renderer & Acoustic Tunnel Propagation Lab (`Game`).
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AaaaInteractiveShowcase {
     preset: ShowcasePreset,
     meshes: ShowcaseMeshes,
     mats: ShowcaseMaterials,
+    audio_clips: ShowcaseAudioClips,
     scene_entities: Vec<Entity>,
     floating_optics: Vec<(Entity, Vec3, f32)>,
     dynamic_lights: Vec<DynamicLightEntry>,
     physics_world: JoltWorld,
     physics_orbs: Vec<PhysicsOrbEntry>,
+    wall_aabbs: Vec<(Vec3, Vec3)>,
+    tunnel_door_open: bool,
+    tunnel_door_entity: Option<Entity>,
+    tunnel_door_body: Option<BodyHandle>,
+    doppler_drone_entity: Option<Entity>,
+    viz_path_orbs: Vec<Entity>,
+    show_acoustic_viz: bool,
+    local_portal_graph: AcousticPortalGraph,
+    last_acoustic_hud: String,
+    music_muted_for_acoustics: bool,
     hud_visible: bool,
     orbit_lights_and_sun: bool,
     sun_azimuth_rad: f32,
@@ -548,6 +578,127 @@ fn build_wood_grain_rgba8(size: u32) -> Vec<u8> {
     out
 }
 
+fn build_stone_masonry_rgba8(size: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((size * size * 4) as usize);
+    let rows = 8u32;
+    let cols = 4u32;
+    let row_px = (size / rows).max(1);
+    let col_px = (size / cols).max(1);
+    for y in 0..size {
+        let row = y / row_px;
+        let ry = y % row_px;
+        let x_shift = if (row & 1) == 1 { col_px / 2 } else { 0 };
+        for x in 0..size {
+            let sx = (x + x_shift) % size;
+            let cx = sx % col_px;
+            let mortar = ry <= 1 || cx <= 1;
+            let hash = ((x.wrapping_mul(73_856_093)) ^ (y.wrapping_mul(19_349_663))) & 31;
+            let grit = (hash as i32) - 15;
+            let base = if mortar {
+                58
+            } else {
+                112 + ((row * 13 + (sx / col_px) * 7) % 24) as i32
+            };
+            let r = (base + grit).clamp(30, 185) as u8;
+            let g = (base + grit - 2).clamp(30, 182) as u8;
+            let b = (base + grit + 4).clamp(34, 192) as u8;
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    out
+}
+
+fn synthesize_showcase_acoustic_clips(ctx: &mut EngineContext) -> ShowcaseAudioClips {
+    let sr = DEFAULT_SAMPLE_RATE;
+
+    // 1. Broadband Steam Valve Hiss (`0.8s` seamless loop, rich `200 Hz .. 16 kHz` spectrum for corner lowpass testing!).
+    let hiss_len = (sr * 0.80) as usize;
+    let mut steam_hiss = Vec::with_capacity(hiss_len);
+    let mut lfsr: u32 = 0xA341_316C;
+    let mut lp_state = 0.0_f32;
+    for i in 0..hiss_len {
+        lfsr ^= lfsr << 13;
+        lfsr ^= lfsr >> 17;
+        lfsr ^= lfsr << 5;
+        let white = ((lfsr & 0xFFFF) as f32 / 32768.0) - 1.0;
+        lp_state = lp_state * 0.35 + white * 0.65;
+        let hp_sizzle = white - lp_state * 0.55;
+        let t = (i as f32) / sr;
+        let pulse = 0.72 + 0.28 * (TAU * 2.5 * t).sin();
+        let pipe_ring = (TAU * 2_450.0 * t).sin() * 0.08 + (TAU * 5_100.0 * t).sin() * 0.05;
+        steam_hiss.push(((hp_sizzle * 0.36 + pipe_ring) * pulse).clamp(-0.85, 0.85));
+    }
+
+    // 2. Heavy Stone-Corridor Boot/Anvil Cadence (`1.1s` loop = 2 crisp steps with gravel transient + sub thud!).
+    let step_len = (sr * 1.10) as usize;
+    let half_step = step_len / 2;
+    let mut footstep_cadence = Vec::with_capacity(step_len);
+    for i in 0..step_len {
+        let local_i = i % half_step;
+        let t = (local_i as f32) / sr;
+        lfsr = lfsr.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let grit = ((lfsr >> 16) as f32 / 32768.0) - 1.0;
+        let click_env = (-t * 58.0).exp();
+        let thud_env = (-t * 19.0).exp();
+        let pitch = if i < half_step { 98.0 } else { 86.0 };
+        let sample = (TAU * pitch * t).sin() * 0.58 * thud_env
+            + (TAU * (pitch * 2.4) * t).sin() * 0.22 * click_env
+            + grit * 0.48 * click_env;
+        footstep_cadence.push(sample.clamp(-0.92, 0.92));
+    }
+
+    // 3. Harmonic Sonar Beacon (`1.25s` loop: `0.26s` broadband ping + `0.99s` pure silence so reverb tail shines!).
+    let sonar_len = (sr * 1.25) as usize;
+    let mut sonar_beacon = Vec::with_capacity(sonar_len);
+    for i in 0..sonar_len {
+        let t = (i as f32) / sr;
+        if t < 0.28 {
+            let env = (-t * 14.5).exp();
+            let transient = (-t * 95.0).exp() * (TAU * 6_400.0 * t).sin() * 0.32;
+            let chord = (TAU * 523.25 * t).sin() * 0.42
+                + (TAU * 1_046.5 * t).sin() * 0.28
+                + (TAU * 2_093.0 * t).sin() * 0.18
+                + (TAU * 4_186.0 * t).sin() * 0.12;
+            sonar_beacon.push(((chord * env) + transient).clamp(-0.92, 0.92));
+        } else {
+            sonar_beacon.push(0.0);
+        }
+    }
+
+    // 4. Patrolling Doppler Chime Drone (`0.50s` seamless harmonic chord: integer cycles over 0.5s!).
+    let drone_len = (sr * 0.50) as usize;
+    let mut doppler_drone = Vec::with_capacity(drone_len);
+    for i in 0..drone_len {
+        let t = (i as f32) / sr;
+        let s = (TAU * 140.0 * t).sin() * 0.34
+            + (TAU * 280.0 * t).sin() * 0.24
+            + (TAU * 560.0 * t).sin() * 0.16
+            + (TAU * 1_120.0 * t).sin() * 0.10
+            + (TAU * 2_240.0 * t).sin() * 0.06;
+        doppler_drone.push(s.clamp(-0.85, 0.85));
+    }
+
+    // 5. One-Shot Acoustic Impulse / Handclap (`0.16s` crisp broadband transient for `F` key slapback testing!).
+    let clap_len = (sr * 0.16) as usize;
+    let mut sonar_clap = Vec::with_capacity(clap_len);
+    for i in 0..clap_len {
+        let t = (i as f32) / sr;
+        lfsr = lfsr.wrapping_mul(22_695_477).wrapping_add(1);
+        let noise = ((lfsr >> 16) as f32 / 32768.0) - 1.0;
+        let burst = ((-t * 72.0).exp() + 0.45 * (-(t - 0.011).max(0.0) * 90.0).exp()) * 0.65;
+        let ping = (TAU * 1_320.0 * t).sin() * (-t * 28.0).exp() * 0.35;
+        sonar_clap.push((noise * burst + ping).clamp(-0.95, 0.95));
+    }
+
+    ShowcaseAudioClips {
+        steam_hiss: ctx.register_audio_pcm_48k(steam_hiss),
+        footstep_cadence: ctx.register_audio_pcm_48k(footstep_cadence),
+        sonar_beacon: ctx.register_audio_pcm_48k(sonar_beacon),
+        doppler_drone: ctx.register_audio_pcm_48k(doppler_drone),
+        sonar_clap: ctx.register_audio_pcm_48k(sonar_clap),
+    }
+}
+
 impl AaaaInteractiveShowcase {
     #[must_use]
     pub const fn active_preset(&self) -> ShowcasePreset {
@@ -714,6 +865,100 @@ impl AaaaInteractiveShowcase {
         });
     }
 
+    fn spawn_static_wall(
+        &mut self,
+        ctx: &mut EngineContext,
+        pos: Vec3,
+        scale: Vec3,
+        mat_slot: u32,
+        record_walk_collider: bool,
+    ) -> (Entity, BodyHandle) {
+        let ent = self.spawn_prop(ctx, pos, Quat::IDENTITY, scale, self.meshes.cube, mat_slot);
+        let half = scale * 0.5;
+        let body = self.physics_world.add_body(RigidBodyDesc {
+            position: pos,
+            velocity: Vec3::ZERO,
+            half_extents: half,
+            inv_mass: 0.0,
+            restitution: 0.45,
+            friction: 0.55,
+        });
+        if record_walk_collider {
+            self.wall_aabbs.push((pos - half, pos + half));
+        }
+        (ent, body)
+    }
+
+    fn spawn_spatial_emitter_beacon(
+        &mut self,
+        ctx: &mut EngineContext,
+        pos: Vec3,
+        clip: AudioClipId,
+        gain_db: f32,
+        attenuation: f32,
+        orb_mat: u32,
+    ) -> Entity {
+        let e = self.spawn_prop(
+            ctx,
+            pos,
+            Quat::IDENTITY,
+            Vec3::splat(0.46),
+            self.meshes.sphere,
+            orb_mat,
+        );
+        ctx.world.audio_emitters.insert(
+            e,
+            AudioEmitter {
+                bus_id: 2, // Sfx bus
+                gain_db,
+                occluded: false,
+                attenuation,
+            },
+        );
+        ctx.world.insert_custom(e, AudioClipBinding(clip));
+        e
+    }
+
+    fn toggle_tunnel_bulkhead_door(&mut self, ctx: &mut EngineContext) {
+        if self.preset != ShowcasePreset::AcousticTunnels {
+            self.fire_sonar_clap(ctx);
+            return;
+        }
+        self.tunnel_door_open = !self.tunnel_door_open;
+        let target_x = if self.tunnel_door_open { 3.15 } else { 0.0 };
+        let door_pos = Vec3::new(target_x, 1.8, -2.5);
+        if let Some(ent) = self.tunnel_door_entity {
+            if let Some(tr) = ctx.world.transforms.get_mut(ent) {
+                tr.position = door_pos;
+            }
+        }
+        if let Some(bh) = self.tunnel_door_body {
+            if let Some(b) = self.physics_world.body_mut(bh) {
+                b.position = door_pos;
+                b.prev_position = door_pos;
+            }
+        }
+        ctx.set_acoustic_portal_open(10, self.tunnel_door_open);
+        let _ = self
+            .local_portal_graph
+            .set_portal_open(10, self.tunnel_door_open);
+        ctx.world.insert_resource(self.physics_world.clone());
+        ctx.play_sfx_3d(
+            AudioClipId::STONE_IMPACT,
+            Vec3::new(0.0, 1.6, -2.5),
+            Vec3::ZERO,
+            -2.0,
+        );
+    }
+
+    fn fire_sonar_clap(&mut self, ctx: &mut EngineContext) {
+        let (sin_p, cos_p) = self.cam_pitch.sin_cos();
+        let (sin_y, cos_y) = self.cam_yaw.sin_cos();
+        let fwd = Vec3::new(sin_y * cos_p, sin_p, -cos_y * cos_p).normalize_or_zero();
+        let src = ctx.environment.camera_eye + fwd * 1.4;
+        ctx.play_sfx_3d(self.audio_clips.sonar_clap, src, Vec3::ZERO, 0.0);
+    }
+
     fn clear_active_scene(&mut self, ctx: &mut EngineContext) {
         for e in self.scene_entities.drain(..) {
             let _ = ctx.world.despawn(e);
@@ -721,7 +966,16 @@ impl AaaaInteractiveShowcase {
         self.floating_optics.clear();
         self.dynamic_lights.clear();
         self.physics_orbs.clear();
+        self.wall_aabbs.clear();
+        self.tunnel_door_entity = None;
+        self.tunnel_door_body = None;
+        self.doppler_drone_entity = None;
+        self.viz_path_orbs.clear();
+        self.local_portal_graph.clear();
+        self.last_acoustic_hud.clear();
         ctx.assets.clear_surface_stamps();
+        ctx.clear_reverb_zones();
+        ctx.set_acoustic_portals(Vec::new());
 
         let mut jolt = JoltWorld::new();
         // Static ground slab with top surface at `y = 0.0`.
@@ -794,10 +1048,342 @@ impl AaaaInteractiveShowcase {
     }
 
     #[allow(clippy::too_many_lines)]
+    fn build_acoustic_tunnels_scene(&mut self, ctx: &mut EngineContext) {
+        ctx.environment.weather_mode = WeatherMode::Clear;
+        ctx.environment.weather_intensity = 0.0;
+        ctx.environment.sky_intensity = 0.06;
+        ctx.environment.sun_illuminance_lux = 0.0;
+        ctx.environment.volumetric_fog_density = 0.009;
+        ctx.environment.god_ray_intensity = 1.25;
+        ctx.environment.camera_eye = Vec3::new(0.0, 1.68, 6.8);
+        ctx.environment.fov_y_degrees = 68.0;
+        self.cam_yaw = 0.0;
+        self.cam_pitch = -0.06;
+        self.tunnel_door_open = false;
+
+        // Floor + Low Corridor Ceiling (`y = 3.6m`) + High North Rotunda Vault Ceiling (`y = 5.6m`).
+        self.spawn_prop(
+            ctx,
+            Vec3::new(0.0, -0.25, -4.5),
+            Quat::IDENTITY,
+            Vec3::new(22.0, 0.5, 28.0),
+            self.meshes.cube,
+            self.mats.checker_floor,
+        );
+        let _ = self.spawn_static_wall(
+            ctx,
+            Vec3::new(0.0, 3.85, 0.2),
+            Vec3::new(20.0, 0.5, 18.0),
+            self.mats.stone_wall,
+            false,
+        );
+        let _ = self.spawn_static_wall(
+            ctx,
+            Vec3::new(0.0, 5.85, -13.5),
+            Vec3::new(20.0, 0.5, 9.8),
+            self.mats.stone_wall,
+            false,
+        );
+        let _ = self.spawn_static_wall(
+            ctx,
+            Vec3::new(0.0, 4.75, -8.8),
+            Vec3::new(20.0, 1.9, 0.5),
+            self.mats.stone_wall,
+            false,
+        );
+
+        // Outer Subterranean Perimeter Walls + North Rotunda Standing Mirror!
+        for (pos, scale) in [
+            (Vec3::new(-9.2, 2.8, -4.5), Vec3::new(0.6, 6.2, 26.5)),
+            (Vec3::new(9.2, 2.8, -4.5), Vec3::new(0.6, 6.2, 26.5)),
+            (Vec3::new(0.0, 2.8, 8.4), Vec3::new(19.0, 6.2, 0.6)),
+            (Vec3::new(0.0, 2.8, -17.4), Vec3::new(19.0, 6.2, 0.6)),
+        ] {
+            let _ = self.spawn_static_wall(ctx, pos, scale, self.mats.stone_wall, true);
+        }
+        self.spawn_prop(
+            ctx,
+            Vec3::new(0.0, 2.5, -16.95),
+            Quat::IDENTITY,
+            Vec3::new(6.8, 4.6, 0.16),
+            self.meshes.cube,
+            self.mats.standing_mirror,
+        );
+
+        // West & East Massive Stone Core Blocks creating 3 parallel subterranean routes:
+        // 1) West L-Bend Maintenance Tunnel (`x = -8.9 .. -4.8`)
+        // 2) Central Spine Observation Tunnel (`x = -1.7 .. +1.7`, gated by Sliding Bulkhead Door!)
+        // 3) East Double-Chicane Baffle Corridor (`x = +4.8 .. +8.9`)
+        let _ = self.spawn_static_wall(
+            ctx,
+            Vec3::new(-3.25, 1.8, -3.4),
+            Vec3::new(3.1, 3.6, 9.8),
+            self.mats.stone_wall,
+            true,
+        );
+        let _ = self.spawn_static_wall(
+            ctx,
+            Vec3::new(3.25, 1.8, -3.4),
+            Vec3::new(3.1, 3.6, 9.8),
+            self.mats.stone_wall,
+            true,
+        );
+
+        // Architectural tunnel ribs along the West Maintenance Tunnel (`x = -8.6` & `x = -5.0`).
+        for z in [1.2_f32, -2.7, -6.6] {
+            self.spawn_prop(
+                ctx,
+                Vec3::new(-8.65, 1.8, z),
+                Quat::IDENTITY,
+                Vec3::new(0.35, 3.6, 0.35),
+                self.meshes.cylinder,
+                self.mats.brushed_steel,
+            );
+        }
+
+        // Staggered Chicane Stone Baffle Walls inside the East Corridor (`2`-bend acoustic weave!).
+        let _ = self.spawn_static_wall(
+            ctx,
+            Vec3::new(5.90, 1.8, 0.2),
+            Vec3::new(2.2, 3.6, 0.55),
+            self.mats.stone_wall,
+            true,
+        );
+        let _ = self.spawn_static_wall(
+            ctx,
+            Vec3::new(7.80, 1.8, -4.2),
+            Vec3::new(2.2, 3.6, 0.55),
+            self.mats.stone_wall,
+            true,
+        );
+
+        // Interactive Central Sliding Acoustic Bulkhead Door (`G` key toggles Open <-> Closed!).
+        let (door_ent, door_bh) = self.spawn_static_wall(
+            ctx,
+            Vec3::new(0.0, 1.8, -2.5),
+            Vec3::new(3.4, 3.6, 0.44),
+            self.mats.copper_reflector,
+            false,
+        );
+        self.tunnel_door_entity = Some(door_ent);
+        self.tunnel_door_body = Some(door_bh);
+
+        // Decorative Glass Acoustic Observation Window beside North Rotunda pedestal!
+        self.spawn_prop(
+            ctx,
+            Vec3::new(0.0, 0.55, -13.0),
+            Quat::IDENTITY,
+            Vec3::new(1.5, 1.1, 1.5),
+            self.meshes.cylinder,
+            self.mats.sculpted_gold,
+        );
+        self.spawn_prop(
+            ctx,
+            Vec3::new(0.0, 1.75, -13.0),
+            Quat::IDENTITY,
+            Vec3::splat(1.15),
+            self.meshes.sphere,
+            self.mats.clear_glass,
+        );
+
+        // Register 3D Acoustic Portals for UTD Wedge Diffraction & Closed-Door Rerouting!
+        let mut portals = vec![
+            AcousticPortal::new(1, Vec3::new(-5.8, 1.5, 2.2), 1.3),
+            AcousticPortal::new(2, Vec3::new(-6.8, 1.5, -3.4), 1.3),
+            AcousticPortal::new(3, Vec3::new(-5.8, 1.5, -8.8), 1.3),
+            AcousticPortal::new(4, Vec3::new(5.8, 1.5, 2.2), 1.3),
+            AcousticPortal::new(5, Vec3::new(8.0, 1.5, 0.2), 0.85),
+            AcousticPortal::new(6, Vec3::new(5.7, 1.5, -4.2), 0.85),
+            AcousticPortal::new(7, Vec3::new(5.8, 1.5, -8.8), 1.3),
+            AcousticPortal::new(10, Vec3::new(0.0, 1.5, -2.5), 1.4),
+            AcousticPortal::new(11, Vec3::new(0.0, 1.5, -8.6), 1.4),
+        ];
+        for p in &mut portals {
+            if p.id == 10 {
+                p.open = self.tunnel_door_open;
+            }
+        }
+        self.local_portal_graph = AcousticPortalGraph::from_portals(portals.clone());
+        ctx.set_acoustic_portals(portals);
+
+        // Register 3 Distinct 3D Reverb Volumes (`Entry Gallery`, `Slapback Tunnels`, `Echo Rotunda`)!
+        ctx.add_reverb_zone(ReverbZone3D {
+            center: Vec3::new(0.0, 1.8, 5.5),
+            half_extents: Vec3::new(8.5, 2.0, 2.8),
+            blend_margin_m: 1.5,
+            wet_mix: 0.34,
+            feedback: 0.70,
+            priority: 1,
+        });
+        ctx.add_reverb_zone(ReverbZone3D {
+            center: Vec3::new(-6.8, 1.8, -2.7),
+            half_extents: Vec3::new(2.2, 1.9, 6.2),
+            blend_margin_m: 1.4,
+            wet_mix: 0.54,
+            feedback: 0.78,
+            priority: 2,
+        });
+        ctx.add_reverb_zone(ReverbZone3D {
+            center: Vec3::new(6.8, 1.8, -2.7),
+            half_extents: Vec3::new(2.2, 1.9, 6.2),
+            blend_margin_m: 1.4,
+            wet_mix: 0.56,
+            feedback: 0.80,
+            priority: 2,
+        });
+        ctx.add_reverb_zone(ReverbZone3D {
+            center: Vec3::new(0.0, 2.8, -13.2),
+            half_extents: Vec3::new(8.8, 3.0, 4.2),
+            blend_margin_m: 2.2,
+            wet_mix: 0.84,
+            feedback: 0.91,
+            priority: 3,
+        });
+
+        // 4 Spatial Sound Propagation Test Sources:
+        // (1) West Tunnel Steam Valve (`(-6.8, 1.4, -2.7)` — broadband hiss for corner lowpass!)
+        let _ = self.spawn_spatial_emitter_beacon(
+            ctx,
+            Vec3::new(-6.8, 1.45, -2.7),
+            self.audio_clips.steam_hiss,
+            -2.5,
+            0.09,
+            self.mats.emissive_cyan,
+        );
+        // (2) East Chicane Echoing Boot/Anvil Cadence (`(6.8, 1.1, -6.2)` — behind 2 stone baffles!)
+        let _ = self.spawn_spatial_emitter_beacon(
+            ctx,
+            Vec3::new(6.8, 1.15, -6.2),
+            self.audio_clips.footstep_cadence,
+            -1.0,
+            0.08,
+            self.mats.emissive_magenta,
+        );
+        // (3) North Rotunda Harmonic Sonar Core (`(0.0, 1.75, -13.0)` — gated by Bulkhead Door `G`!)
+        let _ = self.spawn_spatial_emitter_beacon(
+            ctx,
+            Vec3::new(0.0, 2.55, -13.0),
+            self.audio_clips.sonar_beacon,
+            0.5,
+            0.06,
+            self.mats.emissive_orb,
+        );
+        // (4) Patrolling Cross-Tunnel Doppler Drone (`z = -10.2`, shuttling `-6.5 <-> +6.5`!)
+        let drone = self.spawn_spatial_emitter_beacon(
+            ctx,
+            Vec3::new(0.0, 1.95, -10.2),
+            self.audio_clips.doppler_drone,
+            -4.5,
+            0.08,
+            self.mats.iridescent_scarab,
+        );
+        ctx.world
+            .velocities
+            .insert(drone, Velocity::from_linear(Vec3::ZERO));
+        self.doppler_drone_entity = Some(drone);
+
+        // Pre-spawn 6 glowing 3D Wavefront Path Indicator Orbs (`V` toggles visibility)!
+        for _ in 0..6 {
+            let p_orb = self.spawn_prop(
+                ctx,
+                Vec3::new(0.0, -10.0, 0.0),
+                Quat::IDENTITY,
+                Vec3::splat(0.22),
+                self.meshes.sphere,
+                self.mats.emissive_cyan,
+            );
+            self.viz_path_orbs.push(p_orb);
+        }
+
+        // Atmospheric Subterranean Sconce & Vault Lighting (`ReSTIR DI` + `ReSTIR GI` + Volumetric Shafts)!
+        self.add_point_light(
+            ctx,
+            Vec3::new(0.0, 2.85, 5.2),
+            Vec3::new(1.0, 0.76, 0.42),
+            28.0,
+            15.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        self.add_point_light(
+            ctx,
+            Vec3::new(-6.8, 2.6, 2.5),
+            Vec3::new(0.35, 0.85, 1.0),
+            24.0,
+            14.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        self.add_point_light(
+            ctx,
+            Vec3::new(-6.8, 2.6, -6.5),
+            Vec3::new(0.25, 0.78, 1.0),
+            26.0,
+            14.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        self.add_point_light(
+            ctx,
+            Vec3::new(6.8, 2.6, 2.5),
+            Vec3::new(1.0, 0.55, 0.85),
+            24.0,
+            14.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        self.add_point_light(
+            ctx,
+            Vec3::new(6.8, 2.6, -6.5),
+            Vec3::new(1.0, 0.48, 0.78),
+            26.0,
+            14.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        self.add_point_light(
+            ctx,
+            Vec3::new(0.0, 2.6, -0.5),
+            Vec3::new(1.0, 0.68, 0.30),
+            22.0,
+            12.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        self.add_point_light(
+            ctx,
+            Vec3::new(0.0, 4.4, -12.8),
+            Vec3::new(0.65, 0.88, 1.0),
+            48.0,
+            20.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
     pub fn load_preset(&mut self, ctx: &mut EngineContext, preset: ShowcasePreset) {
         self.clear_active_scene(ctx);
         self.preset = preset;
         ctx.environment.sky_intensity = 0.85;
+        ctx.environment.fov_y_degrees = 60.0;
+
+        if preset == ShowcasePreset::AcousticTunnels {
+            if !self.music_muted_for_acoustics {
+                ctx.stop_music(0.25);
+                self.music_muted_for_acoustics = true;
+            }
+        } else if self.music_muted_for_acoustics {
+            ctx.play_music_loop(AudioClipId::WARM_PAD_LOOP, -10.0, 0.6);
+            self.music_muted_for_acoustics = false;
+        }
 
         match preset {
             ShowcasePreset::OpticsAndCornellLab => {
@@ -1503,7 +2089,13 @@ impl AaaaInteractiveShowcase {
                     0.52,
                 );
             }
+            ShowcasePreset::AcousticTunnels => {
+                self.build_acoustic_tunnels_scene(ctx);
+            }
         }
+
+        // Sync static wall & floor `JoltWorld` into `ctx.world` so `LiveAudioBridge` raycasts every stone wall!
+        ctx.world.insert_resource(self.physics_world.clone());
 
         // Spawn an animated `.glb` rig so hardware deformable `BLAS` refitting runs live alongside!
         let skinned_glb = encode_glb_skinned_scene(
@@ -1760,6 +2352,12 @@ impl AaaaInteractiveShowcase {
                         !ctx.environment.enable_volumetric_god_rays;
                 } else if hit.is_some() && hit == self.hud_map.btn_drop_orb {
                     self.drop_interactive_orb(ctx);
+                } else if hit.is_some() && hit == self.hud_map.btn_door_or_ping {
+                    if self.preset == ShowcasePreset::AcousticTunnels {
+                        self.toggle_tunnel_bulkhead_door(ctx);
+                    } else {
+                        self.fire_sonar_clap(ctx);
+                    }
                 } else if hit.is_some() && hit == self.hud_map.btn_orbit {
                     self.orbit_lights_and_sun = !self.orbit_lights_and_sun;
                 } else if hit.is_some() && hit == self.hud_map.btn_reset {
@@ -1918,7 +2516,21 @@ impl AaaaInteractiveShowcase {
         self.hud_map.btn_drop_orb =
             Some(
                 ctx.ui_tree
-                    .add_child(util_row, AccessRole::Button, "ORB (B)", pill_style, true),
+                    .add_child(util_row, AccessRole::Button, "ORB(B)", pill_style, true),
+            );
+        let door_label = if self.preset == ShowcasePreset::AcousticTunnels {
+            if self.tunnel_door_open {
+                "DR:OPN"
+            } else {
+                "DR:SHT"
+            }
+        } else {
+            "PING"
+        };
+        self.hud_map.btn_door_or_ping =
+            Some(
+                ctx.ui_tree
+                    .add_child(util_row, AccessRole::Button, door_label, pill_style, true),
             );
         self.hud_map.btn_orbit = Some(ctx.ui_tree.add_child(
             util_row,
@@ -1926,7 +2538,7 @@ impl AaaaInteractiveShowcase {
             if self.orbit_lights_and_sun {
                 "ORBIT"
             } else {
-                "PAUSED"
+                "PAUSE"
             },
             pill_style,
             true,
@@ -1934,7 +2546,7 @@ impl AaaaInteractiveShowcase {
         self.hud_map.btn_reset =
             Some(
                 ctx.ui_tree
-                    .add_child(util_row, AccessRole::Button, "RESET", pill_style, true),
+                    .add_child(util_row, AccessRole::Button, "RST", pill_style, true),
             );
         self.hud_map.btn_screenshot =
             Some(
@@ -1954,10 +2566,17 @@ impl AaaaInteractiveShowcase {
             self.hud_map.sliders.push((sid, param));
         }
 
+        let footer_text = if self.preset == ShowcasePreset::AcousticTunnels
+            && !self.last_acoustic_hud.is_empty()
+        {
+            self.last_acoustic_hud.clone()
+        } else {
+            "1-6 SCENE | G DOOR | F PING | V VIZ".to_string()
+        };
         let _ = ctx.ui_tree.add_child(
             panel,
             AccessRole::Label,
-            "RMB LOOK | WASD FLY | B ORB | Y ART",
+            footer_text,
             UiStyle {
                 fixed_height: Some(17.0),
                 ..UiStyle::default()
@@ -2011,8 +2630,11 @@ impl Game for AaaaInteractiveShowcase {
         let checker_rgba =
             build_checkerboard_rgba8(128, 8, [232, 228, 218, 255], [52, 58, 68, 255]);
         let wood_rgba = build_wood_grain_rgba8(128);
+        let stone_rgba = build_stone_masonry_rgba8(128);
         let checker_tex = ctx.assets.register_rgba8_texture(128, 128, checker_rgba);
         let wood_tex = ctx.assets.register_rgba8_texture(128, 128, wood_rgba);
+        let stone_tex = ctx.assets.register_rgba8_texture(128, 128, stone_rgba);
+        let audio_clips = synthesize_showcase_acoustic_clips(ctx);
 
         let sphere_id = ctx.assets.register_mesh(build_uv_sphere_mesh(20, 36, 0.5));
         let lens_id = ctx
@@ -2136,6 +2758,28 @@ impl Game for AaaaInteractiveShowcase {
                     roughness: 0.15,
                     ..RuntimeMaterialDesc::default()
                 }),
+                stone_wall: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [0.84, 0.82, 0.80, 1.0],
+                    roughness: 0.72,
+                    metallic: 0.03,
+                    uv_scale: 4.0,
+                    clearcoat: 0.10,
+                    clearcoat_roughness: 0.25,
+                    albedo_texture: Some(stone_tex),
+                    ..RuntimeMaterialDesc::default()
+                }),
+                emissive_cyan: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [0.30, 0.95, 1.0, 1.0],
+                    emissive: [1.8, 7.5, 9.5],
+                    roughness: 0.18,
+                    ..RuntimeMaterialDesc::default()
+                }),
+                emissive_magenta: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [1.0, 0.35, 0.85, 1.0],
+                    emissive: [8.5, 1.8, 6.8],
+                    roughness: 0.18,
+                    ..RuntimeMaterialDesc::default()
+                }),
             };
 
         ctx.play_music_loop(AudioClipId::WARM_PAD_LOOP, -10.0, 0.8);
@@ -2150,11 +2794,22 @@ impl Game for AaaaInteractiveShowcase {
                 cylinder: cylinder_id,
             },
             mats,
+            audio_clips,
             scene_entities: Vec::new(),
             floating_optics: Vec::new(),
             dynamic_lights: Vec::new(),
             physics_world: JoltWorld::new(),
             physics_orbs: Vec::new(),
+            wall_aabbs: Vec::new(),
+            tunnel_door_open: false,
+            tunnel_door_entity: None,
+            tunnel_door_body: None,
+            doppler_drone_entity: None,
+            viz_path_orbs: Vec::new(),
+            show_acoustic_viz: true,
+            local_portal_graph: AcousticPortalGraph::new(),
+            last_acoustic_hud: String::new(),
+            music_muted_for_acoustics: false,
             hud_visible: true,
             orbit_lights_and_sun: true,
             sun_azimuth_rad: 0.52,
@@ -2173,7 +2828,12 @@ impl Game for AaaaInteractiveShowcase {
             active_drag_slider: None,
             hud_map: HudWidgetMap::default(),
         };
-        showcase.load_preset(ctx, ShowcasePreset::OpticsAndCornellLab);
+        let start_preset = INITIAL_SHOWCASE_PRESET
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or(ShowcasePreset::OpticsAndCornellLab);
+        showcase.load_preset(ctx, start_preset);
         showcase.rebuild_hud_and_handle_ui_input(ctx);
         showcase
     }
@@ -2201,6 +2861,10 @@ impl Game for AaaaInteractiveShowcase {
                 '3' => self.load_preset(ctx, ShowcasePreset::InfiniteMirrorHall),
                 '4' => self.load_preset(ctx, ShowcasePreset::TwinSpheresAndCandle),
                 '5' => self.load_preset(ctx, ShowcasePreset::WeatherCourtyard),
+                '6' => self.load_preset(ctx, ShowcasePreset::AcousticTunnels),
+                'g' => self.toggle_tunnel_bulkhead_door(ctx),
+                'f' => self.fire_sonar_clap(ctx),
+                'v' => self.show_acoustic_viz = !self.show_acoustic_viz,
                 'h' | '\t' => self.hud_visible = !self.hud_visible,
                 'm' => {
                     ctx.environment.weather_mode = ctx.environment.weather_mode.next();
@@ -2269,8 +2933,128 @@ impl Game for AaaaInteractiveShowcase {
             ctx.environment.camera_eye +=
                 move_vec.normalize_or_zero() * (self.fly_speed * boost * clamped_dt);
         }
+
+        // First-person stone tunnel wall sliding & floor/ceiling clamping in Scene 6 (`AcousticTunnels`)!
+        if self.preset == ShowcasePreset::AcousticTunnels && ctx.environment.camera_eye.y < 5.4 {
+            let ceil_limit = if ctx.environment.camera_eye.z < -9.0 {
+                5.15
+            } else {
+                3.15
+            };
+            ctx.environment.camera_eye.y = ctx.environment.camera_eye.y.clamp(0.75, ceil_limit);
+            let player_r = 0.44_f32;
+            let mut all_boxes = self.wall_aabbs.clone();
+            if !self.tunnel_door_open {
+                all_boxes.push((Vec3::new(-1.7, 0.0, -2.72), Vec3::new(1.7, 3.6, -2.28)));
+            }
+            for (bmin, bmax) in all_boxes {
+                let eye = ctx.environment.camera_eye;
+                if eye.y >= bmin.y - 0.2 && eye.y <= bmax.y + 0.2 {
+                    let cx = eye.x.clamp(bmin.x, bmax.x);
+                    let cz = eye.z.clamp(bmin.z, bmax.z);
+                    let dx = eye.x - cx;
+                    let dz = eye.z - cz;
+                    let d2 = dx * dx + dz * dz;
+                    if d2 < player_r * player_r {
+                        let d = d2.sqrt();
+                        if d > 1e-4 {
+                            let push = (player_r - d) / d;
+                            ctx.environment.camera_eye.x += dx * push;
+                            ctx.environment.camera_eye.z += dz * push;
+                        } else {
+                            ctx.environment.camera_eye.z += player_r;
+                        }
+                    }
+                }
+            }
+        }
+
         self.sync_camera_target(ctx);
         self.step_coupled_physics_stamps(ctx, clamped_dt);
+
+        // Step Scene 6 patrolling Doppler drone + live 3D diffracted wavefront path visualization!
+        if self.preset == ShowcasePreset::AcousticTunnels {
+            if let Some(drone) = self.doppler_drone_entity {
+                let omega = 1.35_f32;
+                let amp = 6.2_f32;
+                let x = (self.time_sec * omega).sin() * amp;
+                let vx = (self.time_sec * omega).cos() * (amp * omega);
+                if let Some(tr) = ctx.world.transforms.get_mut(drone) {
+                    tr.position = Vec3::new(x, 1.95, -10.2);
+                }
+                if let Some(vel) = ctx.world.velocities.get_mut(drone) {
+                    vel.linear = Vec3::new(vx, 0.0, 0.0);
+                }
+            }
+
+            let beacon_pos = Vec3::new(0.0, 1.65, -13.0);
+            let prop = self.local_portal_graph.solve_propagation(
+                ctx.environment.camera_eye,
+                right,
+                beacon_pos,
+                |o, d| {
+                    let delta = d - o;
+                    let dist = delta.length();
+                    dist > 0.06
+                        && self
+                            .physics_world
+                            .cast_ray(o, delta / dist, dist - 0.03)
+                            .is_some()
+                },
+            );
+            let door_str = if self.tunnel_door_open { "OPN" } else { "SHT" };
+            self.last_acoustic_hud = format!(
+                "{}HOP {:.0}HZ {:.1}M D:{} (G/F/V)",
+                prop.portal_hops, prop.lowpass_cutoff_hz, prop.path_distance_m, door_str
+            );
+
+            let orb_mat = if prop.sealed {
+                self.mats.crimson_clearcoat
+            } else if prop.portal_hops == 0 {
+                self.mats.emissive_cyan
+            } else if prop.portal_hops == 1 {
+                self.mats.emissive_orb
+            } else {
+                self.mats.emissive_magenta
+            };
+
+            // Distribute the 6 pulsing wavefront orbs along the active polyline `[emitter..portals..listener]`!
+            let total_seg_len = prop
+                .waypoints
+                .windows(2)
+                .map(|w| (w[1] - w[0]).length())
+                .sum::<f32>()
+                .max(0.1);
+            let wave_phase = (self.time_sec * 0.65).fract();
+            for (oi, &orb_ent) in self.viz_path_orbs.iter().enumerate() {
+                if !self.show_acoustic_viz || prop.waypoints.len() < 2 {
+                    if let Some(tr) = ctx.world.transforms.get_mut(orb_ent) {
+                        tr.position.y = -12.0;
+                    }
+                    continue;
+                }
+                let u = ((oi as f32 + wave_phase) / (self.viz_path_orbs.len() as f32))
+                    .clamp(0.04, 0.92);
+                let target_d = u * total_seg_len;
+                let mut acc = 0.0_f32;
+                let mut sample_pt = prop.waypoints[0];
+                for w in prop.waypoints.windows(2) {
+                    let seg = w[1] - w[0];
+                    let slen = seg.length();
+                    if acc + slen >= target_d && slen > 1e-4 {
+                        sample_pt = w[0] + seg * ((target_d - acc) / slen);
+                        break;
+                    }
+                    acc += slen;
+                }
+                if let Some(tr) = ctx.world.transforms.get_mut(orb_ent) {
+                    tr.position = Vec3::new(sample_pt.x, 1.05, sample_pt.z);
+                }
+                if let Some(r) = ctx.world.renderables.get_mut(orb_ent) {
+                    r.material_slot = orb_mat;
+                }
+            }
+        }
 
         if self.orbit_lights_and_sun {
             self.sun_azimuth_rad = (self.sun_azimuth_rad + clamped_dt * 0.16) % TAU;
@@ -2299,10 +3083,13 @@ impl Game for AaaaInteractiveShowcase {
         }
 
         ctx.set_window_title(format!(
-            "Monorok v6.0 AAAA Showcase — {} | {} | {} | [1-5] Scene [M] Weather [Y] Art [B] Orb",
+            "Monorok v6.1 Showcase — {} | {} | [1-6] Scene [G] Door [F] Sonar Ping [V] Acoustic Path [Y] Art",
             self.preset.label(),
-            ctx.environment.weather_mode.label(),
-            ctx.environment.art_style.label(),
+            if self.preset == ShowcasePreset::AcousticTunnels {
+                self.last_acoustic_hud.as_str()
+            } else {
+                ctx.environment.weather_mode.label()
+            },
         ));
 
         self.rebuild_hud_and_handle_ui_input(ctx);
@@ -2318,6 +3105,16 @@ struct GalleryCaptureConfig {
     show_hud: bool,
     warmup_frames: u32,
     out_path: std::path::PathBuf,
+}
+
+static INITIAL_SHOWCASE_PRESET: std::sync::Mutex<Option<ShowcasePreset>> =
+    std::sync::Mutex::new(None);
+
+/// Overrides the starting [`ShowcasePreset`] when launching `AaaaInteractiveShowcase`.
+pub fn set_initial_showcase_preset(preset: Option<ShowcasePreset>) {
+    if let Ok(mut slot) = INITIAL_SHOWCASE_PRESET.lock() {
+        *slot = preset;
+    }
 }
 
 static ACTIVE_GALLERY_CFG: std::sync::Mutex<Option<GalleryCaptureConfig>> =
@@ -2464,6 +3261,15 @@ pub fn render_showcase_gallery(
             false,
             24,
         ),
+        (
+            "showcase_9_acoustic_tunnels_lab.png",
+            ShowcasePreset::AcousticTunnels,
+            None,
+            ArtStyleMode::Physical,
+            None,
+            true,
+            28,
+        ),
     ];
 
     let engine = Engine {
@@ -2496,4 +3302,35 @@ pub fn render_showcase_gallery(
         written.push(out_path);
     }
     Ok(written)
+}
+
+/// Renders a single `1600×900` preview PNG of [`ShowcasePreset::AcousticTunnels`] to `out_path`.
+///
+/// # Errors
+/// Returns an error string if off-screen window creation or PNG writing fails.
+pub fn render_acoustic_tunnels_preview(out_path: &std::path::Path) -> Result<(), String> {
+    if let Ok(mut slot) = ACTIVE_GALLERY_CFG.lock() {
+        *slot = Some(GalleryCaptureConfig {
+            preset: ShowcasePreset::AcousticTunnels,
+            weather_override: None,
+            art_style: ArtStyleMode::Physical,
+            dof_override: None,
+            show_hud: true,
+            warmup_frames: 28,
+            out_path: out_path.to_path_buf(),
+        });
+    }
+    let engine = Engine {
+        window: monorok_platform::WindowConfig {
+            title: "Monorok v6.1 — Acoustic Tunnels Preview".to_string(),
+            width: 1600,
+            height: 900,
+            borderless_fullscreen: false,
+            dpi_scale_percent: 100,
+            hdr_scrgb: false,
+        },
+        fixed_dt_nanos: FixedClock::HZ_60_NANOS,
+    };
+    let _ = engine.run_windowed::<GalleryCaptureRunner>(false, Some(29))?;
+    Ok(())
 }

@@ -5,13 +5,18 @@
 //! circular sample delay line, 4-line Hadamard FDN reverb, 3D listener spatialization,
 //! multi-bus submixing, and true-peak limiting.
 
+pub mod propagation;
 pub mod spatial_graph;
 pub mod voices;
 
+pub use propagation::{
+    AcousticPortal, AcousticPortalGraph, AcousticPropagationResult, MAX_ACOUSTIC_PORTALS,
+};
 pub use spatial_graph::{
     compute_doppler_pitch_ratio, compute_multi_ray_obstruction, evaluate_reverb_zones,
     sample_hermite_4pt, synthesize_builtin_sfx_bank, AudioListener3d, LookaheadTruePeakLimiter,
-    ReverbZone3D, SidechainCompressor, SpatialAudioGraph, SpatialVoiceDesc, SPEED_OF_SOUND_MPS,
+    ReverbZone3D, SidechainCompressor, SpatialAudioGraph, SpatialVoiceDesc, TunnelSlapbackDelay,
+    SPEED_OF_SOUND_MPS,
 };
 pub use voices::{AudioCommand, AudioCommandQueue, PlayVoiceDesc, VoicePool, MAX_HARDWARE_VOICES};
 
