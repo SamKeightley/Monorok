@@ -3,7 +3,10 @@
 //! matching `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`, `REN-M03`, `REN-M07`, `REN-M08`, `REN-H02`..`REN-H06`).
 
 use monorok_core::{Mat4, Vec3};
-pub use monorok_rhi::{GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, WeatherMode};
+pub use monorok_rhi::{
+    pack_material_optical_flags, AaaaArtStyleMode, GpuAaaaFrameUniforms, GpuAaaaMaterial,
+    GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, WeatherMode,
+};
 
 /// Display tonemapping curve selected in [`AaaaPostProcessConfig`] (`REN-004`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

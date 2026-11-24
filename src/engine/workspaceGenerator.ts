@@ -106,7 +106,7 @@ pub struct ActionMap {
 }`,
   },
   {
-    name: 'monorok-jolt',
+    name: 'monorok-physics',
     layer: 'safe_core',
     safetyPolicy: '#![forbid(unsafe_code)]',
     estimatedLoc: 24600,
@@ -293,7 +293,7 @@ pub fn build_meshlets(positions: &[[f32; 3]], indices: &[u32]) -> Vec<MeshletClu
     safetyPolicy: '#![forbid(unsafe_code)]',
     estimatedLoc: 3200,
     unsafeLines: 0,
-    deps: ['monorok-core', 'monorok-jolt'],
+    deps: ['monorok-core', 'monorok-physics'],
     responsibility:
       'Bit-exact input recorder, frame-hash divergence detector, and automated CI regression harness for all games built on Monorok.',
     invariantNote: 'Verifies identical physics & gameplay FNV-1a hashes across Windows, Linux, and macOS.',
@@ -517,7 +517,7 @@ export function generateCargoWorkspaceToml(config: WorkspaceConfig): string {
   if (config.backends.dx12) engineMembers.push('crates/monorok-rhi-dx12');
   if (config.backends.vulkan) engineMembers.push('crates/monorok-rhi-vk');
   if (config.backends.metal) engineMembers.push('crates/monorok-rhi-metal');
-  if (config.subsystems.joltPhysics) engineMembers.push('crates/monorok-jolt');
+  if (config.subsystems.joltPhysics) engineMembers.push('crates/monorok-physics');
   if (config.subsystems.spatialAudio) engineMembers.push('crates/monorok-audio');
   if (config.subsystems.deterministicReplay) engineMembers.push('crates/monorok-replay');
   if (config.subsystems.editorTools) engineMembers.push('crates/monorok-studio');
@@ -562,7 +562,7 @@ monorok-input = { path = "crates/monorok-input" }
 monorok-rhi = { path = "crates/monorok-rhi" }
 monorok-render = { path = "crates/monorok-render" }${
     config.subsystems.joltPhysics
-      ? '\nmonorok-jolt = { path = "crates/monorok-jolt" }'
+      ? '\nmonorok-physics = { path = "crates/monorok-physics" }'
       : ''
   }${
     config.subsystems.spatialAudio

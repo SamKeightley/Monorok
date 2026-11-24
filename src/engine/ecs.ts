@@ -600,7 +600,7 @@ pub struct Transform {
 
 #[derive(Copy, Clone, Debug)]
 pub struct PhysicsBody {
-    pub handle: monorok_jolt::BodyHandle,
+    pub handle: monorok_physics::BodyHandle,
     pub mass: f32,
     pub restitution: f32,
     pub sleeping: bool,

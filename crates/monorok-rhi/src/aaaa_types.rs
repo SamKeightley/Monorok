@@ -103,6 +103,81 @@ impl WeatherMode {
     }
 }
 
+/// Signature Monorok artistic & photorealistic resolve modes applied atop full hardware ray-traced
+/// GI, caustics, and specular reflections (`Pass 2` in `shaders/aaaa_pbr_gi_post.slang`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AaaaArtStyleMode {
+    /// Crisp zero-smear photorealistic ray-traced resolve.
+    #[default]
+    Physical = 0,
+    /// Anisotropic 4-sector Kuwahara painterly brushstroke resolve (*Kyprianidis et al. 2009*).
+    PainterlyKuwahara = 1,
+    /// Stylized cel-banded luminance + depth/normal ink outlines preserving real RT bounce & caustics.
+    PhysicalCelInk = 2,
+    /// 16-bit blue-noise ordered dither + dark-fantasy quantized palette (*Daggerfall* / *Signalis* aesthetic).
+    RetroBlueNoiseDither = 3,
+}
+
+impl AaaaArtStyleMode {
+    pub const ALL: [Self; 4] = [
+        Self::Physical,
+        Self::PainterlyKuwahara,
+        Self::PhysicalCelInk,
+        Self::RetroBlueNoiseDither,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Physical => "PHYSICAL AAAA",
+            Self::PainterlyKuwahara => "PAINTERLY OIL",
+            Self::PhysicalCelInk => "CEL + RT INK",
+            Self::RetroBlueNoiseDither => "16BIT DITHER",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Physical => Self::PainterlyKuwahara,
+            Self::PainterlyKuwahara => Self::PhysicalCelInk,
+            Self::PhysicalCelInk => Self::RetroBlueNoiseDither,
+            Self::RetroBlueNoiseDither => Self::Physical,
+        }
+    }
+}
+
+/// Packs per-material highlight (`bit 0`), Belcour-Barla thin-film iridescence intensity (`bits 8..=15`),
+/// film thickness `200..800 nm` (`bits 16..=23`), and Cauchy spectral dispersion (`bits 24..=31`)
+/// into `GpuAaaaMaterial::tiles[3]` without increasing the 80-byte material footprint.
+#[must_use]
+pub fn pack_material_optical_flags(
+    selected_highlight: bool,
+    thin_film_iridescence: f32,
+    thin_film_thickness_nm: f32,
+    spectral_dispersion: f32,
+) -> u32 {
+    let sel = u32::from(selected_highlight);
+    let irid = (thin_film_iridescence.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let thick_norm =
+        ((thin_film_thickness_nm.clamp(200.0, 800.0) - 200.0) / 600.0 * 255.0).round() as u32;
+    let disp = (spectral_dispersion.clamp(0.0, 1.0) * 255.0).round() as u32;
+    sel | ((irid & 0xFF) << 8) | ((thick_norm & 0xFF) << 16) | ((disp & 0xFF) << 24)
+}
+
+/// 32-byte `#[repr(C, align(16))]` coupled `monorok-physics` -> GPU surface interaction stamp
+/// driving live 3D water/puddle wave packets (with photon caustics!) and snow compression tracks.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuPhysicsSurfaceStamp {
+    /// `xyz` = world-space contact position, `w` = outer influence radius in meters.
+    pub pos_radius: [f32; 4],
+    /// `x` = age in seconds, `y` = normalized impulse `[0, 1]`, `z` = kind (`0.0` = ripple, `1.0` = snow track), `w` = pad.
+    pub age_strength_kind: [f32; 4],
+}
+
+const _: () = assert!(size_of::<GpuPhysicsSurfaceStamp>() == 32);
+
 /// 80-byte `#[repr(C, align(16))]` multi-lobe Disney/glTF 2.0 material matching `GpuAaaaMaterial`
 /// in `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`, `REN-M03`).
 #[repr(C, align(16))]

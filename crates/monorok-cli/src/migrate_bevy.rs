@@ -202,12 +202,12 @@ const MIGRATION_RULES: &[(MigrationDomain, &str, &str)] = &[
     (
         MigrationDomain::AvianPhysics,
         "CollisionLayers",
-        "monorok_jolt::CollisionLayers { memberships, filters } (PHY-005)",
+        "monorok_physics::CollisionLayers { memberships, filters } (PHY-005)",
     ),
     (
         MigrationDomain::AvianPhysics,
         "Sensor",
-        "monorok_jolt::Sensor + CollisionEvent::{Started, Persisting, Ended} (PHY-005)",
+        "monorok_physics::Sensor + CollisionEvent::{Started, Persisting, Ended} (PHY-005)",
     ),
     (
         MigrationDomain::AvianPhysics,

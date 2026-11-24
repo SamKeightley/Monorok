@@ -55,12 +55,13 @@ pub(crate) mod imp {
     const VK_QUEUE_COMPUTE_BIT: u32 = 0x0000_0002;
     const VK_QUEUE_TRANSFER_BIT: u32 = 0x0000_0004;
 
-    const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x0000_0002;
-    const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
+    pub(crate) const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x0000_0002;
+    pub(crate) const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
     pub(crate) const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x0000_0001;
 
     const VK_SEMAPHORE_TYPE_TIMELINE: u32 = 1;
     const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: u32 = 0x0000_0010;
+    pub(crate) const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x0000_0002;
     pub(crate) const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x0000_0020;
     const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
     const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0000_0002;
@@ -119,8 +120,8 @@ pub(crate) mod imp {
     pub(crate) const STYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
     pub(crate) const STYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
     pub(crate) const STYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
-    const STYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
-    const STYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
+    pub(crate) const STYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
+    pub(crate) const STYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
     pub(crate) const STYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
     pub(crate) const STYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
     pub(crate) const STYPE_MEMORY_BARRIER: u32 = 46;
@@ -345,20 +346,28 @@ pub(crate) mod imp {
     }
 
     #[repr(C)]
-    struct VkCommandPoolCreateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
-        queue_family_index: u32,
+    pub(crate) struct VkCommandPoolCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) queue_family_index: u32,
     }
 
     #[repr(C)]
-    struct VkCommandBufferAllocateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        command_pool: VkCommandPool,
-        level: u32,
-        command_buffer_count: u32,
+    pub(crate) struct VkCommandBufferAllocateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) command_pool: VkCommandPool,
+        pub(crate) level: u32,
+        pub(crate) command_buffer_count: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct VkBufferCopy {
+        pub(crate) src_offset: u64,
+        pub(crate) dst_offset: u64,
+        pub(crate) size: u64,
     }
 
     #[repr(C)]
@@ -777,16 +786,17 @@ pub(crate) mod imp {
             unsafe extern "system" fn(VkDevice, u32, *const VkFence, u32, u64) -> VkResult,
         pub(crate) reset_fences:
             unsafe extern "system" fn(VkDevice, u32, *const VkFence) -> VkResult,
-        create_command_pool: unsafe extern "system" fn(
+        pub(crate) create_command_pool: unsafe extern "system" fn(
             VkDevice,
             *const VkCommandPoolCreateInfo,
             *const c_void,
             *mut VkCommandPool,
         ) -> VkResult,
-        destroy_command_pool: unsafe extern "system" fn(VkDevice, VkCommandPool, *const c_void),
+        pub(crate) destroy_command_pool:
+            unsafe extern "system" fn(VkDevice, VkCommandPool, *const c_void),
         pub(crate) reset_command_pool:
             unsafe extern "system" fn(VkDevice, VkCommandPool, u32) -> VkResult,
-        allocate_command_buffers: unsafe extern "system" fn(
+        pub(crate) allocate_command_buffers: unsafe extern "system" fn(
             VkDevice,
             *const VkCommandBufferAllocateInfo,
             *mut VkCommandBuffer,
@@ -935,6 +945,15 @@ pub(crate) mod imp {
             u32,
             *const VkImageSubresourceRange,
         ),
+        pub(crate) cmd_copy_buffer: unsafe extern "system" fn(
+            VkCommandBuffer,
+            VkBuffer,
+            VkBuffer,
+            u32,
+            *const VkBufferCopy,
+        ),
+        pub(crate) cmd_fill_buffer:
+            unsafe extern "system" fn(VkCommandBuffer, VkBuffer, u64, u64, u32),
         pub(crate) cmd_copy_buffer_to_image: unsafe extern "system" fn(
             VkCommandBuffer,
             VkBuffer,
@@ -1017,7 +1036,7 @@ pub(crate) mod imp {
         physical_device: VkPhysicalDevice,
         pub(crate) device: VkDevice,
         pub(crate) queue: VkQueue,
-        queue_family_index: u32,
+        pub(crate) queue_family_index: u32,
         mem_props: VkPhysicalDeviceMemoryProperties,
         pub(crate) command_pool: VkCommandPool,
         pub(crate) command_buffer: VkCommandBuffer,
@@ -1754,6 +1773,8 @@ pub(crate) mod imp {
                     cmd_dispatch: load_dev_fn(gdpa, dev, c"vkCmdDispatch")?,
                     cmd_pipeline_barrier: load_dev_fn(gdpa, dev, c"vkCmdPipelineBarrier")?,
                     cmd_clear_color_image: load_dev_fn(gdpa, dev, c"vkCmdClearColorImage")?,
+                    cmd_copy_buffer: load_dev_fn(gdpa, dev, c"vkCmdCopyBuffer")?,
+                    cmd_fill_buffer: load_dev_fn(gdpa, dev, c"vkCmdFillBuffer")?,
                     cmd_copy_buffer_to_image: load_dev_fn(gdpa, dev, c"vkCmdCopyBufferToImage")?,
                     create_query_pool: load_dev_fn(gdpa, dev, c"vkCreateQueryPool")?,
                     destroy_query_pool: load_dev_fn(gdpa, dev, c"vkDestroyQueryPool")?,
@@ -1893,6 +1914,264 @@ pub(crate) mod imp {
                 }
             }
             Ok((buf, mem))
+        }
+
+        /// Allocates a pure `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` VRAM buffer (falling back to
+        /// host-visible on unified-memory iGPUs), uploading `init_data` via staging `vkCmdCopyBuffer`
+        /// or zeroing on GPU via `vkCmdFillBuffer` (`GPU-005`).
+        #[allow(clippy::too_many_lines)]
+        pub(crate) fn create_device_local_buffer(
+            &self,
+            size_bytes: u64,
+            usage: u32,
+            init_data: Option<&[u8]>,
+            zero_fill_if_none: bool,
+        ) -> Result<(VkBuffer, VkDeviceMemory), RhiError> {
+            let aligned_size = (size_bytes.max(16) + 15) & !15;
+            let buf_ci = VkBufferCreateInfo {
+                s_type: STYPE_BUFFER_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                size: aligned_size,
+                usage: usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                sharing_mode: 0,
+                queue_family_index_count: 0,
+                p_queue_family_indices: null(),
+            };
+            let mut buf: VkBuffer = 0;
+            // SAFETY: Creates `DEVICE_LOCAL` buffer on `self.device`.
+            if unsafe {
+                (self.dev_fns.create_buffer)(
+                    self.device,
+                    addr_of!(buf_ci),
+                    null(),
+                    addr_of_mut!(buf),
+                )
+            } != VK_SUCCESS
+            {
+                return Err(RhiError::OutOfDeviceMemory);
+            }
+            let mut reqs = VkMemoryRequirements::default();
+            // SAFETY: Queries VRAM memory requirements for `buf`.
+            unsafe {
+                (self.dev_fns.get_buffer_memory_requirements)(self.device, buf, addr_of_mut!(reqs));
+            }
+            let Some(mem_type) = self.find_device_or_host_mem_type(reqs.memory_type_bits) else {
+                // SAFETY: Cleans up `buf` if no suitable memory heap exists.
+                unsafe {
+                    (self.dev_fns.destroy_buffer)(self.device, buf, null());
+                }
+                return Err(RhiError::OutOfDeviceMemory);
+            };
+            let alloc_info = VkMemoryAllocateInfo {
+                s_type: STYPE_MEMORY_ALLOCATE_INFO,
+                p_next: null(),
+                allocation_size: reqs.size,
+                memory_type_index: mem_type,
+            };
+            let mut mem: VkDeviceMemory = 0;
+            // SAFETY: Allocates `DEVICE_LOCAL` memory and binds at offset 0.
+            unsafe {
+                if (self.dev_fns.allocate_memory)(
+                    self.device,
+                    addr_of!(alloc_info),
+                    null(),
+                    addr_of_mut!(mem),
+                ) != VK_SUCCESS
+                {
+                    (self.dev_fns.destroy_buffer)(self.device, buf, null());
+                    return Err(RhiError::OutOfDeviceMemory);
+                }
+                let _ = (self.dev_fns.bind_buffer_memory)(self.device, buf, mem, 0);
+            }
+
+            if let Some(bytes) = init_data {
+                if !bytes.is_empty() {
+                    let copy_len = (bytes.len() as u64).min(aligned_size);
+                    let (stage_buf, stage_mem) = self.create_host_buffer(
+                        copy_len,
+                        crate::vk_rt::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                        Some(&bytes[..copy_len as usize]),
+                    )?;
+                    let region = VkBufferCopy {
+                        src_offset: 0,
+                        dst_offset: 0,
+                        size: copy_len,
+                    };
+                    let begin = VkCommandBufferBeginInfo {
+                        s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                        p_next: null(),
+                        flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                        p_inheritance_info: null(),
+                    };
+                    let submit = VkSubmitInfo {
+                        s_type: STYPE_SUBMIT_INFO,
+                        p_next: null(),
+                        wait_semaphore_count: 0,
+                        p_wait_semaphores: null(),
+                        p_wait_dst_stage_mask: null(),
+                        command_buffer_count: 1,
+                        p_command_buffers: addr_of!(self.command_buffer),
+                        signal_semaphore_count: 0,
+                        p_signal_semaphores: null(),
+                    };
+                    // SAFETY: Uploads staging buffer into `DEVICE_LOCAL` VRAM buffer via `vkCmdCopyBuffer`.
+                    unsafe {
+                        let _ =
+                            (self.dev_fns.reset_command_pool)(self.device, self.command_pool, 0);
+                        let _ = (self.dev_fns.begin_command_buffer)(
+                            self.command_buffer,
+                            addr_of!(begin),
+                        );
+                        (self.dev_fns.cmd_copy_buffer)(
+                            self.command_buffer,
+                            stage_buf,
+                            buf,
+                            1,
+                            addr_of!(region),
+                        );
+                        let _ = (self.dev_fns.end_command_buffer)(self.command_buffer);
+                        let _ = (self.dev_fns.queue_submit)(self.queue, 1, addr_of!(submit), 0);
+                        let _ = (self.dev_fns.queue_wait_idle)(self.queue);
+                        (self.dev_fns.destroy_buffer)(self.device, stage_buf, null());
+                        (self.dev_fns.free_memory)(self.device, stage_mem, null());
+                    }
+                }
+            } else if zero_fill_if_none {
+                let begin = VkCommandBufferBeginInfo {
+                    s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    p_inheritance_info: null(),
+                };
+                let submit = VkSubmitInfo {
+                    s_type: STYPE_SUBMIT_INFO,
+                    p_next: null(),
+                    wait_semaphore_count: 0,
+                    p_wait_semaphores: null(),
+                    p_wait_dst_stage_mask: null(),
+                    command_buffer_count: 1,
+                    p_command_buffers: addr_of!(self.command_buffer),
+                    signal_semaphore_count: 0,
+                    p_signal_semaphores: null(),
+                };
+                // SAFETY: Zeroes `DEVICE_LOCAL` VRAM buffer via `vkCmdFillBuffer` with zero CPU heap allocation.
+                unsafe {
+                    let _ = (self.dev_fns.reset_command_pool)(self.device, self.command_pool, 0);
+                    let _ =
+                        (self.dev_fns.begin_command_buffer)(self.command_buffer, addr_of!(begin));
+                    (self.dev_fns.cmd_fill_buffer)(self.command_buffer, buf, 0, aligned_size, 0);
+                    let _ = (self.dev_fns.end_command_buffer)(self.command_buffer);
+                    let _ = (self.dev_fns.queue_submit)(self.queue, 1, addr_of!(submit), 0);
+                    let _ = (self.dev_fns.queue_wait_idle)(self.queue);
+                }
+            }
+            Ok((buf, mem))
+        }
+
+        /// Allocates a persistently mapped `HOST_VISIBLE | HOST_COHERENT` ring upload buffer (optionally
+        /// BDA-addressable for `TLAS` instance uploads) mapped once at creation so per-frame uploads
+        /// perform a single `memcpy` with zero `vkMapMemory`/`vkAllocateMemory` calls (`GPU-005`).
+        pub(crate) fn create_persistent_mapped_buffer(
+            &self,
+            size_bytes: u64,
+            usage: u32,
+            bda_rt: Option<&crate::vk_rt::RtExtensionFns>,
+        ) -> Result<(VkBuffer, VkDeviceMemory, usize, u64), RhiError> {
+            let cap = size_bytes.max(64);
+            let eff_usage = if bda_rt.is_some() {
+                usage | crate::vk_rt::VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+            } else {
+                usage
+            };
+            let buf_ci = VkBufferCreateInfo {
+                s_type: STYPE_BUFFER_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                size: cap,
+                usage: eff_usage,
+                sharing_mode: 0,
+                queue_family_index_count: 0,
+                p_queue_family_indices: null(),
+            };
+            let mut buf: VkBuffer = 0;
+            // SAFETY: Creates host-visible upload buffer.
+            if unsafe {
+                (self.dev_fns.create_buffer)(
+                    self.device,
+                    addr_of!(buf_ci),
+                    null(),
+                    addr_of_mut!(buf),
+                )
+            } != VK_SUCCESS
+            {
+                return Err(RhiError::OutOfDeviceMemory);
+            }
+            let mut reqs = VkMemoryRequirements::default();
+            // SAFETY: Queries buffer memory requirements.
+            unsafe {
+                (self.dev_fns.get_buffer_memory_requirements)(self.device, buf, addr_of_mut!(reqs));
+            }
+            let Some(mem_type) = self.find_host_visible_mem_type(reqs.memory_type_bits) else {
+                // SAFETY: Cleans up `buf` if host-visible memory is unavailable.
+                unsafe {
+                    (self.dev_fns.destroy_buffer)(self.device, buf, null());
+                }
+                return Err(RhiError::OutOfDeviceMemory);
+            };
+            let flags_info = crate::vk_rt::VkMemoryAllocateFlagsInfo {
+                s_type: crate::vk_rt::STYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                p_next: null(),
+                flags: crate::vk_rt::VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+                device_mask: 0,
+            };
+            let alloc_info = VkMemoryAllocateInfo {
+                s_type: STYPE_MEMORY_ALLOCATE_INFO,
+                p_next: if bda_rt.is_some() {
+                    addr_of!(flags_info).cast::<c_void>()
+                } else {
+                    null()
+                },
+                allocation_size: reqs.size,
+                memory_type_index: mem_type,
+            };
+            let mut mem: VkDeviceMemory = 0;
+            let mut mapped: *mut c_void = null_mut();
+            // SAFETY: Allocates, binds, persistently maps, and zeroes host-coherent upload buffer.
+            unsafe {
+                if (self.dev_fns.allocate_memory)(
+                    self.device,
+                    addr_of!(alloc_info),
+                    null(),
+                    addr_of_mut!(mem),
+                ) != VK_SUCCESS
+                {
+                    (self.dev_fns.destroy_buffer)(self.device, buf, null());
+                    return Err(RhiError::OutOfDeviceMemory);
+                }
+                let _ = (self.dev_fns.bind_buffer_memory)(self.device, buf, mem, 0);
+                if (self.dev_fns.map_memory)(self.device, mem, 0, cap, 0, addr_of_mut!(mapped))
+                    != VK_SUCCESS
+                    || mapped.is_null()
+                {
+                    (self.dev_fns.destroy_buffer)(self.device, buf, null());
+                    (self.dev_fns.free_memory)(self.device, mem, null());
+                    return Err(RhiError::BackendInitFailed);
+                }
+                std::ptr::write_bytes(mapped.cast::<u8>(), 0, cap as usize);
+            }
+            let dev_addr = if let Some(rt) = bda_rt {
+                let bda_info = crate::vk_rt::VkBufferDeviceAddressInfo {
+                    s_type: crate::vk_rt::STYPE_BUFFER_DEVICE_ADDRESS_INFO,
+                    p_next: null(),
+                    buffer: buf,
+                };
+                // SAFETY: Queries BDA virtual address for `buf`.
+                unsafe { (rt.get_buf_addr)(self.device, addr_of!(bda_info)) }
+            } else {
+                0
+            };
+            Ok((buf, mem, mapped as usize, dev_addr))
         }
 
         fn destroy_swapchain_state(&mut self) {

@@ -52,7 +52,8 @@ use crate::vk_rt::{
     VK_BUILD_AS_MODE_UPDATE_KHR, VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
     VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
     VK_FORMAT_R32G32B32_SFLOAT, VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR,
-    VK_GEOMETRY_TYPE_INSTANCES_KHR, VK_GEOMETRY_TYPE_TRIANGLES_KHR, VK_INDEX_TYPE_UINT32,
+    VK_GEOMETRY_OPAQUE_BIT_KHR, VK_GEOMETRY_TYPE_INSTANCES_KHR, VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+    VK_INDEX_TYPE_UINT32,
 };
 use crate::{GpuFullscreenRtView, GpuRtMeshAsset, GpuRtMeshInstance};
 
@@ -711,12 +712,306 @@ pub(crate) fn upload_rgba8_sampled_atlas(
     Ok((img, img_mem, view, sampler))
 }
 
+/// Uploads a multi-mip (`2×2` box-filtered up to `5` mip levels without crossing power-of-two
+/// `tile_px` tile boundaries!) `VkImage` + trilinear `VkSampler` for ray-cone mipmapped PBR sampling.
 #[allow(clippy::too_many_lines)]
+pub(crate) fn upload_mipmapped_rgba8_sampled_atlas(
+    hw: &VulkanHardwareRuntime,
+    atlas_w: u32,
+    atlas_h: u32,
+    tile_px: u32,
+    atlas_rgba8: &[u8],
+) -> Result<(VkImage, VkDeviceMemory, VkImageView, VkSampler, u32), RhiError> {
+    let base_bytes = (atlas_w as usize) * (atlas_h as usize) * 4;
+    if atlas_w == 0 || atlas_h == 0 || atlas_rgba8.len() < base_bytes {
+        return Err(RhiError::InvalidDescriptorSlot);
+    }
+
+    // Generate `2×2` box-filtered mip chain stopping while per-tile size remains `>= 16 px`
+    // so adjacent tiles never bleed across grid boundaries.
+    let mut mip_blobs: Vec<(u32, u32, Vec<u8>)> =
+        vec![(atlas_w, atlas_h, atlas_rgba8[..base_bytes].to_vec())];
+    let mut cur_tile = tile_px.max(16);
+    while mip_blobs.len() < 5 && cur_tile >= 32 {
+        let (pw, ph, ref prev) = mip_blobs[mip_blobs.len() - 1];
+        if pw < 2 || ph < 2 || pw % 2 != 0 || ph % 2 != 0 {
+            break;
+        }
+        let nw = pw / 2;
+        let nh = ph / 2;
+        let mut next = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let p00 = (((y * 2) * pw + (x * 2)) * 4) as usize;
+                let p10 = (((y * 2) * pw + (x * 2 + 1)) * 4) as usize;
+                let p01 = (((y * 2 + 1) * pw + (x * 2)) * 4) as usize;
+                let p11 = (((y * 2 + 1) * pw + (x * 2 + 1)) * 4) as usize;
+                let dst = ((y * nw + x) * 4) as usize;
+                for c in 0..4usize {
+                    let sum = u32::from(prev[p00 + c])
+                        + u32::from(prev[p10 + c])
+                        + u32::from(prev[p01 + c])
+                        + u32::from(prev[p11 + c]);
+                    next[dst + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        mip_blobs.push((nw, nh, next));
+        cur_tile /= 2;
+    }
+
+    let mip_levels = mip_blobs.len() as u32;
+    let total_stage_bytes: usize = mip_blobs.iter().map(|(_, _, b)| b.len()).sum();
+    let mut packed_stage = Vec::with_capacity(total_stage_bytes);
+    let mut copy_regions = Vec::with_capacity(mip_blobs.len());
+    for (mip_idx, &(mw, mh, ref bytes)) in mip_blobs.iter().enumerate() {
+        let offset = packed_stage.len() as u64;
+        packed_stage.extend_from_slice(bytes);
+        copy_regions.push(VkBufferImageCopy {
+            buffer_offset: offset,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: VkImageSubresourceLayers {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                mip_level: mip_idx as u32,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+            image_extent: VkExtent3D {
+                width: mw,
+                height: mh,
+                depth: 1,
+            },
+        });
+    }
+
+    let (stage_buf, stage_mem) = hw.create_host_buffer(
+        packed_stage.len() as u64,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        Some(&packed_stage),
+    )?;
+
+    let img_ci = VkImageCreateInfo {
+        s_type: STYPE_IMAGE_CREATE_INFO,
+        p_next: null(),
+        flags: 0,
+        image_type: 1,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        extent: VkExtent3D {
+            width: atlas_w,
+            height: atlas_h,
+            depth: 1,
+        },
+        mip_levels,
+        array_layers: 1,
+        samples: 1,
+        tiling: 0,
+        usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        sharing_mode: 0,
+        queue_family_index_count: 0,
+        p_queue_family_indices: null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+
+    let mut img: VkImage = 0;
+    let mut img_mem: VkDeviceMemory = 0;
+    let mut view: VkImageView = 0;
+    let mut sampler: VkSampler = 0;
+
+    // SAFETY: Creates multi-mip `DEVICE_LOCAL` 2D `VkImage`, uploads all mip levels in one transfer,
+    // transitions to `SHADER_READ_ONLY_OPTIMAL`, and creates trilinear `VkSampler`.
+    unsafe {
+        if (hw.dev_fns.create_image)(hw.device, addr_of!(img_ci), null(), addr_of_mut!(img))
+            != VK_SUCCESS
+        {
+            (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
+            (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+        let mut reqs = VkMemoryRequirements::default();
+        (hw.dev_fns.get_image_memory_requirements)(hw.device, img, addr_of_mut!(reqs));
+        let Some(mem_ty) = hw.find_device_or_host_mem_type(reqs.memory_type_bits) else {
+            (hw.dev_fns.destroy_image)(hw.device, img, null());
+            (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
+            (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        let alloc_ci = VkMemoryAllocateInfo {
+            s_type: STYPE_MEMORY_ALLOCATE_INFO,
+            p_next: null(),
+            allocation_size: reqs.size,
+            memory_type_index: mem_ty,
+        };
+        if (hw.dev_fns.allocate_memory)(
+            hw.device,
+            addr_of!(alloc_ci),
+            null(),
+            addr_of_mut!(img_mem),
+        ) != VK_SUCCESS
+        {
+            (hw.dev_fns.destroy_image)(hw.device, img, null());
+            (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
+            (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+        let _ = (hw.dev_fns.bind_image_memory)(hw.device, img, img_mem, 0);
+
+        let range = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: mip_levels,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let to_dst = VkImageMemoryBarrier {
+            s_type: STYPE_IMAGE_MEMORY_BARRIER,
+            p_next: null(),
+            src_access_mask: 0,
+            dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            src_queue_family_index: u32::MAX,
+            dst_queue_family_index: u32::MAX,
+            image: img,
+            subresource_range: range,
+        };
+        let to_shader = VkImageMemoryBarrier {
+            s_type: STYPE_IMAGE_MEMORY_BARRIER,
+            p_next: null(),
+            src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+            old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            src_queue_family_index: u32::MAX,
+            dst_queue_family_index: u32::MAX,
+            image: img,
+            subresource_range: range,
+        };
+
+        let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
+        let begin = VkCommandBufferBeginInfo {
+            s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: null(),
+        };
+        let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
+        (hw.dev_fns.cmd_pipeline_barrier)(
+            hw.command_buffer,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0,
+            0,
+            null(),
+            0,
+            null(),
+            1,
+            addr_of!(to_dst),
+        );
+        (hw.dev_fns.cmd_copy_buffer_to_image)(
+            hw.command_buffer,
+            stage_buf,
+            img,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            copy_regions.len() as u32,
+            copy_regions.as_ptr(),
+        );
+        (hw.dev_fns.cmd_pipeline_barrier)(
+            hw.command_buffer,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0,
+            0,
+            null(),
+            0,
+            null(),
+            1,
+            addr_of!(to_shader),
+        );
+        let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
+        let submit = VkSubmitInfo {
+            s_type: STYPE_SUBMIT_INFO,
+            p_next: null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: null(),
+            p_wait_dst_stage_mask: null(),
+            command_buffer_count: 1,
+            p_command_buffers: addr_of!(hw.command_buffer),
+            signal_semaphore_count: 0,
+            p_signal_semaphores: null(),
+        };
+        let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
+        let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
+
+        (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
+        (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
+
+        let view_ci = VkImageViewCreateInfo {
+            s_type: STYPE_IMAGE_VIEW_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            image: img,
+            view_type: 1,
+            format: VK_FORMAT_R8G8B8A8_UNORM,
+            components: [0, 0, 0, 0],
+            subresource_range: range,
+        };
+        let _ = (hw.dev_fns.create_image_view)(
+            hw.device,
+            addr_of!(view_ci),
+            null(),
+            addr_of_mut!(view),
+        );
+        let samp_ci = VkSamplerCreateInfo {
+            s_type: STYPE_SAMPLER_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            mag_filter: 1,
+            min_filter: 1,
+            mipmap_mode: 1, // VK_SAMPLER_MIPMAP_MODE_LINEAR
+            address_mode_u: 0,
+            address_mode_v: 0,
+            address_mode_w: 0,
+            mip_lod_bias: 0.0,
+            anisotropy_enable: 0,
+            max_anisotropy: 1.0,
+            compare_enable: 0,
+            compare_op: 0,
+            min_lod: 0.0,
+            max_lod: (mip_levels.saturating_sub(1)) as f32,
+            border_color: 0,
+            unnormalized_coordinates: 0,
+        };
+        let _ = (hw.dev_fns.create_sampler)(
+            hw.device,
+            addr_of!(samp_ci),
+            null(),
+            addr_of_mut!(sampler),
+        );
+    }
+
+    Ok((img, img_mem, view, sampler, mip_levels))
+}
+
 pub(crate) fn build_persistent_blas(
     hw: &VulkanHardwareRuntime,
     rt: &RtExtensionFns,
     mesh: &GpuRtMeshAsset,
     deformable: bool,
+    first_vtx: u32,
+    first_tri: u32,
+) -> Result<PersistentBlasEntry, RhiError> {
+    build_persistent_blas_ex(hw, rt, mesh, deformable, false, first_vtx, first_tri)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn build_persistent_blas_ex(
+    hw: &VulkanHardwareRuntime,
+    rt: &RtExtensionFns,
+    mesh: &GpuRtMeshAsset,
+    deformable: bool,
+    opaque_geometry: bool,
     first_vtx: u32,
     first_tri: u32,
 ) -> Result<PersistentBlasEntry, RhiError> {
@@ -767,7 +1062,11 @@ pub(crate) fn build_persistent_blas(
                 transform_data: 0,
             },
         },
-        flags: 0,
+        flags: if opaque_geometry {
+            VK_GEOMETRY_OPAQUE_BIT_KHR
+        } else {
+            0
+        },
     };
     let build_flags = if deformable {
         VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR

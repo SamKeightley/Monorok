@@ -10,7 +10,7 @@ const SAFE_CRATES = [
   'crates/monorok-ecs',
   'crates/monorok-scene',
   'crates/monorok-input',
-  'crates/monorok-jolt',
+  'crates/monorok-physics',
   'crates/monorok-ai',
   'crates/monorok-audio',
   'crates/monorok-assets',

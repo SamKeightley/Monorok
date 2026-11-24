@@ -16,6 +16,6 @@ Monorok delivers Unreal Engine 5–class modern GPU architecture (virtualized me
 | **TSR** (Temporal Super Resolution) | `FsrTemporalUpscaler` (`EASU` + 3x3 `YCoCg` variance clipping + `RCAS`) |
 | **Material Editor** -> HLSL | `MaterialGraph` (`monorok-shader`) -> modular **Slang** -> SPIR-V 1.5 / DXIL / MSL |
 | **Render Dependency Graph (RDG)** | `FrameGraph` (dead-pass culling, automatic transitions + UAV hazards, transient VRAM aliasing) |
-| **Chaos Physics** | Deterministic 6-DOF `monorok-jolt` (`Mat3` inertia, joints, `CharacterController`, spatial queries) |
+| **Chaos Physics** | Deterministic 6-DOF `monorok-physics` (`Mat3` inertia, joints, `CharacterController`, spatial queries) |
 | **MetaSounds** / Spatial Audio | `monorok-audio` (Woodworth spherical-head ITD delay panner, Butterworth occlusion, Hadamard FDN reverb) |
 | **Unreal Editor** + Play-in-Editor (PIE) | `monorok-cli studio` (`StudioEditor` 3D gizmos, Undo/Redo, Inspector, `< 1 ms` PIE restore) |

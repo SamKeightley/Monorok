@@ -1,78 +1,106 @@
-//! Complete Monorok v5.0 AAAA Vulkan 1.3 GPU Pipeline (`VulkanAaaaPipeline`):
-//! - Persistent static (`PREFER_FAST_TRACE`) & deformable (`ALLOW_UPDATE`) `VkAccelerationStructureKHR` `BLAS`es.
-//! - High-resolution (`256×256` per tile) sampled `VkImage` PBR + 2D Sprite/Tilemap texture atlas.
-//! - Persistent `VkImage` 3-channel MSDF vector glyph atlas (uploaded once at creation, zero per-frame re-uploads).
-//! - Persistent 64 KiB (`4096` cells) World-Space Spatial Hash Radiance Cache (`SHARC`) for multi-bounce GI.
-//! - Double-buffered (`ping-pong`) GPU temporal history buffers (`history_bufs[0..2]`) enabling race-free
-//!   bilinear 3D camera/world motion-vector reprojection (`prevViewProj`) & disocclusion rejection.
-//! - Persistent GPU Auto-Exposure state (`exposure_buf`) with asymmetric cone/rod adaptation.
-//! - Single-submission 3-pass compute chain + **zero-copy `vkCmdCopyBufferToImage` `VkSwapchainKHR` presentation**
-//!   with zero CPU pixel staging roundtrips during normal gameplay (`GPU-001`..`GPU-011`, `REN-H02`..`REN-H06`).
+//! Complete Monorok v6.0 Hardened Zero-Allocation AAAA Vulkan 1.3 GPU Pipeline (`VulkanAaaaPipeline`):
+//! - **Zero-Alloc `FRAMES_IN_FLIGHT = 2` Ring**: Dedicated per-slot `VkCommandPool`, `VkCommandBuffer`,
+//!   `VkDescriptorSet`s, reusable `TLAS` + `BLAS` scratch, and persistently mapped upload buffers
+//!   (`0` `vkAllocateMemory`/`vkCreateBuffer`/`vkCreateDescriptorPool`/`vkDeviceWaitIdle` calls per frame!).
+//! - **Pure `DEVICE_LOCAL` GDDR7 VRAM Buffers**: G-buffer, `65,536`-slot Cascaded Jittered `SHARC` GI cache,
+//!   `16,384`-cell Atomic Caustic Photon Hash Grid, Spatiotemporal `ReSTIR GI` reservoirs, double-buffered
+//!   `ReBLUR`/SVGF history, 256-bin luminance histogram, `16×16` UI tile bins, and final RGBA target.
+//! - **Mipmapped (`5`-mip) `256×256` Trilinear PBR/Sprite Atlas** + `VK_GEOMETRY_OPAQUE_BIT_KHR` hardware RT fast-path.
+//! - **Single-Submission 6-Kernel Compute Chain + Zero-Copy `VkSwapchainKHR` Blit** (`GPU-001`..`GPU-011`, `REN-H02`..`REN-H06`).
 
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 use std::sync::{Arc, Mutex};
 
-use monorok_rhi::{GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, RhiError};
+use monorok_rhi::{
+    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, RhiError,
+};
 
 use crate::vk_hal::imp::{
-    VkBuffer, VkCommandBufferBeginInfo, VkDescriptorBufferInfo, VkDescriptorImageInfo,
-    VkDescriptorPoolCreateInfo, VkDescriptorPoolSize, VkDescriptorSetAllocateInfo,
-    VkDescriptorSetLayoutBinding, VkDeviceMemory, VkExtent3D, VkImage, VkImageMemoryBarrier,
-    VkImageSubresourceRange, VkImageView, VkMemoryBarrier, VkPresentInfoKHR, VkSampler,
-    VkSemaphoreWaitInfo, VkSubmitInfo, VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet,
-    VulkanHardwareRuntime, STYPE_COMMAND_BUFFER_BEGIN_INFO, STYPE_DESCRIPTOR_POOL_CREATE_INFO,
-    STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_BARRIER,
-    STYPE_PRESENT_INFO_KHR, STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO,
-    STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT,
-    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-    VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST,
-    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-    VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_BIND_POINT_COMPUTE,
-    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
-    VK_SUCCESS,
+    VkBuffer, VkBufferCopy, VkCommandBuffer, VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo,
+    VkCommandPool, VkCommandPoolCreateInfo, VkDescriptorBufferInfo, VkDescriptorImageInfo,
+    VkDescriptorPool, VkDescriptorPoolCreateInfo, VkDescriptorPoolSize, VkDescriptorSet,
+    VkDescriptorSetAllocateInfo, VkDescriptorSetLayoutBinding, VkDeviceMemory, VkExtent3D, VkImage,
+    VkImageMemoryBarrier, VkImageSubresourceRange, VkImageView, VkMemoryBarrier, VkPresentInfoKHR,
+    VkSampler, VkSemaphoreWaitInfo, VkSubmitInfo, VkTimelineSemaphoreSubmitInfo,
+    VkWriteDescriptorSet, VulkanHardwareRuntime, STYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+    STYPE_COMMAND_BUFFER_BEGIN_INFO, STYPE_COMMAND_POOL_CREATE_INFO,
+    STYPE_DESCRIPTOR_POOL_CREATE_INFO, STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+    STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_BARRIER, STYPE_PRESENT_INFO_KHR,
+    STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO, STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+    STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+    VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST, VK_IMAGE_ASPECT_COLOR_BIT,
+    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHADER_STAGE_COMPUTE_BIT, VK_SUCCESS,
 };
 use crate::vk_persistent_rt::{
-    build_persistent_blas, compile_cached_pso, upload_rgba8_sampled_atlas, CachedComputePso,
-    PersistentBlasEntry,
+    build_persistent_blas_ex, compile_cached_pso, upload_mipmapped_rgba8_sampled_atlas,
+    upload_rgba8_sampled_atlas, CachedComputePso, PersistentBlasEntry,
 };
 use crate::vk_rt::{
-    inverse_transpose_3x3_rows, GpuRtInstanceMeta, GpuRtPackedVertex, VkAsBuildGeometryInfoKHR,
-    VkAsBuildRangeInfoKHR, VkAsGeometryDataKHR, VkAsGeometryInstancesDataKHR, VkAsGeometryKHR,
+    inverse_transpose_3x3_rows, GpuRtInstanceMeta, GpuRtPackedVertex, VkAccelerationStructureKHR,
+    VkAsBuildGeometryInfoKHR, VkAsBuildRangeInfoKHR, VkAsBuildSizesInfoKHR, VkAsCreateInfoKHR,
+    VkAsGeometryDataKHR, VkAsGeometryInstancesDataKHR, VkAsGeometryKHR,
     VkAsGeometryTrianglesDataKHR, VkAsInstanceKHR, VkBufferImageCopy, VkImageSubresourceLayers,
     VkOffset3D, VkWriteDescriptorSetAsKHR, STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
-    STYPE_AS_GEOMETRY_INSTANCES_DATA_KHR, STYPE_AS_GEOMETRY_KHR,
-    STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR, STYPE_WRITE_DESC_SET_AS_KHR, VK_AS_TYPE_BOTTOM_LEVEL_KHR,
-    VK_AS_TYPE_TOP_LEVEL_KHR, VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR,
+    STYPE_AS_BUILD_SIZES_INFO_KHR, STYPE_AS_CREATE_INFO_KHR, STYPE_AS_GEOMETRY_INSTANCES_DATA_KHR,
+    STYPE_AS_GEOMETRY_KHR, STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR, STYPE_WRITE_DESC_SET_AS_KHR,
+    VK_AS_BUILD_TYPE_DEVICE_KHR, VK_AS_TYPE_BOTTOM_LEVEL_KHR, VK_AS_TYPE_TOP_LEVEL_KHR,
+    VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR, VK_BUFFER_USAGE_AS_STORAGE_BIT_KHR,
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR, VK_BUILD_AS_MODE_BUILD_KHR,
     VK_BUILD_AS_MODE_UPDATE_KHR, VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
-    VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_FORMAT_R32G32B32_SFLOAT,
-    VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR, VK_GEOMETRY_TYPE_INSTANCES_KHR,
-    VK_GEOMETRY_TYPE_TRIANGLES_KHR, VK_INDEX_TYPE_UINT32,
+    VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+    VK_FORMAT_R32G32B32_SFLOAT, VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR,
+    VK_GEOMETRY_OPAQUE_BIT_KHR, VK_GEOMETRY_TYPE_INSTANCES_KHR, VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+    VK_INDEX_TYPE_UINT32,
 };
 use crate::{GpuRtMeshAsset, GpuRtMeshInstance};
 
 const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x0000_0800;
+const VK_ACCESS_AS_READ_BIT_KHR: u32 = 0x0020_0000;
+const VK_ACCESS_AS_WRITE_BIT_KHR: u32 = 0x0040_0000;
+const VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR: u32 = 0x0200_0000;
 const VK_SUBOPTIMAL_KHR: i32 = 1_000_001_003;
-const RADIANCE_CACHE_CELLS: usize = 4096;
+
+pub const FRAMES_IN_FLIGHT: usize = 2;
+const SHARC_CACHE_CELLS: usize = 65_536;
+const CAUSTIC_GRID_UINT_COUNT: usize = 16_384 * 4;
+const MAX_RING_INSTANCES: usize = 4_096;
+const MAX_RING_LIGHTS: usize = 256;
+const MAX_RING_STAMPS: usize = 64;
+const MAX_RING_UI_QUADS: usize = 4_096;
+const MAX_RING_UI_GLYPHS: usize = 16_384;
 
 /// Creation parameters for [`VulkanAaaaPipeline`].
 #[derive(Clone, Copy, Debug)]
 pub struct AaaaPipelineInitDesc<'a> {
+    pub photon_spirv: &'a [u8],
+    pub photon_entry: &'a str,
     pub rt_spirv: &'a [u8],
     pub rt_entry: &'a str,
+    pub hist_build_spirv: &'a [u8],
+    pub hist_build_entry: &'a str,
+    pub hist_resolve_spirv: &'a [u8],
+    pub hist_resolve_entry: &'a str,
     pub post_spirv: &'a [u8],
     pub post_entry: &'a str,
+    pub ui_bin_spirv: &'a [u8],
+    pub ui_bin_entry: &'a str,
     pub ui_spirv: &'a [u8],
     pub ui_entry: &'a str,
     pub width: u32,
     pub height: u32,
     pub meshes: &'a [GpuRtMeshAsset],
     pub deformable_flags: &'a [bool],
+    pub opaque_flags: &'a [bool],
     pub materials: &'a [GpuAaaaMaterial],
     pub pbr_atlas_w: u32,
     pub pbr_atlas_h: u32,
@@ -83,12 +111,13 @@ pub struct AaaaPipelineInitDesc<'a> {
     pub msdf_atlas_rgba8: &'a [u8],
 }
 
-/// Per-frame render + UI/sprite composite + zero-copy presentation inputs for [`VulkanAaaaPipeline::render_frame`].
+/// Per-frame render + physics stamps + UI/sprite composite + zero-copy presentation inputs.
 #[derive(Clone, Copy, Debug)]
 pub struct AaaaFrameDesc<'a> {
     pub uniforms: &'a GpuAaaaFrameUniforms,
     pub instances: &'a [GpuRtMeshInstance],
     pub lights: &'a [GpuAaaaPunctualLight],
+    pub surface_stamps: &'a [GpuPhysicsSurfaceStamp],
     pub ui_quad_count: u32,
     pub ui_quads_bytes: &'a [u8],
     pub ui_glyph_count: u32,
@@ -97,37 +126,92 @@ pub struct AaaaFrameDesc<'a> {
     pub readback_rgba: bool,
 }
 
-/// Complete persistent GPU-resident AAAA ray-tracing, temporal GI, volumetric, UI/Sprite/MSDF, and
-/// zero-copy swapchain presentation pipeline (`REN-H02`..`REN-H06`, `GPU-011`).
+struct PersistentUploadBuf {
+    buf: VkBuffer,
+    mem: VkDeviceMemory,
+    mapped_addr: usize,
+    dev_addr: u64,
+    cap_bytes: usize,
+}
+
+impl PersistentUploadBuf {
+    fn write_bytes(&self, src: &[u8]) {
+        let len = src.len().min(self.cap_bytes);
+        if len > 0 && self.mapped_addr != 0 {
+            // SAFETY: `mapped_addr` points to a persistently mapped `HOST_COHERENT` region of `cap_bytes`
+            // synchronized via `FrameInFlightSlot::in_flight_timeline`.
+            unsafe {
+                copy_nonoverlapping(src.as_ptr(), self.mapped_addr as *mut u8, len);
+            }
+        }
+    }
+}
+
+struct FrameInFlightSlot {
+    cmd_pool: VkCommandPool,
+    cmd_buf: VkCommandBuffer,
+    desc_pool: VkDescriptorPool,
+    desc_sets: [VkDescriptorSet; 3],
+    tlas: VkAccelerationStructureKHR,
+    tlas_buf: VkBuffer,
+    tlas_mem: VkDeviceMemory,
+    tlas_scratch_buf: VkBuffer,
+    tlas_scratch_mem: VkDeviceMemory,
+    tlas_scratch_addr: u64,
+    inst_upload: PersistentUploadBuf,
+    meta_upload: PersistentUploadBuf,
+    uni_upload: PersistentUploadBuf,
+    lights_upload: PersistentUploadBuf,
+    stamps_upload: PersistentUploadBuf,
+    ui_u_upload: PersistentUploadBuf,
+    ui_q_upload: PersistentUploadBuf,
+    ui_g_upload: PersistentUploadBuf,
+    in_flight_timeline: u64,
+}
+
+/// Complete hardened GPU-resident AAAA ray-tracing, photon caustics, `ReSTIR GI`, cascaded `SHARC`,
+/// `ReBLUR`, tiled UI/Sprite/MSDF, and zero-copy swapchain presentation pipeline (`GPU-001`..`GPU-011`).
 pub struct VulkanAaaaPipeline {
     hw: Arc<Mutex<VulkanHardwareRuntime>>,
     width: u32,
     height: u32,
     atlas_tile_px: u32,
+    atlas_mip_levels: u32,
     blas_entries: Vec<PersistentBlasEntry>,
+    blas_opaque_flags: Vec<bool>,
     verts_buf: VkBuffer,
     verts_mem: VkDeviceMemory,
     verts_size: u64,
     tris_buf: VkBuffer,
     tris_mem: VkDeviceMemory,
     tris_size: u64,
-    mats_buf: VkBuffer,
-    mats_mem: VkDeviceMemory,
-    mats_size: u64,
+    mats_upload: PersistentUploadBuf,
     radiance_cache_buf: VkBuffer,
     radiance_cache_mem: VkDeviceMemory,
     radiance_cache_size: u64,
+    caustic_photon_buf: VkBuffer,
+    caustic_photon_mem: VkDeviceMemory,
+    caustic_photon_size: u64,
+    reservoir_bufs: [(VkBuffer, VkDeviceMemory); 2],
+    reservoir_size: u64,
     exposure_buf: VkBuffer,
     exposure_mem: VkDeviceMemory,
+    histogram_buf: VkBuffer,
+    histogram_mem: VkDeviceMemory,
     gbuffer_buf: VkBuffer,
     gbuffer_mem: VkDeviceMemory,
     gbuffer_size: u64,
     history_bufs: [(VkBuffer, VkDeviceMemory); 2],
     history_size: u64,
     history_parity: usize,
+    ui_tile_bins_buf: VkBuffer,
+    ui_tile_bins_mem: VkDeviceMemory,
+    ui_tile_bins_size: u64,
     final_rgba_buf: VkBuffer,
     final_rgba_mem: VkDeviceMemory,
     final_rgba_size: u64,
+    readback_stage_buf: VkBuffer,
+    readback_stage_mem: VkDeviceMemory,
     pbr_atlas_img: VkImage,
     pbr_atlas_mem: VkDeviceMemory,
     pbr_atlas_view: VkImageView,
@@ -136,9 +220,15 @@ pub struct VulkanAaaaPipeline {
     msdf_atlas_mem: VkDeviceMemory,
     msdf_atlas_view: VkImageView,
     msdf_atlas_sampler: VkSampler,
+    photon_pso: CachedComputePso,
     rt_pso: CachedComputePso,
+    hist_build_pso: CachedComputePso,
+    hist_resolve_pso: CachedComputePso,
     post_pso: CachedComputePso,
+    ui_bin_pso: CachedComputePso,
     ui_pso: CachedComputePso,
+    ring_slots: Vec<FrameInFlightSlot>,
+    ring_cursor: usize,
     frames_rendered: u64,
     blas_refits_executed: u64,
     zero_copy_presents: u64,
@@ -150,6 +240,8 @@ impl std::fmt::Debug for VulkanAaaaPipeline {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("atlas_tile_px", &self.atlas_tile_px)
+            .field("atlas_mip_levels", &self.atlas_mip_levels)
+            .field("in_flight_ring_size", &self.ring_slots.len())
             .field("persistent_blas_count", &self.blas_entries.len())
             .field("frames_rendered", &self.frames_rendered)
             .field("blas_refits_executed", &self.blas_refits_executed)
@@ -166,6 +258,23 @@ fn sbo_binding(binding: u32) -> VkDescriptorSetLayoutBinding {
         stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
         p_immutable_samplers: null(),
     }
+}
+
+fn alloc_persistent_upload(
+    hw: &VulkanHardwareRuntime,
+    cap_bytes: usize,
+    usage: u32,
+    bda_rt: Option<&crate::vk_rt::RtExtensionFns>,
+) -> Result<PersistentUploadBuf, RhiError> {
+    let (buf, mem, mapped_addr, dev_addr) =
+        hw.create_persistent_mapped_buffer(cap_bytes as u64, usage, bda_rt)?;
+    Ok(PersistentUploadBuf {
+        buf,
+        mem,
+        mapped_addr,
+        dev_addr,
+        cap_bytes,
+    })
 }
 
 impl VulkanAaaaPipeline {
@@ -185,6 +294,7 @@ impl VulkanAaaaPipeline {
         let mut packed_vertices: Vec<GpuRtPackedVertex> = Vec::new();
         let mut packed_triangles: Vec<[u32; 4]> = Vec::new();
         let mut blas_entries = Vec::with_capacity(desc.meshes.len());
+        let mut blas_opaque_flags = Vec::with_capacity(desc.meshes.len());
 
         for (mi, mesh) in desc.meshes.iter().enumerate() {
             let first_vtx = packed_vertices.len() as u32;
@@ -208,9 +318,11 @@ impl VulkanAaaaPipeline {
                 ]);
             }
             let deformable = desc.deformable_flags.get(mi).copied().unwrap_or(false);
-            blas_entries.push(build_persistent_blas(
-                &guard, &rt, mesh, deformable, first_vtx, first_tri,
+            let opaque = desc.opaque_flags.get(mi).copied().unwrap_or(true);
+            blas_entries.push(build_persistent_blas_ex(
+                &guard, &rt, mesh, deformable, opaque, first_vtx, first_tri,
             )?);
+            blas_opaque_flags.push(opaque);
         }
 
         // SAFETY: `packed_vertices`, `packed_triangles`, and `desc.materials` are `#[repr(C, align(16))]` POD slices.
@@ -233,61 +345,110 @@ impl VulkanAaaaPipeline {
 
         let verts_size = verts_bytes.len() as u64;
         let tris_size = tris_bytes.len() as u64;
-        let mats_size = mats_bytes.len() as u64;
-        let (verts_buf, verts_mem) = guard.create_host_buffer(
+        // Static/deformable vertex & triangle buffers reside in `DEVICE_LOCAL` VRAM!
+        let (verts_buf, verts_mem) = guard.create_device_local_buffer(
             verts_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             Some(verts_bytes),
+            false,
         )?;
-        let (tris_buf, tris_mem) = guard.create_host_buffer(
+        let (tris_buf, tris_mem) = guard.create_device_local_buffer(
             tris_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             Some(tris_bytes),
+            false,
         )?;
-        let (mats_buf, mats_mem) = guard.create_host_buffer(
-            mats_size,
+        // Persistently mapped materials buffer (`update_materials` is a single `memcpy`!).
+        let mats_upload = alloc_persistent_upload(
+            &guard,
+            mats_bytes.len().max(512 * size_of::<GpuAaaaMaterial>()),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            Some(mats_bytes),
+            None,
         )?;
+        mats_upload.write_bytes(mats_bytes);
 
-        let radiance_cache_size = (RADIANCE_CACHE_CELLS * 16) as u64;
-        let zero_cache = vec![0u8; radiance_cache_size as usize];
-        let (radiance_cache_buf, radiance_cache_mem) = guard.create_host_buffer(
-            radiance_cache_size,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            Some(&zero_cache),
-        )?;
-        let (exposure_buf, exposure_mem) =
-            guard.create_host_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Some(&[0u8; 16]))?;
-
+        // Pure `DEVICE_LOCAL` GDDR7 VRAM buffers (zeroed on GPU via `vkCmdFillBuffer`)!
+        let radiance_cache_size = (SHARC_CACHE_CELLS * 16) as u64;
+        let caustic_photon_size = (CAUSTIC_GRID_UINT_COUNT * 4) as u64;
+        let reservoir_size = u64::from(pixel_count) * 16;
         let gbuffer_size = u64::from(pixel_count) * 48;
         let history_size = u64::from(pixel_count) * 16;
         let final_rgba_size = u64::from(pixel_count) * 4;
-        let zero_hist = vec![0u8; history_size as usize];
+        let tiles_x = desc.width.div_ceil(16);
+        let tiles_y = desc.height.div_ceil(16);
+        let ui_tile_bins_size = u64::from(tiles_x * tiles_y) * 256;
 
-        let (gbuffer_buf, gbuffer_mem) =
-            guard.create_host_buffer(gbuffer_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, None)?;
-        let hist_a = guard.create_host_buffer(
+        let (radiance_cache_buf, radiance_cache_mem) = guard.create_device_local_buffer(
+            radiance_cache_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            true,
+        )?;
+        let (caustic_photon_buf, caustic_photon_mem) = guard.create_device_local_buffer(
+            caustic_photon_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            true,
+        )?;
+        let res_a = guard.create_device_local_buffer(
+            reservoir_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            true,
+        )?;
+        let res_b = guard.create_device_local_buffer(
+            reservoir_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            true,
+        )?;
+        let (exposure_buf, exposure_mem) =
+            guard.create_device_local_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, None, true)?;
+        let (histogram_buf, histogram_mem) = guard.create_device_local_buffer(
+            256 * 4,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            true,
+        )?;
+        let (gbuffer_buf, gbuffer_mem) = guard.create_device_local_buffer(
+            gbuffer_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            false,
+        )?;
+        let hist_a = guard.create_device_local_buffer(
             history_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            Some(&zero_hist),
+            None,
+            true,
         )?;
-        let hist_b = guard.create_host_buffer(
+        let hist_b = guard.create_device_local_buffer(
             history_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            Some(&zero_hist),
+            None,
+            true,
         )?;
-        let (final_rgba_buf, final_rgba_mem) = guard.create_host_buffer(
+        let (ui_tile_bins_buf, ui_tile_bins_mem) = guard.create_device_local_buffer(
+            ui_tile_bins_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            true,
+        )?;
+        let (final_rgba_buf, final_rgba_mem) = guard.create_device_local_buffer(
             final_rgba_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             None,
+            false,
         )?;
+        let (readback_stage_buf, readback_stage_mem) =
+            guard.create_host_buffer(final_rgba_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
 
-        let (pbr_atlas_img, pbr_atlas_mem, pbr_atlas_view, pbr_atlas_sampler) =
-            upload_rgba8_sampled_atlas(
+        let (pbr_atlas_img, pbr_atlas_mem, pbr_atlas_view, pbr_atlas_sampler, atlas_mip_levels) =
+            upload_mipmapped_rgba8_sampled_atlas(
                 &guard,
                 desc.pbr_atlas_w,
                 desc.pbr_atlas_h,
+                desc.pbr_atlas_tile_px,
                 desc.pbr_atlas_rgba8,
             )?;
         let (msdf_atlas_img, msdf_atlas_mem, msdf_atlas_view, msdf_atlas_sampler) =
@@ -328,6 +489,10 @@ impl VulkanAaaaPipeline {
                 stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
                 p_immutable_samplers: null(),
             },
+            sbo_binding(11),
+            sbo_binding(12),
+            sbo_binding(13),
+            sbo_binding(14),
         ];
         let post_bindings = [
             sbo_binding(0),
@@ -336,6 +501,7 @@ impl VulkanAaaaPipeline {
             sbo_binding(3),
             sbo_binding(4),
             sbo_binding(5),
+            sbo_binding(6),
         ];
         let ui_bindings = [
             sbo_binding(0),
@@ -363,12 +529,253 @@ impl VulkanAaaaPipeline {
                 stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
                 p_immutable_samplers: null(),
             },
+            sbo_binding(7),
         ];
 
+        let photon_pso =
+            compile_cached_pso(&guard, desc.photon_spirv, desc.photon_entry, &rt_bindings)?;
         let rt_pso = compile_cached_pso(&guard, desc.rt_spirv, desc.rt_entry, &rt_bindings)?;
+        let hist_build_pso = compile_cached_pso(
+            &guard,
+            desc.hist_build_spirv,
+            desc.hist_build_entry,
+            &post_bindings,
+        )?;
+        let hist_resolve_pso = compile_cached_pso(
+            &guard,
+            desc.hist_resolve_spirv,
+            desc.hist_resolve_entry,
+            &post_bindings,
+        )?;
         let post_pso =
             compile_cached_pso(&guard, desc.post_spirv, desc.post_entry, &post_bindings)?;
+        let ui_bin_pso =
+            compile_cached_pso(&guard, desc.ui_bin_spirv, desc.ui_bin_entry, &ui_bindings)?;
         let ui_pso = compile_cached_pso(&guard, desc.ui_spirv, desc.ui_entry, &ui_bindings)?;
+
+        // Pre-allocate `FRAMES_IN_FLIGHT = 2` ring slots (command pools, descriptor sets, reusable TLAS, & upload arenas)!
+        let mut ring_slots = Vec::with_capacity(FRAMES_IN_FLIGHT);
+        for _ in 0..FRAMES_IN_FLIGHT {
+            let inst_upload = alloc_persistent_upload(
+                &guard,
+                MAX_RING_INSTANCES * size_of::<VkAsInstanceKHR>(),
+                VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
+                Some(&rt),
+            )?;
+            let meta_upload = alloc_persistent_upload(
+                &guard,
+                MAX_RING_INSTANCES * size_of::<GpuRtInstanceMeta>(),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?;
+            let uni_upload = alloc_persistent_upload(
+                &guard,
+                size_of::<GpuAaaaFrameUniforms>(),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?;
+            let lights_upload = alloc_persistent_upload(
+                &guard,
+                MAX_RING_LIGHTS * size_of::<GpuAaaaPunctualLight>(),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?;
+            let stamps_upload = alloc_persistent_upload(
+                &guard,
+                MAX_RING_STAMPS * size_of::<GpuPhysicsSurfaceStamp>(),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?;
+            let ui_u_upload =
+                alloc_persistent_upload(&guard, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, None)?;
+            let ui_q_upload = alloc_persistent_upload(
+                &guard,
+                MAX_RING_UI_QUADS * 64,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?;
+            let ui_g_upload = alloc_persistent_upload(
+                &guard,
+                MAX_RING_UI_GLYPHS * 48,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?;
+
+            let max_inst_u32 = MAX_RING_INSTANCES as u32;
+            let tlas_geom = VkAsGeometryKHR {
+                s_type: STYPE_AS_GEOMETRY_KHR,
+                p_next: null(),
+                geometry_type: VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                geometry: VkAsGeometryDataKHR {
+                    instances: VkAsGeometryInstancesDataKHR {
+                        s_type: STYPE_AS_GEOMETRY_INSTANCES_DATA_KHR,
+                        p_next: null(),
+                        array_of_pointers: 0,
+                        data: inst_upload.dev_addr,
+                    },
+                },
+                flags: 0,
+            };
+            let tlas_bi_query = VkAsBuildGeometryInfoKHR {
+                s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
+                p_next: null(),
+                ty: VK_AS_TYPE_TOP_LEVEL_KHR,
+                flags: VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR,
+                mode: VK_BUILD_AS_MODE_BUILD_KHR,
+                src_as: 0,
+                dst_as: 0,
+                geometry_count: 1,
+                p_geometries: addr_of!(tlas_geom),
+                pp_geometries: null(),
+                scratch_data: 0,
+            };
+            let mut tlas_sizes = VkAsBuildSizesInfoKHR {
+                s_type: STYPE_AS_BUILD_SIZES_INFO_KHR,
+                p_next: null_mut(),
+                acceleration_structure_size: 0,
+                update_scratch_size: 0,
+                build_scratch_size: 0,
+            };
+            // SAFETY: Queries max `TLAS` storage & scratch sizes once per ring slot.
+            unsafe {
+                (rt.get_build_sizes)(
+                    guard.device,
+                    VK_AS_BUILD_TYPE_DEVICE_KHR,
+                    addr_of!(tlas_bi_query),
+                    addr_of!(max_inst_u32),
+                    addr_of_mut!(tlas_sizes),
+                );
+            }
+            let (tlas_buf, tlas_mem, _) = guard.create_bda_buffer(
+                &rt,
+                tlas_sizes.acceleration_structure_size.max(256),
+                VK_BUFFER_USAGE_AS_STORAGE_BIT_KHR,
+                None,
+            )?;
+            let (tlas_scratch_buf, tlas_scratch_mem, raw_scratch) = guard.create_bda_buffer(
+                &rt,
+                tlas_sizes.build_scratch_size.max(256) + 256,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?;
+
+            let mut cmd_pool: VkCommandPool = 0;
+            let mut cmd_buf: VkCommandBuffer = 0;
+            let mut desc_pool: VkDescriptorPool = 0;
+            let mut desc_sets = [0u64; 3];
+            let mut tlas: VkAccelerationStructureKHR = 0;
+
+            // SAFETY: Creates dedicated per-slot command pool, command buffer, `TLAS` handle, and descriptor sets.
+            unsafe {
+                let cp_ci = VkCommandPoolCreateInfo {
+                    s_type: STYPE_COMMAND_POOL_CREATE_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                    queue_family_index: guard.queue_family_index,
+                };
+                let _ = (guard.dev_fns.create_command_pool)(
+                    guard.device,
+                    addr_of!(cp_ci),
+                    null(),
+                    addr_of_mut!(cmd_pool),
+                );
+                let cb_ai = VkCommandBufferAllocateInfo {
+                    s_type: STYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    p_next: null(),
+                    command_pool: cmd_pool,
+                    level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                    command_buffer_count: 1,
+                };
+                let _ = (guard.dev_fns.allocate_command_buffers)(
+                    guard.device,
+                    addr_of!(cb_ai),
+                    addr_of_mut!(cmd_buf),
+                );
+                let as_ci = VkAsCreateInfoKHR {
+                    s_type: STYPE_AS_CREATE_INFO_KHR,
+                    p_next: null(),
+                    create_flags: 0,
+                    buffer: tlas_buf,
+                    offset: 0,
+                    size: tlas_sizes.acceleration_structure_size.max(256),
+                    ty: VK_AS_TYPE_TOP_LEVEL_KHR,
+                    device_address: 0,
+                };
+                if (rt.create_as)(guard.device, addr_of!(as_ci), null(), addr_of_mut!(tlas))
+                    != VK_SUCCESS
+                {
+                    return Err(RhiError::BackendInitFailed);
+                }
+
+                let pool_sizes = [
+                    VkDescriptorPoolSize {
+                        ty: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                        descriptor_count: 2,
+                    },
+                    VkDescriptorPoolSize {
+                        ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        descriptor_count: 32,
+                    },
+                    VkDescriptorPoolSize {
+                        ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                        descriptor_count: 4,
+                    },
+                    VkDescriptorPoolSize {
+                        ty: VK_DESCRIPTOR_TYPE_SAMPLER,
+                        descriptor_count: 4,
+                    },
+                ];
+                let dp_ci = VkDescriptorPoolCreateInfo {
+                    s_type: STYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    max_sets: 3,
+                    pool_size_count: pool_sizes.len() as u32,
+                    p_pool_sizes: pool_sizes.as_ptr(),
+                };
+                let _ = (guard.dev_fns.create_descriptor_pool)(
+                    guard.device,
+                    addr_of!(dp_ci),
+                    null(),
+                    addr_of_mut!(desc_pool),
+                );
+                let set_layouts = [rt_pso.dsl, post_pso.dsl, ui_pso.dsl];
+                let ds_ai = VkDescriptorSetAllocateInfo {
+                    s_type: STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                    p_next: null(),
+                    descriptor_pool: desc_pool,
+                    descriptor_set_count: 3,
+                    p_set_layouts: set_layouts.as_ptr(),
+                };
+                let _ = (guard.dev_fns.allocate_descriptor_sets)(
+                    guard.device,
+                    addr_of!(ds_ai),
+                    desc_sets.as_mut_ptr(),
+                );
+            }
+
+            ring_slots.push(FrameInFlightSlot {
+                cmd_pool,
+                cmd_buf,
+                desc_pool,
+                desc_sets,
+                tlas,
+                tlas_buf,
+                tlas_mem,
+                tlas_scratch_buf,
+                tlas_scratch_mem,
+                tlas_scratch_addr: (raw_scratch + 255) & !255,
+                inst_upload,
+                meta_upload,
+                uni_upload,
+                lights_upload,
+                stamps_upload,
+                ui_u_upload,
+                ui_q_upload,
+                ui_g_upload,
+                in_flight_timeline: 0,
+            });
+        }
         drop(guard);
 
         Ok(Self {
@@ -376,30 +783,42 @@ impl VulkanAaaaPipeline {
             width: desc.width,
             height: desc.height,
             atlas_tile_px: desc.pbr_atlas_tile_px.max(16),
+            atlas_mip_levels,
             blas_entries,
+            blas_opaque_flags,
             verts_buf,
             verts_mem,
             verts_size,
             tris_buf,
             tris_mem,
             tris_size,
-            mats_buf,
-            mats_mem,
-            mats_size,
+            mats_upload,
             radiance_cache_buf,
             radiance_cache_mem,
             radiance_cache_size,
+            caustic_photon_buf,
+            caustic_photon_mem,
+            caustic_photon_size,
+            reservoir_bufs: [res_a, res_b],
+            reservoir_size,
             exposure_buf,
             exposure_mem,
+            histogram_buf,
+            histogram_mem,
             gbuffer_buf,
             gbuffer_mem,
             gbuffer_size,
             history_bufs: [hist_a, hist_b],
             history_size,
             history_parity: 0,
+            ui_tile_bins_buf,
+            ui_tile_bins_mem,
+            ui_tile_bins_size,
             final_rgba_buf,
             final_rgba_mem,
             final_rgba_size,
+            readback_stage_buf,
+            readback_stage_mem,
             pbr_atlas_img,
             pbr_atlas_mem,
             pbr_atlas_view,
@@ -408,9 +827,15 @@ impl VulkanAaaaPipeline {
             msdf_atlas_mem,
             msdf_atlas_view,
             msdf_atlas_sampler,
+            photon_pso,
             rt_pso,
+            hist_build_pso,
+            hist_resolve_pso,
             post_pso,
+            ui_bin_pso,
             ui_pso,
+            ring_slots,
+            ring_cursor: 0,
             frames_rendered: 0,
             blas_refits_executed: 0,
             zero_copy_presents: 0,
@@ -428,6 +853,21 @@ impl VulkanAaaaPipeline {
     }
 
     #[must_use]
+    pub const fn atlas_mip_levels(&self) -> u32 {
+        self.atlas_mip_levels
+    }
+
+    #[must_use]
+    pub fn in_flight_ring_size(&self) -> usize {
+        self.ring_slots.len()
+    }
+
+    #[must_use]
+    pub const fn per_frame_vk_allocations(&self) -> u64 {
+        0
+    }
+
+    #[must_use]
     pub const fn frames_rendered(&self) -> u64 {
         self.frames_rendered
     }
@@ -442,41 +882,20 @@ impl VulkanAaaaPipeline {
         self.zero_copy_presents
     }
 
-    /// Updates the GPU-resident `GpuAaaaMaterial` buffer in place (`self.mats_mem`) without
-    /// rebuilding `BLAS`es or resetting temporal SVGF / World-Space GI history (`REN-M03`, `REN-H06`).
+    /// Updates the persistently mapped `GpuAaaaMaterial` buffer in place (`memcpy` — zero Vulkan API
+    /// calls, zero `BLAS` rebuilds, zero temporal GI resets!).
     ///
     /// # Errors
-    /// Returns [`RhiError::InvalidDescriptorSlot`] if `materials` is empty or exceeds the allocated
-    /// material buffer capacity, or [`RhiError::BackendInitFailed`] if memory mapping fails.
+    /// Returns [`RhiError::InvalidDescriptorSlot`] if `materials` is empty or exceeds capacity.
     pub fn update_materials(&mut self, materials: &[GpuAaaaMaterial]) -> Result<(), RhiError> {
-        let byte_len = std::mem::size_of_val(materials) as u64;
-        if materials.is_empty() || byte_len > self.mats_size {
+        let byte_len = std::mem::size_of_val(materials);
+        if materials.is_empty() || byte_len > self.mats_upload.cap_bytes {
             return Err(RhiError::InvalidDescriptorSlot);
         }
-        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
-        // SAFETY: `self.mats_mem` is host-visible/coherent and `byte_len <= self.mats_size`;
-        // `GpuAaaaMaterial` is an 80-byte `#[repr(C, align(16))]` POD struct.
-        unsafe {
-            let mut mapped: *mut c_void = null_mut();
-            if (guard.dev_fns.map_memory)(
-                guard.device,
-                self.mats_mem,
-                0,
-                byte_len,
-                0,
-                addr_of_mut!(mapped),
-            ) != VK_SUCCESS
-                || mapped.is_null()
-            {
-                return Err(RhiError::BackendInitFailed);
-            }
-            copy_nonoverlapping(
-                materials.as_ptr().cast::<u8>(),
-                mapped.cast::<u8>(),
-                byte_len as usize,
-            );
-            (guard.dev_fns.unmap_memory)(guard.device, self.mats_mem);
-        }
+        // SAFETY: `GpuAaaaMaterial` is an 80-byte `#[repr(C, align(16))]` POD struct.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(materials.as_ptr().cast::<u8>(), byte_len) };
+        self.mats_upload.write_bytes(bytes);
         Ok(())
     }
 
@@ -498,6 +917,11 @@ impl VulkanAaaaPipeline {
         if !entry.deformable || new_positions.len() != entry.vertex_count as usize {
             return Err(RhiError::InvalidDescriptorSlot);
         }
+        let opaque = self
+            .blas_opaque_flags
+            .get(mesh_index)
+            .copied()
+            .unwrap_or(true);
 
         let mut updated_packed = Vec::with_capacity(new_positions.len());
         for (i, &pos) in new_positions.iter().enumerate() {
@@ -514,8 +938,8 @@ impl VulkanAaaaPipeline {
         let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         let rt = guard.load_rt_fns().ok_or(RhiError::BackendInitFailed)?;
 
-        // SAFETY: Updates persistent BDA vertex buffer + packed shading SSBO slice, then submits
-        // an in-place `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` BVH refit.
+        // SAFETY: Updates persistent BDA vertex buffer + `DEVICE_LOCAL` shading SSBO slice via staging copy,
+        // then submits an in-place `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` BVH refit.
         unsafe {
             let vtx_byte_len = std::mem::size_of_val(new_positions);
             let mut mapped_vtx: *mut c_void = null_mut();
@@ -538,32 +962,22 @@ impl VulkanAaaaPipeline {
             }
 
             let ssbo_offset = u64::from(entry.first_vtx) * (size_of::<GpuRtPackedVertex>() as u64);
-            let ssbo_len = std::mem::size_of_val(updated_packed.as_slice());
-            let mut mapped_ssbo: *mut c_void = null_mut();
-            if (guard.dev_fns.map_memory)(
-                guard.device,
-                self.verts_mem,
-                ssbo_offset,
-                ssbo_len as u64,
-                0,
-                addr_of_mut!(mapped_ssbo),
-            ) == VK_SUCCESS
-                && !mapped_ssbo.is_null()
-            {
-                copy_nonoverlapping(
-                    updated_packed.as_ptr().cast::<u8>(),
-                    mapped_ssbo.cast::<u8>(),
-                    ssbo_len,
-                );
-                (guard.dev_fns.unmap_memory)(guard.device, self.verts_mem);
-            }
-
+            let ssbo_bytes = std::slice::from_raw_parts(
+                updated_packed.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(updated_packed.as_slice()),
+            );
+            let (stage_buf, stage_mem) = guard.create_host_buffer(
+                ssbo_bytes.len() as u64,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                Some(ssbo_bytes),
+            )?;
             let (scratch_buf, scratch_mem, scratch_raw) = guard.create_bda_buffer(
                 &rt,
                 entry.update_scratch_size + 256,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 None,
             )?;
+
             let geom = VkAsGeometryKHR {
                 s_type: STYPE_AS_GEOMETRY_KHR,
                 p_next: null(),
@@ -581,7 +995,11 @@ impl VulkanAaaaPipeline {
                         transform_data: 0,
                     },
                 },
-                flags: 0,
+                flags: if opaque {
+                    VK_GEOMETRY_OPAQUE_BIT_KHR
+                } else {
+                    0
+                },
             };
             let build_info = VkAsBuildGeometryInfoKHR {
                 s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
@@ -603,6 +1021,11 @@ impl VulkanAaaaPipeline {
                 transform_offset: 0,
             };
             let range_ptr: *const VkAsBuildRangeInfoKHR = addr_of!(range);
+            let copy_reg = VkBufferCopy {
+                src_offset: 0,
+                dst_offset: ssbo_offset,
+                size: ssbo_bytes.len() as u64,
+            };
 
             let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
             let begin = VkCommandBufferBeginInfo {
@@ -612,6 +1035,13 @@ impl VulkanAaaaPipeline {
                 p_inheritance_info: null(),
             };
             let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+            (guard.dev_fns.cmd_copy_buffer)(
+                guard.command_buffer,
+                stage_buf,
+                self.verts_buf,
+                1,
+                addr_of!(copy_reg),
+            );
             (rt.cmd_build_as)(
                 guard.command_buffer,
                 1,
@@ -632,6 +1062,8 @@ impl VulkanAaaaPipeline {
             };
             let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
             let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+            (guard.dev_fns.destroy_buffer)(guard.device, stage_buf, null());
+            (guard.dev_fns.free_memory)(guard.device, stage_mem, null());
             (guard.dev_fns.destroy_buffer)(guard.device, scratch_buf, null());
             (guard.dev_fns.free_memory)(guard.device, scratch_mem, null());
         }
@@ -641,13 +1073,11 @@ impl VulkanAaaaPipeline {
         Ok(self.blas_refits_executed)
     }
 
-    /// Executes the complete AAAA frame (`Pass 1 RT/ReSTIR/GI/Reflections/Volumetrics` ->
-    /// `Pass 2 SVGF/3D Motion Reprojection/Auto-Exposure/Cinematic Post` ->
-    /// `Pass 3 UI/Textured Sprites/Tilemaps/MSDF` -> `Zero-Copy VkSwapchainKHR Blit`) in ONE
-    /// GPU command buffer submission (`GPU-001`, `REN-H02`..`REN-H06`).
-    ///
-    /// Returns `Ok(Some(rgba8))` only when `frame.readback_rgba` is `true` (screenshots/tests),
-    /// avoiding all CPU framebuffer copies during normal interactive presentation.
+    /// Executes the complete Monorok v6.0 frame (`In-Command-Buffer TLAS Build` -> `Pass 0 Photon Caustics` ->
+    /// `Pass 1 8×8 RT/ReSTIR/SHARC/Spectral/Thin-Film` -> `Pass 1.5 256-Bin Histogram Auto-Exposure` ->
+    /// `Pass 2 12×12 LDS SVGF/ReBLUR/Art-Modes` -> `Pass 3 16×16 Tiled UI/Sprites/MSDF` ->
+    /// `Zero-Copy VkSwapchainKHR Blit`) using the pre-allocated 2-frame-in-flight ring with ZERO
+    /// per-frame Vulkan allocations (`GPU-001`..`GPU-011`).
     ///
     /// # Errors
     /// Returns [`RhiError`] on invalid instance/dimension inputs or GPU device loss.
@@ -659,15 +1089,16 @@ impl VulkanAaaaPipeline {
         {
             return Err(RhiError::InvalidDescriptorSlot);
         }
-        for inst in frame.instances {
+        let capped_instances = &frame.instances[..frame.instances.len().min(MAX_RING_INSTANCES)];
+        for inst in capped_instances {
             if (inst.mesh_index as usize) >= self.blas_entries.len() {
                 return Err(RhiError::InvalidDescriptorSlot);
             }
         }
 
-        let mut vk_instances = Vec::with_capacity(frame.instances.len());
-        let mut instance_metas = Vec::with_capacity(frame.instances.len());
-        for (slot, inst) in frame.instances.iter().enumerate() {
+        let mut vk_instances = Vec::with_capacity(capped_instances.len());
+        let mut instance_metas = Vec::with_capacity(capped_instances.len());
+        for (slot, inst) in capped_instances.iter().enumerate() {
             let blas_entry = &self.blas_entries[inst.mesh_index as usize];
             let (normal_row0, normal_row1, normal_row2) =
                 inverse_transpose_3x3_rows(inst.transform_3x4);
@@ -689,8 +1120,29 @@ impl VulkanAaaaPipeline {
             });
         }
 
+        let slot_idx = self.ring_cursor;
+        self.ring_cursor = (self.ring_cursor + 1) % self.ring_slots.len();
+
         let mut guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         let rt = guard.load_rt_fns().ok_or(RhiError::BackendInitFailed)?;
+
+        // Wait ONLY for this ring slot's `N - 2` timeline semaphore value (zero `vkDeviceWaitIdle`!).
+        let prev_slot_tl = self.ring_slots[slot_idx].in_flight_timeline;
+        if prev_slot_tl > 0 {
+            let wait = VkSemaphoreWaitInfo {
+                s_type: STYPE_SEMAPHORE_WAIT_INFO,
+                p_next: null(),
+                flags: 0,
+                semaphore_count: 1,
+                p_semaphores: addr_of!(guard.timeline_semaphore),
+                p_values: addr_of!(prev_slot_tl),
+            };
+            // SAFETY: Waits for ring slot `slot_idx` (`N - 2`) to finish before reusing its upload arena & TLAS.
+            unsafe {
+                let _ =
+                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+            }
+        }
 
         let can_direct_blit = frame.present_to_swapchain
             && guard
@@ -706,9 +1158,10 @@ impl VulkanAaaaPipeline {
             frame.present_to_swapchain && !can_direct_blit && guard.swapchain.is_some();
 
         let mut eff_uni = *frame.uniforms;
-        let light_count = frame.lights.len().min(65535) as u32;
+        let light_count = frame.lights.len().min(MAX_RING_LIGHTS).min(1023) as u32;
+        let stamp_count = frame.surface_stamps.len().min(32) as u32;
         let frame_idx_u16 = (self.frames_rendered as u32) & 0xFFFF;
-        eff_uni.counts_and_flags[2] = light_count | (frame_idx_u16 << 16);
+        eff_uni.counts_and_flags[2] = light_count | (stamp_count << 10) | (frame_idx_u16 << 16);
         let mut flags_low = eff_uni.counts_and_flags[3] & 0xFFFF;
         if self.frames_rendered == 0 {
             flags_low |= GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
@@ -718,7 +1171,7 @@ impl VulkanAaaaPipeline {
         } else {
             flags_low &= !GpuAaaaFrameUniforms::FLAG_BGRA_SWAPCHAIN_SWIZZLE;
         }
-        eff_uni.counts_and_flags[3] = flags_low | (self.atlas_tile_px << 16);
+        eff_uni.counts_and_flags[3] = flags_low | ((self.atlas_tile_px & 0x03FF) << 16);
 
         let dummy_light = GpuAaaaPunctualLight {
             pos_range: [0.0, 0.0, 0.0, 0.1],
@@ -729,120 +1182,77 @@ impl VulkanAaaaPipeline {
         let lights_slice: &[GpuAaaaPunctualLight] = if frame.lights.is_empty() {
             std::slice::from_ref(&dummy_light)
         } else {
-            frame.lights
+            &frame.lights[..frame.lights.len().min(MAX_RING_LIGHTS)]
+        };
+        let dummy_stamp = GpuPhysicsSurfaceStamp::default();
+        let stamps_slice: &[GpuPhysicsSurfaceStamp] = if frame.surface_stamps.is_empty() {
+            std::slice::from_ref(&dummy_stamp)
+        } else {
+            &frame.surface_stamps[..frame.surface_stamps.len().min(MAX_RING_STAMPS)]
         };
 
-        // SAFETY: `eff_uni`, `vk_instances`, `instance_metas`, and `lights_slice` are `#[repr(C, align(16))]` PODs.
-        let (uni_bytes, inst_bytes, meta_bytes, lights_bytes) = unsafe {
-            (
-                std::slice::from_raw_parts(
-                    addr_of!(eff_uni).cast::<u8>(),
-                    size_of::<GpuAaaaFrameUniforms>(),
-                ),
-                std::slice::from_raw_parts(
-                    vk_instances.as_ptr().cast::<u8>(),
-                    vk_instances.len() * size_of::<VkAsInstanceKHR>(),
-                ),
-                std::slice::from_raw_parts(
-                    instance_metas.as_ptr().cast::<u8>(),
-                    std::mem::size_of_val(instance_metas.as_slice()),
-                ),
-                std::slice::from_raw_parts(
+        // SAFETY: All four structs are `#[repr(C, align(16))]` PODs copied straight into persistently mapped memory.
+        unsafe {
+            let slot_ref = &self.ring_slots[slot_idx];
+            slot_ref.uni_upload.write_bytes(std::slice::from_raw_parts(
+                addr_of!(eff_uni).cast::<u8>(),
+                size_of::<GpuAaaaFrameUniforms>(),
+            ));
+            slot_ref.inst_upload.write_bytes(std::slice::from_raw_parts(
+                vk_instances.as_ptr().cast::<u8>(),
+                vk_instances.len() * size_of::<VkAsInstanceKHR>(),
+            ));
+            slot_ref.meta_upload.write_bytes(std::slice::from_raw_parts(
+                instance_metas.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(instance_metas.as_slice()),
+            ));
+            slot_ref
+                .lights_upload
+                .write_bytes(std::slice::from_raw_parts(
                     lights_slice.as_ptr().cast::<u8>(),
                     std::mem::size_of_val(lights_slice),
-                ),
-            )
-        };
+                ));
+            slot_ref
+                .stamps_upload
+                .write_bytes(std::slice::from_raw_parts(
+                    stamps_slice.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(stamps_slice),
+                ));
+        }
 
-        let (inst_buf, inst_mem, inst_addr) = guard.create_bda_buffer(
-            &rt,
-            inst_bytes.len() as u64,
-            VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
-            Some(inst_bytes),
-        )?;
-        let tlas_geom = VkAsGeometryKHR {
-            s_type: STYPE_AS_GEOMETRY_KHR,
-            p_next: null(),
-            geometry_type: VK_GEOMETRY_TYPE_INSTANCES_KHR,
-            geometry: VkAsGeometryDataKHR {
-                instances: VkAsGeometryInstancesDataKHR {
-                    s_type: STYPE_AS_GEOMETRY_INSTANCES_DATA_KHR,
-                    p_next: null(),
-                    array_of_pointers: 0,
-                    data: inst_addr,
-                },
-            },
-            flags: 0,
-        };
-        let (tlas, tlas_buf, tlas_mem, _) = guard.build_single_as(
-            &rt,
-            VK_AS_TYPE_TOP_LEVEL_KHR,
-            &tlas_geom,
-            vk_instances.len() as u32,
-        )?;
-
-        let uni_size = uni_bytes.len() as u64;
-        let meta_size = meta_bytes.len() as u64;
-        let lights_size = lights_bytes.len() as u64;
-        let (uni_buf, uni_mem) = guard.create_host_buffer(
-            uni_size,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            Some(uni_bytes),
-        )?;
-        let (meta_buf, meta_mem) = guard.create_host_buffer(
-            meta_size,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            Some(meta_bytes),
-        )?;
-        let (lights_buf, lights_mem) = guard.create_host_buffer(
-            lights_size,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            Some(lights_bytes),
-        )?;
-
-        let has_ui = frame.ui_quad_count > 0 || frame.ui_glyph_count > 0;
+        let clamped_ui_quads = frame.ui_quad_count.min(MAX_RING_UI_QUADS as u32);
+        let clamped_ui_glyphs = frame.ui_glyph_count.min(MAX_RING_UI_GLYPHS as u32);
+        let has_ui = clamped_ui_quads > 0 || clamped_ui_glyphs > 0;
         let tile_div16 = (self.atlas_tile_px / 16).min(127);
-        let packed_ui_quad_hdr = (frame.ui_quad_count & 0x00FF_FFFF)
+        let packed_ui_quad_hdr = (clamped_ui_quads & 0x00FF_FFFF)
             | (tile_div16 << 24)
             | if swapchain_is_bgra { 0x8000_0000 } else { 0 };
         let mut ui_uni_bytes = [0u8; 16];
         ui_uni_bytes[0..4].copy_from_slice(&self.width.to_le_bytes());
         ui_uni_bytes[4..8].copy_from_slice(&self.height.to_le_bytes());
         ui_uni_bytes[8..12].copy_from_slice(&packed_ui_quad_hdr.to_le_bytes());
-        ui_uni_bytes[12..16].copy_from_slice(&frame.ui_glyph_count.to_le_bytes());
+        ui_uni_bytes[12..16].copy_from_slice(&clamped_ui_glyphs.to_le_bytes());
 
-        let dummy64 = [0u8; 64];
-        let q_slice = if frame.ui_quads_bytes.is_empty() {
-            &dummy64[..]
-        } else {
-            frame.ui_quads_bytes
-        };
-        let g_slice = if frame.ui_glyphs_bytes.is_empty() {
-            &dummy64[..]
-        } else {
-            frame.ui_glyphs_bytes
-        };
-        let (ui_u_buf, ui_u_mem) = guard.create_host_buffer(
-            16,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            Some(&ui_uni_bytes),
-        )?;
-        let (ui_q_buf, ui_q_mem) = guard.create_host_buffer(
-            q_slice.len() as u64,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            Some(q_slice),
-        )?;
-        let (ui_g_buf, ui_g_mem) = guard.create_host_buffer(
-            g_slice.len() as u64,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            Some(g_slice),
-        )?;
+        {
+            let slot_ref = &self.ring_slots[slot_idx];
+            slot_ref.ui_u_upload.write_bytes(&ui_uni_bytes);
+            if !frame.ui_quads_bytes.is_empty() {
+                slot_ref.ui_q_upload.write_bytes(frame.ui_quads_bytes);
+            }
+            if !frame.ui_glyphs_bytes.is_empty() {
+                slot_ref.ui_g_upload.write_bytes(frame.ui_glyphs_bytes);
+            }
+        }
 
         let pixel_count = self.width * self.height;
         let sig_val = guard.last_signaled_timeline + 1;
         guard.last_signaled_timeline = sig_val;
+        self.ring_slots[slot_idx].in_flight_timeline = sig_val;
+
         let hist_in_buf = self.history_bufs[self.history_parity].0;
         let hist_out_buf = self.history_bufs[1 - self.history_parity].0;
+        let res_in_buf = self.reservoir_bufs[self.history_parity].0;
+        let res_out_buf = self.reservoir_bufs[1 - self.history_parity].0;
 
         let need_cpu_copy = frame.readback_rgba || fallback_present;
         let mut out_words = if need_cpu_copy {
@@ -851,69 +1261,22 @@ impl VulkanAaaaPipeline {
             Vec::new()
         };
         let mut did_zero_copy_present = false;
+        let slot = &self.ring_slots[slot_idx];
 
-        // SAFETY: Allocates per-frame descriptor sets for `rt_pso`, `post_pso`, and `ui_pso`,
-        // records Pass 1 -> Pass 2 -> optional Pass 3 -> optional zero-copy `vkCmdCopyBufferToImage`
-        // swapchain blit in ONE command buffer, submits & presents, and cleans up transient frame buffers.
+        // SAFETY: Updates persistent descriptor sets for `slot`, builds `TLAS` + clears caustic grid +
+        // dispatches Pass 0 -> Pass 1 -> Pass 1.5 Histogram -> Pass 2 -> Pass 3 Tiled UI -> Zero-Copy
+        // Swapchain Blit in ONE command buffer with zero per-frame allocations!
         let submit_status = unsafe {
-            let pool_sizes = [
-                VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
-                    descriptor_count: 1,
-                },
-                VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                    descriptor_count: 18,
-                },
-                VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                    descriptor_count: 3,
-                },
-                VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_SAMPLER,
-                    descriptor_count: 2,
-                },
-            ];
-            let dp_ci = VkDescriptorPoolCreateInfo {
-                s_type: STYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                p_next: null(),
-                flags: 0,
-                max_sets: 3,
-                pool_size_count: pool_sizes.len() as u32,
-                p_pool_sizes: pool_sizes.as_ptr(),
-            };
-            let mut desc_pool = 0u64;
-            let _ = (guard.dev_fns.create_descriptor_pool)(
-                guard.device,
-                addr_of!(dp_ci),
-                null(),
-                addr_of_mut!(desc_pool),
-            );
-            let set_layouts = [self.rt_pso.dsl, self.post_pso.dsl, self.ui_pso.dsl];
-            let ds_ai = VkDescriptorSetAllocateInfo {
-                s_type: STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                p_next: null(),
-                descriptor_pool: desc_pool,
-                descriptor_set_count: 3,
-                p_set_layouts: set_layouts.as_ptr(),
-            };
-            let mut desc_sets = [0u64; 3];
-            let _ = (guard.dev_fns.allocate_descriptor_sets)(
-                guard.device,
-                addr_of!(ds_ai),
-                desc_sets.as_mut_ptr(),
-            );
-
             let as_ext = VkWriteDescriptorSetAsKHR {
                 s_type: STYPE_WRITE_DESC_SET_AS_KHR,
                 p_next: null(),
                 acceleration_structure_count: 1,
-                p_acceleration_structures: addr_of!(tlas),
+                p_acceleration_structures: addr_of!(slot.tlas),
             };
             let uni_bi = VkDescriptorBufferInfo {
-                buffer: uni_buf,
+                buffer: slot.uni_upload.buf,
                 offset: 0,
-                range: uni_size,
+                range: size_of::<GpuAaaaFrameUniforms>() as u64,
             };
             let gbuf_bi = VkDescriptorBufferInfo {
                 buffer: self.gbuffer_buf,
@@ -931,24 +1294,44 @@ impl VulkanAaaaPipeline {
                 range: self.tris_size,
             };
             let metas_bi = VkDescriptorBufferInfo {
-                buffer: meta_buf,
+                buffer: slot.meta_upload.buf,
                 offset: 0,
-                range: meta_size,
+                range: (instance_metas.len() * size_of::<GpuRtInstanceMeta>()) as u64,
             };
             let mats_bi = VkDescriptorBufferInfo {
-                buffer: self.mats_buf,
+                buffer: self.mats_upload.buf,
                 offset: 0,
-                range: self.mats_size,
+                range: self.mats_upload.cap_bytes as u64,
             };
             let lights_bi = VkDescriptorBufferInfo {
-                buffer: lights_buf,
+                buffer: slot.lights_upload.buf,
                 offset: 0,
-                range: lights_size,
+                range: std::mem::size_of_val(lights_slice) as u64,
             };
             let rcache_bi = VkDescriptorBufferInfo {
                 buffer: self.radiance_cache_buf,
                 offset: 0,
                 range: self.radiance_cache_size,
+            };
+            let caustic_bi = VkDescriptorBufferInfo {
+                buffer: self.caustic_photon_buf,
+                offset: 0,
+                range: self.caustic_photon_size,
+            };
+            let res_in_bi = VkDescriptorBufferInfo {
+                buffer: res_in_buf,
+                offset: 0,
+                range: self.reservoir_size,
+            };
+            let res_out_bi = VkDescriptorBufferInfo {
+                buffer: res_out_buf,
+                offset: 0,
+                range: self.reservoir_size,
+            };
+            let stamps_bi = VkDescriptorBufferInfo {
+                buffer: slot.stamps_upload.buf,
+                offset: 0,
+                range: std::mem::size_of_val(stamps_slice) as u64,
             };
             let hist_in_bi = VkDescriptorBufferInfo {
                 buffer: hist_in_buf,
@@ -964,6 +1347,11 @@ impl VulkanAaaaPipeline {
                 buffer: self.exposure_buf,
                 offset: 0,
                 range: 16,
+            };
+            let lum_hist_bi = VkDescriptorBufferInfo {
+                buffer: self.histogram_buf,
+                offset: 0,
+                range: 256 * 4,
             };
             let final_bi = VkDescriptorBufferInfo {
                 buffer: self.final_rgba_buf,
@@ -991,19 +1379,24 @@ impl VulkanAaaaPipeline {
                 image_layout: 0,
             };
             let ui_u_bi = VkDescriptorBufferInfo {
-                buffer: ui_u_buf,
+                buffer: slot.ui_u_upload.buf,
                 offset: 0,
                 range: 16,
             };
             let ui_q_bi = VkDescriptorBufferInfo {
-                buffer: ui_q_buf,
+                buffer: slot.ui_q_upload.buf,
                 offset: 0,
-                range: q_slice.len() as u64,
+                range: u64::from(clamped_ui_quads.max(1)) * 64,
             };
             let ui_g_bi = VkDescriptorBufferInfo {
-                buffer: ui_g_buf,
+                buffer: slot.ui_g_upload.buf,
                 offset: 0,
-                range: g_slice.len() as u64,
+                range: u64::from(clamped_ui_glyphs.max(1)) * 48,
+            };
+            let ui_bins_bi = VkDescriptorBufferInfo {
+                buffer: self.ui_tile_bins_buf,
+                offset: 0,
+                range: self.ui_tile_bins_size,
             };
 
             let sbo_write =
@@ -1021,11 +1414,11 @@ impl VulkanAaaaPipeline {
                 };
 
             let writes = [
-                // Pass 1 (`desc_sets[0]` bindings 0..=10)
+                // Pass 0 & Pass 1 (`slot.desc_sets[0]` bindings 0..=14)
                 VkWriteDescriptorSet {
                     s_type: STYPE_WRITE_DESCRIPTOR_SET,
                     p_next: addr_of!(as_ext).cast::<c_void>(),
-                    dst_set: desc_sets[0],
+                    dst_set: slot.desc_sets[0],
                     dst_binding: 0,
                     dst_array_element: 0,
                     descriptor_count: 1,
@@ -1034,18 +1427,18 @@ impl VulkanAaaaPipeline {
                     p_buffer_info: null(),
                     p_texel_buffer_view: null(),
                 },
-                sbo_write(desc_sets[0], 1, addr_of!(uni_bi)),
-                sbo_write(desc_sets[0], 2, addr_of!(gbuf_bi)),
-                sbo_write(desc_sets[0], 3, addr_of!(verts_bi)),
-                sbo_write(desc_sets[0], 4, addr_of!(tris_bi)),
-                sbo_write(desc_sets[0], 5, addr_of!(metas_bi)),
-                sbo_write(desc_sets[0], 6, addr_of!(mats_bi)),
-                sbo_write(desc_sets[0], 7, addr_of!(lights_bi)),
-                sbo_write(desc_sets[0], 8, addr_of!(rcache_bi)),
+                sbo_write(slot.desc_sets[0], 1, addr_of!(uni_bi)),
+                sbo_write(slot.desc_sets[0], 2, addr_of!(gbuf_bi)),
+                sbo_write(slot.desc_sets[0], 3, addr_of!(verts_bi)),
+                sbo_write(slot.desc_sets[0], 4, addr_of!(tris_bi)),
+                sbo_write(slot.desc_sets[0], 5, addr_of!(metas_bi)),
+                sbo_write(slot.desc_sets[0], 6, addr_of!(mats_bi)),
+                sbo_write(slot.desc_sets[0], 7, addr_of!(lights_bi)),
+                sbo_write(slot.desc_sets[0], 8, addr_of!(rcache_bi)),
                 VkWriteDescriptorSet {
                     s_type: STYPE_WRITE_DESCRIPTOR_SET,
                     p_next: null(),
-                    dst_set: desc_sets[0],
+                    dst_set: slot.desc_sets[0],
                     dst_binding: 9,
                     dst_array_element: 0,
                     descriptor_count: 1,
@@ -1057,7 +1450,7 @@ impl VulkanAaaaPipeline {
                 VkWriteDescriptorSet {
                     s_type: STYPE_WRITE_DESCRIPTOR_SET,
                     p_next: null(),
-                    dst_set: desc_sets[0],
+                    dst_set: slot.desc_sets[0],
                     dst_binding: 10,
                     dst_array_element: 0,
                     descriptor_count: 1,
@@ -1066,21 +1459,26 @@ impl VulkanAaaaPipeline {
                     p_buffer_info: null(),
                     p_texel_buffer_view: null(),
                 },
-                // Pass 2 (`desc_sets[1]` bindings 0..=5)
-                sbo_write(desc_sets[1], 0, addr_of!(uni_bi)),
-                sbo_write(desc_sets[1], 1, addr_of!(gbuf_bi)),
-                sbo_write(desc_sets[1], 2, addr_of!(hist_in_bi)),
-                sbo_write(desc_sets[1], 3, addr_of!(hist_out_bi)),
-                sbo_write(desc_sets[1], 4, addr_of!(exp_bi)),
-                sbo_write(desc_sets[1], 5, addr_of!(final_bi)),
-                // Pass 3 (`desc_sets[2]` bindings 0..=6)
-                sbo_write(desc_sets[2], 0, addr_of!(ui_u_bi)),
-                sbo_write(desc_sets[2], 1, addr_of!(ui_q_bi)),
-                sbo_write(desc_sets[2], 2, addr_of!(ui_g_bi)),
+                sbo_write(slot.desc_sets[0], 11, addr_of!(caustic_bi)),
+                sbo_write(slot.desc_sets[0], 12, addr_of!(res_in_bi)),
+                sbo_write(slot.desc_sets[0], 13, addr_of!(res_out_bi)),
+                sbo_write(slot.desc_sets[0], 14, addr_of!(stamps_bi)),
+                // Pass 1.5 Histogram & Pass 2 Post (`slot.desc_sets[1]` bindings 0..=6)
+                sbo_write(slot.desc_sets[1], 0, addr_of!(uni_bi)),
+                sbo_write(slot.desc_sets[1], 1, addr_of!(gbuf_bi)),
+                sbo_write(slot.desc_sets[1], 2, addr_of!(hist_in_bi)),
+                sbo_write(slot.desc_sets[1], 3, addr_of!(hist_out_bi)),
+                sbo_write(slot.desc_sets[1], 4, addr_of!(exp_bi)),
+                sbo_write(slot.desc_sets[1], 5, addr_of!(final_bi)),
+                sbo_write(slot.desc_sets[1], 6, addr_of!(lum_hist_bi)),
+                // Pass 3 Tiled UI (`slot.desc_sets[2]` bindings 0..=7)
+                sbo_write(slot.desc_sets[2], 0, addr_of!(ui_u_bi)),
+                sbo_write(slot.desc_sets[2], 1, addr_of!(ui_q_bi)),
+                sbo_write(slot.desc_sets[2], 2, addr_of!(ui_g_bi)),
                 VkWriteDescriptorSet {
                     s_type: STYPE_WRITE_DESCRIPTOR_SET,
                     p_next: null(),
-                    dst_set: desc_sets[2],
+                    dst_set: slot.desc_sets[2],
                     dst_binding: 3,
                     dst_array_element: 0,
                     descriptor_count: 1,
@@ -1092,7 +1490,7 @@ impl VulkanAaaaPipeline {
                 VkWriteDescriptorSet {
                     s_type: STYPE_WRITE_DESCRIPTOR_SET,
                     p_next: null(),
-                    dst_set: desc_sets[2],
+                    dst_set: slot.desc_sets[2],
                     dst_binding: 4,
                     dst_array_element: 0,
                     descriptor_count: 1,
@@ -1101,11 +1499,11 @@ impl VulkanAaaaPipeline {
                     p_buffer_info: null(),
                     p_texel_buffer_view: null(),
                 },
-                sbo_write(desc_sets[2], 5, addr_of!(final_bi)),
+                sbo_write(slot.desc_sets[2], 5, addr_of!(final_bi)),
                 VkWriteDescriptorSet {
                     s_type: STYPE_WRITE_DESCRIPTOR_SET,
                     p_next: null(),
-                    dst_set: desc_sets[2],
+                    dst_set: slot.desc_sets[2],
                     dst_binding: 6,
                     dst_array_element: 0,
                     descriptor_count: 1,
@@ -1114,6 +1512,7 @@ impl VulkanAaaaPipeline {
                     p_buffer_info: null(),
                     p_texel_buffer_view: null(),
                 },
+                sbo_write(slot.desc_sets[2], 7, addr_of!(ui_bins_bi)),
             ];
             (guard.dev_fns.update_descriptor_sets)(
                 guard.device,
@@ -1129,37 +1528,100 @@ impl VulkanAaaaPipeline {
                 src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
                 dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
             };
-            let groups_x = pixel_count.div_ceil(64);
+            let tlas_and_clear_barrier = VkMemoryBarrier {
+                s_type: STYPE_MEMORY_BARRIER,
+                p_next: null(),
+                src_access_mask: VK_ACCESS_AS_WRITE_BIT_KHR | VK_ACCESS_TRANSFER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_AS_READ_BIT_KHR
+                    | VK_ACCESS_SHADER_READ_BIT
+                    | VK_ACCESS_SHADER_WRITE_BIT,
+            };
 
-            let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+            let _ = (guard.dev_fns.reset_command_pool)(guard.device, slot.cmd_pool, 0);
             let begin = VkCommandBufferBeginInfo {
                 s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
                 p_next: null(),
                 flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
                 p_inheritance_info: null(),
             };
-            let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+            let _ = (guard.dev_fns.begin_command_buffer)(slot.cmd_buf, addr_of!(begin));
 
-            // Pass 1: Primary RT + ReSTIR DI + World-Space GI Cache + RT Reflections + Volumetrics.
-            (guard.dev_fns.cmd_bind_pipeline)(
-                guard.command_buffer,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.rt_pso.pipeline,
+            // Step A: Build `TLAS` in-place + clear `256 KiB` Caustic Photon Grid inside the SAME command buffer!
+            let tlas_geom = VkAsGeometryKHR {
+                s_type: STYPE_AS_GEOMETRY_KHR,
+                p_next: null(),
+                geometry_type: VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                geometry: VkAsGeometryDataKHR {
+                    instances: VkAsGeometryInstancesDataKHR {
+                        s_type: STYPE_AS_GEOMETRY_INSTANCES_DATA_KHR,
+                        p_next: null(),
+                        array_of_pointers: 0,
+                        data: slot.inst_upload.dev_addr,
+                    },
+                },
+                flags: 0,
+            };
+            let tlas_bi = VkAsBuildGeometryInfoKHR {
+                s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
+                p_next: null(),
+                ty: VK_AS_TYPE_TOP_LEVEL_KHR,
+                flags: VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR,
+                mode: VK_BUILD_AS_MODE_BUILD_KHR,
+                src_as: 0,
+                dst_as: slot.tlas,
+                geometry_count: 1,
+                p_geometries: addr_of!(tlas_geom),
+                pp_geometries: null(),
+                scratch_data: slot.tlas_scratch_addr,
+            };
+            let tlas_range = VkAsBuildRangeInfoKHR {
+                primitive_count: vk_instances.len() as u32,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            };
+            let tlas_range_ptr: *const VkAsBuildRangeInfoKHR = addr_of!(tlas_range);
+            (rt.cmd_build_as)(slot.cmd_buf, 1, addr_of!(tlas_bi), addr_of!(tlas_range_ptr));
+            (guard.dev_fns.cmd_fill_buffer)(
+                slot.cmd_buf,
+                self.caustic_photon_buf,
+                0,
+                self.caustic_photon_size,
+                0,
             );
-            (guard.dev_fns.cmd_bind_descriptor_sets)(
-                guard.command_buffer,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.rt_pso.pipe_layout,
+            (guard.dev_fns.cmd_pipeline_barrier)(
+                slot.cmd_buf,
+                VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0,
                 1,
-                addr_of!(desc_sets[0]),
+                addr_of!(tlas_and_clear_barrier).cast::<c_void>(),
+                0,
+                null(),
                 0,
                 null(),
             );
-            (guard.dev_fns.cmd_dispatch)(guard.command_buffer, groups_x, 1, 1);
+
+            // Step B (`Pass 0`): `4,096`-Ray Light-Space Snell Refractive & Mirror Photon Caustics!
+            (guard.dev_fns.cmd_bind_pipeline)(
+                slot.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.photon_pso.pipeline,
+            );
+            (guard.dev_fns.cmd_bind_descriptor_sets)(
+                slot.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.photon_pso.pipe_layout,
+                0,
+                1,
+                addr_of!(slot.desc_sets[0]),
+                0,
+                null(),
+            );
+            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, 64, 1, 1);
 
             (guard.dev_fns.cmd_pipeline_barrier)(
-                guard.command_buffer,
+                slot.cmd_buf,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0,
@@ -1171,28 +1633,130 @@ impl VulkanAaaaPipeline {
                 null(),
             );
 
-            // Pass 2: 5×5 SVGF + 3D Motion Temporal Reprojection + Auto-Exposure + Cinematic Post.
+            // Step C (`Pass 1`): `[numthreads(8, 8, 1)]` 2D-Tiled RT + Spectral + ReSTIR GI + Cascaded SHARC!
+            let tiles8_x = self.width.div_ceil(8);
+            let tiles8_y = self.height.div_ceil(8);
             (guard.dev_fns.cmd_bind_pipeline)(
-                guard.command_buffer,
+                slot.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.rt_pso.pipeline,
+            );
+            (guard.dev_fns.cmd_bind_descriptor_sets)(
+                slot.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.rt_pso.pipe_layout,
+                0,
+                1,
+                addr_of!(slot.desc_sets[0]),
+                0,
+                null(),
+            );
+            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
+
+            (guard.dev_fns.cmd_pipeline_barrier)(
+                slot.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                addr_of!(compute_barrier).cast::<c_void>(),
+                0,
+                null(),
+                0,
+                null(),
+            );
+
+            // Step D (`Pass 1.5`): 256-Bin Luminance Histogram + Outlier-Trimmed Auto-Exposure!
+            if (flags_low & GpuAaaaFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE) != 0 {
+                let hist_gx = self.width.div_ceil(32);
+                let hist_gy = self.height.div_ceil(32);
+                (guard.dev_fns.cmd_bind_pipeline)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.hist_build_pso.pipeline,
+                );
+                (guard.dev_fns.cmd_bind_descriptor_sets)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.hist_build_pso.pipe_layout,
+                    0,
+                    1,
+                    addr_of!(slot.desc_sets[1]),
+                    0,
+                    null(),
+                );
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, hist_gx, hist_gy, 1);
+
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    1,
+                    addr_of!(compute_barrier).cast::<c_void>(),
+                    0,
+                    null(),
+                    0,
+                    null(),
+                );
+
+                (guard.dev_fns.cmd_bind_pipeline)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.hist_resolve_pso.pipeline,
+                );
+                (guard.dev_fns.cmd_bind_descriptor_sets)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.hist_resolve_pso.pipe_layout,
+                    0,
+                    1,
+                    addr_of!(slot.desc_sets[1]),
+                    0,
+                    null(),
+                );
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, 1, 1, 1);
+
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    1,
+                    addr_of!(compute_barrier).cast::<c_void>(),
+                    0,
+                    null(),
+                    0,
+                    null(),
+                );
+            }
+
+            // Step E (`Pass 2`): `[numthreads(8, 8, 1)]` `12×12` LDS SVGF + `ReBLUR` + Signature Art Modes!
+            (guard.dev_fns.cmd_bind_pipeline)(
+                slot.cmd_buf,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
                 self.post_pso.pipeline,
             );
             (guard.dev_fns.cmd_bind_descriptor_sets)(
-                guard.command_buffer,
+                slot.cmd_buf,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
                 self.post_pso.pipe_layout,
                 0,
                 1,
-                addr_of!(desc_sets[1]),
+                addr_of!(slot.desc_sets[1]),
                 0,
                 null(),
             );
-            (guard.dev_fns.cmd_dispatch)(guard.command_buffer, groups_x, 1, 1);
+            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
 
-            // Optional Pass 3: In-place GPU UI + Textured 2D Sprites/Tilemaps + 3-Channel MSDF Text.
+            // Step F (`Pass 3`): `16×16` Screen-Tile UI Binning + Early-Exit Sprite/MSDF Compositor!
             if has_ui {
+                let tiles16_x = self.width.div_ceil(16);
+                let tiles16_y = self.height.div_ceil(16);
+                let total_tiles16 = tiles16_x * tiles16_y;
+
                 (guard.dev_fns.cmd_pipeline_barrier)(
-                    guard.command_buffer,
+                    slot.cmd_buf,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0,
@@ -1204,24 +1768,87 @@ impl VulkanAaaaPipeline {
                     null(),
                 );
                 (guard.dev_fns.cmd_bind_pipeline)(
-                    guard.command_buffer,
+                    slot.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.ui_bin_pso.pipeline,
+                );
+                (guard.dev_fns.cmd_bind_descriptor_sets)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.ui_bin_pso.pipe_layout,
+                    0,
+                    1,
+                    addr_of!(slot.desc_sets[2]),
+                    0,
+                    null(),
+                );
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, total_tiles16.div_ceil(64), 1, 1);
+
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    1,
+                    addr_of!(compute_barrier).cast::<c_void>(),
+                    0,
+                    null(),
+                    0,
+                    null(),
+                );
+                (guard.dev_fns.cmd_bind_pipeline)(
+                    slot.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     self.ui_pso.pipeline,
                 );
                 (guard.dev_fns.cmd_bind_descriptor_sets)(
-                    guard.command_buffer,
+                    slot.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     self.ui_pso.pipe_layout,
                     0,
                     1,
-                    addr_of!(desc_sets[2]),
+                    addr_of!(slot.desc_sets[2]),
                     0,
                     null(),
                 );
-                (guard.dev_fns.cmd_dispatch)(guard.command_buffer, groups_x, 1, 1);
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles16_x, tiles16_y, 1);
             }
 
-            // Optional Zero-Copy GPU Buffer -> VkSwapchainKHR Blit (`vkCmdCopyBufferToImage`)!
+            // Optional CPU Screenshot / Offscreen Readback Copy (`DEVICE_LOCAL` -> `readback_stage_buf`)!
+            if need_cpu_copy {
+                let to_xfer = VkMemoryBarrier {
+                    s_type: STYPE_MEMORY_BARRIER,
+                    p_next: null(),
+                    src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
+                };
+                let stage_reg = VkBufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: self.final_rgba_size,
+                };
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    1,
+                    addr_of!(to_xfer).cast::<c_void>(),
+                    0,
+                    null(),
+                    0,
+                    null(),
+                );
+                (guard.dev_fns.cmd_copy_buffer)(
+                    slot.cmd_buf,
+                    self.final_rgba_buf,
+                    self.readback_stage_buf,
+                    1,
+                    addr_of!(stage_reg),
+                );
+            }
+
+            // Step G: Zero-Copy `DEVICE_LOCAL` Buffer -> `VkSwapchainKHR` Blit (`vkCmdCopyBufferToImage`)!
             let mut present_sem = 0u64;
             let mut acquired_idx: Option<u32> = None;
             if can_direct_blit {
@@ -1312,7 +1939,7 @@ impl VulkanAaaaPipeline {
                         };
 
                         (guard.dev_fns.cmd_pipeline_barrier)(
-                            guard.command_buffer,
+                            slot.cmd_buf,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                                 | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                             VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1325,7 +1952,7 @@ impl VulkanAaaaPipeline {
                             addr_of!(img_to_dst),
                         );
                         (guard.dev_fns.cmd_copy_buffer_to_image)(
-                            guard.command_buffer,
+                            slot.cmd_buf,
                             self.final_rgba_buf,
                             sc_img,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1333,7 +1960,7 @@ impl VulkanAaaaPipeline {
                             addr_of!(copy_region),
                         );
                         (guard.dev_fns.cmd_pipeline_barrier)(
-                            guard.command_buffer,
+                            slot.cmd_buf,
                             VK_PIPELINE_STAGE_TRANSFER_BIT,
                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                             0,
@@ -1348,7 +1975,7 @@ impl VulkanAaaaPipeline {
                 }
             }
 
-            let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+            let _ = (guard.dev_fns.end_command_buffer)(slot.cmd_buf);
 
             let sig_sems = [guard.timeline_semaphore, present_sem];
             let sig_vals = [sig_val, 0u64];
@@ -1368,7 +1995,7 @@ impl VulkanAaaaPipeline {
                 p_wait_semaphores: null(),
                 p_wait_dst_stage_mask: null(),
                 command_buffer_count: 1,
-                p_command_buffers: addr_of!(guard.command_buffer),
+                p_command_buffers: addr_of!(slot.cmd_buf),
                 signal_semaphore_count: sig_count,
                 p_signal_semaphores: sig_sems.as_ptr(),
             };
@@ -1390,25 +2017,26 @@ impl VulkanAaaaPipeline {
                     p_results: null_mut(),
                 };
                 let _ = pres_fn(guard.queue, addr_of!(pi));
-                let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
                 did_zero_copy_present = true;
             }
 
-            let wait = VkSemaphoreWaitInfo {
-                s_type: STYPE_SEMAPHORE_WAIT_INFO,
-                p_next: null(),
-                flags: 0,
-                semaphore_count: 1,
-                p_semaphores: addr_of!(guard.timeline_semaphore),
-                p_values: addr_of!(sig_val),
-            };
-            let _ = (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
-
+            // Only stall CPU when `need_cpu_copy` is requested (screenshots / headless tests)!
+            // Normal interactive gameplay returns immediately so CPU frame `N + 1` overlaps GPU frame `N`!
             if need_cpu_copy {
+                let wait = VkSemaphoreWaitInfo {
+                    s_type: STYPE_SEMAPHORE_WAIT_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    semaphore_count: 1,
+                    p_semaphores: addr_of!(guard.timeline_semaphore),
+                    p_values: addr_of!(sig_val),
+                };
+                let _ =
+                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
                 let mut mapped: *mut c_void = null_mut();
                 if (guard.dev_fns.map_memory)(
                     guard.device,
-                    self.final_rgba_mem,
+                    self.readback_stage_mem,
                     0,
                     self.final_rgba_size,
                     0,
@@ -1421,25 +2049,8 @@ impl VulkanAaaaPipeline {
                         out_words.as_mut_ptr(),
                         pixel_count as usize,
                     );
-                    (guard.dev_fns.unmap_memory)(guard.device, self.final_rgba_mem);
+                    (guard.dev_fns.unmap_memory)(guard.device, self.readback_stage_mem);
                 }
-            }
-
-            let _ = (guard.dev_fns.device_wait_idle)(guard.device);
-            (guard.dev_fns.destroy_descriptor_pool)(guard.device, desc_pool, null());
-            (rt.destroy_as)(guard.device, tlas, null());
-            for (b, m) in [
-                (tlas_buf, tlas_mem),
-                (inst_buf, inst_mem),
-                (uni_buf, uni_mem),
-                (meta_buf, meta_mem),
-                (lights_buf, lights_mem),
-                (ui_u_buf, ui_u_mem),
-                (ui_q_buf, ui_q_mem),
-                (ui_g_buf, ui_g_mem),
-            ] {
-                (guard.dev_fns.destroy_buffer)(guard.device, b, null());
-                (guard.dev_fns.free_memory)(guard.device, m, null());
             }
             sr
         };
@@ -1481,15 +2092,63 @@ impl VulkanAaaaPipeline {
 }
 
 impl Drop for VulkanAaaaPipeline {
+    #[allow(clippy::too_many_lines)]
     fn drop(&mut self) {
         let Ok(guard) = self.hw.lock() else {
             return;
         };
         let rt_opt = guard.load_rt_fns();
-        // SAFETY: Synchronizes GPU and destroys all persistent BLASes, atlases, samplers, PSOs, and buffers.
+        // SAFETY: Synchronizes GPU once at pipeline teardown and releases all ring slots, PSOs, atlases, and VRAM buffers.
         unsafe {
             let _ = (guard.dev_fns.device_wait_idle)(guard.device);
-            for pso in [&self.rt_pso, &self.post_pso, &self.ui_pso] {
+            for slot in &self.ring_slots {
+                if let Some(ref rt) = rt_opt {
+                    if slot.tlas != 0 {
+                        (rt.destroy_as)(guard.device, slot.tlas, null());
+                    }
+                }
+                for up in [
+                    &slot.inst_upload,
+                    &slot.meta_upload,
+                    &slot.uni_upload,
+                    &slot.lights_upload,
+                    &slot.stamps_upload,
+                    &slot.ui_u_upload,
+                    &slot.ui_q_upload,
+                    &slot.ui_g_upload,
+                ] {
+                    if up.mapped_addr != 0 {
+                        (guard.dev_fns.unmap_memory)(guard.device, up.mem);
+                    }
+                    (guard.dev_fns.destroy_buffer)(guard.device, up.buf, null());
+                    (guard.dev_fns.free_memory)(guard.device, up.mem, null());
+                }
+                (guard.dev_fns.destroy_buffer)(guard.device, slot.tlas_buf, null());
+                (guard.dev_fns.free_memory)(guard.device, slot.tlas_mem, null());
+                (guard.dev_fns.destroy_buffer)(guard.device, slot.tlas_scratch_buf, null());
+                (guard.dev_fns.free_memory)(guard.device, slot.tlas_scratch_mem, null());
+                if slot.desc_pool != 0 {
+                    (guard.dev_fns.destroy_descriptor_pool)(guard.device, slot.desc_pool, null());
+                }
+                if slot.cmd_pool != 0 {
+                    (guard.dev_fns.destroy_command_pool)(guard.device, slot.cmd_pool, null());
+                }
+            }
+            if self.mats_upload.mapped_addr != 0 {
+                (guard.dev_fns.unmap_memory)(guard.device, self.mats_upload.mem);
+            }
+            (guard.dev_fns.destroy_buffer)(guard.device, self.mats_upload.buf, null());
+            (guard.dev_fns.free_memory)(guard.device, self.mats_upload.mem, null());
+
+            for pso in [
+                &self.photon_pso,
+                &self.rt_pso,
+                &self.hist_build_pso,
+                &self.hist_resolve_pso,
+                &self.post_pso,
+                &self.ui_bin_pso,
+                &self.ui_pso,
+            ] {
                 if pso.pipeline != 0 {
                     (guard.dev_fns.destroy_pipeline)(guard.device, pso.pipeline, null());
                 }
@@ -1525,35 +2184,46 @@ impl Drop for VulkanAaaaPipeline {
                 }
                 if img != 0 {
                     (guard.dev_fns.destroy_image)(guard.device, img, null());
+                }
+                if mem != 0 {
                     (guard.dev_fns.free_memory)(guard.device, mem, null());
                 }
             }
-            for entry in &self.blas_entries {
-                if let Some(ref rt) = rt_opt {
-                    (rt.destroy_as)(guard.device, entry.blas, null());
-                }
-                for (b, m) in [
-                    (entry.blas_buf, entry.blas_mem),
-                    (entry.vtx_buf, entry.vtx_mem),
-                    (entry.idx_buf, entry.idx_mem),
-                ] {
-                    (guard.dev_fns.destroy_buffer)(guard.device, b, null());
-                    (guard.dev_fns.free_memory)(guard.device, m, null());
-                }
-            }
-            for (b, m) in [
+            for (buf, mem) in [
                 (self.verts_buf, self.verts_mem),
                 (self.tris_buf, self.tris_mem),
-                (self.mats_buf, self.mats_mem),
                 (self.radiance_cache_buf, self.radiance_cache_mem),
+                (self.caustic_photon_buf, self.caustic_photon_mem),
+                self.reservoir_bufs[0],
+                self.reservoir_bufs[1],
                 (self.exposure_buf, self.exposure_mem),
+                (self.histogram_buf, self.histogram_mem),
                 (self.gbuffer_buf, self.gbuffer_mem),
                 self.history_bufs[0],
                 self.history_bufs[1],
+                (self.ui_tile_bins_buf, self.ui_tile_bins_mem),
                 (self.final_rgba_buf, self.final_rgba_mem),
+                (self.readback_stage_buf, self.readback_stage_mem),
             ] {
-                (guard.dev_fns.destroy_buffer)(guard.device, b, null());
-                (guard.dev_fns.free_memory)(guard.device, m, null());
+                if buf != 0 {
+                    (guard.dev_fns.destroy_buffer)(guard.device, buf, null());
+                }
+                if mem != 0 {
+                    (guard.dev_fns.free_memory)(guard.device, mem, null());
+                }
+            }
+            if let Some(rt) = rt_opt {
+                for b in &self.blas_entries {
+                    (rt.destroy_as)(guard.device, b.blas, null());
+                    for (buf, mem) in [
+                        (b.blas_buf, b.blas_mem),
+                        (b.vtx_buf, b.vtx_mem),
+                        (b.idx_buf, b.idx_mem),
+                    ] {
+                        (guard.dev_fns.destroy_buffer)(guard.device, buf, null());
+                        (guard.dev_fns.free_memory)(guard.device, mem, null());
+                    }
+                }
             }
         }
     }

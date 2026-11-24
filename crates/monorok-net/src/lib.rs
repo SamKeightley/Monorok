@@ -24,7 +24,7 @@ mod tests {
     use monorok_core::Vec3;
     use monorok_ecs::{Transform, World};
     use monorok_input::{ActionId, DeterministicInputFrame};
-    use monorok_jolt::{JoltWorld, RigidBodyDesc};
+    use monorok_physics::{JoltWorld, RigidBodyDesc};
     use std::collections::{BTreeMap, BTreeSet};
 
     fn make_axis_frame(tick: u64, move_milli: i16) -> DeterministicInputFrame {
@@ -84,7 +84,7 @@ mod tests {
         let dummy_addr: std::net::SocketAddr = "127.0.0.1:9000".parse().unwrap();
 
         let step_sim = |ents: [monorok_ecs::Entity; 2],
-                        bodies: [monorok_jolt::BodyHandle; 2],
+                        bodies: [monorok_physics::BodyHandle; 2],
                         tick: u64,
                         inputs: &[DeterministicInputFrame],
                         w: &mut World,

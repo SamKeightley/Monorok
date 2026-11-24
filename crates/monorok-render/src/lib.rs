@@ -24,8 +24,9 @@ pub mod upscaler_post;
 pub mod vfx;
 
 pub use aaaa::{
-    build_camera_view_proj_matrix, AaaaPostProcessConfig, AaaaTonemapMode, GpuAaaaFrameUniforms,
-    GpuAaaaMaterial, GpuAaaaPunctualLight, VolumetricAtmosphereConfig, WeatherMode,
+    build_camera_view_proj_matrix, pack_material_optical_flags, AaaaArtStyleMode,
+    AaaaPostProcessConfig, AaaaTonemapMode, GpuAaaaFrameUniforms, GpuAaaaMaterial,
+    GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, VolumetricAtmosphereConfig, WeatherMode,
 };
 pub use billboards::{
     build_3d_billboard_quad, select_8way_sprite_angle, Billboard3dVertex, BillboardLockMode,

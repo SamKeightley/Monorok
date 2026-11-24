@@ -23,7 +23,7 @@ default = [
   "backend-dx12",
   "backend-metal",
 ]
-physics = ["dep:monorok-jolt"]
+physics = ["dep:monorok-physics"]
 ai = ["physics", "dep:monorok-ai"]
 audio = ["dep:monorok-audio"]
 render = ["dep:monorok-rhi", "dep:monorok-render"]
@@ -45,7 +45,7 @@ monorok-ecs = { workspace = true }
 monorok-scene = { workspace = true }
 monorok-input = { workspace = true }
 monorok-platform = { workspace = true }
-monorok-jolt = { workspace = true, optional = true }
+monorok-physics = { workspace = true, optional = true }
 monorok-ai = { workspace = true, optional = true }
 monorok-audio = { workspace = true, optional = true }
 monorok-assets = { workspace = true, optional = true }

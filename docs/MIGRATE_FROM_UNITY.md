@@ -12,7 +12,7 @@ Monorok preserves Unity's approachable `GameObject` / `Prefab` / Inspector menta
 | `.prefab` + Property Overrides | `monorok_scene::Prefab` + `PrefabPropertyOverride` keyed by persistent 128-bit `StableId` |
 | `.unity` YAML Scene | Deterministic sorted-key `.mrks` text scene (cooked to zero-parse `.mrk` `SceneBinary`) |
 | Input System (`InputActionAsset`) | `ActionMap` + `ActionContextId` layers + `InputBuffer` + `CoyoteTimer` |
-| `Rigidbody` + `BoxCollider` + `Physics.Raycast` | `monorok-jolt` 6-DOF `JoltWorld` + `PhysicsSyncBridge` + `physics.cast_ray` |
+| `Rigidbody` + `BoxCollider` + `Physics.Raycast` | `monorok-physics` 6-DOF `JoltWorld` + `PhysicsSyncBridge` + `physics.cast_ray` |
 | URP / HDRP | Unified `RenderTier::{Lite, Modern, HighEnd}` resolved automatically from `DeviceCapabilities` |
 | AssetBundles / Addressables | Content-addressed `.mrk` containers + LZ4 `.mrkpak` archives + `AsyncStreamingQueue` |
 

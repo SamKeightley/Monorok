@@ -647,7 +647,7 @@ end";
     #[test]
     fn luau_tables_strings_for_in_raycast_and_audio_sfx_work_deterministically() {
         use monorok_input::{ActionMap, RawInputState};
-        use monorok_jolt::{JoltWorld, RigidBodyDesc};
+        use monorok_physics::{JoltWorld, RigidBodyDesc};
 
         let mut world = World::new();
         let mut jolt = JoltWorld::new();
@@ -696,7 +696,7 @@ end";
     fn script_v2_pillars_timers_and_live_tcp_dap_server_work_cleanly() {
         use monorok_ai::{NavMesh, NavMeshBuildConfig};
         use monorok_input::{ActionMap, RawInputState};
-        use monorok_jolt::HeightFieldCollider;
+        use monorok_physics::HeightFieldCollider;
         use std::io::{Read, Write};
 
         let mut world = World::new();

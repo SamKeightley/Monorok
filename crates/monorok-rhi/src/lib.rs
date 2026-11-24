@@ -8,7 +8,10 @@
 pub mod aaaa_types;
 pub mod heap;
 
-pub use aaaa_types::{GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, WeatherMode};
+pub use aaaa_types::{
+    pack_material_optical_flags, AaaaArtStyleMode, GpuAaaaFrameUniforms, GpuAaaaMaterial,
+    GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, WeatherMode,
+};
 pub use heap::{GpuHeapSubAllocator, GpuSubAllocation};
 
 use std::error::Error;

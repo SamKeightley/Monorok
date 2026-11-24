@@ -11,7 +11,7 @@ Monorok keeps everything developers appreciate about lightweight workflows—sub
 | `Node3D` hierarchy | `SceneNode` (`add_child_node`, `reparent_node`, breadth-first TRS propagation) + ECS `Parent`/`Children` |
 | `GDScript` (`.gd`) | Gradual-typed **Luau** (`scripts/*.luau` + strict LSP types in `api/monorok.d.luau` + `< 1 ms` hot reload) |
 | `GDExtension` (C++ / Rust) | First-class `monorok::Game` & `Plugin` traits in Safe Rust with direct zero-FFI access to every crate |
-| `CharacterBody3D::move_and_slide` | `monorok_jolt::CharacterController::move_and_slide` + `CoyoteTimer` + `InputBuffer` |
+| `CharacterBody3D::move_and_slide` | `monorok_physics::CharacterController::move_and_slide` + `CoyoteTimer` + `InputBuffer` |
 | `RigidBody3D` + `Area3D` + `RayCast3D` | `RigidBody6Dof` + `Sensor` (`CollisionEvent`) + `physics.cast_ray` / `SpatialQuery` |
 | `InputMap` (`Input.get_axis`, `is_action_just_pressed`) | `ActionMap` (`ctx.axis(...)`, `ctx.just_pressed(...)` / Luau `input.axis`, `input.just_pressed`) |
 | `Control` containers (`HBoxContainer`, `VBoxContainer`, `NinePatchRect`) | `UiTree` (`FlexDirection::{Row, Column}`, `expand_nine_slice_sprites`, 3-channel `MsdfGlyphAtlas`, `AccessKit` roles) |

@@ -33,8 +33,8 @@ use crate::vk_hal::imp::{
 
 pub(crate) type VkAccelerationStructureKHR = u64;
 
-const STYPE_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1_000_060_000;
-const STYPE_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1_000_244_001;
+pub(crate) const STYPE_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1_000_060_000;
+pub(crate) const STYPE_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1_000_244_001;
 pub(crate) const STYPE_AS_BUILD_GEOMETRY_INFO_KHR: u32 = 1_000_150_000;
 pub(crate) const STYPE_AS_DEVICE_ADDRESS_INFO_KHR: u32 = 1_000_150_002;
 pub(crate) const STYPE_AS_GEOMETRY_INSTANCES_DATA_KHR: u32 = 1_000_150_004;
@@ -44,9 +44,9 @@ pub(crate) const STYPE_WRITE_DESC_SET_AS_KHR: u32 = 1_000_150_007;
 pub(crate) const STYPE_AS_CREATE_INFO_KHR: u32 = 1_000_150_017;
 pub(crate) const STYPE_AS_BUILD_SIZES_INFO_KHR: u32 = 1_000_150_020;
 
-const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: u32 = 0x0000_0002;
+pub(crate) const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: u32 = 0x0000_0002;
 pub(crate) const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x0000_0001;
-const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: u32 = 0x0002_0000;
+pub(crate) const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: u32 = 0x0002_0000;
 pub(crate) const VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR: u32 = 0x0008_0000;
 pub(crate) const VK_BUFFER_USAGE_AS_STORAGE_BIT_KHR: u32 = 0x0010_0000;
 pub(crate) const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
@@ -69,18 +69,18 @@ pub(crate) const VK_AS_BUILD_TYPE_DEVICE_KHR: u32 = 0;
 pub(crate) const VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR: u32 = 0x0000_0001;
 
 #[repr(C)]
-struct VkMemoryAllocateFlagsInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: u32,
-    device_mask: u32,
+pub(crate) struct VkMemoryAllocateFlagsInfo {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: u32,
+    pub(crate) device_mask: u32,
 }
 
 #[repr(C)]
 pub(crate) struct VkBufferDeviceAddressInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    buffer: VkBuffer,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) buffer: VkBuffer,
 }
 
 #[repr(C)]

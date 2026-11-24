@@ -10,9 +10,12 @@ mod vk_persistent_rt;
 #[cfg(target_os = "windows")]
 mod vk_rt;
 
-pub use monorok_rhi::{GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, WeatherMode};
+pub use monorok_rhi::{
+    pack_material_optical_flags, AaaaArtStyleMode, GpuAaaaFrameUniforms, GpuAaaaMaterial,
+    GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, WeatherMode,
+};
 #[cfg(target_os = "windows")]
-pub use vk_aaaa::{AaaaFrameDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline};
+pub use vk_aaaa::{AaaaFrameDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline, FRAMES_IN_FLIGHT};
 #[cfg(target_os = "windows")]
 pub use vk_persistent_rt::{
     build_default_pbr_atlas_rgba8, GpuRtTexturedMaterial, PbrAtlasPacker, VulkanPersistentRtScene,
@@ -1492,7 +1495,7 @@ mod tests {
                 assert!(fence >= 1);
             }
 
-            // 3. Complete AAAA GPU Pipeline + Zero-Copy Swapchain Presentation (`VulkanAaaaPipeline`)!
+            // 3. Complete v6.0 Zero-Alloc AAAA GPU Pipeline + Zero-Copy Swapchain Presentation (`VulkanAaaaPipeline`)!
             if gpu.capabilities().hardware_ray_tracing && compiler.is_available() {
                 let shaders_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .parent()
@@ -1500,6 +1503,15 @@ mod tests {
                     .parent()
                     .unwrap()
                     .join("shaders");
+                let aaaa_photon = compiler
+                    .compile_file(
+                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        Some(&shaders_dir),
+                        "csEmitCausticPhotons",
+                        ShaderStage::Compute,
+                        ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
                 let aaaa_rt = compiler
                     .compile_file(
                         &shaders_dir.join("aaaa_pbr_gi_post.slang"),
@@ -1509,11 +1521,38 @@ mod tests {
                         ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
+                let aaaa_hist_build = compiler
+                    .compile_file(
+                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        Some(&shaders_dir),
+                        "csBuildLuminanceHistogram",
+                        ShaderStage::Compute,
+                        ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let aaaa_hist_resolve = compiler
+                    .compile_file(
+                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        Some(&shaders_dir),
+                        "csResolveLuminanceHistogram",
+                        ShaderStage::Compute,
+                        ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
                 let aaaa_post = compiler
                     .compile_file(
                         &shaders_dir.join("aaaa_pbr_gi_post.slang"),
                         Some(&shaders_dir),
                         "csAaaaSvgfTemporalAndCinematicPost",
+                        ShaderStage::Compute,
+                        ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let aaaa_ui_bin = compiler
+                    .compile_file(
+                        &shaders_dir.join("ui_msdf_composite.slang"),
+                        Some(&shaders_dir),
+                        "csBinUiTiles",
                         ShaderStage::Compute,
                         ShaderTarget::Spirv1_5,
                     )
@@ -1553,21 +1592,35 @@ mod tests {
                     emissive_metallic: [0.02, 0.01, 0.0, 0.85],
                     rough_uv_cutoff_coat: [0.22, 2.0, 0.0, 0.80],
                     coat_rough_sheen_subsurf: [0.08, 0.35, 0.15, 0.10],
-                    tiles: [3, 1, 2, 0],
+                    tiles: [
+                        3,
+                        1,
+                        2,
+                        pack_material_optical_flags(false, 0.65, 440.0, 0.0),
+                    ],
                 };
                 let msdf_dummy = vec![220u8; 16 * 16 * 4];
                 let mut aaaa_pipe = gpu
                     .create_aaaa_pipeline(&AaaaPipelineInitDesc {
+                        photon_spirv: &aaaa_photon.bytecode,
+                        photon_entry: "csEmitCausticPhotons",
                         rt_spirv: &aaaa_rt.bytecode,
                         rt_entry: "csAaaaPrimaryReStirGiVolumetrics",
+                        hist_build_spirv: &aaaa_hist_build.bytecode,
+                        hist_build_entry: "csBuildLuminanceHistogram",
+                        hist_resolve_spirv: &aaaa_hist_resolve.bytecode,
+                        hist_resolve_entry: "csResolveLuminanceHistogram",
                         post_spirv: &aaaa_post.bytecode,
                         post_entry: "csAaaaSvgfTemporalAndCinematicPost",
+                        ui_bin_spirv: &aaaa_ui_bin.bytecode,
+                        ui_bin_entry: "csBinUiTiles",
                         ui_spirv: &aaaa_ui.bytecode,
                         ui_entry: "csCompositeUiSpritesAndMsdf",
                         width: sc_w,
                         height: sc_h,
                         meshes: &[floor_mesh],
                         deformable_flags: &[false],
+                        opaque_flags: &[true],
                         materials: &[clearcoat_gold],
                         pbr_atlas_w: pbr_w,
                         pbr_atlas_h: pbr_h,
@@ -1578,6 +1631,9 @@ mod tests {
                         msdf_atlas_rgba8: &msdf_dummy,
                     })
                     .unwrap();
+                assert_eq!(aaaa_pipe.in_flight_ring_size(), FRAMES_IN_FLIGHT);
+                assert_eq!(aaaa_pipe.per_frame_vk_allocations(), 0);
+                assert!(aaaa_pipe.atlas_mip_levels() >= 4);
 
                 let vp = Mat4::perspective_infinite_reverse_z_rh(
                     60.0_f32.to_radians(),
@@ -1627,6 +1683,10 @@ mod tests {
                         true,
                     ),
                 ];
+                let aaaa_stamps = [GpuPhysicsSurfaceStamp {
+                    pos_radius: [0.0, 0.0, 0.0, 2.5],
+                    age_strength_kind: [0.35, 0.9, 0.0, 0.0],
+                }];
                 let sprite_quad: [f32; 16] = [
                     4.0,
                     4.0,
@@ -1662,6 +1722,7 @@ mod tests {
                         uniforms: &aaaa_uni,
                         instances: &aaaa_inst,
                         lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
                         ui_quad_count: 1,
                         ui_quads_bytes: as_byte_slice(&sprite_quad),
                         ui_glyph_count: 0,
@@ -1673,12 +1734,13 @@ mod tests {
                 assert!(zero_copy_res.is_none());
                 assert_eq!(aaaa_pipe.zero_copy_presents(), 1);
 
-                // Frame 1: Temporal reprojection + World-Space GI cache warm read + screenshot readback!
+                // Frame 1: Temporal ReSTIR GI + Cascaded SHARC + 16×16 Tiled UI + screenshot readback!
                 let readback_rgba = aaaa_pipe
                     .render_frame(&AaaaFrameDesc {
                         uniforms: &aaaa_uni,
                         instances: &aaaa_inst,
                         lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
                         ui_quad_count: 1,
                         ui_quads_bytes: as_byte_slice(&sprite_quad),
                         ui_glyph_count: 0,
@@ -1696,23 +1758,31 @@ mod tests {
                 assert_eq!(aaaa_pipe.frames_rendered(), 2);
                 assert_eq!(aaaa_pipe.zero_copy_presents(), 2);
 
-                // Frame 2: Live in-place dielectric glass `IOR` update (`update_materials` without BLAS rebuild!)
-                // + procedural GPU weather (`SnowBlizzard` & `HeavyRain`)!
+                // Frame 2: Live in-place Cauchy dispersive glass update (`memcpy` without BLAS rebuild!)
+                // + procedural GPU weather (`SnowBlizzard`) + stylized Painterly Kuwahara resolve!
                 let crystal_glass = GpuAaaaMaterial {
                     base_color: [0.95, 0.98, 1.0, 0.06],
                     emissive_metallic: [0.0, 0.0, 0.0, 0.0],
                     rough_uv_cutoff_coat: [0.03, 1.0, 0.0, 1.0],
                     coat_rough_sheen_subsurf: [0.03, 0.4, 0.0, 1.58],
-                    tiles: [PbrAtlasPacker::TILE_WHITE_ALBEDO, 1, 2, 0],
+                    tiles: [
+                        PbrAtlasPacker::TILE_WHITE_ALBEDO,
+                        1,
+                        2,
+                        pack_material_optical_flags(false, 0.35, 480.0, 0.85),
+                    ],
                 };
                 aaaa_pipe.update_materials(&[crystal_glass]).unwrap();
                 let mut weather_uni = aaaa_uni;
                 weather_uni.counts_and_flags[3] |= WeatherMode::SnowBlizzard.pack_flags(0.85);
+                weather_uni.post_params1[3] =
+                    (1u32 + (AaaaArtStyleMode::PainterlyKuwahara as u32) * 4) as f32;
                 let weather_rgba = aaaa_pipe
                     .render_frame(&AaaaFrameDesc {
                         uniforms: &weather_uni,
                         instances: &aaaa_inst,
                         lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,

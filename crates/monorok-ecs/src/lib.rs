@@ -385,7 +385,7 @@ pub enum RigidBodyMode {
     Kinematic,
 }
 
-/// Physics body state synchronized with `monorok-jolt`.
+/// Physics body state synchronized with `monorok-physics`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PhysicsBody {
     pub mode: RigidBodyMode,

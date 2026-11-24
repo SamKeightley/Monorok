@@ -23,7 +23,7 @@ pub use rts_grid::{
 mod tests {
     use super::*;
     use monorok_core::Vec3;
-    use monorok_jolt::{Aabb, HeightFieldCollider};
+    use monorok_physics::{Aabb, HeightFieldCollider};
 
     #[test]
     fn navmesh_heightfield_funnel_carving_and_offmesh_links_route_cleanly() {

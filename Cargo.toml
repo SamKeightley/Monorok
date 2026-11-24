@@ -5,7 +5,7 @@ members = [
   "crates/monorok-ecs",
   "crates/monorok-scene",
   "crates/monorok-input",
-  "crates/monorok-jolt",
+  "crates/monorok-physics",
   "crates/monorok-ai",
   "crates/monorok-audio",
   "crates/monorok-assets",
@@ -60,7 +60,7 @@ monorok-core = { path = "crates/monorok-core" }
 monorok-ecs = { path = "crates/monorok-ecs" }
 monorok-scene = { path = "crates/monorok-scene" }
 monorok-input = { path = "crates/monorok-input" }
-monorok-jolt = { path = "crates/monorok-jolt" }
+monorok-physics = { path = "crates/monorok-physics" }
 monorok-ai = { path = "crates/monorok-ai" }
 monorok-audio = { path = "crates/monorok-audio" }
 monorok-assets = { path = "crates/monorok-assets" }

@@ -21,9 +21,9 @@ cargo run -p monorok-cli -- migrate-bevy path/to/bevy_game/src path/to/monorok_p
 | `Query<Entity, (With<Transform>, Without<Audio>)>` | `world.query_filtered(ArchetypeFilter::new().with(...).without(...))` |
 | `SceneRoot(asset_server.load("level.glb#Scene0"))` | `ctx.spawn_glb_scene_hierarchy(&glb_bytes, root_tr, base_id, Some(&mut scene))` |
 
-## 2. Avian 3D Physics -> `monorok-jolt` (`PHY-004`..`PHY-007`)
+## 2. Avian 3D Physics -> `monorok-physics` (`PHY-004`..`PHY-007`)
 
-| Avian 3D | Monorok (`monorok-jolt`) |
+| Avian 3D | Monorok (`monorok-physics`) |
 |---|---|
 | `PhysicsPlugins::default()` | `app.add_system(ScheduleStage::FixedUpdate, PhysicsSyncBridge::default())` |
 | `RigidBody::{Dynamic, Static, Kinematic}` | `RigidBodyMode::{Dynamic, Static, Kinematic}` |
