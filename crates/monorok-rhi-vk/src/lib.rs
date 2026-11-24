@@ -10,7 +10,7 @@ mod vk_rt;
 
 #[cfg(target_os = "windows")]
 pub use vk_persistent_rt::{
-    build_default_pbr_atlas_rgba8, GpuRtTexturedMaterial, VulkanPersistentRtScene,
+    build_default_pbr_atlas_rgba8, GpuRtTexturedMaterial, PbrAtlasPacker, VulkanPersistentRtScene,
 };
 
 use std::sync::{Arc, Mutex};

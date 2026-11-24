@@ -48,6 +48,16 @@ pub fn encode_wav_pcm16(sample_rate_hz: u32, channels: u16, samples: &[f32]) -> 
 /// # Errors
 /// Returns [`AssetError`] if the RIFF/WAVE header or chunk bounds are malformed.
 pub fn decode_wav_pcm16(bytes: &[u8]) -> Result<DecodedWav, AssetError> {
+    decode_wav_any(bytes)
+}
+
+/// Parses any standard RIFF WAVE file (`8-bit unsigned`, `16/24/32-bit signed PCM`, `32/64-bit IEEE float`,
+/// and `WAVE_FORMAT_EXTENSIBLE`) into normalized `[-1.0, 1.0]` `f32` samples (`AST-001`).
+///
+/// # Errors
+/// Returns [`AssetError`] if the RIFF/WAVE header, format tag, or chunk bounds are malformed.
+#[allow(clippy::too_many_lines)]
+pub fn decode_wav_any(bytes: &[u8]) -> Result<DecodedWav, AssetError> {
     if bytes.len() < 44 {
         return Err(AssetError::TruncatedHeader {
             actual_bytes: bytes.len(),
@@ -62,6 +72,8 @@ pub fn decode_wav_pcm16(bytes: &[u8]) -> Result<DecodedWav, AssetError> {
     let mut cursor = 12usize;
     let mut sample_rate_hz = 48_000u32;
     let mut channels = 1u16;
+    let mut fmt_tag = 1u16;
+    let mut bits_per_sample = 16u16;
 
     while cursor + 8 <= bytes.len() {
         let chunk_id = &bytes[cursor..cursor + 4];
@@ -88,19 +100,63 @@ pub fn decode_wav_pcm16(bytes: &[u8]) -> Result<DecodedWav, AssetError> {
         }
         let body = &bytes[body_start..body_end];
         if chunk_id == b"fmt " && body.len() >= 16 {
-            let fmt_tag = u16::from_le_bytes([body[0], body[1]]);
-            if fmt_tag != 1 {
+            let raw_tag = u16::from_le_bytes([body[0], body[1]]);
+            channels = u16::from_le_bytes([body[2], body[3]]).max(1);
+            sample_rate_hz = u32::from_le_bytes([body[4], body[5], body[6], body[7]]).max(1_000);
+            bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
+            fmt_tag = if raw_tag == 0xFFFE && body.len() >= 26 {
+                u16::from_le_bytes([body[24], body[25]])
+            } else {
+                raw_tag
+            };
+            if fmt_tag != 1 && fmt_tag != 3 {
                 return Err(AssetError::UnsupportedVersion {
-                    found: u32::from(fmt_tag),
+                    found: u32::from(raw_tag),
                 });
             }
-            channels = u16::from_le_bytes([body[2], body[3]]);
-            sample_rate_hz = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
         } else if chunk_id == b"data" {
-            let samples: Vec<f32> = body
-                .chunks_exact(2)
-                .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32_768.0)
-                .collect();
+            let samples: Vec<f32> = match (fmt_tag, bits_per_sample) {
+                (1, 8) => body
+                    .iter()
+                    .map(|&u| (f32::from(u) - 128.0) / 128.0)
+                    .collect(),
+                (1, 16) => body
+                    .chunks_exact(2)
+                    .map(|p| f32::from(i16::from_le_bytes([p[0], p[1]])) / 32_768.0)
+                    .collect(),
+                (1, 24) => body
+                    .chunks_exact(3)
+                    .map(|t| {
+                        let sign_ext = if (t[2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                        let v = i32::from_le_bytes([t[0], t[1], t[2], sign_ext]);
+                        (v as f32) / 8_388_608.0
+                    })
+                    .collect(),
+                (1, 32) => body
+                    .chunks_exact(4)
+                    .map(|q| {
+                        (f64::from(i32::from_le_bytes([q[0], q[1], q[2], q[3]])) / 2_147_483_648.0)
+                            as f32
+                    })
+                    .collect(),
+                (3, 32) => body
+                    .chunks_exact(4)
+                    .map(|q| f32::from_le_bytes([q[0], q[1], q[2], q[3]]).clamp(-1.0, 1.0))
+                    .collect(),
+                (3, 64) => body
+                    .chunks_exact(8)
+                    .map(|o| {
+                        let mut arr = [0u8; 8];
+                        arr.copy_from_slice(o);
+                        (f64::from_le_bytes(arr) as f32).clamp(-1.0, 1.0)
+                    })
+                    .collect(),
+                _ => {
+                    return Err(AssetError::UnsupportedVersion {
+                        found: u32::from(bits_per_sample),
+                    });
+                }
+            };
             return Ok(DecodedWav {
                 sample_rate_hz,
                 channels,
@@ -113,6 +169,52 @@ pub fn decode_wav_pcm16(bytes: &[u8]) -> Result<DecodedWav, AssetError> {
     Err(AssetError::TruncatedHeader {
         actual_bytes: bytes.len(),
     })
+}
+
+/// Downmixes a mono/multi-channel [`DecodedWav`] to mono and resamples it to `target_sample_rate_hz`
+/// using 4-point Catmull-Rom / Hermite cubic interpolation (`AUD-004`).
+#[must_use]
+pub fn downmix_and_resample_mono(wav: &DecodedWav, target_sample_rate_hz: u32) -> Vec<f32> {
+    let ch = usize::from(wav.channels.max(1));
+    let mono: Vec<f32> = if ch == 1 {
+        wav.samples.clone()
+    } else {
+        let inv_ch = 1.0 / (ch as f32);
+        wav.samples
+            .chunks_exact(ch)
+            .map(|frame| frame.iter().sum::<f32>() * inv_ch)
+            .collect()
+    };
+    if mono.is_empty() {
+        return mono;
+    }
+    let src_sr = wav.sample_rate_hz.max(1_000);
+    let dst_sr = target_sample_rate_hz.max(1_000);
+    if src_sr == dst_sr {
+        return mono;
+    }
+
+    let ratio = f64::from(src_sr) / f64::from(dst_sr);
+    let out_len = ((mono.len() as f64) / ratio).round().max(1.0) as usize;
+    let len_i = mono.len() as isize;
+    let fetch = |idx: isize| mono[idx.clamp(0, len_i - 1) as usize];
+
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        let base = pos.floor() as isize;
+        let frac = (pos - (base as f64)) as f32;
+        let ym1 = fetch(base - 1);
+        let y0 = fetch(base);
+        let y1 = fetch(base + 1);
+        let y2 = fetch(base + 2);
+        let c0 = y0;
+        let c1 = 0.5 * (y1 - ym1);
+        let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+        let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+        out.push((((c3 * frac + c2) * frac + c1) * frac + c0).clamp(-1.0, 1.0));
+    }
+    out
 }
 
 /// Zero-copy views of a glTF 2.0 binary `.glb` file's JSON descriptor and binary geometry buffer (`AST-001`).

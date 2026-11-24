@@ -230,6 +230,11 @@ mod imp {
             pcb_size: *mut Uint,
             cb_size_header: Uint,
         ) -> Uint;
+        fn SetWindowTextW(h_wnd: Hwnd, lp_string: *const u16) -> Bool;
+        fn GetClientRect(h_wnd: Hwnd, lp_rect: *mut Rect) -> Bool;
+        fn ClientToScreen(h_wnd: Hwnd, lp_point: *mut Point) -> Bool;
+        fn ClipCursor(lp_rect: *const Rect) -> Bool;
+        fn ShowCursor(b_show: Bool) -> i32;
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -561,6 +566,8 @@ mod imp {
         hwnd: Hwnd,
         state_ptr: *mut WindowCallbackState,
         xinput: XInputLoader,
+        visible: bool,
+        cursor_locked: bool,
     }
 
     static REGISTER_CLASS: Once = Once::new();
@@ -674,7 +681,67 @@ mod imp {
                 hwnd,
                 state_ptr,
                 xinput: XInputLoader::load(),
+                visible,
+                cursor_locked: false,
             })
+        }
+
+        pub(super) const fn is_cursor_locked(&self) -> bool {
+            self.cursor_locked
+        }
+
+        pub(super) fn set_cursor_locked(&mut self, locked: bool) {
+            if self.cursor_locked == locked {
+                return;
+            }
+            self.cursor_locked = locked;
+            if self.visible && self.hwnd != 0 {
+                // SAFETY: Confines and hides OS cursor only on visible interactive windows so
+                // headless automated tests never steal the desktop cursor.
+                unsafe {
+                    if locked {
+                        let mut rc = Rect {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        if GetClientRect(self.hwnd, addr_of_mut!(rc)) != 0 {
+                            let mut tl = Point {
+                                x: rc.left,
+                                y: rc.top,
+                            };
+                            let mut br = Point {
+                                x: rc.right,
+                                y: rc.bottom,
+                            };
+                            let _ = ClientToScreen(self.hwnd, addr_of_mut!(tl));
+                            let _ = ClientToScreen(self.hwnd, addr_of_mut!(br));
+                            let screen_rc = Rect {
+                                left: tl.x,
+                                top: tl.y,
+                                right: br.x,
+                                bottom: br.y,
+                            };
+                            let _ = ClipCursor(addr_of!(screen_rc));
+                        }
+                        let _ = ShowCursor(0);
+                    } else {
+                        let _ = ClipCursor(null());
+                        let _ = ShowCursor(1);
+                    }
+                }
+            }
+        }
+
+        pub(super) fn set_title(&self, title: &str) {
+            if self.hwnd != 0 {
+                let wide = encode_wide_nul(title);
+                // SAFETY: `wide` is NUL-terminated UTF-16 and `self.hwnd` is valid.
+                unsafe {
+                    let _ = SetWindowTextW(self.hwnd, wide.as_ptr());
+                }
+            }
         }
 
         pub(super) const fn hinstance(&self) -> usize {
@@ -769,6 +836,14 @@ mod imp {
 
     impl Drop for PlatformWindowInner {
         fn drop(&mut self) {
+            if self.cursor_locked && self.visible {
+                // SAFETY: Releases any active cursor clip/hide before destroying the window.
+                unsafe {
+                    let _ = ClipCursor(null());
+                    let _ = ShowCursor(1);
+                }
+                self.cursor_locked = false;
+            }
             if self.hwnd != 0 {
                 // SAFETY: Detaches `GWLP_USERDATA` before destroying `hwnd` so `WM_DESTROY` cannot
                 // touch freed memory, then destroys the window and reclaims the `Box`.
@@ -798,6 +873,7 @@ mod imp {
         height: u32,
         dpi_scale_percent: u16,
         close_requested: bool,
+        cursor_locked: bool,
         synthetic_keys: Vec<u16>,
         synthetic_chars: Vec<char>,
         synthetic_clicks: Vec<(i16, i16)>,
@@ -810,11 +886,22 @@ mod imp {
                 height: config.height.max(64),
                 dpi_scale_percent: config.dpi_scale_percent.max(100),
                 close_requested: false,
+                cursor_locked: false,
                 synthetic_keys: Vec::new(),
                 synthetic_chars: Vec::new(),
                 synthetic_clicks: Vec::new(),
             })
         }
+
+        pub(super) const fn is_cursor_locked(&self) -> bool {
+            self.cursor_locked
+        }
+
+        pub(super) fn set_cursor_locked(&mut self, locked: bool) {
+            self.cursor_locked = locked;
+        }
+
+        pub(super) fn set_title(&self, _title: &str) {}
 
         pub(super) const fn hinstance(&self) -> usize {
             0
@@ -923,6 +1010,21 @@ impl Win32Window {
 
     pub fn request_close(&mut self) {
         self.inner.request_close();
+    }
+
+    /// Locks/confines and hides the OS cursor inside the window client area (`FPS` / `6-DOF` flight).
+    pub fn set_cursor_locked(&mut self, locked: bool) {
+        self.inner.set_cursor_locked(locked);
+    }
+
+    #[must_use]
+    pub fn is_cursor_locked(&self) -> bool {
+        self.inner.is_cursor_locked()
+    }
+
+    /// Updates the OS window title bar text dynamically at runtime.
+    pub fn set_title(&self, title: &str) {
+        self.inner.set_title(title);
     }
 
     /// Enqueues a synthetic virtual-key press (`WM_KEYDOWN` on Windows) for deterministic testing.

@@ -12,8 +12,8 @@ pub mod pack_archive;
 pub mod png_bc7;
 
 pub use codecs::{
-    compress_rgba8_to_bc1, decode_wav_pcm16, encode_wav_pcm16, parse_glb_chunks, DecodedWav,
-    GlbChunks,
+    compress_rgba8_to_bc1, decode_wav_any, decode_wav_pcm16, downmix_and_resample_mono,
+    encode_wav_pcm16, parse_glb_chunks, DecodedWav, GlbChunks,
 };
 pub use gltf_mesh::{
     encode_glb_mesh, extract_glb_mesh, pack_meshlet_set_binary, unpack_meshlet_set_binary,
@@ -818,5 +818,33 @@ mod tests {
             decode_ogg_audio(&ogg),
             Err(AssetError::ChecksumMismatch { .. })
         ));
+
+        // 4. Multi-format WAV (`32-bit IEEE float` stereo `24 kHz` -> `48 kHz` mono Hermite resampler).
+        let mut wav_f32 = Vec::new();
+        let stereo_samples: [f32; 8] = [0.5, -0.5, 0.8, 0.2, -0.4, -0.4, 0.0, 0.6];
+        let data_len = (stereo_samples.len() * 4) as u32;
+        wav_f32.extend_from_slice(b"RIFF");
+        wav_f32.extend_from_slice(&(36u32 + data_len).to_le_bytes());
+        wav_f32.extend_from_slice(b"WAVEfmt ");
+        wav_f32.extend_from_slice(&16u32.to_le_bytes());
+        wav_f32.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+        wav_f32.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+        wav_f32.extend_from_slice(&24_000u32.to_le_bytes());
+        wav_f32.extend_from_slice(&(24_000u32 * 8).to_le_bytes());
+        wav_f32.extend_from_slice(&8u16.to_le_bytes());
+        wav_f32.extend_from_slice(&32u16.to_le_bytes());
+        wav_f32.extend_from_slice(b"data");
+        wav_f32.extend_from_slice(&data_len.to_le_bytes());
+        for s in stereo_samples {
+            wav_f32.extend_from_slice(&s.to_le_bytes());
+        }
+        let dec_wav = decode_wav_any(&wav_f32).unwrap();
+        assert_eq!(dec_wav.channels, 2);
+        assert_eq!(dec_wav.sample_rate_hz, 24_000);
+        let mono_48k = downmix_and_resample_mono(&dec_wav, 48_000);
+        // 4 stereo frames at 24 kHz -> 8 mono frames at 48 kHz; frame 0 `(0.5 + -0.5)/2 = 0.0`!
+        assert_eq!(mono_48k.len(), 8);
+        assert!(mono_48k[0].abs() < 1e-5);
+        assert!((mono_48k[2] - 0.5).abs() < 0.15);
     }
 }
