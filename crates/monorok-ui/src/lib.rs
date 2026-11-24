@@ -354,6 +354,23 @@ impl UiTree {
         self.nodes[0].style = style;
     }
 
+    /// Resets the tree back to its empty root viewport node so dynamic HUD overlays can rebuild
+    /// labels cleanly each frame without reallocating `UiTree`.
+    pub fn clear(&mut self) {
+        self.nodes.truncate(1);
+        self.nodes[0].children.clear();
+        self.focused = None;
+    }
+
+    #[must_use]
+    pub const fn focused_node(&self) -> Option<UiNodeId> {
+        self.focused
+    }
+
+    pub fn set_focused_node(&mut self, node: Option<UiNodeId>) {
+        self.focused = node;
+    }
+
     pub fn add_child(
         &mut self,
         parent: UiNodeId,

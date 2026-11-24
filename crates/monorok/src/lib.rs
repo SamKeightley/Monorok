@@ -131,7 +131,7 @@ use monorok_platform::{
 pub mod prelude {
     pub use crate::{
         AppBuilder, AppState, DisplayTonemap, Engine, EngineContext, EngineRunSummary, Game,
-        Plugin, RunIfInState, SceneEnvironment, State, StateMachine,
+        Plugin, RunIfInState, SceneEnvironment, State, StateMachine, WeatherMode,
     };
     pub use monorok_core::{FixedClock, Handle, Mat4, Quat, StableId, Vec2, Vec3, Vec4};
     pub use monorok_ecs::{
@@ -156,8 +156,82 @@ pub enum DisplayTonemap {
     AcesFitted = 2,
 }
 
-/// Complete AAAA camera, sunlight, physical volumetric atmosphere, and cinematic post-processing
-/// environment applied automatically to `Engine::run_windowed` and `Engine::run_app_windowed` (`API-004`, `REN-M07`, `REN-M08`).
+impl DisplayTonemap {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AgxNeutral => "AGX NEUTRAL",
+            Self::AgxPunchy => "AGX PUNCHY",
+            Self::AcesFitted => "ACES FITTED",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::AgxNeutral => Self::AgxPunchy,
+            Self::AgxPunchy => Self::AcesFitted,
+            Self::AcesFitted => Self::AgxNeutral,
+        }
+    }
+}
+
+/// Dynamic procedural GPU weather & atmospheric preset on [`SceneEnvironment`] (`REN-M08`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WeatherMode {
+    #[default]
+    Clear = 0,
+    GoldenHour = 1,
+    OvercastFog = 2,
+    HeavyRain = 3,
+    Thunderstorm = 4,
+    SnowBlizzard = 5,
+}
+
+impl WeatherMode {
+    pub const ALL: [Self; 6] = [
+        Self::Clear,
+        Self::GoldenHour,
+        Self::OvercastFog,
+        Self::HeavyRain,
+        Self::Thunderstorm,
+        Self::SnowBlizzard,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "CLEAR SKY",
+            Self::GoldenHour => "GOLDEN HOUR",
+            Self::OvercastFog => "OVERCAST FOG",
+            Self::HeavyRain => "HEAVY RAIN",
+            Self::Thunderstorm => "THUNDERSTORM",
+            Self::SnowBlizzard => "SNOW BLIZZARD",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Clear => Self::GoldenHour,
+            Self::GoldenHour => Self::OvercastFog,
+            Self::OvercastFog => Self::HeavyRain,
+            Self::HeavyRain => Self::Thunderstorm,
+            Self::Thunderstorm => Self::SnowBlizzard,
+            Self::SnowBlizzard => Self::Clear,
+        }
+    }
+
+    #[must_use]
+    pub fn pack_flags(self, intensity: f32) -> u32 {
+        let mode_bits = (self as u32) & 0x7;
+        let int_7bit = ((intensity.clamp(0.0, 1.0) * 127.0).round() as u32) & 0x7F;
+        (mode_bits << 6) | (int_7bit << 9)
+    }
+}
+
+/// Complete AAAA camera, sunlight, physical volumetric atmosphere, live GPU weather, and cinematic
+/// post-processing environment applied automatically to `Engine::run_windowed` and `Engine::run_app_windowed` (`API-004`, `REN-M07`, `REN-M08`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct SceneEnvironment {
@@ -171,6 +245,8 @@ pub struct SceneEnvironment {
     pub volumetric_fog_density: f32,
     pub fog_height_falloff: f32,
     pub god_ray_intensity: f32,
+    pub weather_mode: WeatherMode,
+    pub weather_intensity: f32,
     pub exposure_ev100: f32,
     pub auto_exposure: bool,
     pub enable_taa_jitter: bool,
@@ -199,6 +275,8 @@ impl Default for SceneEnvironment {
             volumetric_fog_density: 0.0035,
             fog_height_falloff: 0.08,
             god_ray_intensity: 0.80,
+            weather_mode: WeatherMode::Clear,
+            weather_intensity: 0.0,
             exposure_ev100: 0.35,
             auto_exposure: true,
             enable_taa_jitter: true,
@@ -806,6 +884,12 @@ impl EngineContext {
         self.raw_input.cursor_uv
     }
 
+    /// Ordered per-frame hardware input events (`TextInput(char)`, `MouseButtonPressed`, `KeyPressed`, etc.).
+    #[must_use]
+    pub fn input_events(&self) -> &[monorok_input::InputEvent] {
+        self.raw_input.events()
+    }
+
     #[must_use]
     pub fn is_key_down(&self, key: KeyCode) -> bool {
         self.raw_input.keys_down.contains(&key)
@@ -1259,9 +1343,11 @@ impl Engine {
 
             #[cfg(feature = "backend-vulkan")]
             {
-                let (rw, rh) = if visible && max_frames.is_none() {
+                let (rw, rh) = if visible {
                     let (sw, sh) = vk_gpu.swapchain_extent().unwrap_or((cw, ch));
                     (sw.clamp(64, 3840), sh.clamp(64, 2160))
+                } else if cw <= 1600 && ch <= 900 {
+                    (cw.max(64), ch.max(64))
                 } else {
                     (320, 180)
                 };
@@ -1459,9 +1545,11 @@ impl Engine {
 
             #[cfg(feature = "backend-vulkan")]
             {
-                let (rw, rh) = if visible && max_frames.is_none() {
+                let (rw, rh) = if visible {
                     let (sw, sh) = vk_gpu.swapchain_extent().unwrap_or((cw, ch));
                     (sw.clamp(64, 3840), sh.clamp(64, 2160))
+                } else if cw <= 1600 && ch <= 900 {
+                    (cw.max(64), ch.max(64))
                 } else {
                     (320, 180)
                 };

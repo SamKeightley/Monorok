@@ -155,12 +155,17 @@ pub fn build_ui_gpu_batches(
         let fill_rgba = match (node.role, is_hovered) {
             (AccessRole::Button, true) => [0.22, 0.36, 0.56, 0.94],
             (AccessRole::Button, false) => [0.13, 0.20, 0.31, 0.88],
-            _ => [0.06, 0.08, 0.11, 0.82],
+            (AccessRole::Slider, true) => [0.14, 0.22, 0.34, 0.92],
+            (AccessRole::Slider, false) => [0.09, 0.13, 0.20, 0.88],
+            (AccessRole::Heading, _) => [0.12, 0.19, 0.30, 0.94],
+            _ => [0.05, 0.07, 0.11, 0.84],
         };
         let border_rgba = if is_hovered {
-            [0.91, 0.36, 0.16, 1.0]
+            [0.95, 0.45, 0.16, 1.0]
+        } else if node.role == AccessRole::Heading {
+            [0.38, 0.64, 0.92, 0.98]
         } else {
-            [0.28, 0.46, 0.70, 0.95]
+            [0.24, 0.42, 0.64, 0.92]
         };
         quads.push(GpuUiQuadCmd {
             rect_px: [
@@ -173,6 +178,10 @@ pub fn build_ui_gpu_batches(
             border_rgba,
             corner_border_pad: [4.0, 1.25, 0.0, 0.0],
         });
+
+        if node.label.is_empty() {
+            continue;
+        }
 
         let glyph_h = (node.bounds.height - 8.0).clamp(10.0, 18.0);
         let mut cursor_x = node.bounds.x + 8.0;

@@ -25,7 +25,7 @@ pub mod vfx;
 
 pub use aaaa::{
     build_camera_view_proj_matrix, AaaaPostProcessConfig, AaaaTonemapMode, GpuAaaaFrameUniforms,
-    GpuAaaaMaterial, GpuAaaaPunctualLight, VolumetricAtmosphereConfig,
+    GpuAaaaMaterial, GpuAaaaPunctualLight, VolumetricAtmosphereConfig, WeatherMode,
 };
 pub use billboards::{
     build_3d_billboard_quad, select_8way_sprite_angle, Billboard3dVertex, BillboardLockMode,

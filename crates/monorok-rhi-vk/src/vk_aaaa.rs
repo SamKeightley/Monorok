@@ -442,6 +442,44 @@ impl VulkanAaaaPipeline {
         self.zero_copy_presents
     }
 
+    /// Updates the GPU-resident `GpuAaaaMaterial` buffer in place (`self.mats_mem`) without
+    /// rebuilding `BLAS`es or resetting temporal SVGF / World-Space GI history (`REN-M03`, `REN-H06`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError::InvalidDescriptorSlot`] if `materials` is empty or exceeds the allocated
+    /// material buffer capacity, or [`RhiError::BackendInitFailed`] if memory mapping fails.
+    pub fn update_materials(&mut self, materials: &[GpuAaaaMaterial]) -> Result<(), RhiError> {
+        let byte_len = std::mem::size_of_val(materials) as u64;
+        if materials.is_empty() || byte_len > self.mats_size {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        // SAFETY: `self.mats_mem` is host-visible/coherent and `byte_len <= self.mats_size`;
+        // `GpuAaaaMaterial` is an 80-byte `#[repr(C, align(16))]` POD struct.
+        unsafe {
+            let mut mapped: *mut c_void = null_mut();
+            if (guard.dev_fns.map_memory)(
+                guard.device,
+                self.mats_mem,
+                0,
+                byte_len,
+                0,
+                addr_of_mut!(mapped),
+            ) != VK_SUCCESS
+                || mapped.is_null()
+            {
+                return Err(RhiError::BackendInitFailed);
+            }
+            copy_nonoverlapping(
+                materials.as_ptr().cast::<u8>(),
+                mapped.cast::<u8>(),
+                byte_len as usize,
+            );
+            (guard.dev_fns.unmap_memory)(guard.device, self.mats_mem);
+        }
+        Ok(())
+    }
+
     /// Executes an in-place hardware `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` refit on a
     /// deformable/skinned `BLAS` (`REN-H05`, `ANIM-003`).
     ///

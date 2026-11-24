@@ -95,7 +95,7 @@ impl RuntimeMeshAsset {
     }
 }
 
-/// Multi-lobe Disney / glTF 2.0 runtime PBR material descriptor (`SHD-006`, `REN-M03`, `REN-H06`).
+/// Multi-lobe Disney / glTF 2.0 + Dielectric Glass Refraction runtime PBR material descriptor (`SHD-006`, `REN-M03`, `REN-H06`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RuntimeMaterialDesc {
     pub base_color: [f32; 4],
@@ -110,8 +110,11 @@ pub struct RuntimeMaterialDesc {
     /// Charlie microfiber sheen intensity & roughness (cloth, velvet, moss).
     pub sheen_intensity: f32,
     pub sheen_roughness: f32,
-    /// Thin-walled subsurface wrap & back-translucency in `[0.0, 1.0]` (foliage, skin, banners).
+    /// Thin-walled subsurface wrap & back-translucency in `[0.0, 1.0]` (foliage, wax candles, skin).
     pub subsurface: f32,
+    /// Physical Index of Refraction (`1.01..=2.65`, e.g. `1.33` water, `1.52` crown glass, `2.42` diamond)
+    /// active whenever `base_color[3] < 0.98 && alpha_cutoff <= 0.0`.
+    pub ior: f32,
     /// Optional custom `RGBA8` texture slots returned by [`EngineAssetStore::register_rgba8_texture`].
     pub albedo_texture: Option<u32>,
     pub normal_texture: Option<u32>,
@@ -132,9 +135,61 @@ impl Default for RuntimeMaterialDesc {
             sheen_intensity: 0.0,
             sheen_roughness: 0.45,
             subsurface: 0.0,
+            ior: 1.52,
             albedo_texture: None,
             normal_texture: None,
             metallic_roughness_texture: None,
+        }
+    }
+}
+
+impl RuntimeMaterialDesc {
+    /// Builds a ray-traced dielectric glass / water / crystal material with Beer-Lambert tint,
+    /// Snell entry/exit refraction, Total Internal Reflection, and focused refractive shadow caustics!
+    #[must_use]
+    pub fn dielectric_glass(tint_rgb: [f32; 3], ior: f32, roughness: f32, opacity: f32) -> Self {
+        Self {
+            base_color: [
+                tint_rgb[0],
+                tint_rgb[1],
+                tint_rgb[2],
+                opacity.clamp(0.02, 0.90),
+            ],
+            metallic: 0.0,
+            roughness: roughness.clamp(0.02, 0.65),
+            alpha_cutoff: 0.0,
+            clearcoat: 1.0,
+            clearcoat_roughness: roughness.clamp(0.02, 0.35),
+            ior: ior.clamp(1.01, 2.65),
+            ..Self::default()
+        }
+    }
+
+    /// Builds a 2-bounce standing-mirror or polished metallic reflector (`metallic = 0.98`).
+    #[must_use]
+    pub fn mirror_metal(tint_rgb: [f32; 3], roughness: f32) -> Self {
+        Self {
+            base_color: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
+            metallic: 0.98,
+            roughness: roughness.clamp(0.03, 0.40),
+            clearcoat: 0.35,
+            clearcoat_roughness: 0.04,
+            ..Self::default()
+        }
+    }
+
+    /// Builds a warm glowing subsurface wax / marble / jade material.
+    #[must_use]
+    pub fn subsurface_wax(color_rgb: [f32; 3], emissive_rgb: [f32; 3], subsurface: f32) -> Self {
+        Self {
+            base_color: [color_rgb[0], color_rgb[1], color_rgb[2], 1.0],
+            emissive: emissive_rgb,
+            metallic: 0.0,
+            roughness: 0.38,
+            subsurface: subsurface.clamp(0.0, 1.0),
+            sheen_intensity: 0.18,
+            sheen_roughness: 0.55,
+            ..Self::default()
         }
     }
 }
@@ -176,6 +231,7 @@ pub struct EngineAssetStore {
     #[cfg(feature = "animation")]
     skinned_rigs: BTreeMap<u32, RuntimeSkinnedRig>,
     dirty_deformable_meshes: Vec<u32>,
+    materials_dirty: bool,
     topology_generation: u64,
 }
 
@@ -204,6 +260,7 @@ impl Default for EngineAssetStore {
             #[cfg(feature = "animation")]
             skinned_rigs: BTreeMap::new(),
             dirty_deformable_meshes: Vec::new(),
+            materials_dirty: false,
             topology_generation: 1,
         }
     }
@@ -304,6 +361,25 @@ impl EngineAssetStore {
         self.materials.push(mat);
         self.topology_generation = self.topology_generation.wrapping_add(1);
         slot
+    }
+
+    /// Updates an existing `material_slot` in place so live shader/material sliders (`Glass IOR`,
+    /// `Roughness`, `Clearcoat`, `Emissive`) update on the GPU without rebuilding `BLAS`es or
+    /// resetting temporal GI history (`REN-M03`, `REN-H06`).
+    pub fn update_material(&mut self, slot: u32, mat: RuntimeMaterialDesc) -> bool {
+        let Some(dst) = self.materials.get_mut(slot as usize) else {
+            return false;
+        };
+        *dst = mat;
+        self.materials_dirty = true;
+        true
+    }
+
+    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    pub(crate) fn take_materials_dirty(&mut self) -> bool {
+        let dirty = self.materials_dirty;
+        self.materials_dirty = false;
+        dirty
     }
 
     /// Registers a skeletal animation rig bound to `mesh_asset_id` so [`Self::step_all_skinned_rigs`]
@@ -425,6 +501,68 @@ pub(crate) enum AaaaFrameOutcome {
     ReadbackRgba(Vec<u8>),
     /// Hardware ray tracing unavailable; caller should use software fallback presenter.
     Unavailable,
+}
+
+#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+fn encode_store_gpu_materials(
+    store: &EngineAssetStore,
+    tex_slot_to_tile: &[u32],
+) -> Vec<monorok_rhi_vk::GpuAaaaMaterial> {
+    store
+        .materials()
+        .iter()
+        .enumerate()
+        .map(|(idx, mat)| {
+            let albedo_tile = mat
+                .albedo_texture
+                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                .unwrap_or(if idx == 0 {
+                    0
+                } else {
+                    monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO
+                });
+            let normal_tile = mat
+                .normal_texture
+                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                .unwrap_or(if mat.albedo_texture.is_none() && idx == 0 {
+                    1
+                } else {
+                    monorok_rhi_vk::PbrAtlasPacker::TILE_FLAT_NORMAL
+                });
+            let mr_tile = mat
+                .metallic_roughness_texture
+                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                .unwrap_or(monorok_rhi_vk::PbrAtlasPacker::TILE_NEUTRAL_MR);
+            let is_glass = mat.base_color[3] < 0.98 && mat.alpha_cutoff <= 0.0;
+            let slot_w = if is_glass {
+                mat.ior.clamp(1.01, 2.65)
+            } else {
+                mat.subsurface
+            };
+            monorok_rhi_vk::GpuAaaaMaterial {
+                base_color: mat.base_color,
+                emissive_metallic: [
+                    mat.emissive[0],
+                    mat.emissive[1],
+                    mat.emissive[2],
+                    mat.metallic,
+                ],
+                rough_uv_cutoff_coat: [
+                    mat.roughness,
+                    mat.uv_scale,
+                    mat.alpha_cutoff,
+                    mat.clearcoat,
+                ],
+                coat_rough_sheen_subsurf: [
+                    mat.clearcoat_roughness,
+                    mat.sheen_roughness,
+                    mat.sheen_intensity,
+                    slot_w,
+                ],
+                tiles: [albedo_tile, normal_tile, mr_tile, 0],
+            }
+        })
+        .collect()
 }
 
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
@@ -550,8 +688,12 @@ impl WindowedPersistentGpuCache {
             || self.built_generation != store.topology_generation()
             || camera_cut
         {
-            // Use crisp 256×256 tiles for interactive windows and fast 64×64 tiles for headless CI tests.
-            let tile_px = if present_to_swapchain { 256 } else { 64 };
+            // Use crisp 256×256 tiles for interactive windows & HD gallery captures, and fast 64×64 tiles for tiny CI tests.
+            let tile_px = if present_to_swapchain || width >= 640 {
+                256
+            } else {
+                64
+            };
             let mut packer = monorok_rhi_vk::PbrAtlasPacker::with_tile_size(tile_px);
             let mut tex_slot_to_tile = Vec::with_capacity(store.textures().len());
             for tex in store.textures() {
@@ -574,55 +716,7 @@ impl WindowedPersistentGpuCache {
                 deform_flags.push(m.deformable);
             }
 
-            let gpu_mats: Vec<monorok_rhi_vk::GpuAaaaMaterial> = store
-                .materials()
-                .iter()
-                .enumerate()
-                .map(|(idx, mat)| {
-                    let albedo_tile = mat
-                        .albedo_texture
-                        .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
-                        .unwrap_or(if idx == 0 {
-                            0
-                        } else {
-                            monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO
-                        });
-                    let normal_tile = mat
-                        .normal_texture
-                        .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
-                        .unwrap_or(if mat.albedo_texture.is_none() && idx == 0 {
-                            1
-                        } else {
-                            monorok_rhi_vk::PbrAtlasPacker::TILE_FLAT_NORMAL
-                        });
-                    let mr_tile = mat
-                        .metallic_roughness_texture
-                        .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
-                        .unwrap_or(monorok_rhi_vk::PbrAtlasPacker::TILE_NEUTRAL_MR);
-                    monorok_rhi_vk::GpuAaaaMaterial {
-                        base_color: mat.base_color,
-                        emissive_metallic: [
-                            mat.emissive[0],
-                            mat.emissive[1],
-                            mat.emissive[2],
-                            mat.metallic,
-                        ],
-                        rough_uv_cutoff_coat: [
-                            mat.roughness,
-                            mat.uv_scale,
-                            mat.alpha_cutoff,
-                            mat.clearcoat,
-                        ],
-                        coat_rough_sheen_subsurf: [
-                            mat.clearcoat_roughness,
-                            mat.sheen_roughness,
-                            mat.sheen_intensity,
-                            mat.subsurface,
-                        ],
-                        tiles: [albedo_tile, normal_tile, mr_tile, 0],
-                    }
-                })
-                .collect();
+            let gpu_mats = encode_store_gpu_materials(store, &tex_slot_to_tile);
 
             self.pipeline = vk_gpu
                 .create_aaaa_pipeline(&monorok_rhi_vk::AaaaPipelineInitDesc {
@@ -654,11 +748,17 @@ impl WindowedPersistentGpuCache {
                 self.prev_view_proj = None;
             }
             let _ = store.take_dirty_deformable_meshes();
+            let _ = store.take_materials_dirty();
         }
 
         let Some(pipeline) = self.pipeline.as_mut() else {
             return AaaaFrameOutcome::Unavailable;
         };
+
+        if store.take_materials_dirty() {
+            let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile);
+            let _ = pipeline.update_materials(&gpu_mats);
+        }
 
         for dirty_id in store.take_dirty_deformable_meshes() {
             if let (Some(&slot), Some(m)) = (
@@ -733,7 +833,8 @@ impl WindowedPersistentGpuCache {
             let mut glyphs = Vec::new();
             if let Some(ui) = ui_tree {
                 ui.compute_layout(width as f32, height as f32);
-                let (uq, ug) = monorok_ui::build_ui_gpu_batches(ui, &self.msdf_atlas, None);
+                let (uq, ug) =
+                    monorok_ui::build_ui_gpu_batches(ui, &self.msdf_atlas, ui.focused_node());
                 quads = uq;
                 glyphs = ug;
             }
@@ -829,6 +930,7 @@ impl WindowedPersistentGpuCache {
         if env.enable_taa_jitter {
             flags |= monorok_rhi_vk::GpuAaaaFrameUniforms::FLAG_ENABLE_TAA_JITTER;
         }
+        flags |= env.weather_mode.pack_flags(env.weather_intensity);
 
         let sun_scale = (env.sun_illuminance_lux / 32_000.0).clamp(0.0, 12.0);
         let uniforms = monorok_rhi_vk::GpuAaaaFrameUniforms {
