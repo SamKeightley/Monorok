@@ -5,8 +5,10 @@
 //! All GPU resources are referenced through strongly typed generational handles (`HND-003`) so
 //! buffers, textures, and pipelines cannot be accidentally transposed at compile time.
 
+pub mod aaaa_types;
 pub mod heap;
 
+pub use aaaa_types::{GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight};
 pub use heap::{GpuHeapSubAllocator, GpuSubAllocation};
 
 use std::error::Error;

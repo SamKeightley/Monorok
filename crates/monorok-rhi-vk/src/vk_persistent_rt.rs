@@ -133,17 +133,19 @@ pub fn build_default_pbr_atlas_rgba8() -> (u32, u32, Vec<u8>) {
     (w, h, rgba)
 }
 
-/// Dynamic `32x32`-per-tile `RGBA8` PBR texture atlas packer scaling automatically to `2x2`, `4x4`,
-/// `8x8`, or `16x16` (`256` textures) for `VulkanPersistentRtScene` (`REN-H06`, `AST-001`).
+/// Dynamic `N×N` `RGBA8` PBR & 2D sprite texture atlas packer scaling automatically to `2x2`, `4x4`,
+/// `8x8`, or `16x16` (`256` textures) at configurable `tile_px` resolution (`32x32` default or
+/// `256x256` high-res via [`Self::new_high_res_256`]) for `VulkanPersistentRtScene` & `VulkanAaaaPipeline`.
 ///
 /// Pre-seeds:
-/// - Tiles `0..=3`: Default procedural stone/normal/MR/gold tiles (`build_default_pbr_atlas_rgba8`)
-/// - Tile `4`: Neutral pure-white `RGBA(255, 255, 255, 255)` albedo (for untextured `base_color` materials)
+/// - Tiles `0..=3`: Procedural stone/normal/MR/gold tiles synthesized at `tile_px × tile_px`
+/// - Tile `4`: Neutral pure-white `RGBA(255, 255, 255, 255)` albedo
 /// - Tile `5`: Flat tangent-space normal `RGBA(128, 128, 255, 255)`
 /// - Tile `6`: Neutral metallic-roughness `RGBA(255, 128, 128, 255)`
 #[derive(Clone, Debug)]
 pub struct PbrAtlasPacker {
-    tiles: Vec<[u8; 32 * 32 * 4]>,
+    tile_px: u32,
+    tiles: Vec<Vec<u8>>,
 }
 
 impl Default for PbrAtlasPacker {
@@ -159,31 +161,52 @@ impl PbrAtlasPacker {
 
     #[must_use]
     pub fn new_with_defaults() -> Self {
-        let (_, _, base) = build_default_pbr_atlas_rgba8();
+        Self::with_tile_size(32)
+    }
+
+    /// Creates a crisp `256×256`-per-tile PBR & sprite texture atlas packer (`REN-M03`, `REN-H06`).
+    #[must_use]
+    pub fn new_high_res_256() -> Self {
+        Self::with_tile_size(256)
+    }
+
+    /// Creates a dynamic atlas packer where every tile has `tile_px × tile_px` resolution (`>= 16`).
+    #[must_use]
+    pub fn with_tile_size(tile_px: u32) -> Self {
+        let tp = tile_px.clamp(16, 512);
+        let px_len = (tp as usize) * (tp as usize) * 4;
+        let (_, _, base64) = build_default_pbr_atlas_rgba8();
         let mut tiles = Vec::with_capacity(8);
+
+        // Resample the 4 built-in procedural quadrants cleanly to `tp × tp`.
         for quadrant in 0..4usize {
             let ox = (quadrant & 1) * 32;
             let oy = (quadrant >> 1) * 32;
-            let mut tile = [0u8; 32 * 32 * 4];
+            let mut src32 = [0u8; 32 * 32 * 4];
             for y in 0..32usize {
                 for x in 0..32usize {
                     let src = ((oy + y) * 64 + (ox + x)) * 4;
                     let dst = (y * 32 + x) * 4;
-                    tile[dst..dst + 4].copy_from_slice(&base[src..src + 4]);
+                    src32[dst..dst + 4].copy_from_slice(&base64[src..src + 4]);
                 }
             }
-            tiles.push(tile);
+            tiles.push(resample_rgba8_to_tile(32, 32, &src32, tp));
         }
-        tiles.push([255u8; 32 * 32 * 4]);
-        let mut flat_n = [0u8; 32 * 32 * 4];
-        let mut neut_mr = [0u8; 32 * 32 * 4];
-        for px in 0..(32 * 32) {
+        tiles.push(vec![255u8; px_len]);
+        let mut flat_n = vec![0u8; px_len];
+        let mut neut_mr = vec![0u8; px_len];
+        for px in 0..((tp as usize) * (tp as usize)) {
             flat_n[px * 4..px * 4 + 4].copy_from_slice(&[128, 128, 255, 255]);
             neut_mr[px * 4..px * 4 + 4].copy_from_slice(&[255, 128, 128, 255]);
         }
         tiles.push(flat_n);
         tiles.push(neut_mr);
-        Self { tiles }
+        Self { tile_px: tp, tiles }
+    }
+
+    #[must_use]
+    pub const fn tile_px(&self) -> u32 {
+        self.tile_px
     }
 
     #[must_use]
@@ -191,91 +214,104 @@ impl PbrAtlasPacker {
         self.tiles.len() as u32
     }
 
-    /// Bilinearly resamples an arbitrary `src_w × src_h` `RGBA8` image into a `32×32` atlas tile
-    /// and returns its `tile_index` for [`GpuRtTexturedMaterial`].
+    /// Bilinearly resamples an arbitrary `src_w × src_h` `RGBA8` image into a `tile_px × tile_px`
+    /// atlas tile and returns its `tile_index`.
     pub fn add_rgba8_texture(&mut self, src_w: u32, src_h: u32, rgba8: &[u8]) -> u32 {
         let w = src_w.max(1) as usize;
         let h = src_h.max(1) as usize;
         if rgba8.len() < w * h * 4 {
             return Self::TILE_WHITE_ALBEDO;
         }
-        let mut tile = [255u8; 32 * 32 * 4];
-        for ty in 0..32usize {
-            for tx in 0..32usize {
-                let u = ((tx as f32) + 0.5) / 32.0 * (w as f32) - 0.5;
-                let v = ((ty as f32) + 0.5) / 32.0 * (h as f32) - 0.5;
-                let x0 = (u.floor().max(0.0) as usize).min(w - 1);
-                let y0 = (v.floor().max(0.0) as usize).min(h - 1);
-                let x1 = (x0 + 1).min(w - 1);
-                let y1 = (y0 + 1).min(h - 1);
-                let fx = (u - (x0 as f32)).clamp(0.0, 1.0);
-                let fy = (v - (y0 as f32)).clamp(0.0, 1.0);
-                let dst = (ty * 32 + tx) * 4;
-                for c in 0..4usize {
-                    let c00 = f32::from(rgba8[(y0 * w + x0) * 4 + c]);
-                    let c10 = f32::from(rgba8[(y0 * w + x1) * 4 + c]);
-                    let c01 = f32::from(rgba8[(y1 * w + x0) * 4 + c]);
-                    let c11 = f32::from(rgba8[(y1 * w + x1) * 4 + c]);
-                    let top = c00 + (c10 - c00) * fx;
-                    let bot = c01 + (c11 - c01) * fx;
-                    tile[dst + c] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
         let idx = self.tiles.len() as u32;
-        self.tiles.push(tile);
+        self.tiles
+            .push(resample_rgba8_to_tile(src_w, src_h, rgba8, self.tile_px));
         idx
     }
 
-    /// Packs all registered tiles into a square `(grid_dim * 32) × (grid_dim * 32)` `RGBA8` atlas.
+    /// Packs all registered tiles into a square `(grid_dim * tile_px) × (grid_dim * tile_px)` `RGBA8` atlas.
     #[must_use]
     pub fn build_atlas_rgba8(&self) -> (u32, u32, Vec<u8>) {
         let mut grid_dim = 2u32;
         while (grid_dim * grid_dim) < (self.tiles.len() as u32) {
             grid_dim *= 2;
         }
-        let side = grid_dim * 32;
-        let mut out = vec![0u8; (side * side * 4) as usize];
+        let tp = self.tile_px as usize;
+        let side = (grid_dim as usize) * tp;
+        let mut out = vec![0u8; side * side * 4];
         for (i, tile) in self.tiles.iter().enumerate() {
             let tx = (i as u32) % grid_dim;
             let ty = (i as u32) / grid_dim;
-            let ox = (tx * 32) as usize;
-            let oy = (ty * 32) as usize;
-            for y in 0..32usize {
-                let dst_row = ((oy + y) * (side as usize) + ox) * 4;
-                let src_row = y * 32 * 4;
-                out[dst_row..dst_row + 32 * 4].copy_from_slice(&tile[src_row..src_row + 32 * 4]);
+            let ox = (tx as usize) * tp;
+            let oy = (ty as usize) * tp;
+            for y in 0..tp {
+                let dst_row = ((oy + y) * side + ox) * 4;
+                let src_row = y * tp * 4;
+                out[dst_row..dst_row + tp * 4].copy_from_slice(&tile[src_row..src_row + tp * 4]);
             }
         }
-        (side, side, out)
+        (side as u32, side as u32, out)
     }
 }
 
-struct PersistentBlasEntry {
-    blas: VkAccelerationStructureKHR,
-    blas_buf: VkBuffer,
-    blas_mem: VkDeviceMemory,
-    blas_addr: u64,
-    vtx_buf: VkBuffer,
-    vtx_mem: VkDeviceMemory,
-    vtx_addr: u64,
-    idx_buf: VkBuffer,
-    idx_mem: VkDeviceMemory,
-    idx_addr: u64,
-    update_scratch_size: u64,
-    first_vtx: u32,
-    first_tri: u32,
-    vertex_count: u32,
-    prim_count: u32,
-    deformable: bool,
-    uvs: Vec<[f32; 2]>,
+fn resample_rgba8_to_tile(src_w: u32, src_h: u32, rgba8: &[u8], tile_px: u32) -> Vec<u8> {
+    let w = src_w.max(1) as usize;
+    let h = src_h.max(1) as usize;
+    let tp = tile_px.max(1) as usize;
+    if w == tp && h == tp && rgba8.len() >= tp * tp * 4 {
+        return rgba8[..tp * tp * 4].to_vec();
+    }
+    let mut tile = vec![255u8; tp * tp * 4];
+    let inv_tp = 1.0 / (tp as f32);
+    for ty in 0..tp {
+        let v = ((ty as f32) + 0.5) * inv_tp * (h as f32) - 0.5;
+        let y0 = (v.floor().max(0.0) as usize).min(h - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = (v - (y0 as f32)).clamp(0.0, 1.0);
+        for tx in 0..tp {
+            let u = ((tx as f32) + 0.5) * inv_tp * (w as f32) - 0.5;
+            let x0 = (u.floor().max(0.0) as usize).min(w - 1);
+            let x1 = (x0 + 1).min(w - 1);
+            let fx = (u - (x0 as f32)).clamp(0.0, 1.0);
+            let dst = (ty * tp + tx) * 4;
+            for c in 0..4usize {
+                let c00 = f32::from(rgba8[(y0 * w + x0) * 4 + c]);
+                let c10 = f32::from(rgba8[(y0 * w + x1) * 4 + c]);
+                let c01 = f32::from(rgba8[(y1 * w + x0) * 4 + c]);
+                let c11 = f32::from(rgba8[(y1 * w + x1) * 4 + c]);
+                let top = c00 + (c10 - c00) * fx;
+                let bot = c01 + (c11 - c01) * fx;
+                tile[dst + c] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    tile
 }
 
-struct CachedComputePso {
-    shader_mod: VkShaderModule,
-    dsl: VkDescriptorSetLayout,
-    pipe_layout: VkPipelineLayout,
-    pipeline: VkPipeline,
+pub(crate) struct PersistentBlasEntry {
+    pub(crate) blas: VkAccelerationStructureKHR,
+    pub(crate) blas_buf: VkBuffer,
+    pub(crate) blas_mem: VkDeviceMemory,
+    pub(crate) blas_addr: u64,
+    pub(crate) vtx_buf: VkBuffer,
+    pub(crate) vtx_mem: VkDeviceMemory,
+    pub(crate) vtx_addr: u64,
+    pub(crate) idx_buf: VkBuffer,
+    pub(crate) idx_mem: VkDeviceMemory,
+    pub(crate) idx_addr: u64,
+    pub(crate) update_scratch_size: u64,
+    pub(crate) first_vtx: u32,
+    pub(crate) first_tri: u32,
+    pub(crate) vertex_count: u32,
+    pub(crate) prim_count: u32,
+    pub(crate) deformable: bool,
+    pub(crate) uvs: Vec<[f32; 2]>,
+}
+
+pub(crate) struct CachedComputePso {
+    pub(crate) shader_mod: VkShaderModule,
+    pub(crate) dsl: VkDescriptorSetLayout,
+    pub(crate) pipe_layout: VkPipelineLayout,
+    pub(crate) pipeline: VkPipeline,
 }
 
 /// Persistent GPU ray-tracing scene retaining `BLAS`es, `VkImage` + `VkSampler` PBR textures,
@@ -326,7 +362,7 @@ impl std::fmt::Debug for VulkanPersistentRtScene {
     }
 }
 
-fn compile_cached_pso(
+pub(crate) fn compile_cached_pso(
     hw: &VulkanHardwareRuntime,
     spirv_bytes: &[u8],
     entry_point: &str,
@@ -439,7 +475,7 @@ fn compile_cached_pso(
 }
 
 #[allow(clippy::too_many_lines)]
-fn upload_rgba8_sampled_atlas(
+pub(crate) fn upload_rgba8_sampled_atlas(
     hw: &VulkanHardwareRuntime,
     atlas_w: u32,
     atlas_h: u32,
@@ -676,7 +712,7 @@ fn upload_rgba8_sampled_atlas(
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_persistent_blas(
+pub(crate) fn build_persistent_blas(
     hw: &VulkanHardwareRuntime,
     rt: &RtExtensionFns,
     mesh: &GpuRtMeshAsset,
