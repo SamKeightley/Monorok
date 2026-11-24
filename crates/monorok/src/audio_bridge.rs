@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use monorok_audio::{
-    compute_multi_ray_obstruction, evaluate_reverb_zones, synthesize_builtin_sfx_bank, AudioBus,
+    evaluate_reverb_zones, synthesize_builtin_sfx_bank, AcousticPortalGraph, AudioBus,
     AudioListener3d, ReverbZone3D, SpatialAudioGraph, SpatialVoiceDesc,
 };
 use monorok_core::Vec3;
@@ -78,12 +78,15 @@ fn bus_from_id(bus_id: u16) -> AudioBus {
 }
 
 /// Bridges `monorok_ecs::World` emitters, custom `.wav`/`.ogg` clips, crossfaded `Music`/`Ambient`
-/// loops, `ReverbZone3D`s, and script SFX events into a lock-free WASAPI sample ring.
+/// loops, `ReverbZone3D`s, `AcousticPortalGraph` tunnel diffraction, and script SFX events into a
+/// lock-free WASAPI sample ring.
 #[derive(Debug)]
 pub struct LiveAudioBridge {
     pub graph: SpatialAudioGraph,
     pub reverb_zones: Vec<ReverbZone3D>,
+    pub portal_graph: AcousticPortalGraph,
     pub outdoor_reverb: (f32, f32),
+    prev_listener_pos: Option<Vec3>,
     sfx_bank: Vec<Vec<f32>>,
     one_shot_queue: Vec<OneShotAudioCmd>,
     loop_cmd_queue: Vec<LoopStreamCmd>,
@@ -107,7 +110,9 @@ impl LiveAudioBridge {
         Self {
             graph: SpatialAudioGraph::new(sr),
             reverb_zones: Vec::new(),
+            portal_graph: AcousticPortalGraph::new(),
             outdoor_reverb: (0.18, 0.65),
+            prev_listener_pos: None,
             sfx_bank: synthesize_builtin_sfx_bank(sr),
             one_shot_queue: Vec::new(),
             loop_cmd_queue: Vec::new(),
@@ -280,13 +285,25 @@ impl LiveAudioBridge {
                 r
             }
         };
+        let listener_vel = self.prev_listener_pos.map_or(Vec3::ZERO, |prev| {
+            ((camera_eye - prev) / dt_sec.max(1e-3))
+                .max(Vec3::splat(-45.0))
+                .min(Vec3::splat(45.0))
+        });
+        self.prev_listener_pos = Some(camera_eye);
+
         self.graph.set_listener(AudioListener3d {
             position: camera_eye,
             right,
-            velocity: Vec3::ZERO,
+            velocity: listener_vel,
         });
 
-        if !self.reverb_zones.is_empty() {
+        if self.reverb_zones.is_empty() {
+            self.graph
+                .reverb
+                .set_room_params(self.outdoor_reverb.0, self.outdoor_reverb.1);
+            self.graph.slapback.mix = 0.12;
+        } else {
             let (wet, fb) = evaluate_reverb_zones(
                 &self.reverb_zones,
                 camera_eye,
@@ -294,12 +311,25 @@ impl LiveAudioBridge {
                 self.outdoor_reverb.1,
             );
             self.graph.reverb.set_room_params(wet, fb);
+            self.graph.slapback.mix = (wet * 0.56).clamp(0.08, 0.52);
         }
 
         // 0. Advance crossfaded `Music` and `Ambient` looping channels.
         self.process_loop_fades(dt_sec);
 
-        // 1. Sync persistent ECS `AudioEmitter` components (3D position, Doppler velocity, ray occlusion).
+        // Retire voices whose ECS `AudioEmitter` entity was despawned (e.g. scene switches!).
+        let mut stale_entities = Vec::new();
+        for (&ent, &slot) in &self.emitter_slots {
+            if world.audio_emitters.get(ent).is_none() {
+                self.graph.stop_voice(slot);
+                stale_entities.push(ent);
+            }
+        }
+        for ent in stale_entities {
+            self.emitter_slots.remove(&ent);
+        }
+
+        // 1. Sync persistent ECS `AudioEmitter` components (3D portal diffraction, Doppler, & wall occlusion).
         for (entity, emitter) in world.audio_emitters.iter() {
             let pos = world
                 .transforms
@@ -311,35 +341,54 @@ impl LiveAudioBridge {
                 .map_or(Vec3::ZERO, |v| v.linear);
 
             #[cfg(feature = "physics")]
-            let obstruction = if let Some(jolt) = world.resource::<monorok_physics::JoltWorld>() {
-                let (obs, _fc) = compute_multi_ray_obstruction(camera_eye, right, pos, |o, d| {
-                    let delta = d - o;
-                    let dist = delta.length();
-                    dist > 0.05 && jolt.cast_ray(o, delta / dist, dist - 0.02).is_some()
-                });
-                if emitter.occluded {
-                    obs.max(0.85)
+            let (apparent_pos, obstruction, cutoff_hz, dry_gain, rev_send) =
+                if let Some(jolt) = world.resource::<monorok_physics::JoltWorld>() {
+                    let prop =
+                        self.portal_graph
+                            .solve_propagation(camera_eye, right, pos, |o, d| {
+                                let delta = d - o;
+                                let dist = delta.length();
+                                dist > 0.06 && jolt.cast_ray(o, delta / dist, dist - 0.03).is_some()
+                            });
+                    let obs = if emitter.occluded {
+                        prop.direct_obstruction.max(0.85)
+                    } else {
+                        prop.direct_obstruction
+                    };
+                    let fc = if emitter.occluded {
+                        prop.lowpass_cutoff_hz.min(600.0)
+                    } else {
+                        prop.lowpass_cutoff_hz
+                    };
+                    (
+                        prop.apparent_position,
+                        obs,
+                        fc,
+                        prop.dry_transmission_gain,
+                        prop.reverb_send,
+                    )
                 } else {
-                    obs
-                }
-            } else if emitter.occluded {
-                0.85
-            } else {
-                0.0
-            };
+                    let obs = if emitter.occluded { 0.85 } else { 0.0 };
+                    let fc = 18_000.0 * (450.0_f32 / 18_000.0).powf(obs);
+                    (pos, obs, fc, 1.0 - obs * 0.55, 0.30)
+                };
             #[cfg(not(feature = "physics"))]
-            let obstruction = {
-                let _ = compute_multi_ray_obstruction;
-                if emitter.occluded {
-                    0.85
-                } else {
-                    0.0
-                }
+            let (apparent_pos, obstruction, cutoff_hz, dry_gain, rev_send) = {
+                let obs = if emitter.occluded { 0.85 } else { 0.0 };
+                let fc = 18_000.0 * (450.0_f32 / 18_000.0).powf(obs);
+                (pos, obs, fc, 1.0 - obs * 0.55, 0.30)
             };
 
             if let Some(&slot) = self.emitter_slots.get(&entity) {
-                self.graph
-                    .update_voice_kinematics(slot, pos, vel, obstruction);
+                self.graph.update_voice_propagation(
+                    slot,
+                    apparent_pos,
+                    vel,
+                    obstruction,
+                    cutoff_hz,
+                    dry_gain,
+                    rev_send,
+                );
             } else {
                 let bus = bus_from_id(emitter.bus_id);
                 let default_clip = match bus {
@@ -355,39 +404,90 @@ impl LiveAudioBridge {
                     bus,
                     gain_db: emitter.gain_db,
                     base_pitch: 1.0,
-                    position: pos,
+                    position: apparent_pos,
                     velocity: vel,
                     falloff_scale: emitter.attenuation.max(0.02),
                     doppler_scale: 1.0,
                     obstruction,
-                    reverb_send: 0.30,
+                    reverb_send: rev_send,
                     spatialized: true,
                     looping: true,
                     priority: 16,
                 }) {
+                    self.graph.update_voice_propagation(
+                        slot,
+                        apparent_pos,
+                        vel,
+                        obstruction,
+                        cutoff_hz,
+                        dry_gain,
+                        rev_send,
+                    );
                     self.emitter_slots.insert(entity, slot);
                 }
             }
         }
 
-        // 2. Drain gameplay one-shot 2D / 3D spatial audio commands.
+        // 2. Drain gameplay one-shot 2D / 3D spatial audio commands (also portal-diffracted!).
         for cmd in self.one_shot_queue.drain(..) {
-            let (spatialized, position, velocity) = match cmd.spatial_3d {
-                Some((p, v)) => (true, p, v),
-                None => (false, Vec3::ZERO, Vec3::ZERO),
-            };
-            let _ = self.graph.spawn_voice(SpatialVoiceDesc {
-                clip_id: cmd.clip.0,
-                bus: cmd.bus,
-                gain_db: cmd.gain_db,
-                base_pitch: cmd.pitch.clamp(0.25, 4.0),
-                position,
-                velocity,
-                spatialized,
-                looping: false,
-                priority: 22,
-                ..SpatialVoiceDesc::default()
-            });
+            match cmd.spatial_3d {
+                Some((p, v)) => {
+                    #[cfg(feature = "physics")]
+                    let (app_pos, obs, fc, dg, rsend) = if let Some(jolt) =
+                        world.resource::<monorok_physics::JoltWorld>()
+                    {
+                        let prop =
+                            self.portal_graph
+                                .solve_propagation(camera_eye, right, p, |o, d| {
+                                    let delta = d - o;
+                                    let dist = delta.length();
+                                    dist > 0.06
+                                        && jolt.cast_ray(o, delta / dist, dist - 0.03).is_some()
+                                });
+                        (
+                            prop.apparent_position,
+                            prop.direct_obstruction,
+                            prop.lowpass_cutoff_hz,
+                            prop.dry_transmission_gain,
+                            prop.reverb_send,
+                        )
+                    } else {
+                        (p, 0.0, 18_000.0, 1.0, 0.38)
+                    };
+                    #[cfg(not(feature = "physics"))]
+                    let (app_pos, obs, fc, dg, rsend) = (p, 0.0, 18_000.0, 1.0, 0.38);
+
+                    if let Some(slot) = self.graph.spawn_voice(SpatialVoiceDesc {
+                        clip_id: cmd.clip.0,
+                        bus: cmd.bus,
+                        gain_db: cmd.gain_db,
+                        base_pitch: cmd.pitch.clamp(0.25, 4.0),
+                        position: app_pos,
+                        velocity: v,
+                        obstruction: obs,
+                        reverb_send: rsend,
+                        spatialized: true,
+                        looping: false,
+                        priority: 22,
+                        ..SpatialVoiceDesc::default()
+                    }) {
+                        self.graph
+                            .update_voice_propagation(slot, app_pos, v, obs, fc, dg, rsend);
+                    }
+                }
+                None => {
+                    let _ = self.graph.spawn_voice(SpatialVoiceDesc {
+                        clip_id: cmd.clip.0,
+                        bus: cmd.bus,
+                        gain_db: cmd.gain_db,
+                        base_pitch: cmd.pitch.clamp(0.25, 4.0),
+                        spatialized: false,
+                        looping: false,
+                        priority: 22,
+                        ..SpatialVoiceDesc::default()
+                    });
+                }
+            }
         }
 
         // 3. Drain one-shot `ScriptSfxEvent`s emitted by Luau / C# scripts (`SCR-002`, `AUD-002`).

@@ -1175,7 +1175,16 @@ fn main() {
         return;
     }
 
-    let want_showcase = args.iter().any(|a| a == "--showcase" || a == "--window");
+    if let Some([_, out_arg, ..]) = args.windows(2).find(|w| w[0] == "--render-tunnels") {
+        let out_path = std::path::Path::new(out_arg);
+        showcase::render_acoustic_tunnels_preview(out_path)
+            .expect("acoustic tunnels preview rendered cleanly");
+        println!("Rendered acoustic tunnels PNG: {}", out_path.display());
+        return;
+    }
+
+    let want_tunnels = args.iter().any(|a| a == "--tunnels" || a == "--acoustic");
+    let want_showcase = want_tunnels || args.iter().any(|a| a == "--showcase" || a == "--window");
     let want_legacy_window = args.iter().any(|a| a == "--bastion-window");
     let max_frames = args
         .windows(2)
@@ -1183,6 +1192,9 @@ fn main() {
         .and_then(|w| w[1].parse::<u64>().ok());
 
     if want_showcase {
+        showcase::set_initial_showcase_preset(
+            want_tunnels.then_some(showcase::ShowcasePreset::AcousticTunnels),
+        );
         let engine = Engine {
             window: WindowConfig {
                 title: "Monorok v6.0 — Interactive AAAA Renderer Showcase".to_string(),

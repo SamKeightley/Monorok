@@ -249,6 +249,52 @@ impl SidechainCompressor {
     }
 }
 
+/// Zero-allocation stereo lateral wall early-reflection / tunnel slapback delay (`19 ms` L / `28 ms` R)
+/// modeling close parallel corridor walls before the diffuse `HadamardFdnReverb` tail (`AUD-009`).
+#[derive(Clone, Debug)]
+pub struct TunnelSlapbackDelay {
+    ring_l: Vec<f32>,
+    ring_r: Vec<f32>,
+    tap_l: usize,
+    tap_r: usize,
+    cursor: usize,
+    pub mix: f32,
+    pub feedback: f32,
+}
+
+impl TunnelSlapbackDelay {
+    #[must_use]
+    pub fn new(sample_rate: f32, mix: f32) -> Self {
+        let sr = sample_rate.max(8_000.0);
+        let cap = ((sr * 0.060) as usize).max(256);
+        let tap_l = ((sr * 0.019) as usize).clamp(32, cap - 1);
+        let tap_r = ((sr * 0.028) as usize).clamp(48, cap - 1);
+        Self {
+            ring_l: vec![0.0; cap],
+            ring_r: vec![0.0; cap],
+            tap_l,
+            tap_r,
+            cursor: 0,
+            mix: mix.clamp(0.0, 0.85),
+            feedback: 0.34,
+        }
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let cap = self.ring_l.len();
+        let idx_l = (self.cursor + cap - self.tap_l) % cap;
+        let idx_r = (self.cursor + cap - self.tap_r) % cap;
+        let dl = self.ring_l[idx_l];
+        let dr = self.ring_r[idx_r];
+        // Cross-lateral corridor wall bounce (`L -> R` and `R -> L`).
+        self.ring_l[self.cursor] = in_l + dr * self.feedback;
+        self.ring_r[self.cursor] = in_r + dl * self.feedback;
+        self.cursor = (self.cursor + 1) % cap;
+        (in_l + dl * self.mix, in_r + dr * self.mix)
+    }
+}
+
 /// Zero-allocation lookahead brickwall stereo peak limiter (`AUD-002`).
 #[derive(Clone, Debug)]
 pub struct LookaheadTruePeakLimiter {
@@ -380,6 +426,8 @@ impl Default for SpatialVoiceDesc {
 struct SpatialVoiceSlot {
     active: bool,
     desc: SpatialVoiceDesc,
+    cutoff_override_hz: Option<f32>,
+    transmission_gain: f32,
     cursor_frames: f64,
     gain_smoother: OnePoleSmoother,
     panner: BinauralPanner,
@@ -392,6 +440,8 @@ impl SpatialVoiceSlot {
         Self {
             active: false,
             desc: SpatialVoiceDesc::default(),
+            cutoff_override_hz: None,
+            transmission_gain: 1.0,
             cursor_frames: 0.0,
             gain_smoother: OnePoleSmoother::new(0.0, sample_rate, 6.0),
             panner: BinauralPanner::with_sample_rate(sample_rate, 0.0),
@@ -402,7 +452,8 @@ impl SpatialVoiceSlot {
 }
 
 /// Real-time zero-allocation 3D spatial audio graph with per-voice Woodworth ITD, Butterworth
-/// occlusion, 3D Doppler pitch, 4-point Hermite resampling, sidechain bus ducking, and FDN reverb.
+/// occlusion/diffraction, 3D Doppler pitch, 4-point Hermite resampling, tunnel slapback early
+/// reflections, sidechain bus ducking, and FDN reverb.
 #[derive(Clone, Debug)]
 pub struct SpatialAudioGraph {
     sample_rate: f32,
@@ -410,6 +461,7 @@ pub struct SpatialAudioGraph {
     voices: Vec<SpatialVoiceSlot>,
     bus_gains: [f32; 5],
     pub music_ducker: SidechainCompressor,
+    pub slapback: TunnelSlapbackDelay,
     pub reverb: HadamardFdnReverb,
     pub master_limiter: LookaheadTruePeakLimiter,
     bus_scratch_l: [[f32; MAX_BLOCK_FRAMES]; 5],
@@ -438,6 +490,7 @@ impl SpatialAudioGraph {
             voices,
             bus_gains: [1.0; 5],
             music_ducker: SidechainCompressor::new(sr, -20.0, 6.0, 4.0, 120.0),
+            slapback: TunnelSlapbackDelay::new(sr, 0.24),
             reverb: HadamardFdnReverb::new(0.32, 0.78),
             master_limiter: LookaheadTruePeakLimiter::new(sr, -0.3, 80.0),
             bus_scratch_l: [[0.0; MAX_BLOCK_FRAMES]; 5],
@@ -507,6 +560,33 @@ impl SpatialAudioGraph {
                 v.desc.position = position;
                 v.desc.velocity = velocity;
                 v.desc.obstruction = obstruction.clamp(0.0, 1.0);
+                v.cutoff_override_hz = None;
+                v.transmission_gain = 1.0 - v.desc.obstruction * 0.55;
+                self.refresh_voice_spatial_params(slot);
+            }
+        }
+    }
+
+    /// Updates a 3D voice using full portal/tunnel diffraction output (`AUD-009`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_voice_propagation(
+        &mut self,
+        slot: usize,
+        apparent_position: Vec3,
+        velocity: Vec3,
+        obstruction: f32,
+        cutoff_hz: f32,
+        dry_transmission_gain: f32,
+        reverb_send: f32,
+    ) {
+        if let Some(v) = self.voices.get_mut(slot) {
+            if v.active {
+                v.desc.position = apparent_position;
+                v.desc.velocity = velocity;
+                v.desc.obstruction = obstruction.clamp(0.0, 1.0);
+                v.desc.reverb_send = reverb_send.clamp(0.0, 1.0);
+                v.cutoff_override_hz = Some(cutoff_hz.clamp(120.0, 20_000.0));
+                v.transmission_gain = dry_transmission_gain.clamp(0.04, 1.0);
                 self.refresh_voice_spatial_params(slot);
             }
         }
@@ -532,8 +612,14 @@ impl SpatialAudioGraph {
                 v.desc.doppler_scale,
             );
             let obs = v.desc.obstruction.clamp(0.0, 1.0);
-            let cutoff = 18_000.0 * (450.0_f32 / 18_000.0).powf(obs);
-            let obs_gain = 1.0 - obs * 0.55;
+            let cutoff = v
+                .cutoff_override_hz
+                .unwrap_or_else(|| 18_000.0 * (450.0_f32 / 18_000.0).powf(obs));
+            let obs_gain = if v.cutoff_override_hz.is_some() {
+                v.transmission_gain
+            } else {
+                1.0 - obs * 0.55
+            };
             v.panner.set_azimuth(az_deg);
             v.lowpass.set_cutoff(sr, cutoff);
             v.gain_smoother.set_target(base_lin * dist_att * obs_gain);
@@ -647,12 +733,13 @@ impl SpatialAudioGraph {
             let mus_l = self.bus_scratch_l[AudioBus::Music as usize][f] * music_g * duck;
             let mus_r = self.bus_scratch_r[AudioBus::Music as usize][f] * music_g * duck;
 
-            let (rev_l, rev_r) = self
-                .reverb
+            let (slap_l, slap_r) = self
+                .slapback
                 .process_stereo(self.reverb_send_l[f], self.reverb_send_r[f]);
+            let (rev_l, rev_r) = self.reverb.process_stereo(slap_l, slap_r);
 
-            let sum_l = (mus_l + sfx_l + vox_l + amb_l + rev_l * 0.35) * master_g;
-            let sum_r = (mus_r + sfx_r + vox_r + amb_r + rev_r * 0.35) * master_g;
+            let sum_l = (mus_l + sfx_l + vox_l + amb_l + rev_l * 0.42) * master_g;
+            let sum_r = (mus_r + sfx_r + vox_r + amb_r + rev_r * 0.42) * master_g;
             out[f * 2] = sum_l;
             out[f * 2 + 1] = sum_r;
         }

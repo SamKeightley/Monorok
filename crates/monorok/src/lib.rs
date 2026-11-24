@@ -135,6 +135,8 @@ pub mod prelude {
         EngineRunSummary, Game, Plugin, RunIfInState, SceneEnvironment, State, StateMachine,
         SurfaceInteractionStamp, WeatherMode,
     };
+    #[cfg(feature = "audio")]
+    pub use monorok_audio::{AcousticPortal, AcousticPortalGraph, ReverbZone3D};
     pub use monorok_core::{FixedClock, Handle, Mat4, Quat, StableId, Vec2, Vec3, Vec4};
     pub use monorok_ecs::{
         ArchetypeFilter, ArchetypeMask, Entity, Event, Events, PointLight, Renderable, Resource,
@@ -371,6 +373,12 @@ pub struct EngineContext {
     pending_bus_gains: Vec<(monorok_audio::AudioBus, f32)>,
     #[cfg(feature = "audio")]
     pending_reverb_zones: Vec<monorok_audio::ReverbZone3D>,
+    #[cfg(feature = "audio")]
+    pending_clear_reverb_zones: bool,
+    #[cfg(feature = "audio")]
+    pending_portals: Option<Vec<monorok_audio::AcousticPortal>>,
+    #[cfg(feature = "audio")]
+    pending_portal_toggles: Vec<(u16, bool)>,
 }
 
 impl Default for EngineContext {
@@ -416,6 +424,12 @@ impl Default for EngineContext {
             pending_bus_gains: Vec::new(),
             #[cfg(feature = "audio")]
             pending_reverb_zones: Vec::new(),
+            #[cfg(feature = "audio")]
+            pending_clear_reverb_zones: false,
+            #[cfg(feature = "audio")]
+            pending_portals: None,
+            #[cfg(feature = "audio")]
+            pending_portal_toggles: Vec::new(),
         }
     }
 }
@@ -1144,6 +1158,26 @@ impl EngineContext {
     pub fn add_reverb_zone(&mut self, zone: monorok_audio::ReverbZone3D) {
         self.pending_reverb_zones.push(zone);
     }
+
+    /// Clears all active [`monorok_audio::ReverbZone3D`] volumes when unloading/switching scenes.
+    #[cfg(feature = "audio")]
+    pub fn clear_reverb_zones(&mut self) {
+        self.pending_reverb_zones.clear();
+        self.pending_clear_reverb_zones = true;
+    }
+
+    /// Replaces the active level's 3D tunnel/doorway [`monorok_audio::AcousticPortal`] graph (`AUD-009`).
+    #[cfg(feature = "audio")]
+    pub fn set_acoustic_portals(&mut self, portals: Vec<monorok_audio::AcousticPortal>) {
+        self.pending_portal_toggles.clear();
+        self.pending_portals = Some(portals);
+    }
+
+    /// Opens or closes an [`monorok_audio::AcousticPortal`] live (e.g. a sliding bulkhead/blast door!).
+    #[cfg(feature = "audio")]
+    pub fn set_acoustic_portal_open(&mut self, portal_id: u16, open: bool) {
+        self.pending_portal_toggles.push((portal_id, open));
+    }
 }
 
 /// High-level gameplay trait following the fixed `API-006` frame schedule.
@@ -1369,8 +1403,19 @@ impl Engine {
                 for (bus, db) in ctx.pending_bus_gains.drain(..) {
                     live_audio.graph.set_bus_gain_db(bus, db);
                 }
+                if ctx.pending_clear_reverb_zones {
+                    live_audio.reverb_zones.clear();
+                    ctx.pending_clear_reverb_zones = false;
+                }
                 for zone in ctx.pending_reverb_zones.drain(..) {
                     live_audio.reverb_zones.push(zone);
+                }
+                if let Some(portals) = ctx.pending_portals.take() {
+                    live_audio.portal_graph =
+                        monorok_audio::AcousticPortalGraph::from_portals(portals);
+                }
+                for (pid, open) in ctx.pending_portal_toggles.drain(..) {
+                    let _ = live_audio.portal_graph.set_portal_open(pid, open);
                 }
                 for lcmd in ctx.pending_loop_cmds.drain(..) {
                     live_audio.queue_loop_cmd(lcmd);
