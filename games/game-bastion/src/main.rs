@@ -82,6 +82,8 @@ use monorok_ui::{
     TextDirection, TilemapLayer, TilemapProjection, UiNodeId, UiStyle, UiTree,
 };
 
+pub mod showcase;
+
 const BASTION_DIRECTOR_LUAU: &str = include_str!("../scripts/bastion_director.luau");
 const CITADEL_SCENE_MRKS: &str = include_str!("../scenes/citadel.mrks");
 
@@ -1162,10 +1164,50 @@ impl Game for InteractiveBastionWindow {
 }
 
 fn main() {
-    if std::env::args().any(|arg| arg == "--window") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some([_, out_arg, ..]) = args.windows(2).find(|w| w[0] == "--render-gallery") {
+        let out_dir = std::path::Path::new(out_arg);
+        let files = showcase::render_showcase_gallery(out_dir)
+            .expect("hardware ray-traced showcase gallery rendered cleanly");
+        for f in files {
+            println!("Rendered showcase PNG: {}", f.display());
+        }
+        return;
+    }
+
+    let want_showcase = args.iter().any(|a| a == "--showcase" || a == "--window");
+    let want_legacy_window = args.iter().any(|a| a == "--bastion-window");
+    let max_frames = args
+        .windows(2)
+        .find(|w| w[0] == "--frames")
+        .and_then(|w| w[1].parse::<u64>().ok());
+
+    if want_showcase {
+        let engine = Engine {
+            window: WindowConfig {
+                title: "Monorok v5.1 — Interactive AAAA Renderer Showcase".to_string(),
+                width: 1600,
+                height: 900,
+                borderless_fullscreen: false,
+                dpi_scale_percent: 100,
+                hdr_scrgb: true,
+            },
+            fixed_dt_nanos: FixedClock::HZ_60_NANOS,
+        };
+        let summary = engine
+            .run_windowed::<showcase::AaaaInteractiveShowcase>(true, max_frames)
+            .expect("interactive AAAA showcase window ran cleanly");
+        println!(
+            "Monorok AAAA Showcase closed cleanly after {} frames ({} fixed ticks)",
+            summary.frames_rendered, summary.fixed_ticks_run
+        );
+        return;
+    }
+
+    if want_legacy_window {
         let summary = Engine::default()
             .with_title("Bastion — Monorok Live Vulkan 1.3 Desktop")
-            .run_windowed::<InteractiveBastionWindow>(true, None)
+            .run_windowed::<InteractiveBastionWindow>(true, max_frames)
             .expect("interactive desktop window ran cleanly");
         println!(
             "Bastion windowed session closed cleanly after {} frames ({} fixed ticks)",
@@ -1233,5 +1275,55 @@ mod tests {
         assert!(first.aliased_vram_saved_bytes > 0);
         assert!(first.dag_lod_nodes >= 7);
         assert!(first.a11y_ui_nodes >= 3);
+    }
+
+    #[test]
+    fn aaaa_interactive_showcase_cycles_all_5_presets_weather_and_live_hud_cleanly() {
+        let sphere = showcase::build_uv_sphere_mesh(16, 24, 0.5);
+        assert!(sphere.indices.len() >= 36);
+        let n0 = sphere.normals[0];
+        assert!((Vec3::new(n0[0], n0[1], n0[2]).length() - 1.0).abs() < 1e-4);
+
+        let lens = showcase::build_biconvex_lens_mesh(8, 20, 0.5, 0.22);
+        assert!(lens.indices.len() >= 36);
+        let goblet = showcase::build_fluted_goblet_mesh(24, 8, 0.45, 1.0);
+        assert!(goblet.indices.len() >= 36);
+        let cyl = showcase::build_smooth_cylinder_mesh(16, 0.4, 1.0);
+        assert!(cyl.indices.len() >= 36);
+
+        let mut ctx = EngineContext::default();
+        let mut sc = showcase::AaaaInteractiveShowcase::setup(&mut ctx);
+        assert_eq!(
+            sc.active_preset(),
+            showcase::ShowcasePreset::OpticsAndCornellLab
+        );
+        assert!((sc.glass_ior() - 1.52).abs() < 1e-4);
+
+        for preset in showcase::ShowcasePreset::ALL {
+            sc.load_preset(&mut ctx, preset);
+            sc.update(&mut ctx, 1.0 / 60.0);
+            assert!(ctx.world.renderables.len() >= 8);
+        }
+        for mode in monorok::WeatherMode::ALL {
+            ctx.environment.weather_mode = mode;
+            ctx.environment.weather_intensity = 0.85;
+            sc.update(&mut ctx, 1.0 / 60.0);
+        }
+
+        // Also verify off-screen Vulkan 1.3 AAAA showcase window execution!
+        let offscreen = Engine {
+            window: WindowConfig {
+                title: "Monorok Showcase Offscreen Test".to_string(),
+                width: 320,
+                height: 180,
+                borderless_fullscreen: false,
+                dpi_scale_percent: 100,
+                hdr_scrgb: false,
+            },
+            fixed_dt_nanos: FixedClock::HZ_60_NANOS,
+        }
+        .run_windowed::<showcase::AaaaInteractiveShowcase>(false, Some(3))
+        .expect("offscreen showcase window runs cleanly");
+        assert_eq!(offscreen.frames_rendered, 3);
     }
 }

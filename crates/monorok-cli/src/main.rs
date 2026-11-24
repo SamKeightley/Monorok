@@ -16,6 +16,7 @@ fn print_usage() {
     println!("Usage:");
     println!("  monorok-cli new <project-name> [target-dir]");
     println!("  monorok-cli migrate-bevy <bevy-src-dir> [out-scaffold-dir]");
+    println!("  monorok-cli showcase [--frames N]");
     println!("  monorok-cli studio [scene.mrks] [--frames N]");
     println!("  monorok-cli run [ticks]");
     println!("  monorok-cli cook <source-dir> <output-dir>");
@@ -139,6 +140,31 @@ fn cmd_studio(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_showcase(args: &[String]) -> ExitCode {
+    let sibling_exe = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("game-bastion.exe")));
+    let status = if let Some(ref exe) = sibling_exe.filter(|p| p.is_file()) {
+        std::process::Command::new(exe)
+            .arg("--showcase")
+            .args(&args[1..])
+            .status()
+    } else {
+        std::process::Command::new("cargo")
+            .args(["run", "--release", "-p", "game-bastion", "--", "--showcase"])
+            .args(&args[1..])
+            .status()
+    };
+    match status {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(err) => {
+            eprintln!("error: failed to launch game-bastion showcase: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -165,6 +191,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "showcase" => cmd_showcase(&args),
         "studio" => cmd_studio(&args),
         "cook" => cmd_cook(&args),
         "package" => cmd_package(&args),

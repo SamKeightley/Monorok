@@ -35,6 +35,74 @@ impl GpuAaaaFrameUniforms {
     pub const FLAG_ENABLE_TAA_JITTER: u32 = 1 << 5;
 }
 
+/// Dynamic procedural GPU weather & atmospheric state packed into bits `6..=15` of
+/// `GpuAaaaFrameUniforms::counts_and_flags[3]` (`shaders/aaaa_pbr_gi_post.slang`, `REN-M08`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WeatherMode {
+    #[default]
+    Clear = 0,
+    GoldenHour = 1,
+    OvercastFog = 2,
+    HeavyRain = 3,
+    Thunderstorm = 4,
+    SnowBlizzard = 5,
+}
+
+impl WeatherMode {
+    pub const ALL: [Self; 6] = [
+        Self::Clear,
+        Self::GoldenHour,
+        Self::OvercastFog,
+        Self::HeavyRain,
+        Self::Thunderstorm,
+        Self::SnowBlizzard,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "CLEAR SKY",
+            Self::GoldenHour => "GOLDEN HOUR",
+            Self::OvercastFog => "OVERCAST FOG",
+            Self::HeavyRain => "HEAVY RAIN",
+            Self::Thunderstorm => "THUNDERSTORM",
+            Self::SnowBlizzard => "SNOW BLIZZARD",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Clear => Self::GoldenHour,
+            Self::GoldenHour => Self::OvercastFog,
+            Self::OvercastFog => Self::HeavyRain,
+            Self::HeavyRain => Self::Thunderstorm,
+            Self::Thunderstorm => Self::SnowBlizzard,
+            Self::SnowBlizzard => Self::Clear,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Clear => Self::SnowBlizzard,
+            Self::GoldenHour => Self::Clear,
+            Self::OvercastFog => Self::GoldenHour,
+            Self::HeavyRain => Self::OvercastFog,
+            Self::Thunderstorm => Self::HeavyRain,
+            Self::SnowBlizzard => Self::Thunderstorm,
+        }
+    }
+
+    /// Packs `weatherMode` (`bits 6..=8`) and quantized `intensity` in `[0.0, 1.0]` (`bits 9..=15`).
+    #[must_use]
+    pub fn pack_flags(self, intensity: f32) -> u32 {
+        let mode_bits = (self as u32) & 0x7;
+        let int_7bit = ((intensity.clamp(0.0, 1.0) * 127.0).round() as u32) & 0x7F;
+        (mode_bits << 6) | (int_7bit << 9)
+    }
+}
+
 /// 80-byte `#[repr(C, align(16))]` multi-lobe Disney/glTF 2.0 material matching `GpuAaaaMaterial`
 /// in `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`, `REN-M03`).
 #[repr(C, align(16))]

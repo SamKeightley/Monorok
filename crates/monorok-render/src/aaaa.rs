@@ -3,7 +3,7 @@
 //! matching `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`, `REN-M03`, `REN-M07`, `REN-M08`, `REN-H02`..`REN-H06`).
 
 use monorok_core::{Mat4, Vec3};
-pub use monorok_rhi::{GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight};
+pub use monorok_rhi::{GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, WeatherMode};
 
 /// Display tonemapping curve selected in [`AaaaPostProcessConfig`] (`REN-004`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,7 +17,7 @@ pub enum AaaaTonemapMode {
     AcesFitted = 2,
 }
 
-/// Physical Rayleigh/Mie atmosphere & ray-marched volumetric fog configuration (`REN-M08`).
+/// Physical Rayleigh/Mie atmosphere, procedural GPU weather, & ray-marched volumetric fog configuration (`REN-M08`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VolumetricAtmosphereConfig {
     pub sun_color: Vec3,
@@ -31,6 +31,8 @@ pub struct VolumetricAtmosphereConfig {
     /// Crepuscular ray-traced sun shadow shaft ("god-ray") intensity multiplier.
     pub god_ray_intensity: f32,
     pub enable_volumetric_god_rays: bool,
+    pub weather_mode: WeatherMode,
+    pub weather_intensity: f32,
 }
 
 impl Default for VolumetricAtmosphereConfig {
@@ -43,6 +45,8 @@ impl Default for VolumetricAtmosphereConfig {
             anisotropy_g: 0.62,
             god_ray_intensity: 0.85,
             enable_volumetric_god_rays: true,
+            weather_mode: WeatherMode::Clear,
+            weather_intensity: 0.0,
         }
     }
 }

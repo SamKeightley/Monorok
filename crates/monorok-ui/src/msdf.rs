@@ -199,10 +199,8 @@ impl MsdfGlyphAtlas {
             let ox = col * cell;
             let oy = row * cell;
 
-            let mut all_segs = Vec::new();
-            for c in contours {
-                all_segs.extend(color_contour_edges(c));
-            }
+            let contour_segs: Vec<Vec<MsdfSegment>> =
+                contours.iter().map(color_contour_edges).collect();
 
             for ly in 0..cell {
                 for lx in 0..cell {
@@ -211,9 +209,20 @@ impl MsdfGlyphAtlas {
                     let v = 1.0 - (ly as f32 + 0.5) / (cell as f32);
                     let pt = Vec2::new(u, v);
 
-                    let dr = eval_channel_distance(&all_segs, pt, MSDF_RED);
-                    let dg = eval_channel_distance(&all_segs, pt, MSDF_GREEN);
-                    let db = eval_channel_distance(&all_segs, pt, MSDF_BLUE);
+                    let mut best_med = f32::NEG_INFINITY;
+                    let (mut dr, mut dg, mut db) = (-1.0_f32, -1.0_f32, -1.0_f32);
+                    for segs in &contour_segs {
+                        let cr = eval_channel_distance(segs, pt, MSDF_RED);
+                        let cg = eval_channel_distance(segs, pt, MSDF_GREEN);
+                        let cb = eval_channel_distance(segs, pt, MSDF_BLUE);
+                        let med = sample_msdf_median(cr, cg, cb);
+                        if med > best_med {
+                            best_med = med;
+                            dr = cr;
+                            dg = cg;
+                            db = cb;
+                        }
+                    }
 
                     let to_u8 = |d: f32| -> u8 {
                         (((d / norm_range) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8
@@ -300,10 +309,38 @@ impl MsdfGlyphAtlas {
     }
 }
 
-/// Builds a default crisp polygonal MSDF vector font atlas (`'L'`, `'I'`, `'T'`, `'V'`, `'O'`) (`TXT-002`).
+fn rect_c(x0: f32, y0: f32, x1: f32, y1: f32) -> MsdfContour {
+    MsdfContour {
+        vertices: vec![
+            Vec2::new(x0, y0),
+            Vec2::new(x1, y0),
+            Vec2::new(x1, y1),
+            Vec2::new(x0, y1),
+        ],
+    }
+}
+
+fn diag_c(x0: f32, y0: f32, x1: f32, y1: f32, half_w: f32) -> MsdfContour {
+    let p0 = Vec2::new(x0, y0);
+    let p1 = Vec2::new(x1, y1);
+    let dir = (p1 - p0).normalize_or_zero();
+    let n = Vec2::new(-dir.y, dir.x) * half_w;
+    MsdfContour {
+        vertices: vec![p0 - n, p1 - n, p1 + n, p0 + n],
+    }
+}
+
+/// Builds a crisp polygonal MSDF vector font atlas covering `A`..=`Z`, `0`..=`9`, and HUD symbols (`TXT-002`).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn build_default_msdf_atlas(cell_px: u32, px_range: f32) -> MsdfGlyphAtlas {
     let v = Vec2::new;
+    let l_stem = || rect_c(0.16, 0.15, 0.33, 0.85);
+    let r_stem = || rect_c(0.67, 0.15, 0.84, 0.85);
+    let top_b = || rect_c(0.16, 0.70, 0.84, 0.85);
+    let mid_b = || rect_c(0.18, 0.43, 0.80, 0.57);
+    let bot_b = || rect_c(0.16, 0.15, 0.84, 0.30);
+
     let glyphs = vec![
         (
             'L',
@@ -324,7 +361,7 @@ pub fn build_default_msdf_atlas(cell_px: u32, px_range: f32) -> MsdfGlyphAtlas {
             vec![MsdfContour {
                 vertices: vec![v(0.35, 0.15), v(0.65, 0.15), v(0.65, 0.85), v(0.35, 0.85)],
             }],
-            0.45,
+            0.44,
         ),
         (
             'T',
@@ -340,7 +377,7 @@ pub fn build_default_msdf_atlas(cell_px: u32, px_range: f32) -> MsdfGlyphAtlas {
                     v(0.40, 0.70),
                 ],
             }],
-            0.68,
+            0.66,
         ),
         (
             'V',
@@ -358,41 +395,326 @@ pub fn build_default_msdf_atlas(cell_px: u32, px_range: f32) -> MsdfGlyphAtlas {
             0.68,
         ),
         (
-            'O',
-            vec![MsdfContour {
-                vertices: vec![v(0.18, 0.15), v(0.82, 0.15), v(0.82, 0.85), v(0.18, 0.85)],
-            }],
-            0.70,
+            'A',
+            vec![
+                diag_c(0.18, 0.15, 0.48, 0.85, 0.085),
+                diag_c(0.82, 0.15, 0.52, 0.85, 0.085),
+                rect_c(0.26, 0.34, 0.74, 0.48),
+            ],
+            0.68,
         ),
         (
-            'P',
-            vec![MsdfContour {
-                vertices: vec![
-                    v(0.18, 0.15),
-                    v(0.38, 0.15),
-                    v(0.38, 0.48),
-                    v(0.78, 0.48),
-                    v(0.78, 0.85),
-                    v(0.18, 0.85),
-                ],
-            }],
+            'B',
+            vec![
+                l_stem(),
+                rect_c(0.16, 0.70, 0.78, 0.85),
+                rect_c(0.16, 0.43, 0.76, 0.57),
+                rect_c(0.16, 0.15, 0.80, 0.30),
+                rect_c(0.63, 0.50, 0.80, 0.85),
+                rect_c(0.65, 0.15, 0.82, 0.50),
+            ],
             0.66,
+        ),
+        ('C', vec![l_stem(), top_b(), bot_b()], 0.65),
+        (
+            'D',
+            vec![
+                l_stem(),
+                rect_c(0.16, 0.70, 0.74, 0.85),
+                rect_c(0.16, 0.15, 0.74, 0.30),
+                rect_c(0.65, 0.22, 0.83, 0.78),
+            ],
+            0.67,
         ),
         (
             'E',
-            vec![MsdfContour {
-                vertices: vec![
-                    v(0.18, 0.15),
-                    v(0.80, 0.15),
-                    v(0.80, 0.32),
-                    v(0.38, 0.32),
-                    v(0.38, 0.68),
-                    v(0.80, 0.68),
-                    v(0.80, 0.85),
-                    v(0.18, 0.85),
-                ],
-            }],
+            vec![l_stem(), top_b(), rect_c(0.16, 0.43, 0.74, 0.57), bot_b()],
+            0.64,
+        ),
+        (
+            'F',
+            vec![l_stem(), top_b(), rect_c(0.16, 0.43, 0.74, 0.57)],
+            0.62,
+        ),
+        (
+            'G',
+            vec![
+                l_stem(),
+                top_b(),
+                bot_b(),
+                rect_c(0.67, 0.15, 0.84, 0.52),
+                rect_c(0.48, 0.40, 0.84, 0.54),
+            ],
+            0.68,
+        ),
+        ('H', vec![l_stem(), r_stem(), mid_b()], 0.68),
+        (
+            'J',
+            vec![
+                rect_c(0.62, 0.15, 0.80, 0.85),
+                rect_c(0.18, 0.15, 0.80, 0.30),
+                rect_c(0.18, 0.15, 0.35, 0.42),
+            ],
+            0.62,
+        ),
+        (
+            'K',
+            vec![
+                l_stem(),
+                diag_c(0.30, 0.48, 0.82, 0.85, 0.08),
+                diag_c(0.30, 0.54, 0.82, 0.15, 0.08),
+            ],
             0.66,
+        ),
+        (
+            'M',
+            vec![
+                l_stem(),
+                r_stem(),
+                diag_c(0.22, 0.82, 0.50, 0.42, 0.075),
+                diag_c(0.78, 0.82, 0.50, 0.42, 0.075),
+            ],
+            0.72,
+        ),
+        (
+            'N',
+            vec![l_stem(), r_stem(), diag_c(0.24, 0.82, 0.76, 0.18, 0.08)],
+            0.68,
+        ),
+        ('O', vec![l_stem(), r_stem(), top_b(), bot_b()], 0.68),
+        (
+            'P',
+            vec![
+                l_stem(),
+                rect_c(0.16, 0.70, 0.82, 0.85),
+                rect_c(0.16, 0.44, 0.82, 0.58),
+                rect_c(0.65, 0.44, 0.82, 0.85),
+            ],
+            0.65,
+        ),
+        (
+            'Q',
+            vec![
+                l_stem(),
+                r_stem(),
+                top_b(),
+                bot_b(),
+                diag_c(0.52, 0.34, 0.86, 0.10, 0.075),
+            ],
+            0.70,
+        ),
+        (
+            'R',
+            vec![
+                l_stem(),
+                rect_c(0.16, 0.70, 0.82, 0.85),
+                rect_c(0.16, 0.44, 0.80, 0.58),
+                rect_c(0.65, 0.44, 0.82, 0.85),
+                diag_c(0.48, 0.48, 0.82, 0.15, 0.08),
+            ],
+            0.67,
+        ),
+        (
+            'S',
+            vec![
+                top_b(),
+                mid_b(),
+                bot_b(),
+                rect_c(0.16, 0.43, 0.33, 0.85),
+                rect_c(0.67, 0.15, 0.84, 0.57),
+            ],
+            0.65,
+        ),
+        ('U', vec![l_stem(), r_stem(), bot_b()], 0.68),
+        (
+            'W',
+            vec![
+                l_stem(),
+                r_stem(),
+                diag_c(0.24, 0.18, 0.50, 0.56, 0.075),
+                diag_c(0.76, 0.18, 0.50, 0.56, 0.075),
+            ],
+            0.74,
+        ),
+        (
+            'X',
+            vec![
+                diag_c(0.18, 0.16, 0.82, 0.84, 0.08),
+                diag_c(0.18, 0.84, 0.82, 0.16, 0.08),
+            ],
+            0.66,
+        ),
+        (
+            'Y',
+            vec![
+                diag_c(0.18, 0.85, 0.50, 0.48, 0.08),
+                diag_c(0.82, 0.85, 0.50, 0.48, 0.08),
+                rect_c(0.41, 0.15, 0.59, 0.52),
+            ],
+            0.66,
+        ),
+        (
+            'Z',
+            vec![top_b(), bot_b(), diag_c(0.22, 0.22, 0.78, 0.78, 0.08)],
+            0.65,
+        ),
+        (
+            '0',
+            vec![
+                l_stem(),
+                r_stem(),
+                top_b(),
+                bot_b(),
+                diag_c(0.24, 0.22, 0.76, 0.78, 0.06),
+            ],
+            0.66,
+        ),
+        (
+            '1',
+            vec![
+                rect_c(0.42, 0.15, 0.60, 0.85),
+                rect_c(0.26, 0.15, 0.74, 0.29),
+                diag_c(0.26, 0.68, 0.52, 0.84, 0.065),
+            ],
+            0.56,
+        ),
+        (
+            '2',
+            vec![
+                top_b(),
+                mid_b(),
+                bot_b(),
+                rect_c(0.67, 0.43, 0.84, 0.85),
+                rect_c(0.16, 0.15, 0.33, 0.57),
+            ],
+            0.65,
+        ),
+        ('3', vec![top_b(), mid_b(), bot_b(), r_stem()], 0.65),
+        (
+            '4',
+            vec![
+                rect_c(0.16, 0.44, 0.33, 0.85),
+                rect_c(0.16, 0.42, 0.84, 0.56),
+                r_stem(),
+            ],
+            0.66,
+        ),
+        (
+            '5',
+            vec![
+                top_b(),
+                mid_b(),
+                bot_b(),
+                rect_c(0.16, 0.43, 0.33, 0.85),
+                rect_c(0.67, 0.15, 0.84, 0.57),
+            ],
+            0.65,
+        ),
+        (
+            '6',
+            vec![
+                l_stem(),
+                top_b(),
+                mid_b(),
+                bot_b(),
+                rect_c(0.67, 0.15, 0.84, 0.57),
+            ],
+            0.65,
+        ),
+        (
+            '7',
+            vec![top_b(), diag_c(0.76, 0.78, 0.36, 0.15, 0.085)],
+            0.64,
+        ),
+        (
+            '8',
+            vec![l_stem(), r_stem(), top_b(), mid_b(), bot_b()],
+            0.66,
+        ),
+        (
+            '9',
+            vec![
+                r_stem(),
+                top_b(),
+                mid_b(),
+                bot_b(),
+                rect_c(0.16, 0.43, 0.33, 0.85),
+            ],
+            0.65,
+        ),
+        (
+            ':',
+            vec![
+                rect_c(0.40, 0.58, 0.60, 0.74),
+                rect_c(0.40, 0.24, 0.60, 0.40),
+            ],
+            0.38,
+        ),
+        ('.', vec![rect_c(0.38, 0.15, 0.60, 0.33)], 0.36),
+        ('-', vec![rect_c(0.22, 0.43, 0.78, 0.57)], 0.54),
+        (
+            '+',
+            vec![
+                rect_c(0.20, 0.43, 0.80, 0.57),
+                rect_c(0.43, 0.20, 0.57, 0.80),
+            ],
+            0.60,
+        ),
+        ('/', vec![diag_c(0.22, 0.15, 0.78, 0.85, 0.075)], 0.54),
+        (
+            '%',
+            vec![
+                diag_c(0.20, 0.16, 0.80, 0.84, 0.065),
+                rect_c(0.18, 0.62, 0.40, 0.84),
+                rect_c(0.60, 0.16, 0.82, 0.38),
+            ],
+            0.68,
+        ),
+        (
+            '(',
+            vec![
+                rect_c(0.36, 0.22, 0.54, 0.78),
+                diag_c(0.42, 0.74, 0.66, 0.86, 0.07),
+                diag_c(0.42, 0.26, 0.66, 0.14, 0.07),
+            ],
+            0.46,
+        ),
+        (
+            ')',
+            vec![
+                rect_c(0.46, 0.22, 0.64, 0.78),
+                diag_c(0.58, 0.74, 0.34, 0.86, 0.07),
+                diag_c(0.58, 0.26, 0.34, 0.14, 0.07),
+            ],
+            0.46,
+        ),
+        (
+            '<',
+            vec![
+                diag_c(0.72, 0.80, 0.26, 0.50, 0.075),
+                diag_c(0.26, 0.50, 0.72, 0.20, 0.075),
+            ],
+            0.56,
+        ),
+        (
+            '>',
+            vec![
+                diag_c(0.28, 0.80, 0.74, 0.50, 0.075),
+                diag_c(0.74, 0.50, 0.28, 0.20, 0.075),
+            ],
+            0.56,
+        ),
+        ('|', vec![rect_c(0.43, 0.12, 0.57, 0.88)], 0.38),
+        (
+            '&',
+            vec![
+                l_stem(),
+                top_b(),
+                mid_b(),
+                bot_b(),
+                diag_c(0.32, 0.56, 0.84, 0.15, 0.075),
+            ],
+            0.68,
         ),
     ];
     MsdfGlyphAtlas::build_from_contours(&glyphs, cell_px, px_range)

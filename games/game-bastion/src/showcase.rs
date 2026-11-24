@@ -1,0 +1,2217 @@
+//! Interactive 5-Scene AAAA Ray-Tracing, Refractive Caustics, Multi-Bounce Mirror, Weather,
+//! Lighting & Cinematic Post-Processing Showcase (`Monorok v5.1`).
+//!
+//! Launch live on desktop with:
+//! `cargo run --release -p game-bastion -- --showcase`
+
+use std::f32::consts::{PI, TAU};
+
+use monorok::{
+    prelude::*, AudioClipId, EngineContext, RuntimeMaterialDesc, RuntimeMeshAsset, WeatherMode,
+};
+use monorok_assets::{encode_glb_skinned_scene, ExtractedGlbMesh, GlbPbrMaterial};
+use monorok_input::InputEvent;
+use monorok_ui::{AccessRole, FlexDirection, Sprite, UiNodeId, UiStyle};
+
+/// Five curated showcase scenes inspired by classic ray-tracing optical benches & dynamic weather.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShowcasePreset {
+    #[default]
+    OpticsAndCornellLab = 0,
+    VolumetricLensBeams = 1,
+    InfiniteMirrorHall = 2,
+    TwinSpheresAndCandle = 3,
+    WeatherCourtyard = 4,
+}
+
+impl ShowcasePreset {
+    pub const ALL: [Self; 5] = [
+        Self::OpticsAndCornellLab,
+        Self::VolumetricLensBeams,
+        Self::InfiniteMirrorHall,
+        Self::TwinSpheresAndCandle,
+        Self::WeatherCourtyard,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OpticsAndCornellLab => "1 OPTICS & CORNELL",
+            Self::VolumetricLensBeams => "2 LENS VOLUMETRICS",
+            Self::InfiniteMirrorHall => "3 INFINITE MIRRORS",
+            Self::TwinSpheresAndCandle => "4 TWIN GLASS & WAX",
+            Self::WeatherCourtyard => "5 WEATHER COURTYARD",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::OpticsAndCornellLab => Self::VolumetricLensBeams,
+            Self::VolumetricLensBeams => Self::InfiniteMirrorHall,
+            Self::InfiniteMirrorHall => Self::TwinSpheresAndCandle,
+            Self::TwinSpheresAndCandle => Self::WeatherCourtyard,
+            Self::WeatherCourtyard => Self::OpticsAndCornellLab,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SliderParam {
+    WeatherIntensity,
+    SunElevationDeg,
+    SunLuxKilo,
+    LightPowerScale,
+    GlassIor,
+    GlassRoughness,
+    FogDensity,
+    GodRayIntensity,
+    ExposureEv,
+    BloomIntensity,
+    DofAperture,
+    FocusDistanceM,
+    ChromaticAberration,
+    VignetteIntensity,
+    FilmGrain,
+    MotionBlur,
+}
+
+impl SliderParam {
+    const ALL: [Self; 16] = [
+        Self::WeatherIntensity,
+        Self::SunElevationDeg,
+        Self::SunLuxKilo,
+        Self::LightPowerScale,
+        Self::GlassIor,
+        Self::GlassRoughness,
+        Self::FogDensity,
+        Self::GodRayIntensity,
+        Self::ExposureEv,
+        Self::BloomIntensity,
+        Self::DofAperture,
+        Self::FocusDistanceM,
+        Self::ChromaticAberration,
+        Self::VignetteIntensity,
+        Self::FilmGrain,
+        Self::MotionBlur,
+    ];
+
+    const fn range(self) -> (f32, f32) {
+        match self {
+            Self::WeatherIntensity | Self::BloomIntensity | Self::MotionBlur => (0.0, 1.0),
+            Self::SunElevationDeg => (2.0, 82.0),
+            Self::SunLuxKilo => (0.0, 160.0),
+            Self::LightPowerScale => (0.0, 3.0),
+            Self::GlassIor => (1.05, 2.42),
+            Self::GlassRoughness => (0.02, 0.45),
+            Self::FogDensity | Self::FilmGrain => (0.0, 0.045),
+            Self::GodRayIntensity | Self::DofAperture => (0.0, 2.5),
+            Self::ExposureEv => (-3.0, 4.0),
+            Self::FocusDistanceM => (1.5, 22.0),
+            Self::ChromaticAberration => (0.0, 0.008),
+            Self::VignetteIntensity => (0.0, 0.85),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShowcaseMaterials {
+    checker_floor: u32,
+    wood_table: u32,
+    matte_white: u32,
+    cornell_red: u32,
+    cornell_green: u32,
+    clear_glass: u32,
+    water_glass: u32,
+    amber_goblet: u32,
+    standing_mirror: u32,
+    copper_reflector: u32,
+    sculpted_gold: u32,
+    brushed_steel: u32,
+    crimson_clearcoat: u32,
+    emerald_velvet: u32,
+    subsurface_wax: u32,
+    emissive_orb: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShowcaseMeshes {
+    cube: u32,
+    sphere: u32,
+    lens: u32,
+    goblet: u32,
+    cylinder: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DynamicLightEntry {
+    entity: Entity,
+    base_pos: Vec3,
+    base_lumens: f32,
+    orbit_radius: f32,
+    orbit_speed: f32,
+    phase: f32,
+    is_spot: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HudWidgetMap {
+    btn_scene: Option<UiNodeId>,
+    btn_weather: Option<UiNodeId>,
+    btn_tonemap: Option<UiNodeId>,
+    btn_auto_exp: Option<UiNodeId>,
+    btn_rt_refl: Option<UiNodeId>,
+    btn_god_rays: Option<UiNodeId>,
+    btn_orbit: Option<UiNodeId>,
+    btn_reset: Option<UiNodeId>,
+    btn_screenshot: Option<UiNodeId>,
+    sliders: Vec<(UiNodeId, SliderParam)>,
+}
+
+/// Interactive 5-scene AAAA Renderer Showcase & Live Visual Settings Lab (`Game` implementation).
+#[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AaaaInteractiveShowcase {
+    preset: ShowcasePreset,
+    meshes: ShowcaseMeshes,
+    mats: ShowcaseMaterials,
+    scene_entities: Vec<Entity>,
+    floating_optics: Vec<(Entity, Vec3, f32)>,
+    dynamic_lights: Vec<DynamicLightEntry>,
+    hud_visible: bool,
+    orbit_lights_and_sun: bool,
+    sun_azimuth_rad: f32,
+    sun_elevation_deg: f32,
+    light_power_scale: f32,
+    glass_ior: f32,
+    glass_roughness: f32,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    fly_speed: f32,
+    time_sec: f32,
+    screenshot_counter: u32,
+    prev_lmb_down: bool,
+    active_drag_slider: Option<SliderParam>,
+    hud_map: HudWidgetMap,
+}
+
+/// Generates a smooth analytical-normal UV sphere (`rings × sectors`) for optical refraction & caustics.
+#[must_use]
+pub fn build_uv_sphere_mesh(rings: u32, sectors: u32, radius: f32) -> RuntimeMeshAsset {
+    let r_cnt = rings.max(6);
+    let s_cnt = sectors.max(8);
+    let mut positions = Vec::with_capacity(((r_cnt + 1) * (s_cnt + 1)) as usize);
+    let mut normals = Vec::with_capacity(((r_cnt + 1) * (s_cnt + 1)) as usize);
+    let mut uvs = Vec::with_capacity(((r_cnt + 1) * (s_cnt + 1)) as usize);
+    let mut indices = Vec::with_capacity((r_cnt * s_cnt * 6) as usize);
+
+    for r in 0..=r_cnt {
+        let v = (r as f32) / (r_cnt as f32);
+        let phi = v * PI;
+        let (sin_p, cos_p) = phi.sin_cos();
+        for s in 0..=s_cnt {
+            let u = (s as f32) / (s_cnt as f32);
+            let theta = u * TAU;
+            let (sin_t, cos_t) = theta.sin_cos();
+            let nx = sin_p * cos_t;
+            let ny = cos_p;
+            let nz = sin_p * sin_t;
+            positions.push([nx * radius, ny * radius, nz * radius]);
+            normals.push([nx, ny, nz]);
+            uvs.push([u, v]);
+        }
+    }
+
+    let stride = s_cnt + 1;
+    for r in 0..r_cnt {
+        for s in 0..s_cnt {
+            let i0 = r * stride + s;
+            let i1 = i0 + 1;
+            let i2 = (r + 1) * stride + s;
+            let i3 = i2 + 1;
+            indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+        }
+    }
+
+    RuntimeMeshAsset {
+        positions,
+        normals,
+        uvs,
+        indices,
+        deformable: false,
+    }
+}
+
+/// Generates a smooth biconvex optical lens focusing collimated sun & spotlight beams into caustics.
+#[must_use]
+pub fn build_biconvex_lens_mesh(
+    rings: u32,
+    sectors: u32,
+    radius: f32,
+    thickness: f32,
+) -> RuntimeMeshAsset {
+    let r_cnt = rings.max(5);
+    let s_cnt = sectors.max(12);
+    let half_t = (thickness * 0.5).max(0.04);
+    // Spherical cap curvature radius `R_cap = (r^2 + h^2) / (2h)`.
+    let r_cap = (radius * radius + half_t * half_t) / (2.0 * half_t);
+    let center_offset = r_cap - half_t;
+
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+
+    for side in [1.0_f32, -1.0_f32] {
+        let base_vtx = positions.len() as u32;
+        for r in 0..=r_cnt {
+            let radial_t = (r as f32) / (r_cnt as f32);
+            let rho = radial_t * radius;
+            let cap_y = (r_cap * r_cap - rho * rho).max(0.0).sqrt() - center_offset;
+            for s in 0..=s_cnt {
+                let u = (s as f32) / (s_cnt as f32);
+                let theta = u * TAU;
+                let (sin_t, cos_t) = theta.sin_cos();
+                let px = rho * cos_t;
+                let py = side * cap_y;
+                let pz = rho * sin_t;
+                let n = Vec3::new(px, py + side * center_offset, pz).normalize_or_zero();
+                positions.push([px, py, pz]);
+                normals.push([n.x, n.y, n.z]);
+                uvs.push([u, radial_t * 0.5]);
+            }
+        }
+        let stride = s_cnt + 1;
+        for r in 0..r_cnt {
+            for s in 0..s_cnt {
+                let i0 = base_vtx + r * stride + s;
+                let i1 = i0 + 1;
+                let i2 = base_vtx + (r + 1) * stride + s;
+                let i3 = i2 + 1;
+                if side > 0.0 {
+                    indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+                } else {
+                    indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+                }
+            }
+        }
+    }
+
+    RuntimeMeshAsset {
+        positions,
+        normals,
+        uvs,
+        indices,
+        deformable: false,
+    }
+}
+
+/// Generates a hollow fluted glass goblet/tumbler with outer facets & inner cavity (Top-Left reference!).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn build_fluted_goblet_mesh(
+    sectors: u32,
+    rings: u32,
+    radius: f32,
+    height: f32,
+) -> RuntimeMeshAsset {
+    let s_cnt = sectors.max(16);
+    let r_cnt = rings.max(6);
+    let half_h = height * 0.5;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+
+    // Outer fluted wall (`y: -half_h .. +half_h`).
+    let outer_base = positions.len() as u32;
+    for r in 0..=r_cnt {
+        let vt = (r as f32) / (r_cnt as f32);
+        let y = -half_h + vt * height;
+        let taper = 0.76 + 0.24 * vt;
+        let flute_amp = 0.055 * (1.0 - (vt - 0.5).abs() * 0.6);
+        for s in 0..=s_cnt {
+            let ut = (s as f32) / (s_cnt as f32);
+            let theta = ut * TAU;
+            let (sin_t, cos_t) = theta.sin_cos();
+            let flute = (theta * 12.0).cos();
+            let d_flute = -12.0 * (theta * 12.0).sin();
+            let rad = radius * taper * (1.0 + flute_amp * flute);
+            positions.push([rad * cos_t, y, rad * sin_t]);
+            let tang = Vec3::new(
+                -rad * sin_t + radius * taper * flute_amp * d_flute * cos_t,
+                0.0,
+                rad * cos_t + radius * taper * flute_amp * d_flute * sin_t,
+            );
+            let up_slope = Vec3::new(0.24 * radius * cos_t, height, 0.24 * radius * sin_t);
+            let n = up_slope.cross(tang).normalize_or_zero();
+            normals.push([n.x, n.y, n.z]);
+            uvs.push([ut, vt]);
+        }
+    }
+    let stride = s_cnt + 1;
+    for r in 0..r_cnt {
+        for s in 0..s_cnt {
+            let i0 = outer_base + r * stride + s;
+            let i1 = i0 + 1;
+            let i2 = outer_base + (r + 1) * stride + s;
+            let i3 = i2 + 1;
+            indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+        }
+    }
+
+    // Inner smooth cavity (`y: -half_h * 0.62 .. +half_h`) with inward-pointing normals.
+    let inner_base = positions.len() as u32;
+    let floor_y = -half_h * 0.62;
+    for r in 0..=r_cnt {
+        let vt = (r as f32) / (r_cnt as f32);
+        let y = floor_y + vt * (half_h - floor_y);
+        let rad = radius * (0.60 + 0.24 * vt);
+        for s in 0..=s_cnt {
+            let ut = (s as f32) / (s_cnt as f32);
+            let theta = ut * TAU;
+            let (sin_t, cos_t) = theta.sin_cos();
+            positions.push([rad * cos_t, y, rad * sin_t]);
+            let n = Vec3::new(-cos_t, 0.18, -sin_t).normalize_or_zero();
+            normals.push([n.x, n.y, n.z]);
+            uvs.push([ut, vt]);
+        }
+    }
+    for r in 0..r_cnt {
+        for s in 0..s_cnt {
+            let i0 = inner_base + r * stride + s;
+            let i1 = i0 + 1;
+            let i2 = inner_base + (r + 1) * stride + s;
+            let i3 = i2 + 1;
+            indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+        }
+    }
+
+    // Top rim annulus + bottom base cap + inner cavity floor cap.
+    let rim_base = positions.len() as u32;
+    for s in 0..=s_cnt {
+        let ut = (s as f32) / (s_cnt as f32);
+        let theta = ut * TAU;
+        let (sin_t, cos_t) = theta.sin_cos();
+        let r_out = radius * (1.0 + 0.038 * (theta * 12.0).cos());
+        let r_in = radius * 0.84;
+        positions.push([r_out * cos_t, half_h, r_out * sin_t]);
+        normals.push([0.0, 1.0, 0.0]);
+        uvs.push([ut, 1.0]);
+        positions.push([r_in * cos_t, half_h, r_in * sin_t]);
+        normals.push([0.0, 1.0, 0.0]);
+        uvs.push([ut, 0.85]);
+    }
+    for s in 0..s_cnt {
+        let b = rim_base + s * 2;
+        indices.extend_from_slice(&[b, b + 2, b + 1, b + 1, b + 2, b + 3]);
+    }
+
+    for (cap_y, cap_r, ny, flip) in [
+        (-half_h, radius * 0.76, -1.0_f32, false),
+        (floor_y, radius * 0.60, 1.0_f32, true),
+    ] {
+        let c_idx = positions.len() as u32;
+        positions.push([0.0, cap_y, 0.0]);
+        normals.push([0.0, ny, 0.0]);
+        uvs.push([0.5, 0.5]);
+        for s in 0..=s_cnt {
+            let theta = ((s as f32) / (s_cnt as f32)) * TAU;
+            let (sin_t, cos_t) = theta.sin_cos();
+            positions.push([cap_r * cos_t, cap_y, cap_r * sin_t]);
+            normals.push([0.0, ny, 0.0]);
+            uvs.push([0.5 + 0.5 * cos_t, 0.5 + 0.5 * sin_t]);
+        }
+        for s in 0..s_cnt {
+            let a = c_idx + 1 + s;
+            let b = a + 1;
+            if flip {
+                indices.extend_from_slice(&[c_idx, b, a]);
+            } else {
+                indices.extend_from_slice(&[c_idx, a, b]);
+            }
+        }
+    }
+
+    RuntimeMeshAsset {
+        positions,
+        normals,
+        uvs,
+        indices,
+        deformable: false,
+    }
+}
+
+/// Generates a smooth-normal cylinder (`[-height/2, +height/2]`) for candles, pillars, & steel rods.
+#[must_use]
+pub fn build_smooth_cylinder_mesh(sectors: u32, radius: f32, height: f32) -> RuntimeMeshAsset {
+    let s_cnt = sectors.max(12);
+    let half_h = height * 0.5;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+
+    for s in 0..=s_cnt {
+        let u = (s as f32) / (s_cnt as f32);
+        let (sin_t, cos_t) = (u * TAU).sin_cos();
+        positions.push([radius * cos_t, -half_h, radius * sin_t]);
+        normals.push([cos_t, 0.0, sin_t]);
+        uvs.push([u, 1.0]);
+        positions.push([radius * cos_t, half_h, radius * sin_t]);
+        normals.push([cos_t, 0.0, sin_t]);
+        uvs.push([u, 0.0]);
+    }
+    for s in 0..s_cnt {
+        let b = s * 2;
+        indices.extend_from_slice(&[b, b + 2, b + 1, b + 1, b + 2, b + 3]);
+    }
+
+    for (cap_y, ny, flip) in [(half_h, 1.0_f32, true), (-half_h, -1.0_f32, false)] {
+        let c_idx = positions.len() as u32;
+        positions.push([0.0, cap_y, 0.0]);
+        normals.push([0.0, ny, 0.0]);
+        uvs.push([0.5, 0.5]);
+        for s in 0..=s_cnt {
+            let (sin_t, cos_t) = (((s as f32) / (s_cnt as f32)) * TAU).sin_cos();
+            positions.push([radius * cos_t, cap_y, radius * sin_t]);
+            normals.push([0.0, ny, 0.0]);
+            uvs.push([0.5 + 0.5 * cos_t, 0.5 + 0.5 * sin_t]);
+        }
+        for s in 0..s_cnt {
+            let a = c_idx + 1 + s;
+            let b = a + 1;
+            if flip {
+                indices.extend_from_slice(&[c_idx, b, a]);
+            } else {
+                indices.extend_from_slice(&[c_idx, a, b]);
+            }
+        }
+    }
+
+    RuntimeMeshAsset {
+        positions,
+        normals,
+        uvs,
+        indices,
+        deformable: false,
+    }
+}
+
+fn build_checkerboard_rgba8(size: u32, checks: u32, c0: [u8; 4], c1: [u8; 4]) -> Vec<u8> {
+    let cell = (size / checks.max(2)).max(1);
+    let mut out = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let parity = ((x / cell) + (y / cell)) & 1;
+            out.extend_from_slice(if parity == 0 { &c0 } else { &c1 });
+        }
+    }
+    out
+}
+
+fn build_wood_grain_rgba8(size: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        let vf = (y as f32) / (size as f32);
+        for x in 0..size {
+            let uf = (x as f32) / (size as f32);
+            let wobble = (vf * 12.0).sin() * 0.08 + (uf * 31.0 + vf * 7.0).sin() * 0.03;
+            let ring = ((uf * 18.0 + wobble * 14.0).sin() * 0.5 + 0.5).powf(1.6);
+            let r = (158.0 + ring * 64.0).clamp(0.0, 255.0) as u8;
+            let g = (106.0 + ring * 52.0).clamp(0.0, 255.0) as u8;
+            let b = (62.0 + ring * 34.0).clamp(0.0, 255.0) as u8;
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    out
+}
+
+impl AaaaInteractiveShowcase {
+    #[must_use]
+    pub const fn active_preset(&self) -> ShowcasePreset {
+        self.preset
+    }
+
+    #[must_use]
+    pub const fn glass_ior(&self) -> f32 {
+        self.glass_ior
+    }
+
+    fn spawn_prop(
+        &mut self,
+        ctx: &mut EngineContext,
+        pos: Vec3,
+        rot: Quat,
+        scale: Vec3,
+        mesh_id: u32,
+        mat_slot: u32,
+    ) -> Entity {
+        let e = ctx.spawn_lit_mesh(pos, mesh_id);
+        if let Some(tr) = ctx.world.transforms.get_mut(e) {
+            tr.rotation = rot;
+            tr.scale = scale;
+        }
+        if let Some(r) = ctx.world.renderables.get_mut(e) {
+            r.material_slot = mat_slot;
+        }
+        self.scene_entities.push(e);
+        e
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_point_light(
+        &mut self,
+        ctx: &mut EngineContext,
+        pos: Vec3,
+        color: Vec3,
+        lumens: f32,
+        range_m: f32,
+        orbit_radius: f32,
+        orbit_speed: f32,
+        phase: f32,
+    ) {
+        let e = ctx.spawn_point_light(
+            pos,
+            PointLight {
+                color,
+                intensity_lumens: lumens * self.light_power_scale,
+                range_m,
+                source_radius_m: 0.07,
+                cast_shadows: true,
+            },
+        );
+        self.scene_entities.push(e);
+        self.dynamic_lights.push(DynamicLightEntry {
+            entity: e,
+            base_pos: pos,
+            base_lumens: lumens,
+            orbit_radius,
+            orbit_speed,
+            phase,
+            is_spot: false,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_spot_light(
+        &mut self,
+        ctx: &mut EngineContext,
+        pos: Vec3,
+        dir: Vec3,
+        color: Vec3,
+        lumens: f32,
+        range_m: f32,
+        inner_cone: f32,
+        outer_cone: f32,
+    ) {
+        let e = ctx.spawn_spot_light(
+            pos,
+            dir,
+            SpotLight {
+                color,
+                intensity_lumens: lumens * self.light_power_scale,
+                range_m,
+                inner_cone_rad: inner_cone,
+                outer_cone_rad: outer_cone,
+                source_radius_m: 0.05,
+                cast_shadows: true,
+            },
+        );
+        self.scene_entities.push(e);
+        self.dynamic_lights.push(DynamicLightEntry {
+            entity: e,
+            base_pos: pos,
+            base_lumens: lumens,
+            orbit_radius: 0.0,
+            orbit_speed: 0.0,
+            phase: 0.0,
+            is_spot: true,
+        });
+    }
+
+    fn clear_active_scene(&mut self, ctx: &mut EngineContext) {
+        for e in self.scene_entities.drain(..) {
+            let _ = ctx.world.despawn(e);
+        }
+        self.floating_optics.clear();
+        self.dynamic_lights.clear();
+    }
+
+    fn sync_glass_materials(&self, ctx: &mut EngineContext) {
+        let _ = ctx.assets.update_material(
+            self.mats.clear_glass,
+            RuntimeMaterialDesc::dielectric_glass(
+                [0.96, 0.99, 1.0],
+                self.glass_ior,
+                self.glass_roughness,
+                0.05,
+            ),
+        );
+        let _ = ctx.assets.update_material(
+            self.mats.water_glass,
+            RuntimeMaterialDesc::dielectric_glass(
+                [0.84, 0.96, 1.0],
+                (self.glass_ior * 0.88).clamp(1.03, 2.40),
+                self.glass_roughness,
+                0.06,
+            ),
+        );
+        let _ = ctx.assets.update_material(
+            self.mats.amber_goblet,
+            RuntimeMaterialDesc::dielectric_glass(
+                [1.0, 0.80, 0.52],
+                (self.glass_ior * 1.03).clamp(1.05, 2.50),
+                (self.glass_roughness + 0.01).min(0.50),
+                0.08,
+            ),
+        );
+    }
+
+    fn update_sun_vector(&self, ctx: &mut EngineContext) {
+        let elev = self.sun_elevation_deg.to_radians();
+        let (sin_e, cos_e) = elev.sin_cos();
+        let (sin_a, cos_a) = self.sun_azimuth_rad.sin_cos();
+        let to_sun = Vec3::new(cos_e * sin_a, sin_e, cos_e * cos_a).normalize_or_zero();
+        ctx.environment.sun_direction = -to_sun;
+        let sunset = (1.0 - (self.sun_elevation_deg / 42.0)).clamp(0.0, 1.0);
+        ctx.environment.sun_color = Vec3::new(1.0, 0.96 - sunset * 0.28, 0.90 - sunset * 0.52);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn load_preset(&mut self, ctx: &mut EngineContext, preset: ShowcasePreset) {
+        self.clear_active_scene(ctx);
+        self.preset = preset;
+        ctx.environment.sky_intensity = 0.85;
+
+        match preset {
+            ShowcasePreset::OpticsAndCornellLab => {
+                ctx.environment.weather_mode = WeatherMode::Clear;
+                ctx.environment.weather_intensity = 0.0;
+                ctx.environment.sun_illuminance_lux = 108_000.0;
+                ctx.environment.volumetric_fog_density = 0.0055;
+                ctx.environment.god_ray_intensity = 0.95;
+                self.sun_elevation_deg = 48.0;
+                self.sun_azimuth_rad = 0.52;
+                ctx.environment.camera_eye = Vec3::new(0.0, 2.75, 5.8);
+                self.cam_yaw = 0.0;
+                self.cam_pitch = -0.24;
+
+                // Checkerboard optical floor + white caustic bench + Cornell Red/Green walls + Standing Mirror!
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, -0.25, -2.5),
+                    Quat::IDENTITY,
+                    Vec3::new(14.0, 0.5, 14.0),
+                    self.meshes.cube,
+                    self.mats.checker_floor,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 0.04, -2.2),
+                    Quat::IDENTITY,
+                    Vec3::new(6.8, 0.08, 3.2),
+                    self.meshes.cube,
+                    self.mats.matte_white,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(-5.6, 2.6, -2.5),
+                    Quat::IDENTITY,
+                    Vec3::new(0.35, 5.6, 12.0),
+                    self.meshes.cube,
+                    self.mats.cornell_red,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(5.6, 2.6, -2.5),
+                    Quat::IDENTITY,
+                    Vec3::new(0.35, 5.6, 12.0),
+                    self.meshes.cube,
+                    self.mats.cornell_green,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 2.5, -7.8),
+                    Quat::IDENTITY,
+                    Vec3::new(7.5, 4.8, 0.22),
+                    self.meshes.cube,
+                    self.mats.standing_mirror,
+                );
+
+                // Floating optical row casting focused caustics onto the white bench (Top-Center & Top-Left!).
+                let s_ent = self.spawn_prop(
+                    ctx,
+                    Vec3::new(-2.1, 1.35, -2.1),
+                    Quat::IDENTITY,
+                    Vec3::splat(1.0),
+                    self.meshes.sphere,
+                    self.mats.clear_glass,
+                );
+                let c_ent = self.spawn_prop(
+                    ctx,
+                    Vec3::new(-0.7, 1.35, -2.1),
+                    Quat::from_rotation_y(0.35),
+                    Vec3::splat(0.86),
+                    self.meshes.cube,
+                    self.mats.water_glass,
+                );
+                let l_ent = self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.75, 1.35, -2.1),
+                    Quat::from_axis_angle(Vec3::X, 0.22),
+                    Vec3::splat(1.0),
+                    self.meshes.lens,
+                    self.mats.clear_glass,
+                );
+                let g_ent = self.spawn_prop(
+                    ctx,
+                    Vec3::new(2.15, 0.68, -2.0),
+                    Quat::IDENTITY,
+                    Vec3::splat(1.0),
+                    self.meshes.goblet,
+                    self.mats.amber_goblet,
+                );
+                self.floating_optics
+                    .push((s_ent, Vec3::new(-2.1, 1.35, -2.1), 0.0));
+                self.floating_optics
+                    .push((c_ent, Vec3::new(-0.7, 1.35, -2.1), 1.4));
+                self.floating_optics
+                    .push((l_ent, Vec3::new(0.75, 1.35, -2.1), 2.8));
+                let _ = g_ent;
+
+                // Foreground multi-lobe showcase: Crimson Clearcoat Dome, Velvet Sheen Orb, Gold Pedestal, & Subsurface Candle in Glass Box!
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(-3.2, 0.55, -0.5),
+                    Quat::IDENTITY,
+                    Vec3::splat(1.05),
+                    self.meshes.sphere,
+                    self.mats.crimson_clearcoat,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(3.2, 0.55, -0.5),
+                    Quat::IDENTITY,
+                    Vec3::splat(1.05),
+                    self.meshes.sphere,
+                    self.mats.emerald_velvet,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(-3.4, 0.9, -4.6),
+                    Quat::IDENTITY,
+                    Vec3::new(0.9, 1.8, 0.9),
+                    self.meshes.cylinder,
+                    self.mats.sculpted_gold,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(-3.4, 2.35, -4.6),
+                    Quat::IDENTITY,
+                    Vec3::splat(0.95),
+                    self.meshes.sphere,
+                    self.mats.clear_glass,
+                );
+
+                // Wax candle inside glass display cube (Middle-Right!).
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(3.3, 0.42, -4.4),
+                    Quat::IDENTITY,
+                    Vec3::new(0.42, 0.84, 0.42),
+                    self.meshes.cylinder,
+                    self.mats.subsurface_wax,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(3.3, 0.62, -4.4),
+                    Quat::from_rotation_y(0.28),
+                    Vec3::splat(1.22),
+                    self.meshes.cube,
+                    self.mats.clear_glass,
+                );
+
+                self.add_point_light(
+                    ctx,
+                    Vec3::new(3.3, 1.05, -4.4),
+                    Vec3::new(1.0, 0.66, 0.25),
+                    24.0,
+                    14.0,
+                    0.08,
+                    2.6,
+                    0.0,
+                );
+                self.add_point_light(
+                    ctx,
+                    Vec3::new(0.0, 3.1, -1.2),
+                    Vec3::new(1.0, 0.88, 0.72),
+                    20.0,
+                    18.0,
+                    2.4,
+                    0.85,
+                    1.2,
+                );
+                self.add_spot_light(
+                    ctx,
+                    Vec3::new(-3.8, 4.4, 0.8),
+                    Vec3::new(0.58, -0.74, -0.45),
+                    Vec3::new(1.0, 0.82, 0.56),
+                    42.0,
+                    22.0,
+                    0.20,
+                    0.48,
+                );
+            }
+            ShowcasePreset::VolumetricLensBeams => {
+                ctx.environment.weather_mode = WeatherMode::OvercastFog;
+                ctx.environment.weather_intensity = 0.15;
+                ctx.environment.sky_intensity = 0.18;
+                ctx.environment.sun_illuminance_lux = 12_000.0;
+                ctx.environment.volumetric_fog_density = 0.026;
+                ctx.environment.god_ray_intensity = 2.15;
+                self.sun_elevation_deg = 28.0;
+                self.sun_azimuth_rad = -0.85;
+                ctx.environment.camera_eye = Vec3::new(0.0, 2.05, 4.9);
+                self.cam_yaw = 0.0;
+                self.cam_pitch = -0.14;
+
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, -0.25, -2.0),
+                    Quat::IDENTITY,
+                    Vec3::new(14.0, 0.5, 10.0),
+                    self.meshes.cube,
+                    self.mats.matte_white,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 2.8, -5.2),
+                    Quat::IDENTITY,
+                    Vec3::new(12.0, 6.2, 0.3),
+                    self.meshes.cube,
+                    self.mats.checker_floor,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(3.8, 1.4, -2.6),
+                    Quat::from_rotation_y(-0.55),
+                    Vec3::new(2.2, 2.8, 0.18),
+                    self.meshes.cube,
+                    self.mats.copper_reflector,
+                );
+
+                let l0 = self.spawn_prop(
+                    ctx,
+                    Vec3::new(-2.4, 2.25, -1.8),
+                    Quat::from_axis_angle(Vec3::Z, -0.68),
+                    Vec3::splat(1.25),
+                    self.meshes.lens,
+                    self.mats.clear_glass,
+                );
+                let l1 = self.spawn_prop(
+                    ctx,
+                    Vec3::new(-0.6, 1.35, -1.8),
+                    Quat::from_axis_angle(Vec3::Z, 0.45),
+                    Vec3::splat(1.15),
+                    self.meshes.sphere,
+                    self.mats.clear_glass,
+                );
+                let l2 = self.spawn_prop(
+                    ctx,
+                    Vec3::new(1.1, 1.55, -1.8),
+                    Quat::from_axis_angle(Vec3::X, 0.35),
+                    Vec3::splat(1.25),
+                    self.meshes.lens,
+                    self.mats.water_glass,
+                );
+                let _ = self.spawn_prop(
+                    ctx,
+                    Vec3::new(2.3, 0.68, -1.6),
+                    Quat::IDENTITY,
+                    Vec3::splat(1.1),
+                    self.meshes.goblet,
+                    self.mats.amber_goblet,
+                );
+                self.floating_optics
+                    .push((l0, Vec3::new(-2.4, 2.25, -1.8), 0.0));
+                self.floating_optics
+                    .push((l1, Vec3::new(-0.6, 1.35, -1.8), 1.1));
+                self.floating_optics
+                    .push((l2, Vec3::new(1.1, 1.55, -1.8), 2.2));
+
+                self.add_spot_light(
+                    ctx,
+                    Vec3::new(-4.5, 4.3, -1.8),
+                    Vec3::new(0.74, -0.66, 0.0),
+                    Vec3::new(1.0, 0.85, 0.60),
+                    75.0,
+                    24.0,
+                    0.12,
+                    0.28,
+                );
+                self.add_spot_light(
+                    ctx,
+                    Vec3::new(0.2, 4.6, -1.8),
+                    Vec3::new(0.18, -0.96, 0.0),
+                    Vec3::new(0.75, 0.90, 1.0),
+                    62.0,
+                    22.0,
+                    0.14,
+                    0.30,
+                );
+                self.add_point_light(
+                    ctx,
+                    Vec3::new(2.3, 1.9, -1.4),
+                    Vec3::new(1.0, 0.65, 0.30),
+                    22.0,
+                    12.0,
+                    0.6,
+                    1.2,
+                    0.5,
+                );
+            }
+            ShowcasePreset::InfiniteMirrorHall => {
+                ctx.environment.weather_mode = WeatherMode::Clear;
+                ctx.environment.weather_intensity = 0.0;
+                ctx.environment.sun_illuminance_lux = 42_000.0;
+                ctx.environment.volumetric_fog_density = 0.004;
+                ctx.environment.god_ray_intensity = 0.55;
+                self.sun_elevation_deg = 54.0;
+                ctx.environment.camera_eye = Vec3::new(-0.55, 1.85, 4.2);
+                self.cam_yaw = 0.08;
+                self.cam_pitch = -0.06;
+
+                // Corridor floor, ceiling, walls, and facing parallel standing mirrors!
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, -0.25, -1.5),
+                    Quat::IDENTITY,
+                    Vec3::new(7.0, 0.5, 16.0),
+                    self.meshes.cube,
+                    self.mats.matte_white,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 4.35, -1.5),
+                    Quat::IDENTITY,
+                    Vec3::new(7.0, 0.4, 16.0),
+                    self.meshes.cube,
+                    self.mats.matte_white,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(-3.4, 2.0, -1.5),
+                    Quat::IDENTITY,
+                    Vec3::new(0.3, 4.6, 16.0),
+                    self.meshes.cube,
+                    self.mats.matte_white,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(3.4, 2.0, -1.5),
+                    Quat::IDENTITY,
+                    Vec3::new(0.3, 4.6, 16.0),
+                    self.meshes.cube,
+                    self.mats.matte_white,
+                );
+                // Front & rear mirrors + side standing mirror panels!
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 2.0, -8.8),
+                    Quat::IDENTITY,
+                    Vec3::new(5.6, 4.1, 0.2),
+                    self.meshes.cube,
+                    self.mats.standing_mirror,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 2.0, 5.8),
+                    Quat::IDENTITY,
+                    Vec3::new(5.6, 4.1, 0.2),
+                    self.meshes.cube,
+                    self.mats.standing_mirror,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(-3.15, 1.9, -2.5),
+                    Quat::from_rotation_y(0.06),
+                    Vec3::new(0.15, 3.4, 4.5),
+                    self.meshes.cube,
+                    self.mats.standing_mirror,
+                );
+
+                for i in 0..4 {
+                    let z = 1.2 - (i as f32) * 2.3;
+                    self.spawn_prop(
+                        ctx,
+                        Vec3::new(0.2, 0.55, z),
+                        Quat::IDENTITY,
+                        Vec3::new(0.65, 1.1, 0.65),
+                        self.meshes.cylinder,
+                        self.mats.sculpted_gold,
+                    );
+                    self.spawn_prop(
+                        ctx,
+                        Vec3::new(0.2, 1.48, z),
+                        Quat::IDENTITY,
+                        Vec3::splat(0.75),
+                        self.meshes.sphere,
+                        self.mats.sculpted_gold,
+                    );
+                    let orb = self.spawn_prop(
+                        ctx,
+                        Vec3::new(-1.45, 1.25, z - 0.6),
+                        Quat::IDENTITY,
+                        Vec3::splat(0.72),
+                        self.meshes.sphere,
+                        self.mats.clear_glass,
+                    );
+                    self.floating_optics
+                        .push((orb, Vec3::new(-1.45, 1.25, z - 0.6), i as f32));
+                }
+                self.add_point_light(
+                    ctx,
+                    Vec3::new(2.2, 3.1, 1.0),
+                    Vec3::new(1.0, 0.88, 0.68),
+                    26.0,
+                    16.0,
+                    0.4,
+                    0.9,
+                    0.0,
+                );
+                self.add_point_light(
+                    ctx,
+                    Vec3::new(-2.0, 3.1, -3.5),
+                    Vec3::new(0.82, 0.92, 1.0),
+                    26.0,
+                    16.0,
+                    0.4,
+                    0.9,
+                    2.1,
+                );
+                self.add_point_light(
+                    ctx,
+                    Vec3::new(1.8, 2.8, -6.8),
+                    Vec3::new(1.0, 0.78, 0.48),
+                    24.0,
+                    15.0,
+                    0.3,
+                    1.1,
+                    4.0,
+                );
+            }
+            ShowcasePreset::TwinSpheresAndCandle => {
+                ctx.environment.weather_mode = WeatherMode::GoldenHour;
+                ctx.environment.weather_intensity = 0.55;
+                ctx.environment.sun_illuminance_lux = 76_000.0;
+                ctx.environment.volumetric_fog_density = 0.006;
+                ctx.environment.god_ray_intensity = 0.90;
+                self.sun_elevation_deg = 28.0;
+                self.sun_azimuth_rad = 0.45;
+                ctx.environment.camera_eye = Vec3::new(0.0, 1.85, 3.85);
+                self.cam_yaw = 0.0;
+                self.cam_pitch = -0.16;
+
+                // Honey-oak wood tabletop + background Cornell color walls so twin spheres invert them!
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, -0.25, -1.8),
+                    Quat::IDENTITY,
+                    Vec3::new(12.0, 0.5, 12.0),
+                    self.meshes.cube,
+                    self.mats.wood_table,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(-3.8, 2.2, -4.5),
+                    Quat::from_rotation_y(0.25),
+                    Vec3::new(0.35, 4.6, 7.0),
+                    self.meshes.cube,
+                    self.mats.cornell_red,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(3.8, 2.2, -4.5),
+                    Quat::from_rotation_y(-0.25),
+                    Vec3::new(0.35, 4.6, 7.0),
+                    self.meshes.cube,
+                    self.mats.cornell_green,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 1.8, -5.8),
+                    Quat::IDENTITY,
+                    Vec3::new(4.8, 3.6, 0.22),
+                    self.meshes.cube,
+                    self.mats.copper_reflector,
+                );
+
+                // Twin large foreground refractive spheres (Bottom-Left!).
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(-1.12, 1.02, 0.35),
+                    Quat::IDENTITY,
+                    Vec3::splat(1.38),
+                    self.meshes.sphere,
+                    self.mats.water_glass,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(1.12, 1.02, 0.35),
+                    Quat::IDENTITY,
+                    Vec3::splat(1.38),
+                    self.meshes.sphere,
+                    self.mats.clear_glass,
+                );
+
+                // Background Emissive Bulb + Crimson Clearcoat Dome + Brushed Steel Cylinder + Wax Candle in Glass Cube!
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 0.65, -3.6),
+                    Quat::IDENTITY,
+                    Vec3::splat(0.62),
+                    self.meshes.sphere,
+                    self.mats.emissive_orb,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(-1.95, 0.65, -3.2),
+                    Quat::IDENTITY,
+                    Vec3::splat(1.15),
+                    self.meshes.sphere,
+                    self.mats.crimson_clearcoat,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(1.95, 0.85, -3.2),
+                    Quat::IDENTITY,
+                    Vec3::new(0.48, 1.7, 0.48),
+                    self.meshes.cylinder,
+                    self.mats.brushed_steel,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 0.45, -1.55),
+                    Quat::IDENTITY,
+                    Vec3::new(0.46, 0.90, 0.46),
+                    self.meshes.cylinder,
+                    self.mats.subsurface_wax,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 0.68, -1.55),
+                    Quat::from_rotation_y(0.42),
+                    Vec3::splat(1.32),
+                    self.meshes.cube,
+                    self.mats.clear_glass,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(-1.45, 0.65, -1.55),
+                    Quat::IDENTITY,
+                    Vec3::splat(0.95),
+                    self.meshes.goblet,
+                    self.mats.amber_goblet,
+                );
+
+                self.add_point_light(
+                    ctx,
+                    Vec3::new(0.0, 1.08, -1.55),
+                    Vec3::new(1.0, 0.64, 0.22),
+                    26.0,
+                    14.0,
+                    0.06,
+                    3.1,
+                    0.0,
+                );
+                self.add_point_light(
+                    ctx,
+                    Vec3::new(0.0, 0.95, -3.5),
+                    Vec3::new(1.0, 0.84, 0.56),
+                    34.0,
+                    18.0,
+                    0.25,
+                    0.8,
+                    1.5,
+                );
+            }
+            ShowcasePreset::WeatherCourtyard => {
+                ctx.environment.weather_mode = WeatherMode::HeavyRain;
+                ctx.environment.weather_intensity = 0.84;
+                ctx.environment.sun_illuminance_lux = 58_000.0;
+                ctx.environment.volumetric_fog_density = 0.012;
+                ctx.environment.god_ray_intensity = 1.15;
+                self.sun_elevation_deg = 34.0;
+                self.sun_azimuth_rad = 0.62;
+                ctx.environment.camera_eye = Vec3::new(0.0, 3.1, 7.6);
+                self.cam_yaw = 0.0;
+                self.cam_pitch = -0.22;
+
+                // Wide stone plaza (shows animated rain puddle ripples & upward snow accumulation!) + colonnade!
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, -0.25, -2.5),
+                    Quat::IDENTITY,
+                    Vec3::new(22.0, 0.5, 22.0),
+                    self.meshes.cube,
+                    self.mats.checker_floor,
+                );
+                for side in [-1.0_f32, 1.0_f32] {
+                    for idx in 0..4 {
+                        let z = 1.5 - (idx as f32) * 3.2;
+                        self.spawn_prop(
+                            ctx,
+                            Vec3::new(side * 5.2, 1.8, z),
+                            Quat::IDENTITY,
+                            Vec3::new(0.65, 3.6, 0.65),
+                            self.meshes.cylinder,
+                            self.mats.matte_white,
+                        );
+                    }
+                    self.spawn_prop(
+                        ctx,
+                        Vec3::new(side * 5.2, 3.85, -3.3),
+                        Quat::IDENTITY,
+                        Vec3::new(1.1, 0.55, 11.5),
+                        self.meshes.cube,
+                        self.mats.matte_white,
+                    );
+                }
+                // Central courtyard sculpture + glass orbs + shelter roof!
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 0.55, -2.8),
+                    Quat::IDENTITY,
+                    Vec3::new(2.2, 1.1, 2.2),
+                    self.meshes.cylinder,
+                    self.mats.sculpted_gold,
+                );
+                let centerpiece = self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 2.05, -2.8),
+                    Quat::IDENTITY,
+                    Vec3::splat(1.45),
+                    self.meshes.sphere,
+                    self.mats.clear_glass,
+                );
+                self.floating_optics
+                    .push((centerpiece, Vec3::new(0.0, 2.05, -2.8), 0.0));
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(-2.4, 0.72, -1.2),
+                    Quat::IDENTITY,
+                    Vec3::splat(1.15),
+                    self.meshes.sphere,
+                    self.mats.crimson_clearcoat,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(2.4, 0.72, -1.2),
+                    Quat::IDENTITY,
+                    Vec3::splat(1.15),
+                    self.meshes.sphere,
+                    self.mats.emerald_velvet,
+                );
+                self.spawn_prop(
+                    ctx,
+                    Vec3::new(0.0, 2.2, -9.2),
+                    Quat::IDENTITY,
+                    Vec3::new(7.5, 4.4, 0.25),
+                    self.meshes.cube,
+                    self.mats.standing_mirror,
+                );
+
+                self.add_point_light(
+                    ctx,
+                    Vec3::new(-3.6, 2.2, -1.5),
+                    Vec3::new(1.0, 0.60, 0.20),
+                    34.0,
+                    18.0,
+                    0.5,
+                    1.1,
+                    0.0,
+                );
+                self.add_point_light(
+                    ctx,
+                    Vec3::new(3.6, 2.2, -1.5),
+                    Vec3::new(1.0, 0.60, 0.20),
+                    34.0,
+                    18.0,
+                    0.5,
+                    1.1,
+                    PI,
+                );
+                self.add_spot_light(
+                    ctx,
+                    Vec3::new(0.0, 6.2, 1.5),
+                    Vec3::new(0.0, -0.82, -0.57),
+                    Vec3::new(0.55, 0.78, 1.0),
+                    58.0,
+                    26.0,
+                    0.22,
+                    0.52,
+                );
+            }
+        }
+
+        // Spawn an animated `.glb` rig so hardware deformable `BLAS` refitting runs live alongside!
+        let skinned_glb = encode_glb_skinned_scene(
+            &ExtractedGlbMesh {
+                positions: vec![
+                    Vec3::new(-0.35, 0.0, 0.0),
+                    Vec3::new(0.35, 0.0, 0.0),
+                    Vec3::new(0.0, 1.65, 0.0),
+                ],
+                normals: vec![Vec3::Z; 3],
+                uvs: vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(0.5, 1.0)],
+                joint_indices: Vec::new(),
+                joint_weights: Vec::new(),
+                indices: vec![0, 1, 2],
+            },
+            &GlbPbrMaterial::default(),
+        );
+        if let Ok(spawned) = ctx.spawn_glb_scene_hierarchy(
+            &skinned_glb,
+            Transform::from_xyz(-4.3, 0.0, -5.6),
+            90,
+            None,
+        ) {
+            self.scene_entities.extend(spawned.entities);
+        }
+
+        self.sync_glass_materials(ctx);
+        self.update_sun_vector(ctx);
+        self.sync_camera_target(ctx);
+    }
+
+    fn reset_visual_defaults(&mut self, ctx: &mut EngineContext) {
+        self.light_power_scale = 1.0;
+        self.glass_ior = 1.52;
+        self.glass_roughness = 0.025;
+        self.orbit_lights_and_sun = true;
+        ctx.environment.auto_exposure = true;
+        ctx.environment.exposure_ev100 = 0.30;
+        ctx.environment.enable_rt_reflections = true;
+        ctx.environment.enable_volumetric_god_rays = true;
+        ctx.environment.bloom_intensity = 0.24;
+        ctx.environment.aperture_coc_scale = 0.0;
+        ctx.environment.focus_distance_m = 6.5;
+        ctx.environment.chromatic_aberration = 0.0012;
+        ctx.environment.vignette_intensity = 0.22;
+        ctx.environment.film_grain = 0.005;
+        ctx.environment.motion_blur_strength = 0.25;
+        ctx.environment.tonemap_mode = DisplayTonemap::AgxPunchy;
+        let current = self.preset;
+        self.load_preset(ctx, current);
+    }
+
+    fn sync_camera_target(&self, ctx: &mut EngineContext) {
+        let (sin_p, cos_p) = self.cam_pitch.sin_cos();
+        let (sin_y, cos_y) = self.cam_yaw.sin_cos();
+        let fwd = Vec3::new(sin_y * cos_p, sin_p, -cos_y * cos_p).normalize_or_zero();
+        ctx.environment.camera_target = ctx.environment.camera_eye + fwd * 8.0;
+    }
+
+    fn slider_value(&self, env: &SceneEnvironment, param: SliderParam) -> f32 {
+        match param {
+            SliderParam::WeatherIntensity => env.weather_intensity,
+            SliderParam::SunElevationDeg => self.sun_elevation_deg,
+            SliderParam::SunLuxKilo => env.sun_illuminance_lux / 1_000.0,
+            SliderParam::LightPowerScale => self.light_power_scale,
+            SliderParam::GlassIor => self.glass_ior,
+            SliderParam::GlassRoughness => self.glass_roughness,
+            SliderParam::FogDensity => env.volumetric_fog_density,
+            SliderParam::GodRayIntensity => env.god_ray_intensity,
+            SliderParam::ExposureEv => env.exposure_ev100,
+            SliderParam::BloomIntensity => env.bloom_intensity,
+            SliderParam::DofAperture => env.aperture_coc_scale,
+            SliderParam::FocusDistanceM => env.focus_distance_m,
+            SliderParam::ChromaticAberration => env.chromatic_aberration,
+            SliderParam::VignetteIntensity => env.vignette_intensity,
+            SliderParam::FilmGrain => env.film_grain,
+            SliderParam::MotionBlur => env.motion_blur_strength,
+        }
+    }
+
+    fn apply_slider_normalized(
+        &mut self,
+        ctx: &mut EngineContext,
+        param: SliderParam,
+        norm_01: f32,
+    ) {
+        let (lo, hi) = param.range();
+        let val = lo + (hi - lo) * norm_01.clamp(0.0, 1.0);
+        match param {
+            SliderParam::WeatherIntensity => {
+                ctx.environment.weather_intensity = val;
+                if ctx.environment.weather_mode == WeatherMode::Clear && val > 0.05 {
+                    ctx.environment.weather_mode = WeatherMode::HeavyRain;
+                }
+            }
+            SliderParam::SunElevationDeg => {
+                self.sun_elevation_deg = val;
+                self.update_sun_vector(ctx);
+            }
+            SliderParam::SunLuxKilo => ctx.environment.sun_illuminance_lux = val * 1_000.0,
+            SliderParam::LightPowerScale => self.light_power_scale = val,
+            SliderParam::GlassIor => {
+                self.glass_ior = val;
+                self.sync_glass_materials(ctx);
+            }
+            SliderParam::GlassRoughness => {
+                self.glass_roughness = val;
+                self.sync_glass_materials(ctx);
+            }
+            SliderParam::FogDensity => ctx.environment.volumetric_fog_density = val,
+            SliderParam::GodRayIntensity => ctx.environment.god_ray_intensity = val,
+            SliderParam::ExposureEv => {
+                ctx.environment.auto_exposure = false;
+                ctx.environment.exposure_ev100 = val;
+            }
+            SliderParam::BloomIntensity => ctx.environment.bloom_intensity = val,
+            SliderParam::DofAperture => ctx.environment.aperture_coc_scale = val,
+            SliderParam::FocusDistanceM => ctx.environment.focus_distance_m = val,
+            SliderParam::ChromaticAberration => ctx.environment.chromatic_aberration = val,
+            SliderParam::VignetteIntensity => ctx.environment.vignette_intensity = val,
+            SliderParam::FilmGrain => ctx.environment.film_grain = val,
+            SliderParam::MotionBlur => ctx.environment.motion_blur_strength = val,
+        }
+    }
+
+    fn format_slider_label(&self, env: &SceneEnvironment, param: SliderParam) -> String {
+        let v = self.slider_value(env, param);
+        let pct = v * 100.0;
+        match param {
+            SliderParam::WeatherIntensity => format!("WEATHER INT: {pct:.0}%"),
+            SliderParam::SunElevationDeg => format!("SUN ELEV: {v:.0} DEG"),
+            SliderParam::SunLuxKilo => format!("SUN LUX: {v:.0} KLUX"),
+            SliderParam::LightPowerScale => format!("LIGHT POWER: {v:.2}X"),
+            SliderParam::GlassIor => format!("GLASS IOR: {v:.2}"),
+            SliderParam::GlassRoughness => format!("GLASS ROUGH: {v:.2}"),
+            SliderParam::FogDensity => format!("FOG DENSITY: {v:.3}"),
+            SliderParam::GodRayIntensity => format!("GODRAY SHAFT: {v:.2}"),
+            SliderParam::ExposureEv => format!("EXPOSURE EV: {v:+.2}"),
+            SliderParam::BloomIntensity => format!("BLOOM: {v:.2}"),
+            SliderParam::DofAperture => format!("DOF APERTURE: {v:.2}"),
+            SliderParam::FocusDistanceM => format!("FOCUS DIST: {v:.1}M"),
+            SliderParam::ChromaticAberration => format!("CHROM ABERR: {v:.4}"),
+            SliderParam::VignetteIntensity => format!("VIGNETTE: {v:.2}"),
+            SliderParam::FilmGrain => format!("FILM GRAIN: {v:.3}"),
+            SliderParam::MotionBlur => format!("MOTION BLUR: {v:.2}"),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn rebuild_hud_and_handle_ui_input(&mut self, ctx: &mut EngineContext) {
+        let (vw, vh) = ctx.window_size();
+        let (mx, my) = ctx.cursor_position_px();
+        let rmb_down = ctx.is_mouse_down(MouseButton::Right);
+        let lmb_down = ctx.is_mouse_down(MouseButton::Left) && !rmb_down;
+        let lmb_just_pressed = lmb_down && !self.prev_lmb_down;
+        if !lmb_down {
+            self.active_drag_slider = None;
+        }
+
+        // Process previous-frame laid-out widget clicks & live slider drags!
+        if self.hud_visible && (lmb_just_pressed || lmb_down) {
+            if lmb_just_pressed {
+                let pt = Vec2::new(mx, my);
+                let hit = ctx.ui_tree.hit_test(pt);
+                if hit.is_some() && hit == self.hud_map.btn_scene {
+                    let next = self.preset.next();
+                    self.load_preset(ctx, next);
+                } else if hit.is_some() && hit == self.hud_map.btn_weather {
+                    ctx.environment.weather_mode = ctx.environment.weather_mode.next();
+                    if ctx.environment.weather_mode != WeatherMode::Clear
+                        && ctx.environment.weather_intensity < 0.25
+                    {
+                        ctx.environment.weather_intensity = 0.78;
+                    }
+                } else if hit.is_some() && hit == self.hud_map.btn_tonemap {
+                    ctx.environment.tonemap_mode = ctx.environment.tonemap_mode.next();
+                } else if hit.is_some() && hit == self.hud_map.btn_auto_exp {
+                    ctx.environment.auto_exposure = !ctx.environment.auto_exposure;
+                } else if hit.is_some() && hit == self.hud_map.btn_rt_refl {
+                    ctx.environment.enable_rt_reflections = !ctx.environment.enable_rt_reflections;
+                } else if hit.is_some() && hit == self.hud_map.btn_god_rays {
+                    ctx.environment.enable_volumetric_god_rays =
+                        !ctx.environment.enable_volumetric_god_rays;
+                } else if hit.is_some() && hit == self.hud_map.btn_orbit {
+                    self.orbit_lights_and_sun = !self.orbit_lights_and_sun;
+                } else if hit.is_some() && hit == self.hud_map.btn_reset {
+                    self.reset_visual_defaults(ctx);
+                } else if hit.is_some() && hit == self.hud_map.btn_screenshot {
+                    self.screenshot_counter += 1;
+                    let cnt = self.screenshot_counter;
+                    ctx.request_screenshot(format!("showcase_shot_{cnt:03}.png"));
+                } else if let Some(hit_id) = hit {
+                    for &(sid, param) in &self.hud_map.sliders {
+                        if sid == hit_id {
+                            self.active_drag_slider = Some(param);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(drag_param) = self.active_drag_slider {
+                if let Some(&(sid, _)) =
+                    self.hud_map.sliders.iter().find(|&&(_, p)| p == drag_param)
+                {
+                    if let Some(rect) = ctx.ui_tree.rect(sid) {
+                        let norm = ((mx - rect.x) / rect.width.max(1.0)).clamp(0.0, 1.0);
+                        self.apply_slider_normalized(ctx, drag_param, norm);
+                    }
+                }
+            }
+        }
+        self.prev_lmb_down = lmb_down;
+
+        ctx.ui_tree.clear();
+        self.hud_map = HudWidgetMap::default();
+        if !self.hud_visible {
+            return;
+        }
+
+        ctx.ui_tree.set_root_style(UiStyle {
+            direction: FlexDirection::Row,
+            padding: 10.0,
+            gap: 0.0,
+            ..UiStyle::default()
+        });
+        let panel = ctx.ui_tree.add_child(
+            UiNodeId(0),
+            AccessRole::Panel,
+            "",
+            UiStyle {
+                direction: FlexDirection::Column,
+                padding: 6.0,
+                gap: 3.0,
+                fixed_width: Some(308.0),
+                fixed_height: Some(508.0),
+                flex_grow: 0.0,
+            },
+            false,
+        );
+
+        let _ = ctx.ui_tree.add_child(
+            panel,
+            AccessRole::Heading,
+            "MONOROK V5.1 AAAA RENDER LAB",
+            UiStyle {
+                fixed_height: Some(22.0),
+                ..UiStyle::default()
+            },
+            false,
+        );
+
+        let btn_style = UiStyle {
+            fixed_height: Some(20.0),
+            ..UiStyle::default()
+        };
+        self.hud_map.btn_scene = Some(ctx.ui_tree.add_child(
+            panel,
+            AccessRole::Button,
+            format!("SCENE: {}", self.preset.label()),
+            btn_style,
+            true,
+        ));
+        self.hud_map.btn_weather = Some(ctx.ui_tree.add_child(
+            panel,
+            AccessRole::Button,
+            format!("WEATHER: {}", ctx.environment.weather_mode.label()),
+            btn_style,
+            true,
+        ));
+        self.hud_map.btn_tonemap = Some(ctx.ui_tree.add_child(
+            panel,
+            AccessRole::Button,
+            format!("TONEMAP: {}", ctx.environment.tonemap_mode.label()),
+            btn_style,
+            true,
+        ));
+
+        let row_style = UiStyle {
+            direction: FlexDirection::Row,
+            padding: 0.0,
+            gap: 4.0,
+            fixed_height: Some(20.0),
+            flex_grow: 0.0,
+            ..UiStyle::default()
+        };
+        let pill_style = UiStyle {
+            fixed_height: Some(20.0),
+            flex_grow: 1.0,
+            ..UiStyle::default()
+        };
+        let toggle_row = ctx
+            .ui_tree
+            .add_child(panel, AccessRole::Panel, "", row_style, false);
+        self.hud_map.btn_auto_exp = Some(ctx.ui_tree.add_child(
+            toggle_row,
+            AccessRole::Button,
+            if ctx.environment.auto_exposure {
+                "AUTOEV ON"
+            } else {
+                "AUTOEV OFF"
+            },
+            pill_style,
+            true,
+        ));
+        self.hud_map.btn_rt_refl = Some(ctx.ui_tree.add_child(
+            toggle_row,
+            AccessRole::Button,
+            if ctx.environment.enable_rt_reflections {
+                "RTREFL ON"
+            } else {
+                "RTREFL OFF"
+            },
+            pill_style,
+            true,
+        ));
+        self.hud_map.btn_god_rays = Some(ctx.ui_tree.add_child(
+            toggle_row,
+            AccessRole::Button,
+            if ctx.environment.enable_volumetric_god_rays {
+                "GODRAY ON"
+            } else {
+                "GODRAY OFF"
+            },
+            pill_style,
+            true,
+        ));
+
+        let util_row = ctx
+            .ui_tree
+            .add_child(panel, AccessRole::Panel, "", row_style, false);
+        self.hud_map.btn_orbit = Some(ctx.ui_tree.add_child(
+            util_row,
+            AccessRole::Button,
+            if self.orbit_lights_and_sun {
+                "ORBIT ON"
+            } else {
+                "ORBIT OFF"
+            },
+            pill_style,
+            true,
+        ));
+        self.hud_map.btn_reset = Some(ctx.ui_tree.add_child(
+            util_row,
+            AccessRole::Button,
+            "RESET (R)",
+            pill_style,
+            true,
+        ));
+        self.hud_map.btn_screenshot =
+            Some(
+                ctx.ui_tree
+                    .add_child(util_row, AccessRole::Button, "PNG (P)", pill_style, true),
+            );
+
+        let slider_style = UiStyle {
+            fixed_height: Some(18.0),
+            ..UiStyle::default()
+        };
+        for param in SliderParam::ALL {
+            let label = self.format_slider_label(&ctx.environment, param);
+            let sid = ctx
+                .ui_tree
+                .add_child(panel, AccessRole::Slider, label, slider_style, true);
+            self.hud_map.sliders.push((sid, param));
+        }
+
+        let _ = ctx.ui_tree.add_child(
+            panel,
+            AccessRole::Label,
+            "RMB LOOK | WASD+QE FLY | H UI",
+            UiStyle {
+                fixed_height: Some(18.0),
+                ..UiStyle::default()
+            },
+            false,
+        );
+
+        // Compute exact layout and emit colored `SpriteBatcher` progress fill bars under the MSDF text!
+        ctx.ui_tree.compute_layout(vw as f32, vh as f32);
+        let hovered = if rmb_down {
+            None
+        } else {
+            ctx.ui_tree.hit_test(Vec2::new(mx, my))
+        };
+        ctx.ui_tree.set_focused_node(hovered);
+
+        for (idx, &(sid, param)) in self.hud_map.sliders.iter().enumerate() {
+            if let Some(r) = ctx.ui_tree.rect(sid) {
+                let (lo, hi) = param.range();
+                let val = self.slider_value(&ctx.environment, param);
+                let fill_t = ((val - lo) / (hi - lo).max(1e-5)).clamp(0.0, 1.0);
+                let fill_w = ((r.width - 4.0) * fill_t).max(0.0);
+                if fill_w > 0.5 {
+                    let tint = if self.active_drag_slider == Some(param) {
+                        Vec4::new(0.96, 0.52, 0.18, 0.78)
+                    } else if idx < 6 {
+                        Vec4::new(0.18, 0.58, 0.88, 0.62)
+                    } else if idx < 8 {
+                        Vec4::new(0.20, 0.72, 0.62, 0.62)
+                    } else {
+                        Vec4::new(0.46, 0.42, 0.86, 0.62)
+                    };
+                    ctx.sprite_batcher.push(Sprite {
+                        position: Vec2::new(r.x + 2.0, r.y + 2.0),
+                        size: Vec2::new(fill_w, (r.height - 4.0).max(2.0)),
+                        uv_min: Vec2::ZERO,
+                        uv_max: Vec2::ONE,
+                        tint,
+                        layer: 10,
+                        z_order: idx as i32,
+                        atlas_texture_id: u32::MAX,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Game for AaaaInteractiveShowcase {
+    #[allow(clippy::too_many_lines)]
+    fn setup(ctx: &mut EngineContext) -> Self {
+        let checker_rgba =
+            build_checkerboard_rgba8(128, 8, [232, 228, 218, 255], [52, 58, 68, 255]);
+        let wood_rgba = build_wood_grain_rgba8(128);
+        let checker_tex = ctx.assets.register_rgba8_texture(128, 128, checker_rgba);
+        let wood_tex = ctx.assets.register_rgba8_texture(128, 128, wood_rgba);
+
+        let sphere_id = ctx.assets.register_mesh(build_uv_sphere_mesh(20, 36, 0.5));
+        let lens_id = ctx
+            .assets
+            .register_mesh(build_biconvex_lens_mesh(12, 32, 0.52, 0.24));
+        let goblet_id = ctx
+            .assets
+            .register_mesh(build_fluted_goblet_mesh(36, 10, 0.46, 1.05));
+        let cylinder_id = ctx
+            .assets
+            .register_mesh(build_smooth_cylinder_mesh(28, 0.5, 1.0));
+
+        let mats = ShowcaseMaterials {
+            checker_floor: ctx.assets.register_material(RuntimeMaterialDesc {
+                base_color: [0.96, 0.95, 0.93, 1.0],
+                roughness: 0.42,
+                metallic: 0.04,
+                uv_scale: 5.0,
+                clearcoat: 0.14,
+                clearcoat_roughness: 0.12,
+                albedo_texture: Some(checker_tex),
+                ..RuntimeMaterialDesc::default()
+            }),
+            wood_table: ctx.assets.register_material(RuntimeMaterialDesc {
+                base_color: [0.95, 0.90, 0.84, 1.0],
+                roughness: 0.34,
+                metallic: 0.02,
+                uv_scale: 3.0,
+                clearcoat: 0.28,
+                clearcoat_roughness: 0.10,
+                albedo_texture: Some(wood_tex),
+                ..RuntimeMaterialDesc::default()
+            }),
+            matte_white: ctx.assets.register_material(RuntimeMaterialDesc {
+                base_color: [0.90, 0.89, 0.86, 1.0],
+                roughness: 0.78,
+                metallic: 0.02,
+                ..RuntimeMaterialDesc::default()
+            }),
+            cornell_red: ctx.assets.register_material(RuntimeMaterialDesc {
+                base_color: [0.85, 0.12, 0.10, 1.0],
+                roughness: 0.72,
+                metallic: 0.02,
+                ..RuntimeMaterialDesc::default()
+            }),
+            cornell_green: ctx.assets.register_material(RuntimeMaterialDesc {
+                base_color: [0.14, 0.75, 0.18, 1.0],
+                roughness: 0.72,
+                metallic: 0.02,
+                ..RuntimeMaterialDesc::default()
+            }),
+            clear_glass: ctx
+                .assets
+                .register_material(RuntimeMaterialDesc::dielectric_glass(
+                    [0.96, 0.99, 1.0],
+                    1.52,
+                    0.025,
+                    0.05,
+                )),
+            water_glass: ctx
+                .assets
+                .register_material(RuntimeMaterialDesc::dielectric_glass(
+                    [0.84, 0.96, 1.0],
+                    1.33,
+                    0.025,
+                    0.06,
+                )),
+            amber_goblet: ctx
+                .assets
+                .register_material(RuntimeMaterialDesc::dielectric_glass(
+                    [1.0, 0.80, 0.52],
+                    1.56,
+                    0.035,
+                    0.08,
+                )),
+            standing_mirror: ctx
+                .assets
+                .register_material(RuntimeMaterialDesc::mirror_metal([0.96, 0.97, 0.99], 0.03)),
+            copper_reflector: ctx
+                .assets
+                .register_material(RuntimeMaterialDesc::mirror_metal([0.96, 0.62, 0.40], 0.085)),
+            sculpted_gold: ctx
+                .assets
+                .register_material(RuntimeMaterialDesc::mirror_metal([0.98, 0.79, 0.30], 0.16)),
+            brushed_steel: ctx
+                .assets
+                .register_material(RuntimeMaterialDesc::mirror_metal([0.80, 0.83, 0.88], 0.22)),
+            crimson_clearcoat: ctx.assets.register_material(RuntimeMaterialDesc {
+                base_color: [0.82, 0.06, 0.08, 1.0],
+                roughness: 0.34,
+                metallic: 0.08,
+                clearcoat: 1.0,
+                clearcoat_roughness: 0.035,
+                ..RuntimeMaterialDesc::default()
+            }),
+            emerald_velvet: ctx.assets.register_material(RuntimeMaterialDesc {
+                base_color: [0.08, 0.48, 0.24, 1.0],
+                roughness: 0.82,
+                metallic: 0.0,
+                sheen_intensity: 0.95,
+                sheen_roughness: 0.28,
+                ..RuntimeMaterialDesc::default()
+            }),
+            subsurface_wax: ctx
+                .assets
+                .register_material(RuntimeMaterialDesc::subsurface_wax(
+                    [0.98, 0.90, 0.76],
+                    [0.52, 0.24, 0.06],
+                    0.92,
+                )),
+            emissive_orb: ctx.assets.register_material(RuntimeMaterialDesc {
+                base_color: [1.0, 0.96, 0.88, 1.0],
+                emissive: [9.5, 7.2, 4.2],
+                roughness: 0.15,
+                ..RuntimeMaterialDesc::default()
+            }),
+        };
+
+        ctx.play_music_loop(AudioClipId::WARM_PAD_LOOP, -10.0, 0.8);
+
+        let mut showcase = Self {
+            preset: ShowcasePreset::OpticsAndCornellLab,
+            meshes: ShowcaseMeshes {
+                cube: 0,
+                sphere: sphere_id,
+                lens: lens_id,
+                goblet: goblet_id,
+                cylinder: cylinder_id,
+            },
+            mats,
+            scene_entities: Vec::new(),
+            floating_optics: Vec::new(),
+            dynamic_lights: Vec::new(),
+            hud_visible: true,
+            orbit_lights_and_sun: true,
+            sun_azimuth_rad: 0.52,
+            sun_elevation_deg: 48.0,
+            light_power_scale: 1.0,
+            glass_ior: 1.52,
+            glass_roughness: 0.025,
+            cam_yaw: 0.0,
+            cam_pitch: -0.24,
+            fly_speed: 5.5,
+            time_sec: 0.0,
+            screenshot_counter: 0,
+            prev_lmb_down: false,
+            active_drag_slider: None,
+            hud_map: HudWidgetMap::default(),
+        };
+        showcase.load_preset(ctx, ShowcasePreset::OpticsAndCornellLab);
+        showcase.rebuild_hud_and_handle_ui_input(ctx);
+        showcase
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn update(&mut self, ctx: &mut EngineContext, dt: f32) {
+        let clamped_dt = dt.clamp(1.0 / 240.0, 0.1);
+        self.time_sec += clamped_dt;
+
+        if ctx.is_key_down(KeyCode::Escape) {
+            ctx.request_quit();
+            return;
+        }
+
+        // Keyboard shortcuts via `WM_CHAR` (`1`..=`5` scenes, `H`/`Tab` HUD, `M` weather, `T` tonemap, `O` orbit, `R` reset, `P` PNG)!
+        let mut pending_chars = Vec::new();
+        for ev in ctx.input_events() {
+            if let InputEvent::TextInput(ch) = *ev {
+                pending_chars.push(ch);
+            }
+        }
+        for ch in pending_chars {
+            match ch.to_ascii_lowercase() {
+                '1' => self.load_preset(ctx, ShowcasePreset::OpticsAndCornellLab),
+                '2' => self.load_preset(ctx, ShowcasePreset::VolumetricLensBeams),
+                '3' => self.load_preset(ctx, ShowcasePreset::InfiniteMirrorHall),
+                '4' => self.load_preset(ctx, ShowcasePreset::TwinSpheresAndCandle),
+                '5' => self.load_preset(ctx, ShowcasePreset::WeatherCourtyard),
+                'h' | '\t' => self.hud_visible = !self.hud_visible,
+                'm' => {
+                    ctx.environment.weather_mode = ctx.environment.weather_mode.next();
+                    if ctx.environment.weather_mode != WeatherMode::Clear
+                        && ctx.environment.weather_intensity < 0.25
+                    {
+                        ctx.environment.weather_intensity = 0.78;
+                    }
+                }
+                't' => ctx.environment.tonemap_mode = ctx.environment.tonemap_mode.next(),
+                'o' => self.orbit_lights_and_sun = !self.orbit_lights_and_sun,
+                'r' => self.reset_visual_defaults(ctx),
+                'p' => {
+                    self.screenshot_counter += 1;
+                    let cnt = self.screenshot_counter;
+                    ctx.request_screenshot(format!("showcase_shot_{cnt:03}.png"));
+                }
+                _ => {}
+            }
+        }
+
+        // Right-mouse-button free-look + WASD/QE 6-DOF fly camera!
+        let rmb_down = ctx.is_mouse_down(MouseButton::Right);
+        ctx.set_cursor_locked(rmb_down);
+        if rmb_down {
+            let (mdx, mdy) = ctx.mouse_delta();
+            self.cam_yaw += mdx * 0.0032;
+            self.cam_pitch = (self.cam_pitch - mdy * 0.0032).clamp(-1.45, 1.45);
+        }
+        let wheel = ctx.scroll_delta();
+        if wheel.abs() > 0.01 {
+            self.fly_speed = (self.fly_speed + wheel * 0.8).clamp(1.2, 24.0);
+        }
+
+        let (sin_p, cos_p) = self.cam_pitch.sin_cos();
+        let (sin_y, cos_y) = self.cam_yaw.sin_cos();
+        let fwd = Vec3::new(sin_y * cos_p, sin_p, -cos_y * cos_p).normalize_or_zero();
+        let right = fwd.cross(Vec3::Y).normalize_or_zero();
+
+        let mut move_vec = Vec3::ZERO;
+        if ctx.is_key_down(KeyCode::KeyW) {
+            move_vec += fwd;
+        }
+        if ctx.is_key_down(KeyCode::KeyS) {
+            move_vec -= fwd;
+        }
+        if ctx.is_key_down(KeyCode::KeyD) {
+            move_vec += right;
+        }
+        if ctx.is_key_down(KeyCode::KeyA) {
+            move_vec -= right;
+        }
+        if ctx.is_key_down(KeyCode::KeyE) || ctx.is_key_down(KeyCode::Space) {
+            move_vec += Vec3::Y;
+        }
+        if ctx.is_key_down(KeyCode::KeyQ) || ctx.is_key_down(KeyCode::ShiftLeft) {
+            move_vec -= Vec3::Y;
+        }
+        if move_vec.length_sq() > 1e-5 {
+            let boost = if ctx.is_key_down(KeyCode::ControlLeft) {
+                2.5
+            } else {
+                1.0
+            };
+            ctx.environment.camera_eye +=
+                move_vec.normalize_or_zero() * (self.fly_speed * boost * clamped_dt);
+        }
+        self.sync_camera_target(ctx);
+
+        // Animate gentle floating optics & orbiting dynamic lights/sun!
+        if self.orbit_lights_and_sun {
+            self.sun_azimuth_rad = (self.sun_azimuth_rad + clamped_dt * 0.16) % TAU;
+            self.update_sun_vector(ctx);
+            for &(ent, base_pos, phase) in &self.floating_optics {
+                if let Some(tr) = ctx.world.transforms.get_mut(ent) {
+                    tr.position.y = base_pos.y + (self.time_sec * 1.4 + phase).sin() * 0.08;
+                }
+            }
+        }
+        for dl in &self.dynamic_lights {
+            if self.orbit_lights_and_sun && dl.orbit_radius > 0.01 {
+                if let Some(tr) = ctx.world.transforms.get_mut(dl.entity) {
+                    let ang = self.time_sec * dl.orbit_speed + dl.phase;
+                    tr.position.x = dl.base_pos.x + ang.cos() * dl.orbit_radius;
+                    tr.position.z = dl.base_pos.z + ang.sin() * dl.orbit_radius;
+                }
+            }
+            if dl.is_spot {
+                if let Some(sl) = ctx.world.spot_lights.get_mut(dl.entity) {
+                    sl.intensity_lumens = dl.base_lumens * self.light_power_scale;
+                }
+            } else if let Some(pl) = ctx.world.point_lights.get_mut(dl.entity) {
+                pl.intensity_lumens = dl.base_lumens * self.light_power_scale;
+            }
+        }
+
+        ctx.set_window_title(format!(
+            "Monorok v5.1 AAAA Showcase — {} | {} | IOR {:.2} | [1-5] Scene [M] Weather [H] UI [RMB+WASD] Fly",
+            self.preset.label(),
+            ctx.environment.weather_mode.label(),
+            self.glass_ior
+        ));
+
+        self.rebuild_hud_and_handle_ui_input(ctx);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GalleryCaptureConfig {
+    preset: ShowcasePreset,
+    weather_override: Option<(WeatherMode, f32)>,
+    dof_override: Option<(f32, f32)>,
+    show_hud: bool,
+    out_path: std::path::PathBuf,
+}
+
+static ACTIVE_GALLERY_CFG: std::sync::Mutex<Option<GalleryCaptureConfig>> =
+    std::sync::Mutex::new(None);
+
+struct GalleryCaptureRunner {
+    inner: AaaaInteractiveShowcase,
+    frame_idx: u32,
+    out_path: std::path::PathBuf,
+}
+
+impl Game for GalleryCaptureRunner {
+    fn setup(ctx: &mut EngineContext) -> Self {
+        let cfg = ACTIVE_GALLERY_CFG
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or(GalleryCaptureConfig {
+                preset: ShowcasePreset::OpticsAndCornellLab,
+                weather_override: None,
+                dof_override: None,
+                show_hud: true,
+                out_path: std::path::PathBuf::from("showcase_shot.png"),
+            });
+        let mut inner = AaaaInteractiveShowcase::setup(ctx);
+        inner.orbit_lights_and_sun = false;
+        inner.hud_visible = cfg.show_hud;
+        inner.load_preset(ctx, cfg.preset);
+        if let Some((w_mode, w_int)) = cfg.weather_override {
+            ctx.environment.weather_mode = w_mode;
+            ctx.environment.weather_intensity = w_int;
+        }
+        if let Some((aperture, focus_m)) = cfg.dof_override {
+            ctx.environment.aperture_coc_scale = aperture;
+            ctx.environment.focus_distance_m = focus_m;
+        }
+        inner.rebuild_hud_and_handle_ui_input(ctx);
+        Self {
+            inner,
+            frame_idx: 0,
+            out_path: cfg.out_path,
+        }
+    }
+
+    fn update(&mut self, ctx: &mut EngineContext, dt: f32) {
+        self.inner.update(ctx, dt);
+        self.frame_idx += 1;
+        // Capture after 15 temporal SVGF + World-Space `SHARC` GI + Auto-Exposure convergence frames!
+        if self.frame_idx == 15 {
+            ctx.request_screenshot(self.out_path.clone());
+        }
+    }
+}
+
+/// Renders a 6-image `1600×900` hardware ray-traced PNG showcase gallery to `out_dir`.
+///
+/// # Errors
+/// Returns an error string if off-screen window creation or PNG writing fails.
+pub fn render_showcase_gallery(
+    out_dir: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| {
+        format!(
+            "failed to create gallery directory {}: {e}",
+            out_dir.display()
+        )
+    })?;
+
+    let shots = [
+        (
+            "showcase_1_optics_cornell_hud.png",
+            ShowcasePreset::OpticsAndCornellLab,
+            None,
+            None,
+            true,
+        ),
+        (
+            "showcase_2_volumetric_lens_beams.png",
+            ShowcasePreset::VolumetricLensBeams,
+            None,
+            None,
+            false,
+        ),
+        (
+            "showcase_3_infinite_mirrors.png",
+            ShowcasePreset::InfiniteMirrorHall,
+            None,
+            None,
+            false,
+        ),
+        (
+            "showcase_4_twin_spheres_candle.png",
+            ShowcasePreset::TwinSpheresAndCandle,
+            None,
+            None,
+            false,
+        ),
+        (
+            "showcase_5_weather_heavy_rain.png",
+            ShowcasePreset::WeatherCourtyard,
+            Some((WeatherMode::HeavyRain, 0.88)),
+            None,
+            true,
+        ),
+        (
+            "showcase_6_weather_snow_blizzard.png",
+            ShowcasePreset::WeatherCourtyard,
+            Some((WeatherMode::SnowBlizzard, 0.92)),
+            Some((1.15, 6.2)),
+            false,
+        ),
+    ];
+
+    let engine = Engine {
+        window: monorok_platform::WindowConfig {
+            title: "Monorok v5.1 — Gallery Capture".to_string(),
+            width: 1600,
+            height: 900,
+            borderless_fullscreen: false,
+            dpi_scale_percent: 100,
+            hdr_scrgb: false,
+        },
+        fixed_dt_nanos: FixedClock::HZ_60_NANOS,
+    };
+
+    let mut written = Vec::with_capacity(shots.len());
+    for (filename, preset, weather_override, dof_override, show_hud) in shots {
+        let out_path = out_dir.join(filename);
+        if let Ok(mut slot) = ACTIVE_GALLERY_CFG.lock() {
+            *slot = Some(GalleryCaptureConfig {
+                preset,
+                weather_override,
+                dof_override,
+                show_hud,
+                out_path: out_path.clone(),
+            });
+        }
+        let _ = engine.run_windowed::<GalleryCaptureRunner>(false, Some(16))?;
+        written.push(out_path);
+    }
+    Ok(written)
+}

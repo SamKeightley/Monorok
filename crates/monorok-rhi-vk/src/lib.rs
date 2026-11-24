@@ -10,7 +10,7 @@ mod vk_persistent_rt;
 #[cfg(target_os = "windows")]
 mod vk_rt;
 
-pub use monorok_rhi::{GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight};
+pub use monorok_rhi::{GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, WeatherMode};
 #[cfg(target_os = "windows")]
 pub use vk_aaaa::{AaaaFrameDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline};
 #[cfg(target_os = "windows")]
@@ -1695,6 +1695,35 @@ mod tests {
                 assert!(readback_rgba[sp_off] < 40);
                 assert_eq!(aaaa_pipe.frames_rendered(), 2);
                 assert_eq!(aaaa_pipe.zero_copy_presents(), 2);
+
+                // Frame 2: Live in-place dielectric glass `IOR` update (`update_materials` without BLAS rebuild!)
+                // + procedural GPU weather (`SnowBlizzard` & `HeavyRain`)!
+                let crystal_glass = GpuAaaaMaterial {
+                    base_color: [0.95, 0.98, 1.0, 0.06],
+                    emissive_metallic: [0.0, 0.0, 0.0, 0.0],
+                    rough_uv_cutoff_coat: [0.03, 1.0, 0.0, 1.0],
+                    coat_rough_sheen_subsurf: [0.03, 0.4, 0.0, 1.58],
+                    tiles: [PbrAtlasPacker::TILE_WHITE_ALBEDO, 1, 2, 0],
+                };
+                aaaa_pipe.update_materials(&[crystal_glass]).unwrap();
+                let mut weather_uni = aaaa_uni;
+                weather_uni.counts_and_flags[3] |= WeatherMode::SnowBlizzard.pack_flags(0.85);
+                let weather_rgba = aaaa_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &weather_uni,
+                        instances: &aaaa_inst,
+                        lights: &aaaa_lights,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        present_to_swapchain: false,
+                        readback_rgba: true,
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(weather_rgba.len(), (sc_w * sc_h * 4) as usize);
+                assert_eq!(aaaa_pipe.frames_rendered(), 3);
             }
         }
     }
