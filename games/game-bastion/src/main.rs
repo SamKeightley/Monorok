@@ -46,9 +46,10 @@ use monorok_input::{
     MouseButton, RawInputState,
 };
 use monorok_jolt::{
-    compute_ballistic_lead_intercept, BodyHandle, CharacterController, JoltWorld,
-    PhysicsSyncBridge, RigidBodyDesc, SpaceflightConfig6Dof, SpaceflightInput,
-    SpaceflightState6Dof,
+    compute_ballistic_lead_intercept, BodyHandle, CharacterController, CharacterVirtual,
+    ColliderShape, CompoundSubShape, JoltWorld, PhysicsSyncBridge, Ragdoll, RigidBodyDesc,
+    SpaceflightConfig6Dof, SpaceflightInput, SpaceflightState6Dof, VehicleConstraint,
+    VehicleControlInput, VehicleDriveMode, WheelSettings,
 };
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
 use monorok_render::{
@@ -459,6 +460,74 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
         0.4,
     );
     let _ = adapt_exposure_ev100_temporal(6.0, 12.0, 3.5, 1.1, 1.0 / 60.0);
+
+    // Exercise v4.0 Direct Jolt Physics Port (`Dual BroadPhase`, `IslandBuilder`, `Compound`/`Cylinder`,
+    // `CharacterVirtual`, `VehicleConstraint` tracked tank, & `Ragdoll`)!
+    let mut jolt_v4 = JoltWorld::new();
+    let _ = jolt_v4.add_body(RigidBodyDesc {
+        position: Vec3::new(0.0, -1.0, 0.0),
+        velocity: Vec3::ZERO,
+        half_extents: Vec3::new(30.0, 1.0, 30.0),
+        inv_mass: 0.0,
+        restitution: 0.05,
+        friction: 0.8,
+    });
+    let hull_comp = jolt_v4.register_compound(vec![CompoundSubShape {
+        local_position: Vec3::ZERO,
+        local_rotation: Quat::IDENTITY,
+        shape: ColliderShape::Cylinder {
+            half_height: 0.5,
+            radius: 0.4,
+        },
+    }]);
+    let tank_ch = jolt_v4.add_shaped_body(
+        RigidBodyDesc {
+            position: Vec3::new(0.0, 1.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(1.0),
+            inv_mass: 1.0 / 600.0,
+            restitution: 0.05,
+            friction: 0.7,
+        },
+        hull_comp,
+    );
+    let mut tank_v4 = VehicleConstraint::new(
+        tank_ch,
+        VehicleDriveMode::TrackedTank {
+            turn_torque_scale: 1.0,
+        },
+        12_000.0,
+        8_000.0,
+        vec![
+            WheelSettings::standard_corner(Vec3::new(-0.9, -0.1, -1.0), false, true),
+            WheelSettings::standard_corner(Vec3::new(0.9, -0.1, -1.0), false, true),
+        ],
+    );
+    tank_v4.step(
+        &mut jolt_v4,
+        &VehicleControlInput {
+            forward_input: 1.0,
+            right_input: 0.2,
+            brake_input: 0.0,
+        },
+        1.0 / 60.0,
+    );
+    let _rag = Ragdoll::spawn(
+        &mut jolt_v4,
+        &Ragdoll::humanoid_preset(),
+        Vec3::new(6.0, 0.5, 0.0),
+        Quat::IDENTITY,
+        Vec3::ZERO,
+    );
+    let _ = jolt_v4.step_deterministic_parallel(&monorok_core::JobPool::new(2), 1.0 / 60.0);
+    let _ = CharacterVirtual::default().extended_update(
+        &mut jolt_v4,
+        Vec3::new(-4.0, 1.3, 0.0),
+        Vec3::new(0.1, 0.0, 0.0),
+        true,
+        1.0 / 60.0,
+        monorok_jolt::SpatialQueryFilter::DEFAULT,
+    );
 
     (clusters.len(), dag.nodes().len())
 }

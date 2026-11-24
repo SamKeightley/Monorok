@@ -24,13 +24,19 @@
 #[cfg(feature = "audio")]
 pub mod audio_bridge;
 pub mod plugins;
+pub mod runtime_store;
 
+#[cfg(feature = "audio")]
+pub use audio_bridge::{AudioClipBinding, AudioClipId, LiveAudioBridge, OneShotAudioCmd};
 pub use monorok_core as core;
 pub use monorok_ecs as ecs;
 pub use monorok_input as input;
 pub use monorok_platform as platform;
 pub use monorok_scene as scene;
 pub use plugins::{AppBuilder, AppState, Plugin, RunIfInState, State, StateMachine};
+pub use runtime_store::{
+    EngineAssetStore, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
+};
 
 #[cfg(feature = "ai")]
 pub use monorok_ai as ai;
@@ -159,14 +165,34 @@ impl Default for SceneEnvironment {
 
 /// Borrow-free gameplay context passed to [`Game`] callbacks (`API-002`, `API-003`).
 ///
-/// Built directly atop [`monorok_ecs::World`] and [`monorok_input::ActionMap`], both of which
-/// remain accessible via `ctx.world` and `ctx.actions` when dropping down a layer.
+/// Built directly atop [`monorok_ecs::World`], [`monorok_input::ActionMap`], [`EngineAssetStore`],
+/// and optional [`monorok_ui::UiTree`] / [`monorok_ui::SpriteBatcher`], all of which remain
+/// directly accessible when dropping down a layer.
 #[derive(Debug)]
 pub struct EngineContext {
     pub world: World,
     pub actions: ActionMap,
     pub environment: SceneEnvironment,
+    pub assets: EngineAssetStore,
+    #[cfg(feature = "ui")]
+    pub ui_tree: monorok_ui::UiTree,
+    #[cfg(feature = "ui")]
+    pub sprite_batcher: monorok_ui::SpriteBatcher,
     current_input: DeterministicInputFrame,
+    raw_input: RawInputState,
+    window_extent: (u32, u32),
+    cursor_locked: bool,
+    pending_window_title: Option<String>,
+    quit_requested: bool,
+    pending_screenshot: Option<std::path::PathBuf>,
+    #[cfg(feature = "audio")]
+    pending_audio_clips: Vec<Vec<f32>>,
+    #[cfg(feature = "audio")]
+    next_audio_clip_id: u16,
+    #[cfg(feature = "audio")]
+    pending_one_shots: Vec<audio_bridge::OneShotAudioCmd>,
+    #[cfg(feature = "audio")]
+    pending_reverb_zones: Vec<monorok_audio::ReverbZone3D>,
 }
 
 impl Default for EngineContext {
@@ -188,7 +214,26 @@ impl Default for EngineContext {
             world: World::new(),
             actions,
             environment: SceneEnvironment::default(),
+            assets: EngineAssetStore::default(),
+            #[cfg(feature = "ui")]
+            ui_tree: monorok_ui::UiTree::new(1.0),
+            #[cfg(feature = "ui")]
+            sprite_batcher: monorok_ui::SpriteBatcher::default(),
             current_input,
+            raw_input: raw,
+            window_extent: (1280, 720),
+            cursor_locked: false,
+            pending_window_title: None,
+            quit_requested: false,
+            pending_screenshot: None,
+            #[cfg(feature = "audio")]
+            pending_audio_clips: Vec::new(),
+            #[cfg(feature = "audio")]
+            next_audio_clip_id: 4,
+            #[cfg(feature = "audio")]
+            pending_one_shots: Vec::new(),
+            #[cfg(feature = "audio")]
+            pending_reverb_zones: Vec::new(),
         }
     }
 }
@@ -335,6 +380,16 @@ impl EngineContext {
     ) -> Result<SpawnedGlbBundle, monorok_assets::AssetError> {
         let mesh = monorok_assets::extract_glb_mesh(glb_bytes)?;
         let clusters = monorok_assets::build_meshlets(&mesh.positions, &mesh.indices)?;
+        self.assets.insert_mesh(
+            meshlet_asset_id,
+            RuntimeMeshAsset {
+                positions: mesh.positions.iter().map(|p| [p.x, p.y, p.z]).collect(),
+                normals: mesh.normals.iter().map(|n| [n.x, n.y, n.z]).collect(),
+                uvs: mesh.uvs.iter().map(|uv| [uv.x, uv.y]).collect(),
+                indices: mesh.indices.clone(),
+                deformable: !mesh.joint_weights.is_empty(),
+            },
+        );
         let entity = self.world.spawn();
         let tick = self.world.tick;
         self.world
@@ -375,6 +430,7 @@ impl EngineContext {
     /// # Errors
     /// Returns [`monorok_assets::AssetError`] if `.glb` scene extraction or meshlet clusterization fails.
     #[cfg(feature = "assets")]
+    #[allow(clippy::too_many_lines)]
     pub fn spawn_glb_scene_hierarchy(
         &mut self,
         glb_bytes: &[u8],
@@ -383,8 +439,44 @@ impl EngineContext {
         mut scene: Option<&mut monorok_scene::Scene>,
     ) -> Result<SpawnedGlbSceneHierarchy, monorok_assets::AssetError> {
         let extracted = monorok_assets::extract_glb_scene(glb_bytes)?;
-        for m in &extracted.meshes {
+        let has_skin = !extracted.skins.is_empty();
+        for (mi, m) in extracted.meshes.iter().enumerate() {
             let _ = monorok_assets::build_meshlets(&m.positions, &m.indices)?;
+            self.assets.insert_mesh(
+                base_meshlet_asset_id + (mi as u32),
+                RuntimeMeshAsset {
+                    positions: m.positions.iter().map(|p| [p.x, p.y, p.z]).collect(),
+                    normals: m.normals.iter().map(|n| [n.x, n.y, n.z]).collect(),
+                    uvs: m.uvs.iter().map(|uv| [uv.x, uv.y]).collect(),
+                    indices: m.indices.clone(),
+                    deformable: has_skin || !m.joint_weights.is_empty(),
+                },
+            );
+        }
+        let mat_base_offset = self.assets.material_count() as u32;
+        for gm in &extracted.materials {
+            let _ = self.assets.register_material(RuntimeMaterialDesc {
+                base_color: [
+                    gm.base_color_factor.x,
+                    gm.base_color_factor.y,
+                    gm.base_color_factor.z,
+                    gm.base_color_factor.w,
+                ],
+                emissive: [
+                    gm.emissive_factor.x,
+                    gm.emissive_factor.y,
+                    gm.emissive_factor.z,
+                ],
+                metallic: gm.metallic_factor,
+                roughness: gm.roughness_factor,
+                uv_scale: 1.0,
+                alpha_cutoff: if gm.base_color_factor.w < 0.99 {
+                    0.5
+                } else {
+                    0.0
+                },
+                albedo_texture: None,
+            });
         }
 
         let mut entities = Vec::with_capacity(extracted.nodes.len());
@@ -414,7 +506,9 @@ impl EngineContext {
                     e,
                     Renderable {
                         meshlet_asset_id: base_meshlet_asset_id + (m_idx as u32),
-                        material_slot: node.material_index.unwrap_or(0) as u32,
+                        material_slot: node
+                            .material_index
+                            .map_or(0, |mi| mat_base_offset + (mi as u32)),
                         cast_shadows: true,
                         visible: true,
                         culled: false,
@@ -479,6 +573,175 @@ impl EngineContext {
     #[must_use]
     pub fn just_pressed(&self, action: ActionId) -> bool {
         self.current_input.just_pressed(action)
+    }
+
+    /// Raw per-frame mouse motion `(dx, dy)` for FPS mouselook and 6-DOF flight (`PLAT-002`).
+    #[must_use]
+    pub const fn mouse_delta(&self) -> (f32, f32) {
+        self.raw_input.mouse_delta
+    }
+
+    /// Vertical mouse wheel scroll delta for camera zoom / weapon cycling (`PLAT-002`).
+    #[must_use]
+    pub const fn scroll_delta(&self) -> f32 {
+        self.raw_input.mouse_wheel_y
+    }
+
+    /// Client-area cursor position in pixels `(x, y)` for RTS box-select & isometric tile picking.
+    #[must_use]
+    pub const fn cursor_position_px(&self) -> (f32, f32) {
+        self.raw_input.cursor_position
+    }
+
+    /// Normalized `[0.0, 1.0]` client-area cursor UV `(u, v)`.
+    #[must_use]
+    pub const fn cursor_uv(&self) -> (f32, f32) {
+        self.raw_input.cursor_uv
+    }
+
+    #[must_use]
+    pub fn is_key_down(&self, key: KeyCode) -> bool {
+        self.raw_input.keys_down.contains(&key)
+    }
+
+    #[must_use]
+    pub fn is_mouse_down(&self, button: monorok_input::MouseButton) -> bool {
+        self.raw_input.mouse_buttons_down.contains(&button)
+    }
+
+    /// Current window client dimensions `(width, height)` in pixels.
+    #[must_use]
+    pub const fn window_size(&self) -> (u32, u32) {
+        self.window_extent
+    }
+
+    /// Confines and hides the OS cursor inside the active window (`FPS` / `6-DOF` spaceflight).
+    pub fn set_cursor_locked(&mut self, locked: bool) {
+        self.cursor_locked = locked;
+    }
+
+    #[must_use]
+    pub const fn is_cursor_locked(&self) -> bool {
+        self.cursor_locked
+    }
+
+    /// Updates the OS window title bar on the next frame pump.
+    pub fn set_window_title(&mut self, title: impl Into<String>) {
+        self.pending_window_title = Some(title.into());
+    }
+
+    /// Cleanly terminates the active `run_windowed` loop at the end of the current frame.
+    pub fn request_quit(&mut self) {
+        self.quit_requested = true;
+    }
+
+    /// Captures and saves the next rendered RGBA8 frame as a PNG image at `path`.
+    pub fn request_screenshot(&mut self, path: impl Into<std::path::PathBuf>) {
+        self.pending_screenshot = Some(path.into());
+    }
+
+    /// Decodes a PNG image and registers it into `self.assets` for GPU PBR materials (`AST-001`).
+    ///
+    /// # Errors
+    /// Returns [`monorok_assets::AssetError`] if PNG decoding fails.
+    #[cfg(feature = "assets")]
+    pub fn load_png_texture(
+        &mut self,
+        png_bytes: &[u8],
+    ) -> Result<u32, monorok_assets::AssetError> {
+        let img = monorok_assets::decode_png_to_rgba8(png_bytes)?;
+        Ok(self
+            .assets
+            .register_rgba8_texture(img.width, img.height, img.rgba))
+    }
+
+    /// Decodes a baseline JPEG image and registers it into `self.assets` (`AST-001`).
+    ///
+    /// # Errors
+    /// Returns [`monorok_assets::AssetError`] if JPEG decoding fails.
+    #[cfg(feature = "assets")]
+    pub fn load_jpeg_texture(
+        &mut self,
+        jpg_bytes: &[u8],
+    ) -> Result<u32, monorok_assets::AssetError> {
+        let img = monorok_assets::decode_jpeg_to_rgba8(jpg_bytes)?;
+        Ok(self
+            .assets
+            .register_rgba8_texture(img.width, img.height, img.rgba))
+    }
+
+    /// Registers a mono 48 kHz PCM clip for playback via [`Self::play_sfx_2d`] / [`Self::play_sfx_3d`].
+    #[cfg(feature = "audio")]
+    pub fn register_audio_pcm_48k(&mut self, mono_pcm: Vec<f32>) -> audio_bridge::AudioClipId {
+        let id = audio_bridge::AudioClipId(self.next_audio_clip_id);
+        self.next_audio_clip_id = self.next_audio_clip_id.saturating_add(1);
+        self.pending_audio_clips.push(mono_pcm);
+        id
+    }
+
+    /// Decodes any `8/16/24/32-bit PCM` or `IEEE float` `.wav` file, resamples to 48 kHz mono,
+    /// and registers it into the live audio bank (`AST-001`, `AUD-004`).
+    ///
+    /// # Errors
+    /// Returns [`monorok_assets::AssetError`] if `.wav` parsing fails.
+    #[cfg(all(feature = "audio", feature = "assets"))]
+    pub fn load_wav_bytes(
+        &mut self,
+        wav_bytes: &[u8],
+    ) -> Result<audio_bridge::AudioClipId, monorok_assets::AssetError> {
+        let wav = monorok_assets::decode_wav_any(wav_bytes)?;
+        let mono_48k = monorok_assets::downmix_and_resample_mono(&wav, 48_000);
+        Ok(self.register_audio_pcm_48k(mono_48k))
+    }
+
+    /// Decodes an `OggS` audio stream, resamples to 48 kHz mono, and registers it (`AUD-004`).
+    ///
+    /// # Errors
+    /// Returns [`monorok_assets::AssetError`] if `.ogg` decoding or CRC-32 validation fails.
+    #[cfg(all(feature = "audio", feature = "assets"))]
+    pub fn load_ogg_bytes(
+        &mut self,
+        ogg_bytes: &[u8],
+    ) -> Result<audio_bridge::AudioClipId, monorok_assets::AssetError> {
+        let wav = monorok_assets::decode_ogg_audio(ogg_bytes)?;
+        let mono_48k = monorok_assets::downmix_and_resample_mono(&wav, 48_000);
+        Ok(self.register_audio_pcm_48k(mono_48k))
+    }
+
+    /// Triggers a non-spatial 2D sound effect on `AudioBus::Sfx` (`UI`, `HUD`, `RTS` alerts).
+    #[cfg(feature = "audio")]
+    pub fn play_sfx_2d(&mut self, clip: audio_bridge::AudioClipId, gain_db: f32) {
+        self.pending_one_shots.push(audio_bridge::OneShotAudioCmd {
+            clip,
+            bus: monorok_audio::AudioBus::Sfx,
+            gain_db,
+            pitch: 1.0,
+            spatial_3d: None,
+        });
+    }
+
+    /// Triggers a 3D spatialized sound effect with Woodworth ITD binaural panning & Doppler shift.
+    #[cfg(feature = "audio")]
+    pub fn play_sfx_3d(
+        &mut self,
+        clip: audio_bridge::AudioClipId,
+        position: Vec3,
+        velocity: Vec3,
+        gain_db: f32,
+    ) {
+        self.pending_one_shots.push(audio_bridge::OneShotAudioCmd {
+            clip,
+            bus: monorok_audio::AudioBus::Sfx,
+            gain_db,
+            pitch: 1.0,
+            spatial_3d: Some((position, velocity)),
+        });
+    }
+
+    /// Registers a 3D acoustic [`monorok_audio::ReverbZone3D`] volume (`Daggerfall` dungeons, `Noolith` rooms).
+    #[cfg(feature = "audio")]
+    pub fn add_reverb_zone(&mut self, zone: monorok_audio::ReverbZone3D) {
+        self.pending_reverb_zones.push(zone);
     }
 }
 
@@ -630,39 +893,29 @@ impl Engine {
         };
 
         #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
-        let rt_spirv = if monorok_rhi::GraphicsDevice::capabilities(&vk_gpu).hardware_ray_tracing {
-            let mut sc = monorok_shader::SlangCompiler::discover();
-            let shaders_dir = engine_shaders_dir();
-            let sh_path = shaders_dir.join("solari_fullscreen_rt.slang");
-            if sc.is_available() && sh_path.is_file() {
-                sc.compile_file(
-                    &sh_path,
-                    Some(&shaders_dir),
-                    "csSolariFullscreenRt",
-                    monorok_shader::ShaderStage::Compute,
-                    monorok_shader::ShaderTarget::Spirv1_5,
-                )
-                .ok()
-                .map(|c| c.bytecode)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let mut gpu_cache = runtime_store::WindowedPersistentGpuCache::initialize(&vk_gpu);
+        #[cfg(all(feature = "backend-vulkan", feature = "ui"))]
+        let msdf_atlas = monorok_ui::build_default_msdf_atlas(24, 4.0);
+        #[cfg(all(feature = "backend-vulkan", feature = "ui"))]
+        let msdf_atlas_rgba = msdf_atlas.to_rgba8_bytes();
 
         #[cfg(feature = "render")]
         let mut extract_packet = monorok_render::RenderExtractPacket::default();
 
+        ctx.window_extent = window.client_size();
         let mut game = G::setup(&mut ctx);
         let fixed_dt = clock.dt_seconds();
         let mut frames_rendered = 0u64;
         let mut fixed_ticks_run = 0u64;
 
         while window.pump_messages(&mut raw_input) {
-            if max_frames.is_some_and(|limit| frames_rendered >= limit) {
+            if max_frames.is_some_and(|limit| frames_rendered >= limit) || ctx.quit_requested {
                 break;
             }
+            let (cw, ch) = window.client_size();
+            ctx.window_extent = (cw, ch);
+            ctx.raw_input = raw_input.clone();
+
             let now_nanos = hw_clock.elapsed_nanos();
             let frame_nanos = if visible {
                 now_nanos.saturating_sub(last_nanos).max(1_000_000)
@@ -686,8 +939,22 @@ impl Engine {
             game.update(&mut ctx, frame_dt);
             game.late_update(&mut ctx, frame_dt);
 
+            window.set_cursor_locked(ctx.cursor_locked);
+            if let Some(new_title) = ctx.pending_window_title.take() {
+                window.set_title(&new_title);
+            }
+
             #[cfg(feature = "audio")]
             {
+                for pcm in ctx.pending_audio_clips.drain(..) {
+                    let _ = live_audio.register_mono_clip(pcm);
+                }
+                for zone in ctx.pending_reverb_zones.drain(..) {
+                    live_audio.reverb_zones.push(zone);
+                }
+                for cmd in ctx.pending_one_shots.drain(..) {
+                    live_audio.queue_one_shot(cmd);
+                }
                 let _ = live_audio.step_and_push_to_ring(
                     &mut ctx.world,
                     ctx.environment.camera_eye,
@@ -704,9 +971,14 @@ impl Engine {
 
             #[cfg(feature = "backend-vulkan")]
             {
+                let (rw, rh) = if visible && max_frames.is_none() {
+                    (cw.clamp(64, 1280), ch.clamp(64, 720))
+                } else {
+                    (320, 180)
+                };
                 let view = monorok_render::PresenterViewDesc {
-                    width: 320,
-                    height: 180,
+                    width: rw,
+                    height: rh,
                     camera_eye: ctx.environment.camera_eye,
                     camera_target: ctx.environment.camera_target,
                     sun_direction: ctx.environment.sun_direction,
@@ -721,64 +993,67 @@ impl Engine {
                     border_rgba: [70, 140, 220, 255],
                     label: format!("MONOROK RT TICK:{fixed_ticks_run}"),
                 }];
-                let mut rgba = None;
                 #[cfg(all(feature = "shaders", target_os = "windows"))]
-                if let Some(spv) = rt_spirv.as_deref() {
-                    let fwd = (view.camera_target - view.camera_eye).normalize_or_zero();
-                    let right = fwd.cross(Vec3::Y).normalize_or_zero();
-                    let up = right.cross(fwd).normalize_or_zero();
-                    let to_sun = (-view.sun_direction).normalize_or_zero();
-                    let gpu_view = monorok_rhi_vk::GpuFullscreenRtView {
-                        width: view.width,
-                        height: view.height,
-                        selected_custom_index: 0,
-                        fov_tan_half: (60.0_f32.to_radians() * 0.5).tan(),
-                        camera_eye: [view.camera_eye.x, view.camera_eye.y, view.camera_eye.z],
-                        aspect: (view.width as f32) / (view.height as f32),
-                        camera_forward: [fwd.x, fwd.y, fwd.z],
-                        pad0: 0.0,
-                        camera_right: [right.x, right.y, right.z],
-                        pad1: 0.0,
-                        camera_up: [up.x, up.y, up.z],
-                        pad2: 0.0,
-                        to_sun: [to_sun.x, to_sun.y, to_sun.z],
-                        pad3: 0.0,
-                    };
-                    let mut rt_insts = Vec::new();
-                    for (e, r) in ctx.world.renderables.iter() {
-                        if r.visible && !r.culled {
-                            if let Some(tr) = ctx.world.transforms.get(e) {
-                                let m = tr.to_matrix();
-                                rt_insts.push(monorok_rhi_vk::GpuRtInstanceDesc {
-                                    transform_3x4: [
-                                        [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
-                                        [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
-                                        [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
-                                    ],
-                                    custom_index: (r.material_slot + 1).max(1),
-                                });
-                            }
-                        }
-                    }
-                    if let Ok(mut hw_px) = vk_gpu.render_hardware_rt_frame(
-                        spv,
-                        "csSolariFullscreenRt",
-                        &gpu_view,
-                        &rt_insts,
-                    ) {
-                        monorok_render::composite_ui_overlays_rgba8(
-                            &mut hw_px,
-                            view.width,
-                            view.height,
-                            &hud,
-                        );
-                        rgba = Some(hw_px);
-                    }
-                }
-                let final_rgba = rgba.unwrap_or_else(|| {
+                let rgba = gpu_cache.render_world_persistent_rt(
+                    &mut vk_gpu,
+                    &mut ctx.assets,
+                    &ctx.world,
+                    &ctx.environment,
+                    rw,
+                    rh,
+                );
+                #[cfg(not(all(feature = "shaders", target_os = "windows")))]
+                let rgba: Option<Vec<u8>> = None;
+                let mut final_rgba = rgba.unwrap_or_else(|| {
                     monorok_render::render_world_rgba8_frame(&ctx.world, &view, &hud)
                 });
-                let _ = vk_gpu.present_rgba8_frame(view.width, view.height, &final_rgba);
+
+                #[cfg(all(feature = "ui", feature = "shaders", target_os = "windows"))]
+                if let Some(ui_spv) = gpu_cache.ui_msdf_spirv.as_deref() {
+                    ctx.ui_tree.compute_layout(rw as f32, rh as f32);
+                    let (mut quads, glyphs) =
+                        monorok_ui::build_ui_gpu_batches(&ctx.ui_tree, &msdf_atlas, None);
+                    for s in ctx.sprite_batcher.sorted_sprites() {
+                        quads.push(monorok_ui::GpuUiQuadCmd {
+                            rect_px: [s.position.x, s.position.y, s.size.x, s.size.y],
+                            fill_rgba: [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
+                            border_rgba: [0.0; 4],
+                            corner_border_pad: [0.0; 4],
+                        });
+                    }
+                    ctx.sprite_batcher.clear();
+                    if !quads.is_empty() || !glyphs.is_empty() {
+                        let uni = monorok_ui::GpuUiPassUniforms {
+                            width: rw,
+                            height: rh,
+                            quad_count: quads.len() as u32,
+                            glyph_count: glyphs.len() as u32,
+                        };
+                        let _ = vk_gpu.execute_gpu_ui_msdf_pass(
+                            ui_spv,
+                            "csCompositeUiAndMsdf",
+                            rw,
+                            rh,
+                            msdf_atlas.width,
+                            msdf_atlas.height,
+                            &msdf_atlas_rgba,
+                            &uni.to_le_bytes(),
+                            &monorok_ui::encode_ui_quads_bytes(&quads),
+                            &monorok_ui::encode_msdf_glyphs_bytes(&glyphs),
+                            &mut final_rgba,
+                        );
+                    }
+                }
+
+                #[cfg(feature = "assets")]
+                if let Some(shot_path) = ctx.pending_screenshot.take() {
+                    let _ = save_screenshot_png(&shot_path, rw, rh, &final_rgba);
+                }
+                let _ = vk_gpu.present_rgba8_frame(rw, rh, &final_rgba);
+            }
+            #[cfg(all(feature = "assets", not(feature = "backend-vulkan")))]
+            if let Some(shot_path) = ctx.pending_screenshot.take() {
+                let _ = save_screenshot_png(&shot_path, 2, 2, &[0u8; 16]);
             }
 
             frames_rendered += 1;
@@ -794,6 +1069,109 @@ impl Engine {
             fixed_ticks_run,
             extracted_instances,
             world_state_hash: ctx.world.state_hash(),
+        })
+    }
+
+    /// Runs a plugin-assembled [`AppBuilder`] (`Plugin`s, `State<S>`, `Events<E>`, `Resources`)
+    /// inside a live Win32 + Vulkan 1.3 + WASAPI window (`ENT-009`, `D-014` Bevy parity).
+    ///
+    /// # Errors
+    /// Returns an actionable error string if OS window creation fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn run_app_windowed(
+        &self,
+        app: &mut AppBuilder,
+        visible: bool,
+        max_frames: Option<u64>,
+    ) -> Result<EngineRunSummary, String> {
+        let mut window = Win32Window::create(&self.window, visible)?;
+        let audio_ring =
+            std::sync::Arc::new(monorok_platform::SpscSampleRing::with_power_of_two_capacity(8192));
+        let _wasapi = monorok_platform::WasapiAudioStream::start(
+            AudioStreamConfig::default(),
+            std::sync::Arc::clone(&audio_ring),
+            !visible,
+        );
+        #[cfg(feature = "audio")]
+        let mut live_audio = audio_bridge::LiveAudioBridge::default();
+        #[cfg(feature = "backend-vulkan")]
+        let mut vk_gpu = {
+            let mut dev = monorok_rhi_vk::Vulkan13Device::new_hardware_or_headless(false);
+            let (w, h) = window.client_size();
+            let _ = dev.attach_surface(&monorok_rhi::SurfaceDesc {
+                hinstance: window.hinstance(),
+                hwnd: window.hwnd(),
+                width: w,
+                height: h,
+                vsync: true,
+                hdr_scrgb: self.window.hdr_scrgb,
+            });
+            dev
+        };
+        #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+        let mut gpu_cache = runtime_store::WindowedPersistentGpuCache::initialize(&vk_gpu);
+        let mut store = EngineAssetStore::default();
+        let env = SceneEnvironment::default();
+        let mut raw_input = RawInputState::new();
+        let fixed_dt = (self.fixed_dt_nanos as f32) / 1_000_000_000.0;
+        let mut frames_rendered = 0u64;
+
+        while window.pump_messages(&mut raw_input) {
+            if max_frames.is_some_and(|limit| frames_rendered >= limit) {
+                break;
+            }
+            app.step_frame(fixed_dt);
+            #[cfg(feature = "audio")]
+            let _ = live_audio.step_and_push_to_ring(
+                &mut app.world,
+                env.camera_eye,
+                env.camera_target,
+                fixed_dt,
+                &audio_ring,
+            );
+            #[cfg(not(feature = "audio"))]
+            let _ = &audio_ring;
+
+            #[cfg(feature = "backend-vulkan")]
+            {
+                let (rw, rh) = (320u32, 180u32);
+                #[cfg(all(feature = "shaders", target_os = "windows"))]
+                let rgba = gpu_cache.render_world_persistent_rt(
+                    &mut vk_gpu,
+                    &mut store,
+                    &app.world,
+                    &env,
+                    rw,
+                    rh,
+                );
+                #[cfg(not(all(feature = "shaders", target_os = "windows")))]
+                let rgba: Option<Vec<u8>> = None;
+                let final_rgba = rgba.unwrap_or_else(|| {
+                    monorok_render::render_world_rgba8_frame(
+                        &app.world,
+                        &monorok_render::PresenterViewDesc {
+                            width: rw,
+                            height: rh,
+                            camera_eye: env.camera_eye,
+                            camera_target: env.camera_target,
+                            sun_direction: env.sun_direction,
+                            selected_entity: None,
+                        },
+                        &[],
+                    )
+                });
+                let _ = (&mut store, vk_gpu.present_rgba8_frame(rw, rh, &final_rgba));
+            }
+            #[cfg(not(feature = "backend-vulkan"))]
+            let _ = (&mut store, &env);
+            frames_rendered += 1;
+        }
+
+        Ok(EngineRunSummary {
+            frames_rendered,
+            fixed_ticks_run: frames_rendered,
+            extracted_instances: app.world.renderables.len(),
+            world_state_hash: app.world.state_hash(),
         })
     }
 }
@@ -1101,6 +1479,14 @@ mod tests {
             save_screenshot_png(&shot_path, 2, 2, &[220u8; 16]).unwrap();
             assert!(shot_path.is_file());
             let _ = std::fs::remove_dir_all(shot_path.parent().unwrap());
+
+            // Verify `.glb` meshes & materials are retained in `ctx.assets` and `run_app_windowed` works!
+            assert!(ctx.assets.mesh_count() >= 4);
+            assert!(ctx.assets.material_count() >= 3);
+            let win_summary = Engine::default()
+                .run_app_windowed(&mut app, false, Some(2))
+                .unwrap();
+            assert_eq!(win_summary.frames_rendered, 2);
         }
         assert!(engine_shaders_dir().join("common.slang").is_file());
     }

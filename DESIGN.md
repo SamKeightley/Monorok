@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | v3.1 |
+| Status | v4.0 |
 | Owner | Sam |
 | Created | 2026-11-11 |
 | Updated | 2026-11-23 |
@@ -167,6 +167,7 @@ Performance and friendliness only fight each other when an engine forces one lev
 | D-019 | Reference desktop benchmark target locked on Windows 11 x64 + **NVIDIA GeForce RTX 5070 Ti** (16 GiB VRAM, Vulkan 1.3 + DX12 Ultimate) | Decided | Resolves `Q-12`: anchors `BUD-001`..`BUD-009` and live hardware RT validation (`VK_KHR_ray_query` multi-mesh PBR + DXR 1.1 `BLAS`/`TLAS`) to concrete measured telemetry |
 | D-020 | Dedicated Safe Rust `monorok-ai` (NavMesh + SSFA + ORCA + BT/Utility) and `monorok-net` (GGPO Rollback + `MRKN` UDP) crates plus `ClipmapTerrain`/`WorldSectorStreamer` | Decided | Completes open-world RPG & multiplayer engine foundations ahead of migrating `Noolith` and `Daggerfall` onto Monorok v3.0 |
 | D-021 | Direct Cargo Git consumption (`git = "https://github.com/OctoKeights/Monorok.git"`) across wide-spectrum genres (FPS/immersive-sim, planetary RPG, 6-DOF spaceflight, 2D/isometric squad tactics, lockstep RTS) | Decided | Keeps engine development clean in one zero-dependency repository while providing built-in RT alpha-cutout, `Fix32` lockstep math, `FlowField2D`/`FogOfWarGrid`, `SpaceflightState6Dof`, isometric `TilemapLayer`, Y-locked 8-way `billboards`, `ReverbZone3D`, optional `studio` feature, and automatic `engine_shaders_dir()` resolution |
+| D-022 | Direct Safe Rust port of Jolt Physics's core architecture inside `monorok-jolt` (`monorok::physics`) + end-to-end `VulkanPersistentRtScene` & custom audio wiring in `Engine::run_windowed` / `run_app_windowed` | Decided | Delivers Jolt's dual `NonMoving`/`Moving` broadphases, `IslandBuilder` atomic sleeping + parallel `JobPool` solving, `NGS` position solver, active-edge `TriMesh`, `Compound`/`Cylinder` shapes, `CharacterVirtual`, `VehicleConstraint` (wheeled & tracked), and `Ragdoll` without C++/CMake build dependencies while connecting real `.glb`/`.png`/`.wav` assets straight to the GPU & WASAPI |
 
 ---
 
