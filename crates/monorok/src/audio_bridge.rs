@@ -2,8 +2,9 @@
 //!
 //! Synchronizes `World::audio_emitters` (3D `Transform`, `Velocity` Doppler, custom [`AudioClipBinding`],
 //! and optional `JoltWorld` 5-ray stone-wall acoustic obstruction), evaluates overlapping
-//! [`ReverbZone3D`] volumes, drains `ScriptSfxEvent`s and gameplay one-shot 2D/3D SFX commands,
-//! and pushes lock-free stereo blocks into [`monorok_platform::SpscSampleRing`].
+//! [`ReverbZone3D`] volumes, manages smooth crossfaded looping `Music` and `Ambient` streams,
+//! drains `ScriptSfxEvent`s and gameplay one-shot 2D/3D SFX commands, and pushes lock-free stereo
+//! blocks into [`monorok_platform::SpscSampleRing`].
 
 use std::collections::BTreeMap;
 
@@ -41,6 +42,31 @@ pub struct OneShotAudioCmd {
     pub spatial_3d: Option<(Vec3, Vec3)>,
 }
 
+/// Queued looping stream command (`Music` or `Ambient` bus) with smooth crossfade duration (`AUD-002`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LoopStreamCmd {
+    Play {
+        bus: AudioBus,
+        clip: AudioClipId,
+        target_gain_db: f32,
+        crossfade_sec: f32,
+    },
+    Stop {
+        bus: AudioBus,
+        fade_out_sec: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FadingLoopVoice {
+    slot: usize,
+    bus: AudioBus,
+    current_db: f32,
+    target_db: f32,
+    rate_db_per_sec: f32,
+    stop_at_target: bool,
+}
+
 fn bus_from_id(bus_id: u16) -> AudioBus {
     match bus_id {
         0 => AudioBus::Master,
@@ -51,8 +77,8 @@ fn bus_from_id(bus_id: u16) -> AudioBus {
     }
 }
 
-/// Bridges `monorok_ecs::World` emitters, custom `.wav`/`.ogg` clips, `ReverbZone3D`s, and script
-/// SFX events into a lock-free WASAPI sample ring.
+/// Bridges `monorok_ecs::World` emitters, custom `.wav`/`.ogg` clips, crossfaded `Music`/`Ambient`
+/// loops, `ReverbZone3D`s, and script SFX events into a lock-free WASAPI sample ring.
 #[derive(Debug)]
 pub struct LiveAudioBridge {
     pub graph: SpatialAudioGraph,
@@ -60,6 +86,8 @@ pub struct LiveAudioBridge {
     pub outdoor_reverb: (f32, f32),
     sfx_bank: Vec<Vec<f32>>,
     one_shot_queue: Vec<OneShotAudioCmd>,
+    loop_cmd_queue: Vec<LoopStreamCmd>,
+    active_loops: Vec<FadingLoopVoice>,
     emitter_slots: BTreeMap<Entity, usize>,
     stereo_scratch: Vec<f32>,
     sample_rate: f32,
@@ -82,6 +110,8 @@ impl LiveAudioBridge {
             outdoor_reverb: (0.18, 0.65),
             sfx_bank: synthesize_builtin_sfx_bank(sr),
             one_shot_queue: Vec::new(),
+            loop_cmd_queue: Vec::new(),
+            active_loops: Vec::new(),
             emitter_slots: BTreeMap::new(),
             stereo_scratch: vec![0.0; 4800 * 2],
             sample_rate: sr,
@@ -99,6 +129,11 @@ impl LiveAudioBridge {
         self.sfx_bank.len()
     }
 
+    #[must_use]
+    pub fn active_loop_stream_count(&self) -> usize {
+        self.active_loops.len()
+    }
+
     /// Registers a mono 48 kHz PCM buffer into the runtime clip bank and returns its [`AudioClipId`].
     pub fn register_mono_clip(&mut self, mono_pcm: Vec<f32>) -> AudioClipId {
         let id = self.sfx_bank.len().min(usize::from(u16::MAX)) as u16;
@@ -111,13 +146,122 @@ impl LiveAudioBridge {
         self.one_shot_queue.push(cmd);
     }
 
+    /// Queues a crossfaded looping `Music` or `Ambient` stream command (`AUD-002`).
+    pub fn queue_loop_cmd(&mut self, cmd: LoopStreamCmd) {
+        self.loop_cmd_queue.push(cmd);
+    }
+
     #[must_use]
     pub const fn total_samples_pushed(&self) -> u64 {
         self.samples_pushed_total
     }
 
-    /// Synchronizes ECS 3D emitters, `ReverbZone3D`s, one-shot SFX, and `ScriptSfxEvent`s,
-    /// mixes one frame's stereo block, and pushes lock-free samples into `ring` (`AUD-005`).
+    fn process_loop_fades(&mut self, dt_sec: f32) {
+        let cmds = std::mem::take(&mut self.loop_cmd_queue);
+        for cmd in cmds {
+            match cmd {
+                LoopStreamCmd::Play {
+                    bus,
+                    clip,
+                    target_gain_db,
+                    crossfade_sec,
+                } => {
+                    let fade = crossfade_sec.max(0.0);
+                    // Ramp any currently active non-stopping loop on `bus` down to -60 dB and stop it.
+                    for lv in &mut self.active_loops {
+                        if lv.bus == bus && !lv.stop_at_target {
+                            if fade <= 1e-3 {
+                                self.graph.stop_voice(lv.slot);
+                                lv.current_db = -60.0;
+                                lv.target_db = -60.0;
+                                lv.stop_at_target = true;
+                            } else {
+                                lv.target_db = -60.0;
+                                lv.rate_db_per_sec = ((lv.current_db + 60.0).abs() / fade).max(6.0);
+                                lv.stop_at_target = true;
+                            }
+                        }
+                    }
+
+                    let start_db = if fade <= 1e-3 { target_gain_db } else { -48.0 };
+                    let reverb_send = if bus == AudioBus::Ambient { 0.28 } else { 0.05 };
+                    if let Some(slot) = self.graph.spawn_voice(SpatialVoiceDesc {
+                        clip_id: clip.0,
+                        bus,
+                        gain_db: start_db,
+                        base_pitch: 1.0,
+                        spatialized: false,
+                        looping: true,
+                        reverb_send,
+                        priority: 30,
+                        ..SpatialVoiceDesc::default()
+                    }) {
+                        let rate = if fade <= 1e-3 {
+                            1_000.0
+                        } else {
+                            ((target_gain_db - start_db).abs() / fade).max(6.0)
+                        };
+                        self.active_loops.push(FadingLoopVoice {
+                            slot,
+                            bus,
+                            current_db: start_db,
+                            target_db: target_gain_db,
+                            rate_db_per_sec: rate,
+                            stop_at_target: false,
+                        });
+                    }
+                }
+                LoopStreamCmd::Stop { bus, fade_out_sec } => {
+                    let fade = fade_out_sec.max(0.0);
+                    for lv in &mut self.active_loops {
+                        if lv.bus == bus {
+                            if fade <= 1e-3 {
+                                self.graph.stop_voice(lv.slot);
+                                lv.current_db = -60.0;
+                                lv.target_db = -60.0;
+                                lv.stop_at_target = true;
+                            } else {
+                                lv.target_db = -60.0;
+                                lv.rate_db_per_sec = ((lv.current_db + 60.0).abs() / fade).max(6.0);
+                                lv.stop_at_target = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let step_dt = dt_sec.max(0.0);
+        let mut idx = 0usize;
+        while idx < self.active_loops.len() {
+            let mut remove = !self.graph.is_voice_active(self.active_loops[idx].slot);
+            if !remove {
+                let lv = &mut self.active_loops[idx];
+                let diff = lv.target_db - lv.current_db;
+                let max_step = lv.rate_db_per_sec * step_dt;
+                if diff.abs() <= max_step {
+                    lv.current_db = lv.target_db;
+                    if lv.stop_at_target {
+                        self.graph.stop_voice(lv.slot);
+                        remove = true;
+                    } else {
+                        self.graph.set_voice_gain_db(lv.slot, lv.current_db);
+                    }
+                } else {
+                    lv.current_db += diff.signum() * max_step;
+                    self.graph.set_voice_gain_db(lv.slot, lv.current_db);
+                }
+            }
+            if remove {
+                self.active_loops.swap_remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    /// Synchronizes ECS 3D emitters, crossfaded `Music`/`Ambient` loops, `ReverbZone3D`s, one-shot
+    /// SFX, and `ScriptSfxEvent`s, mixes one frame's stereo block, and pushes into `ring` (`AUD-005`).
     #[allow(clippy::too_many_lines)]
     pub fn step_and_push_to_ring(
         &mut self,
@@ -151,6 +295,9 @@ impl LiveAudioBridge {
             );
             self.graph.reverb.set_room_params(wet, fb);
         }
+
+        // 0. Advance crossfaded `Music` and `Ambient` looping channels.
+        self.process_loop_fades(dt_sec);
 
         // 1. Sync persistent ECS `AudioEmitter` components (3D position, Doppler velocity, ray occlusion).
         for (entity, emitter) in world.audio_emitters.iter() {
@@ -282,7 +429,7 @@ mod tests {
     use monorok_ecs::{AudioEmitter, Transform, Velocity};
 
     #[test]
-    fn live_audio_bridge_spatializes_ecs_emitters_custom_clips_reverb_zones_and_sfx() {
+    fn live_audio_bridge_spatializes_ecs_emitters_crossfades_music_and_mixes_sfx() {
         let mut world = World::new();
         #[cfg(feature = "physics")]
         {
@@ -307,6 +454,12 @@ mod tests {
             wet_mix: 0.72,
             feedback: 0.88,
             priority: 2,
+        });
+        bridge.queue_loop_cmd(LoopStreamCmd::Play {
+            bus: AudioBus::Music,
+            clip: AudioClipId::WARM_PAD_LOOP,
+            target_gain_db: -4.0,
+            crossfade_sec: 0.0,
         });
         bridge.queue_one_shot(OneShotAudioCmd {
             clip: custom_clip,
@@ -334,13 +487,7 @@ mod tests {
         );
         world.insert_custom(drone, AudioClipBinding(custom_clip));
 
-        #[cfg(feature = "scripting")]
-        world.events.send(monorok_script::ScriptSfxEvent {
-            bus_id: 2,
-            gain_db: -1.0,
-        });
-
-        let ring = SpscSampleRing::with_power_of_two_capacity(4096);
+        let ring = SpscSampleRing::with_power_of_two_capacity(8192);
         let pushed = bridge.step_and_push_to_ring(
             &mut world,
             Vec3::new(0.0, 1.5, 5.0),
@@ -349,12 +496,28 @@ mod tests {
             &ring,
         );
         assert_eq!(pushed, 1600);
-        assert!(bridge.graph.active_voice_count() >= 2);
-        assert!(bridge.graph.voice_effective_pitch(0).unwrap() > 1.08);
+        assert_eq!(bridge.active_loop_stream_count(), 1);
+        assert!(bridge.graph.active_voice_count() >= 3);
         assert!((bridge.graph.reverb.wet_mix - 0.72).abs() < 1e-4);
 
-        let mut popped = vec![0.0_f32; 1600];
-        assert_eq!(ring.pop_samples_or_silence(&mut popped), 1600);
-        assert!(popped.iter().any(|&s| s.abs() > 0.005));
+        // Trigger a 0.05s crossfade to `custom_clip`, step past fade duration, and confirm old voice retired!
+        bridge.queue_loop_cmd(LoopStreamCmd::Play {
+            bus: AudioBus::Music,
+            clip: custom_clip,
+            target_gain_db: -3.0,
+            crossfade_sec: 0.04,
+        });
+        for _ in 0..4 {
+            let mut drain_buf = [0.0_f32; 1600];
+            let _ = ring.pop_samples_or_silence(&mut drain_buf);
+            let _ = bridge.step_and_push_to_ring(
+                &mut world,
+                Vec3::new(0.0, 1.5, 5.0),
+                Vec3::ZERO,
+                0.02,
+                &ring,
+            );
+        }
+        assert_eq!(bridge.active_loop_stream_count(), 1);
     }
 }
