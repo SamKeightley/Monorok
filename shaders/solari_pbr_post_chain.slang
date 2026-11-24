@@ -95,12 +95,18 @@ SamplerState gLinearSampler;
 
 float2 atlasTileUv(uint tileIndex, float2 rawUv)
 {
-    // 2x2 quadrant atlas with half-texel inset to prevent cross-tile bleed.
+    // Dynamic N×N (`32x32` texels per tile) PBR atlas with half-texel inset to prevent cross-tile bleed.
+    uint texW = 64u;
+    uint texH = 64u;
+    gPbrAtlas.GetDimensions(texW, texH);
+    uint gridDim = max(2u, texW / 32u);
+    float invGrid = 1.0 / float(gridDim);
     float2 wrapped = rawUv - floor(rawUv);
-    float2 inset = float2(0.03, 0.03) + wrapped * 0.44;
-    float ox = ((tileIndex & 1u) != 0u) ? 0.5 : 0.0;
-    float oy = ((tileIndex & 2u) != 0u) ? 0.5 : 0.0;
-    return float2(ox, oy) + inset;
+    float pad = min(0.06 * invGrid, 0.75 / max(float(texW), 64.0));
+    float2 inset = float2(pad, pad) + wrapped * max(invGrid - 2.0 * pad, 1e-4);
+    uint tx = tileIndex % gridDim;
+    uint ty = tileIndex / gridDim;
+    return float2(float(tx) * invGrid, float(ty) * invGrid) + inset;
 }
 
 bool evalCandidateAlphaPasses(uint instIdx, uint primIdx, float2 bary)

@@ -133,6 +133,124 @@ pub fn build_default_pbr_atlas_rgba8() -> (u32, u32, Vec<u8>) {
     (w, h, rgba)
 }
 
+/// Dynamic `32x32`-per-tile `RGBA8` PBR texture atlas packer scaling automatically to `2x2`, `4x4`,
+/// `8x8`, or `16x16` (`256` textures) for `VulkanPersistentRtScene` (`REN-H06`, `AST-001`).
+///
+/// Pre-seeds:
+/// - Tiles `0..=3`: Default procedural stone/normal/MR/gold tiles (`build_default_pbr_atlas_rgba8`)
+/// - Tile `4`: Neutral pure-white `RGBA(255, 255, 255, 255)` albedo (for untextured `base_color` materials)
+/// - Tile `5`: Flat tangent-space normal `RGBA(128, 128, 255, 255)`
+/// - Tile `6`: Neutral metallic-roughness `RGBA(255, 128, 128, 255)`
+#[derive(Clone, Debug)]
+pub struct PbrAtlasPacker {
+    tiles: Vec<[u8; 32 * 32 * 4]>,
+}
+
+impl Default for PbrAtlasPacker {
+    fn default() -> Self {
+        Self::new_with_defaults()
+    }
+}
+
+impl PbrAtlasPacker {
+    pub const TILE_WHITE_ALBEDO: u32 = 4;
+    pub const TILE_FLAT_NORMAL: u32 = 5;
+    pub const TILE_NEUTRAL_MR: u32 = 6;
+
+    #[must_use]
+    pub fn new_with_defaults() -> Self {
+        let (_, _, base) = build_default_pbr_atlas_rgba8();
+        let mut tiles = Vec::with_capacity(8);
+        for quadrant in 0..4usize {
+            let ox = (quadrant & 1) * 32;
+            let oy = (quadrant >> 1) * 32;
+            let mut tile = [0u8; 32 * 32 * 4];
+            for y in 0..32usize {
+                for x in 0..32usize {
+                    let src = ((oy + y) * 64 + (ox + x)) * 4;
+                    let dst = (y * 32 + x) * 4;
+                    tile[dst..dst + 4].copy_from_slice(&base[src..src + 4]);
+                }
+            }
+            tiles.push(tile);
+        }
+        tiles.push([255u8; 32 * 32 * 4]);
+        let mut flat_n = [0u8; 32 * 32 * 4];
+        let mut neut_mr = [0u8; 32 * 32 * 4];
+        for px in 0..(32 * 32) {
+            flat_n[px * 4..px * 4 + 4].copy_from_slice(&[128, 128, 255, 255]);
+            neut_mr[px * 4..px * 4 + 4].copy_from_slice(&[255, 128, 128, 255]);
+        }
+        tiles.push(flat_n);
+        tiles.push(neut_mr);
+        Self { tiles }
+    }
+
+    #[must_use]
+    pub fn tile_count(&self) -> u32 {
+        self.tiles.len() as u32
+    }
+
+    /// Bilinearly resamples an arbitrary `src_w × src_h` `RGBA8` image into a `32×32` atlas tile
+    /// and returns its `tile_index` for [`GpuRtTexturedMaterial`].
+    pub fn add_rgba8_texture(&mut self, src_w: u32, src_h: u32, rgba8: &[u8]) -> u32 {
+        let w = src_w.max(1) as usize;
+        let h = src_h.max(1) as usize;
+        if rgba8.len() < w * h * 4 {
+            return Self::TILE_WHITE_ALBEDO;
+        }
+        let mut tile = [255u8; 32 * 32 * 4];
+        for ty in 0..32usize {
+            for tx in 0..32usize {
+                let u = ((tx as f32) + 0.5) / 32.0 * (w as f32) - 0.5;
+                let v = ((ty as f32) + 0.5) / 32.0 * (h as f32) - 0.5;
+                let x0 = (u.floor().max(0.0) as usize).min(w - 1);
+                let y0 = (v.floor().max(0.0) as usize).min(h - 1);
+                let x1 = (x0 + 1).min(w - 1);
+                let y1 = (y0 + 1).min(h - 1);
+                let fx = (u - (x0 as f32)).clamp(0.0, 1.0);
+                let fy = (v - (y0 as f32)).clamp(0.0, 1.0);
+                let dst = (ty * 32 + tx) * 4;
+                for c in 0..4usize {
+                    let c00 = f32::from(rgba8[(y0 * w + x0) * 4 + c]);
+                    let c10 = f32::from(rgba8[(y0 * w + x1) * 4 + c]);
+                    let c01 = f32::from(rgba8[(y1 * w + x0) * 4 + c]);
+                    let c11 = f32::from(rgba8[(y1 * w + x1) * 4 + c]);
+                    let top = c00 + (c10 - c00) * fx;
+                    let bot = c01 + (c11 - c01) * fx;
+                    tile[dst + c] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        let idx = self.tiles.len() as u32;
+        self.tiles.push(tile);
+        idx
+    }
+
+    /// Packs all registered tiles into a square `(grid_dim * 32) × (grid_dim * 32)` `RGBA8` atlas.
+    #[must_use]
+    pub fn build_atlas_rgba8(&self) -> (u32, u32, Vec<u8>) {
+        let mut grid_dim = 2u32;
+        while (grid_dim * grid_dim) < (self.tiles.len() as u32) {
+            grid_dim *= 2;
+        }
+        let side = grid_dim * 32;
+        let mut out = vec![0u8; (side * side * 4) as usize];
+        for (i, tile) in self.tiles.iter().enumerate() {
+            let tx = (i as u32) % grid_dim;
+            let ty = (i as u32) / grid_dim;
+            let ox = (tx * 32) as usize;
+            let oy = (ty * 32) as usize;
+            for y in 0..32usize {
+                let dst_row = ((oy + y) * (side as usize) + ox) * 4;
+                let src_row = y * 32 * 4;
+                out[dst_row..dst_row + 32 * 4].copy_from_slice(&tile[src_row..src_row + 32 * 4]);
+            }
+        }
+        (side, side, out)
+    }
+}
+
 struct PersistentBlasEntry {
     blas: VkAccelerationStructureKHR,
     blas_buf: VkBuffer,
