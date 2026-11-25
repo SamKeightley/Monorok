@@ -39,8 +39,10 @@ pub use monorok_scene as scene;
 pub use plugins::{AppBuilder, AppState, Plugin, RunIfInState, State, StateMachine};
 #[cfg(feature = "animation")]
 pub use runtime_store::RuntimeSkinnedRig;
+#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+pub use runtime_store::{AaaaFrameOutcome, WindowedPersistentGpuCache};
 pub use runtime_store::{
-    EngineAssetStore, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
+    EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
     SurfaceInteractionStamp,
 };
 

@@ -15,7 +15,9 @@ pub use monorok_rhi::{
     GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, WeatherMode,
 };
 #[cfg(target_os = "windows")]
-pub use vk_aaaa::{AaaaFrameDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline, FRAMES_IN_FLIGHT};
+pub use vk_aaaa::{
+    AaaaFrameDesc, AaaaOverlayDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline, FRAMES_IN_FLIGHT,
+};
 #[cfg(target_os = "windows")]
 pub use vk_persistent_rt::{
     build_default_pbr_atlas_rgba8, GpuRtTexturedMaterial, PbrAtlasPacker, VulkanPersistentRtScene,
@@ -656,6 +658,38 @@ impl Vulkan13Device {
         if let Some(hw) = &self.hardware {
             let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
             return guard.present_rgba8_frame(width, height, rgba8, self.timeline_semaphore);
+        }
+        Ok(self.timeline_semaphore)
+    }
+
+    /// Uploads an sRGB `rgba8` (`width * height * 4`) framebuffer into `dst_rect` (`[x, y, w, h]`)
+    /// of the swapchain using a persistent zero-allocation staging buffer, clearing any pillarbox
+    /// or letterbox border outside `dst_rect` to black.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] on device loss or submission failure.
+    pub fn present_rgba8_letterboxed(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+        dst_rect: Option<[u32; 4]>,
+    ) -> Result<u64, RhiError> {
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "SwapchainLetterboxPresent",
+            HardwareQueue::Graphics,
+        );
+        if let Some(hw) = &self.hardware {
+            let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+            return guard.present_rgba8_letterboxed(
+                width,
+                height,
+                rgba8,
+                dst_rect,
+                self.timeline_semaphore,
+            );
         }
         Ok(self.timeline_semaphore)
     }
@@ -1727,6 +1761,7 @@ mod tests {
                         ui_quads_bytes: as_byte_slice(&sprite_quad),
                         ui_glyph_count: 0,
                         ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
                         present_to_swapchain: true,
                         readback_rgba: false,
                     })
@@ -1745,6 +1780,7 @@ mod tests {
                         ui_quads_bytes: as_byte_slice(&sprite_quad),
                         ui_glyph_count: 0,
                         ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
                         present_to_swapchain: true,
                         readback_rgba: true,
                     })
@@ -1777,6 +1813,13 @@ mod tests {
                 weather_uni.counts_and_flags[3] |= WeatherMode::SnowBlizzard.pack_flags(0.85);
                 weather_uni.post_params1[3] =
                     (1u32 + (AaaaArtStyleMode::PainterlyKuwahara as u32) * 4) as f32;
+                let mut ov_pixels = vec![0u8; 8 * 8 * 4];
+                for px in ov_pixels.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[240, 32, 220, 255]);
+                }
+                aaaa_pipe
+                    .update_pbr_atlas_tile(sprite_tile, 8, 8, &ov_pixels)
+                    .unwrap();
                 let weather_rgba = aaaa_pipe
                     .render_frame(&AaaaFrameDesc {
                         uniforms: &weather_uni,
@@ -1787,12 +1830,22 @@ mod tests {
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
                         ui_glyphs_bytes: &[],
+                        overlay_rgba: Some(AaaaOverlayDesc {
+                            width: 8,
+                            height: 8,
+                            dst_rect: [0, 0, 16, 16],
+                            letterbox_bars: false,
+                            rgba8: &ov_pixels,
+                        }),
                         present_to_swapchain: false,
                         readback_rgba: true,
                     })
                     .unwrap()
                     .unwrap();
                 assert_eq!(weather_rgba.len(), (sc_w * sc_h * 4) as usize);
+                let ov_off = ((4 * sc_w + 4) as usize) * 4;
+                assert!(weather_rgba[ov_off] > 200 && weather_rgba[ov_off + 2] > 180);
+                assert!(weather_rgba[ov_off + 1] < 60);
                 assert_eq!(aaaa_pipe.frames_rendered(), 3);
             }
         }

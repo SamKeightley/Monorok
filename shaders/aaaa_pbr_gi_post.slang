@@ -563,12 +563,17 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 rayDir;
     float3 photonPower;
 
+    bool largeWorld = dot(u.cameraEyeFov.xyz, u.cameraEyeFov.xyz) > 144.0;
+    float3 camFocus = u.cameraEyeFov.xyz + u.cameraForwardAspect.xyz * clamp(u.postParams1.x, 4.0, 48.0);
+
     if (lightCount > 0u && (photonIdx & 3u) == 3u)
     {
         GpuAaaaPunctualLight lt = gLights[0];
         rayOrigin = lt.posRange.xyz;
         float2 disk = float2(rand01(seed) * 2.0 - 1.0, rand01(seed) * 2.0 - 1.0);
-        float3 targetPt = float3(disk.x * 3.8, 0.9 + (rand01(seed) - 0.5) * 1.2, -2.2 + disk.y * 3.2);
+        float3 targetPt = largeWorld
+            ? (lt.posRange.xyz + float3(disk.x * 4.5, -1.5 + (rand01(seed) - 0.5) * 1.5, disk.y * 4.5))
+            : float3(disk.x * 3.8, 0.9 + (rand01(seed) - 0.5) * 1.2, -2.2 + disk.y * 3.2);
         rayDir = normalize(targetPt - rayOrigin);
         photonPower = lt.colorIntensity.xyz * (lt.colorIntensity.w * 0.018) * spectralTint;
     }
@@ -583,8 +588,10 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
         uint gy = (photonIdx >> 6u) & 63u;
         float u0 = (float(gx) + rand01(seed)) / 64.0;
         float v0 = (float(gy) + rand01(seed)) / 64.0;
-        float3 targetPt = float3((u0 * 2.0 - 1.0) * 4.8, 0.6, -5.8 + v0 * 7.6);
-        rayOrigin = targetPt + toSun * 22.0;
+        float3 targetPt = largeWorld
+            ? float3(camFocus.x + (u0 * 2.0 - 1.0) * 14.0, 0.2, camFocus.z + (v0 * 2.0 - 1.0) * 14.0)
+            : float3((u0 * 2.0 - 1.0) * 4.8, 0.6, -5.8 + v0 * 7.6);
+        rayOrigin = targetPt + toSun * (largeWorld ? 36.0 : 22.0);
         rayDir = -toSun;
         photonPower = u.sunColorFogDensity.xyz * (u.sunDirLux.w * 0.032) * spectralTint;
     }
@@ -593,7 +600,7 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
     pRay.Origin = rayOrigin;
     pRay.Direction = rayDir;
     pRay.TMin = 0.05;
-    pRay.TMax = 40.0;
+    pRay.TMax = largeWorld ? 64.0 : 40.0;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> rq0;
     rq0.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, pRay);
     while (rq0.Proceed()) {}
@@ -1117,7 +1124,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     uint flags = u.countsAndFlags.w & 0xFFFFu;
     uint weatherMode = (flags >> 6u) & 7u;
     float weatherInt = float((flags >> 9u) & 0x7Fu) / 127.0;
-    uint tilePx = max(32u, (u.countsAndFlags.w >> 16u) & 0x03FFu);
+    uint tilePx = max(32u, (u.countsAndFlags.w >> 16u) & 0xFFFFu);
     float timeSec = u.cameraUpTime.w;
 
     uint texW = 64u;

@@ -171,10 +171,10 @@ impl PbrAtlasPacker {
         Self::with_tile_size(256)
     }
 
-    /// Creates a dynamic atlas packer where every tile has `tile_px × tile_px` resolution (`>= 16`).
+    /// Creates a dynamic atlas packer where every tile has `tile_px × tile_px` resolution (`16..=1024`).
     #[must_use]
     pub fn with_tile_size(tile_px: u32) -> Self {
-        let tp = tile_px.clamp(16, 512);
+        let tp = tile_px.clamp(16, 1024);
         let px_len = (tp as usize) * (tp as usize) * 4;
         let (_, _, base64) = build_default_pbr_atlas_rgba8();
         let mut tiles = Vec::with_capacity(8);
@@ -992,6 +992,186 @@ pub(crate) fn upload_mipmapped_rgba8_sampled_atlas(
     }
 
     Ok((img, img_mem, view, sampler, mip_levels))
+}
+
+/// Updates a single `tile_index` inside an existing multi-mip `atlas_img` in place without
+/// rebuilding `BLAS`es or resetting temporal GI history.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn update_mipmapped_rgba8_atlas_tile(
+    hw: &VulkanHardwareRuntime,
+    atlas_img: VkImage,
+    atlas_w: u32,
+    atlas_h: u32,
+    tile_px: u32,
+    mip_levels: u32,
+    tile_index: u32,
+    src_w: u32,
+    src_h: u32,
+    rgba8: &[u8],
+) -> Result<(), RhiError> {
+    let safe_tile = tile_px.max(16);
+    let grid_dim = (atlas_w / safe_tile).max(1);
+    let tx = tile_index % grid_dim;
+    let ty = tile_index / grid_dim;
+    if atlas_img == 0 || ty >= (atlas_h / safe_tile).max(1) {
+        return Err(RhiError::InvalidDescriptorSlot);
+    }
+
+    let base_tile = resample_rgba8_to_tile(src_w, src_h, rgba8, safe_tile);
+    let mut mip_tiles: Vec<(u32, Vec<u8>)> = vec![(safe_tile, base_tile)];
+    while (mip_tiles.len() as u32) < mip_levels.max(1) {
+        let (prev_dim, ref prev_bytes) = mip_tiles[mip_tiles.len() - 1];
+        if prev_dim < 2 || prev_dim % 2 != 0 {
+            break;
+        }
+        let next_dim = prev_dim / 2;
+        let mut next = vec![0u8; (next_dim * next_dim * 4) as usize];
+        for y in 0..next_dim {
+            for x in 0..next_dim {
+                let p00 = (((y * 2) * prev_dim + (x * 2)) * 4) as usize;
+                let p10 = (((y * 2) * prev_dim + (x * 2 + 1)) * 4) as usize;
+                let p01 = (((y * 2 + 1) * prev_dim + (x * 2)) * 4) as usize;
+                let p11 = (((y * 2 + 1) * prev_dim + (x * 2 + 1)) * 4) as usize;
+                let dst = ((y * next_dim + x) * 4) as usize;
+                for c in 0..4usize {
+                    let sum = u32::from(prev_bytes[p00 + c])
+                        + u32::from(prev_bytes[p10 + c])
+                        + u32::from(prev_bytes[p01 + c])
+                        + u32::from(prev_bytes[p11 + c]);
+                    next[dst + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        mip_tiles.push((next_dim, next));
+    }
+
+    let total_bytes: usize = mip_tiles.iter().map(|(_, b)| b.len()).sum();
+    let mut packed_stage = Vec::with_capacity(total_bytes);
+    let mut copy_regions = Vec::with_capacity(mip_tiles.len());
+    for (mip_idx, &(dim, ref bytes)) in mip_tiles.iter().enumerate() {
+        let offset = packed_stage.len() as u64;
+        packed_stage.extend_from_slice(bytes);
+        copy_regions.push(VkBufferImageCopy {
+            buffer_offset: offset,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: VkImageSubresourceLayers {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                mip_level: mip_idx as u32,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: VkOffset3D {
+                x: (tx * dim) as i32,
+                y: (ty * dim) as i32,
+                z: 0,
+            },
+            image_extent: VkExtent3D {
+                width: dim,
+                height: dim,
+                depth: 1,
+            },
+        });
+    }
+
+    let (stage_buf, stage_mem) = hw.create_host_buffer(
+        packed_stage.len() as u64,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        Some(&packed_stage),
+    )?;
+
+    let range = VkImageSubresourceRange {
+        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+        base_mip_level: 0,
+        level_count: mip_levels.max(1),
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let to_dst = VkImageMemoryBarrier {
+        s_type: STYPE_IMAGE_MEMORY_BARRIER,
+        p_next: null(),
+        src_access_mask: VK_ACCESS_SHADER_READ_BIT,
+        dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+        old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        src_queue_family_index: u32::MAX,
+        dst_queue_family_index: u32::MAX,
+        image: atlas_img,
+        subresource_range: range,
+    };
+    let to_shader = VkImageMemoryBarrier {
+        s_type: STYPE_IMAGE_MEMORY_BARRIER,
+        p_next: null(),
+        src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+        dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+        old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        src_queue_family_index: u32::MAX,
+        dst_queue_family_index: u32::MAX,
+        image: atlas_img,
+        subresource_range: range,
+    };
+
+    // SAFETY: Submits sub-rectangle mipmap transfer into `atlas_img` and restores `SHADER_READ_ONLY_OPTIMAL`.
+    unsafe {
+        let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
+        let begin = VkCommandBufferBeginInfo {
+            s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: null(),
+        };
+        let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
+        (hw.dev_fns.cmd_pipeline_barrier)(
+            hw.command_buffer,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0,
+            0,
+            null(),
+            0,
+            null(),
+            1,
+            addr_of!(to_dst),
+        );
+        (hw.dev_fns.cmd_copy_buffer_to_image)(
+            hw.command_buffer,
+            stage_buf,
+            atlas_img,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            copy_regions.len() as u32,
+            copy_regions.as_ptr(),
+        );
+        (hw.dev_fns.cmd_pipeline_barrier)(
+            hw.command_buffer,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0,
+            0,
+            null(),
+            0,
+            null(),
+            1,
+            addr_of!(to_shader),
+        );
+        let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
+        let submit = VkSubmitInfo {
+            s_type: STYPE_SUBMIT_INFO,
+            p_next: null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: null(),
+            p_wait_dst_stage_mask: null(),
+            command_buffer_count: 1,
+            p_command_buffers: addr_of!(hw.command_buffer),
+            signal_semaphore_count: 0,
+            p_signal_semaphores: null(),
+        };
+        let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
+        let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
+        (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
+        (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
+    }
+    Ok(())
 }
 
 pub(crate) fn build_persistent_blas(

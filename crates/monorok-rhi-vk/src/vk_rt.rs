@@ -1470,7 +1470,6 @@ impl VulkanHardwareRuntime {
         Ok(results)
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn present_rgba8_frame(
         &mut self,
         src_w: u32,
@@ -1478,59 +1477,104 @@ impl VulkanHardwareRuntime {
         rgba8: &[u8],
         requested_timeline: u64,
     ) -> Result<u64, RhiError> {
+        self.present_rgba8_letterboxed(src_w, src_h, rgba8, None, requested_timeline)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn present_rgba8_letterboxed(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        rgba8: &[u8],
+        dst_rect: Option<[u32; 4]>,
+        requested_timeline: u64,
+    ) -> Result<u64, RhiError> {
         let next_timeline_value = requested_timeline.max(self.last_signaled_timeline + 1);
         self.last_signaled_timeline = next_timeline_value;
-        let Some(sc_info) = self
-            .swapchain
-            .as_ref()
-            .map(|s| (s.extent.width, s.extent.height, s.image_format))
-        else {
+        let Some(sc_info) = self.swapchain.as_ref().map(|s| {
+            (
+                s.extent.width,
+                s.extent.height,
+                s.image_format,
+                s.present_stage_buf,
+                s.present_stage_mapped,
+                s.present_stage_cap,
+            )
+        }) else {
             return self.submit_frame(next_timeline_value);
         };
-        let (dst_w, dst_h, fmt) = sc_info;
+        let (dst_w, dst_h, fmt, stage_buf, stage_mapped, stage_cap) = sc_info;
+        let pixel_bytes = (dst_w as usize) * (dst_h as usize) * 4;
         if src_w == 0
             || src_h == 0
             || dst_w == 0
             || dst_h == 0
-            || rgba8.len() < (src_w * src_h * 4) as usize
+            || stage_buf == 0
+            || stage_mapped == 0
+            || stage_cap < pixel_bytes
+            || rgba8.len() < (src_w as usize) * (src_h as usize) * 4
         {
             return self.submit_frame(next_timeline_value);
         }
 
         let swizzle_bgra = fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB;
-        let pixel_bytes = (dst_w as usize) * (dst_h as usize) * 4;
-        let mut upload = vec![0u8; pixel_bytes];
-        for y in 0..dst_h {
-            let sy = ((u64::from(y) * u64::from(src_h)) / u64::from(dst_h)) as u32;
-            for x in 0..dst_w {
-                let sx = ((u64::from(x) * u64::from(src_w)) / u64::from(dst_w)) as u32;
-                let s_idx = ((sy * src_w + sx) as usize) * 4;
-                let d_idx = ((y * dst_w + x) as usize) * 4;
-                if swizzle_bgra {
-                    upload[d_idx] = rgba8[s_idx + 2];
-                    upload[d_idx + 1] = rgba8[s_idx + 1];
-                    upload[d_idx + 2] = rgba8[s_idx];
-                    upload[d_idx + 3] = rgba8[s_idx + 3];
-                } else {
-                    upload[d_idx..d_idx + 4].copy_from_slice(&rgba8[s_idx..s_idx + 4]);
+        let [rx, ry, rw, rh] = dst_rect.unwrap_or([0, 0, dst_w, dst_h]);
+        let rx_end = rx.saturating_add(rw).min(dst_w);
+        let ry_end = ry.saturating_add(rh).min(dst_h);
+
+        // SAFETY: `stage_mapped` points to the swapchain's persistently mapped host-coherent staging
+        // buffer of `stage_cap >= pixel_bytes` bytes; previous transfers completed at the end of the prior call.
+        let upload: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(stage_mapped as *mut u8, pixel_bytes) };
+
+        if src_w == dst_w
+            && src_h == dst_h
+            && rx == 0
+            && ry == 0
+            && rw == dst_w
+            && rh == dst_h
+            && !swizzle_bgra
+        {
+            upload.copy_from_slice(&rgba8[..pixel_bytes]);
+        } else {
+            if rx > 0 || ry > 0 || rx_end < dst_w || ry_end < dst_h {
+                upload.fill(0);
+            }
+            if rw > 0 && rh > 0 {
+                for y in ry.min(dst_h)..ry_end {
+                    let sy = (((u64::from(y - ry) * u64::from(src_h)) / u64::from(rh)) as u32)
+                        .min(src_h - 1);
+                    let dst_row = (y as usize) * (dst_w as usize) * 4;
+                    let src_row = (sy as usize) * (src_w as usize) * 4;
+                    if src_w == rw && !swizzle_bgra {
+                        let copy_w = (rx_end - rx.min(dst_w)) as usize;
+                        let d0 = dst_row + (rx as usize) * 4;
+                        upload[d0..d0 + copy_w * 4]
+                            .copy_from_slice(&rgba8[src_row..src_row + copy_w * 4]);
+                    } else {
+                        for x in rx.min(dst_w)..rx_end {
+                            let sx = (((u64::from(x - rx) * u64::from(src_w)) / u64::from(rw))
+                                as u32)
+                                .min(src_w - 1);
+                            let s_idx = src_row + (sx as usize) * 4;
+                            let d_idx = dst_row + (x as usize) * 4;
+                            if swizzle_bgra {
+                                upload[d_idx] = rgba8[s_idx + 2];
+                                upload[d_idx + 1] = rgba8[s_idx + 1];
+                                upload[d_idx + 2] = rgba8[s_idx];
+                                upload[d_idx + 3] = 255;
+                            } else {
+                                upload[d_idx..d_idx + 4].copy_from_slice(&rgba8[s_idx..s_idx + 4]);
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        let (stage_buf, stage_mem) = self.create_host_buffer(
-            pixel_bytes as u64,
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            Some(&upload),
-        )?;
-
         let (Some(sc), Some(acquire_fn)) =
             (self.swapchain.as_ref(), self.dev_fns.acquire_next_image_khr)
         else {
-            // SAFETY: Destroys temporary staging buffer.
-            unsafe {
-                (self.dev_fns.destroy_buffer)(self.device, stage_buf, null());
-                (self.dev_fns.free_memory)(self.device, stage_mem, null());
-            }
             return Err(RhiError::BackendInitFailed);
         };
 
@@ -1707,8 +1751,6 @@ impl VulkanHardwareRuntime {
                 p_values: addr_of!(next_timeline_value),
             };
             let _ = (self.dev_fns.wait_semaphores)(self.device, addr_of!(wait), 1_000_000_000);
-            (self.dev_fns.destroy_buffer)(self.device, stage_buf, null());
-            (self.dev_fns.free_memory)(self.device, stage_mem, null());
             if sr == VK_ERROR_DEVICE_LOST {
                 Err(RhiError::DeviceLost)
             } else if sr != VK_SUCCESS {
