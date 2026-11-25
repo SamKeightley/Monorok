@@ -122,8 +122,9 @@ pub fn save_screenshot_png(
 
 use monorok_core::{FixedClock, Quat, Vec3};
 use monorok_ecs::{
-    CapturePreviousTransformSystem, DeterministicSchedule, Entity, PhysicsIntegrationSystem,
-    PointLight, RenderCullAndSortSystem, Renderable, SpotLight, Transform, World,
+    CapturePreviousTransformSystem, DeterministicSchedule, DeterministicSystem, Entity,
+    PhysicsIntegrationSystem, PointLight, RenderCullAndSortSystem, Renderable, SpotLight,
+    Transform, World,
 };
 use monorok_input::{
     ActionId, ActionKind, ActionMap, DeterministicInputFrame, InputSource, KeyCode, RawInputState,
@@ -166,7 +167,8 @@ pub mod prelude {
     #[cfg(feature = "physics")]
     pub use monorok_physics::{
         BodyHandle, ColliderShape, CollisionEvent, CollisionLayers, JointConstraint, LockedAxes,
-        PhysicsBodyLink, PhysicsSyncBridge, RigidBodyDesc, Sensor, SpatialQueryFilter,
+        PhysicsBodyLink, PhysicsSurfaceKind, PhysicsSyncBridge, PhysicsWorld, RigidBodyDesc,
+        Sensor, SpatialQueryFilter,
     };
     pub use monorok_scene::{Prefab, Scene, SceneId, SceneManager};
     #[cfg(feature = "ui")]
@@ -690,23 +692,23 @@ impl EngineContext {
         self.environment.camera_target = target;
     }
 
-    /// Read-only access to the `World`-hosted [`monorok_physics::JoltWorld`], if initialized.
+    /// Read-only access to the `World`-hosted [`monorok_physics::PhysicsWorld`], if initialized.
     #[cfg(feature = "physics")]
     #[must_use]
-    pub fn physics(&self) -> Option<&monorok_physics::JoltWorld> {
-        self.world.resource::<monorok_physics::JoltWorld>()
+    pub fn physics(&self) -> Option<&monorok_physics::PhysicsWorld> {
+        self.world.resource::<monorok_physics::PhysicsWorld>()
     }
 
-    /// Mutable access to the `World`-hosted [`monorok_physics::JoltWorld`] (lazily initialized on first
+    /// Mutable access to the `World`-hosted [`monorok_physics::PhysicsWorld`] (lazily initialized on first
     /// call and automatically stepped + synced to ECS `Transform`s every `fixed_update` with zero cloning).
     #[cfg(feature = "physics")]
     #[allow(clippy::missing_panics_doc)]
-    pub fn physics_mut(&mut self) -> &mut monorok_physics::JoltWorld {
+    pub fn physics_mut(&mut self) -> &mut monorok_physics::PhysicsWorld {
         self.auto_step_physics = true;
-        self.world.init_resource::<monorok_physics::JoltWorld>();
+        self.world.init_resource::<monorok_physics::PhysicsWorld>();
         self.world
-            .resource_mut::<monorok_physics::JoltWorld>()
-            .expect("JoltWorld resource initialized")
+            .resource_mut::<monorok_physics::PhysicsWorld>()
+            .expect("PhysicsWorld resource initialized")
     }
 
     /// Binds `entity` to `handle` via [`monorok_physics::PhysicsBodyLink`] so `fixed_update`
@@ -718,7 +720,7 @@ impl EngineContext {
             .insert_custom(entity, monorok_physics::PhysicsBodyLink(handle));
     }
 
-    /// Spawns a PBR-shaded 3D mesh entity + coupled `JoltWorld` rigid body in one call, automatically
+    /// Spawns a PBR-shaded 3D mesh entity + coupled `PhysicsWorld` rigid body in one call, automatically
     /// syncing its `Transform` and triggering modal collision audio on impacts.
     #[cfg(feature = "physics")]
     #[allow(clippy::too_many_arguments)]
@@ -1837,17 +1839,33 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
         for _ in 0..steps {
             self.game.fixed_update(&mut self.ctx, fixed_dt);
             #[cfg(feature = "physics")]
-            if self.ctx.auto_step_physics {
-                if let Some(mut jolt) = self
+            let stepped_full_physics = if self.ctx.auto_step_physics {
+                if let Some(mut pw) = self
                     .ctx
                     .world
-                    .remove_resource::<monorok_physics::JoltWorld>()
+                    .remove_resource::<monorok_physics::PhysicsWorld>()
                 {
-                    monorok_physics::sync_jolt_world_step(&mut jolt, &mut self.ctx.world, fixed_dt);
-                    self.ctx.world.insert_resource(jolt);
+                    monorok_physics::sync_physics_world_step(
+                        &mut pw,
+                        &mut self.ctx.world,
+                        fixed_dt,
+                    );
+                    self.ctx.world.insert_resource(pw);
                 }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "physics"))]
+            let stepped_full_physics = false;
+
+            if stepped_full_physics {
+                let mut render_cull = RenderCullAndSortSystem::default();
+                render_cull.run(&mut self.ctx.world, fixed_dt);
+                self.ctx.world.tick += 1;
+            } else {
+                self.core_schedule.step(&mut self.ctx.world, fixed_dt);
             }
-            self.core_schedule.step(&mut self.ctx.world, fixed_dt);
             *fixed_ticks_run += 1;
         }
 

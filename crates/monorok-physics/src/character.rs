@@ -3,7 +3,7 @@
 
 use monorok_core::Vec3;
 
-use crate::{BodyHandle, ColliderShape, JoltWorld, SpatialQueryFilter};
+use crate::{BodyHandle, ColliderShape, PhysicsWorld, SpatialQueryFilter};
 
 /// Bilateral distance constraint keeping two rigid bodies separated by `target_distance` (`PHY-001`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,7 +62,7 @@ impl CharacterController {
     #[must_use]
     pub fn move_and_slide(
         &self,
-        world: &JoltWorld,
+        world: &PhysicsWorld,
         current_pos: Vec3,
         desired_delta: Vec3,
     ) -> CharacterMoveResult {
@@ -78,7 +78,7 @@ impl CharacterController {
     #[allow(clippy::too_many_lines)]
     pub fn move_and_slide_filtered(
         &self,
-        world: &JoltWorld,
+        world: &PhysicsWorld,
         current_pos: Vec3,
         desired_delta: Vec3,
         filter: SpatialQueryFilter,
@@ -249,7 +249,7 @@ impl CharacterVirtual {
     #[must_use]
     pub fn can_stand_up(
         &self,
-        world: &JoltWorld,
+        world: &PhysicsWorld,
         crouched_pos: Vec3,
         standing_half_height: f32,
         filter: SpatialQueryFilter,
@@ -267,7 +267,7 @@ impl CharacterVirtual {
             .is_none()
     }
 
-    /// Executes Jolt's `CharacterVirtual::ExtendedUpdate`:
+    /// Executes `CharacterVirtual::ExtendedUpdate`:
     /// 1. Applies dynamic rigid-body push impulses when horizontal motion collides with a dynamic body,
     /// 2. Runs stair step-up + collide-and-slide,
     /// 3. Snaps downward up to `stick_to_floor_step_down` if `was_grounded && desired_delta.y <= 0.0`,
@@ -275,7 +275,7 @@ impl CharacterVirtual {
     #[allow(clippy::too_many_lines)]
     pub fn extended_update(
         &self,
-        world: &mut JoltWorld,
+        world: &mut PhysicsWorld,
         current_pos: Vec3,
         desired_delta: Vec3,
         was_grounded: bool,

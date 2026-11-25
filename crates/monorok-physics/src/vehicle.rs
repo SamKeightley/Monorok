@@ -5,7 +5,7 @@
 
 use monorok_core::Vec3;
 
-use crate::{BodyHandle, JoltWorld, SpatialQueryFilter};
+use crate::{BodyHandle, PhysicsWorld, SpatialQueryFilter};
 
 /// Drivetrain and steering topology matching Jolt's `WheeledVehicleController` vs `TrackedVehicleController`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,7 +135,7 @@ impl VehicleConstraint {
     /// Evaluates suspension casts, spring-damper forces, anti-roll bars, and tire traction impulses
     /// against `world` over fixed timestep `dt`.
     #[allow(clippy::too_many_lines)]
-    pub fn step(&mut self, world: &mut JoltWorld, control: &VehicleControlInput, dt: f32) {
+    pub fn step(&mut self, world: &mut PhysicsWorld, control: &VehicleControlInput, dt: f32) {
         if dt <= 0.0 {
             return;
         }

@@ -647,11 +647,11 @@ end";
     #[test]
     fn luau_tables_strings_for_in_raycast_and_audio_sfx_work_deterministically() {
         use monorok_input::{ActionMap, RawInputState};
-        use monorok_physics::{JoltWorld, RigidBodyDesc};
+        use monorok_physics::{PhysicsWorld, RigidBodyDesc};
 
         let mut world = World::new();
-        let mut jolt = JoltWorld::new();
-        let _wall = jolt.add_body(RigidBodyDesc {
+        let mut physics = PhysicsWorld::new();
+        let _wall = physics.add_body(RigidBodyDesc {
             position: Vec3::new(0.0, 1.0, -6.0),
             velocity: Vec3::ZERO,
             half_extents: Vec3::splat(1.0),
@@ -659,7 +659,7 @@ end";
             restitution: 0.0,
             friction: 0.5,
         });
-        world.insert_resource(jolt);
+        world.insert_resource(physics);
 
         let input = ActionMap::new().sample_frame(&RawInputState::new(), 0);
         let mut vm = LuauVm::new(SandboxPolicy::default());

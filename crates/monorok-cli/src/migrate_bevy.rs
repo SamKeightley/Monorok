@@ -212,7 +212,7 @@ const MIGRATION_RULES: &[(MigrationDomain, &str, &str)] = &[
     (
         MigrationDomain::AvianPhysics,
         "SpatialQuery",
-        "jolt.cast_ray_filtered / cast_shape_filtered / aabb_intersections (PHY-006)",
+        "physics.cast_ray_filtered / cast_shape_filtered / aabb_intersections (PHY-006)",
     ),
     (
         MigrationDomain::AvianPhysics,

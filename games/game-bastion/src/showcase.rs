@@ -23,7 +23,7 @@ use monorok_audio::{
 use monorok_ecs::AudioEmitter;
 use monorok_input::InputEvent;
 use monorok_physics::{
-    Aabb, BodyHandle, ColliderShape, HeightFieldCollider, JoltWorld, RigidBodyDesc,
+    Aabb, BodyHandle, ColliderShape, HeightFieldCollider, PhysicsWorld, RigidBodyDesc,
 };
 use monorok_ui::{AccessRole, FlexDirection, Sprite, UiNodeId, UiStyle};
 
@@ -229,7 +229,6 @@ pub struct AaaaInteractiveShowcase {
     scene_entities: Vec<Entity>,
     floating_optics: Vec<(Entity, Vec3, f32)>,
     dynamic_lights: Vec<DynamicLightEntry>,
-    physics_world: JoltWorld,
     physics_orbs: Vec<PhysicsOrbEntry>,
     wall_aabbs: Vec<(Vec3, Vec3)>,
     tunnel_door_open: bool,
@@ -694,7 +693,11 @@ impl AaaaInteractiveShowcase {
             self.meshes.sphere,
             mat_slot,
         );
-        let body = self.physics_world.add_shaped_body(
+        ctx.world.init_resource::<PhysicsWorld>();
+        let Some(pw) = ctx.world.resource_mut::<PhysicsWorld>() else {
+            return;
+        };
+        let body = pw.add_shaped_body(
             RigidBodyDesc {
                 position: pos,
                 velocity,
@@ -815,14 +818,19 @@ impl AaaaInteractiveShowcase {
     ) -> (Entity, BodyHandle) {
         let ent = self.spawn_prop(ctx, pos, Quat::IDENTITY, scale, self.meshes.cube, mat_slot);
         let half = scale * 0.5;
-        let body = self.physics_world.add_body(RigidBodyDesc {
-            position: pos,
-            velocity: Vec3::ZERO,
-            half_extents: half,
-            inv_mass: 0.0,
-            restitution: 0.45,
-            friction: 0.55,
-        });
+        ctx.world.init_resource::<PhysicsWorld>();
+        let body = ctx
+            .world
+            .resource_mut::<PhysicsWorld>()
+            .expect("PhysicsWorld resource")
+            .add_body(RigidBodyDesc {
+                position: pos,
+                velocity: Vec3::ZERO,
+                half_extents: half,
+                inv_mass: 0.0,
+                restitution: 0.45,
+                friction: 0.55,
+            });
         if record_walk_collider {
             self.wall_aabbs.push((pos - half, pos + half));
         }
@@ -873,9 +881,11 @@ impl AaaaInteractiveShowcase {
             }
         }
         if let Some(bh) = self.tunnel_door_body {
-            if let Some(b) = self.physics_world.body_mut(bh) {
-                b.position = door_pos;
-                b.prev_position = door_pos;
+            if let Some(pw) = ctx.world.resource_mut::<PhysicsWorld>() {
+                if let Some(b) = pw.body_mut(bh) {
+                    b.position = door_pos;
+                    b.prev_position = door_pos;
+                }
             }
         }
         ctx.set_acoustic_portal_open(10, self.tunnel_door_open);
@@ -884,7 +894,6 @@ impl AaaaInteractiveShowcase {
             .set_portal_open(10, self.tunnel_door_open);
         self.local_portal_graph.mark_visibility_dirty();
         self.rebuild_tunnel_navmesh_obstacles();
-        ctx.world.insert_resource(self.physics_world.clone());
         let door_sound_pos = Vec3::new(0.0, 1.6, -2.5);
         ctx.play_sfx_3d(AudioClipId::MODAL_METAL, door_sound_pos, Vec3::ZERO, -1.5);
         ctx.push_surface_stamp(SurfaceInteractionStamp::sonar_wavefront(
@@ -922,7 +931,7 @@ impl AaaaInteractiveShowcase {
         }
         let s_right = Vec3::new(self.sentinel_yaw.cos(), 0.0, self.sentinel_yaw.sin());
         let stim = AcousticStimulus::new(source_pos, power_db, kind);
-        let physics_ref = &self.physics_world;
+        let pw_opt = ctx.world.resource::<PhysicsWorld>();
         let _ = self.sentinel_sensor.ingest_stimulus(
             self.sentinel_pos + Vec3::Y * 1.5,
             s_right,
@@ -931,7 +940,8 @@ impl AaaaInteractiveShowcase {
             |o, d| {
                 let delta = d - o;
                 let dist = delta.length();
-                dist > 0.06 && physics_ref.cast_ray(o, delta / dist, dist - 0.03).is_some()
+                dist > 0.06
+                    && pw_opt.is_some_and(|pw| pw.cast_ray(o, delta / dist, dist - 0.03).is_some())
             },
         );
         if self.sentinel_sensor.alert_state != self.sentinel_prev_alert {
@@ -1006,9 +1016,9 @@ impl AaaaInteractiveShowcase {
         ctx.clear_reverb_zones();
         ctx.set_acoustic_portals(Vec::new());
 
-        let mut jolt = JoltWorld::new();
+        let mut pw = PhysicsWorld::new();
         // Static ground slab with top surface at `y = 0.0`.
-        let _ = jolt.add_body(RigidBodyDesc {
+        let _ = pw.add_body(RigidBodyDesc {
             position: Vec3::new(0.0, -1.0, -2.0),
             velocity: Vec3::ZERO,
             half_extents: Vec3::new(28.0, 1.0, 28.0),
@@ -1016,7 +1026,7 @@ impl AaaaInteractiveShowcase {
             restitution: 0.55,
             friction: 0.35,
         });
-        self.physics_world = jolt;
+        ctx.world.insert_resource(pw);
     }
 
     fn sync_optical_materials(&self, ctx: &mut EngineContext) {
@@ -2214,9 +2224,6 @@ impl AaaaInteractiveShowcase {
             }
         }
 
-        // Sync static wall & floor `JoltWorld` into `ctx.world` so `LiveAudioBridge` raycasts every stone wall!
-        ctx.world.insert_resource(self.physics_world.clone());
-
         // Spawn an animated `.glb` rig so hardware deformable `BLAS` refitting runs live alongside!
         let skinned_glb = encode_glb_skinned_scene(
             &ExtractedGlbMesh {
@@ -2282,7 +2289,9 @@ impl AaaaInteractiveShowcase {
         if self.physics_orbs.is_empty() {
             return;
         }
-        let _ = self.physics_world.step_deterministic(dt);
+        if let Some(pw) = ctx.world.resource_mut::<PhysicsWorld>() {
+            let _ = pw.step_deterministic(dt);
+        }
         let is_snow = ctx.environment.weather_mode == WeatherMode::SnowBlizzard;
         let is_wet = matches!(
             ctx.environment.weather_mode,
@@ -2291,7 +2300,11 @@ impl AaaaInteractiveShowcase {
 
         let mut pending_ai_impacts: Vec<(Vec3, f32)> = Vec::new();
         for orb in &mut self.physics_orbs {
-            let Some(st) = self.physics_world.body(orb.body).copied() else {
+            let Some(st) = ctx
+                .world
+                .resource::<PhysicsWorld>()
+                .and_then(|pw| pw.body(orb.body).copied())
+            else {
                 continue;
             };
             if let Some(tr) = ctx.world.transforms.get_mut(orb.entity) {
@@ -2352,7 +2365,6 @@ impl AaaaInteractiveShowcase {
                 AcousticStimulusKind::PhysicsImpact,
             );
         }
-        ctx.world.insert_resource(self.physics_world.clone());
     }
 
     fn slider_value(&self, env: &SceneEnvironment, param: SliderParam) -> f32 {
@@ -3103,7 +3115,6 @@ impl Game for AaaaInteractiveShowcase {
             scene_entities: Vec::new(),
             floating_optics: Vec::new(),
             dynamic_lights: Vec::new(),
-            physics_world: JoltWorld::new(),
             physics_orbs: Vec::new(),
             wall_aabbs: Vec::new(),
             tunnel_door_open: false,
@@ -3393,9 +3404,10 @@ impl Game for AaaaInteractiveShowcase {
             let dirs = [right, -right, up_v, -up_v, fwd, -fwd];
             let mut probe = ListenerRoomProbe::default();
             for (di, &dir) in dirs.iter().enumerate() {
-                if let Some(hit) =
-                    self.physics_world
-                        .cast_ray(ctx.environment.camera_eye, dir, 28.0)
+                if let Some(hit) = ctx
+                    .world
+                    .resource::<PhysicsWorld>()
+                    .and_then(|pw| pw.cast_ray(ctx.environment.camera_eye, dir, 28.0))
                 {
                     probe.wall_distances_m[di] = hit.distance;
                     probe.wall_materials[di] = AcousticMaterial::Stone;
@@ -3498,6 +3510,7 @@ impl Game for AaaaInteractiveShowcase {
             }
 
             let beacon_pos = Vec3::new(0.0, 1.65, -13.0);
+            let pw_opt = ctx.world.resource::<PhysicsWorld>();
             let prop = self.local_portal_graph.solve_propagation(
                 ctx.environment.camera_eye,
                 right,
@@ -3506,10 +3519,8 @@ impl Game for AaaaInteractiveShowcase {
                     let delta = d - o;
                     let dist = delta.length();
                     dist > 0.06
-                        && self
-                            .physics_world
-                            .cast_ray(o, delta / dist, dist - 0.03)
-                            .is_some()
+                        && pw_opt
+                            .is_some_and(|pw| pw.cast_ray(o, delta / dist, dist - 0.03).is_some())
                 },
             );
             let (az_primary, _) = monorok_audio::spatialize_emitter_3d(

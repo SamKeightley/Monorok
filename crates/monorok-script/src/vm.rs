@@ -9,7 +9,8 @@ use monorok_core::{RawHandle, Vec3};
 use monorok_ecs::{AudioEmitter, Transform, Velocity, World};
 use monorok_input::{ActionId, DeterministicInputFrame};
 use monorok_physics::{
-    world_inv_inertia_tensor, Aabb, JoltWorld, PhysicsBodyLink, PhysicsSyncBridge,
+    apply_ecs_angular_impulse, apply_ecs_linear_impulse, cast_ecs_ray_distance,
+    sweep_ecs_sphere_distance,
 };
 
 use crate::dap::DapDebugSession;
@@ -1270,29 +1271,7 @@ pub(crate) fn cast_world_ray_distance(
     dir: Vec3,
     max_d: f32,
 ) -> Option<f32> {
-    if let Some(jolt) = world.resource::<JoltWorld>() {
-        return jolt.cast_ray(origin, dir, max_d).map(|h| h.distance);
-    }
-    if let Some(bridge) = world.resource::<PhysicsSyncBridge>() {
-        return bridge.jolt.cast_ray(origin, dir, max_d).map(|h| h.distance);
-    }
-    let unit = dir.normalize_or_zero();
-    if unit == Vec3::ZERO || max_d <= 0.0 {
-        return None;
-    }
-    let mut best: Option<f32> = None;
-    let mut limit = max_d;
-    for (e, _) in world.physics_bodies.iter() {
-        let Some(tr) = world.transforms.get(e) else {
-            continue;
-        };
-        let aabb = Aabb::from_center_extents(tr.position, tr.scale * 0.5);
-        if let Some((t, _)) = aabb.cast_ray(origin, unit, limit) {
-            limit = t;
-            best = Some(t);
-        }
-    }
-    best
+    cast_ecs_ray_distance(world, origin, dir, max_d)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1575,18 +1554,7 @@ pub(crate) fn cast_world_sphere_distance(
     dir: Vec3,
     max_d: f32,
 ) -> Option<f32> {
-    if let Some(jolt) = world.resource::<JoltWorld>() {
-        return jolt
-            .sweep_sphere(origin, radius, dir, max_d)
-            .map(|h| h.distance);
-    }
-    if let Some(bridge) = world.resource::<PhysicsSyncBridge>() {
-        return bridge
-            .jolt
-            .sweep_sphere(origin, radius, dir, max_d)
-            .map(|h| h.distance);
-    }
-    cast_world_ray_distance(world, origin, dir, max_d)
+    sweep_ecs_sphere_distance(world, origin, radius, dir, max_d)
 }
 
 pub(crate) fn apply_entity_linear_impulse(
@@ -1594,32 +1562,7 @@ pub(crate) fn apply_entity_linear_impulse(
     entity: monorok_ecs::Entity,
     impulse: Vec3,
 ) -> bool {
-    if !world.is_alive(entity) {
-        return false;
-    }
-    if let Some(PhysicsBodyLink(handle)) = world.get_custom::<PhysicsBodyLink>(entity).copied() {
-        if let Some(jolt) = world.resource_mut::<JoltWorld>() {
-            if let Some(pos) = jolt.body(handle).map(|b| b.position) {
-                jolt.apply_impulse_at_point(handle, impulse, pos);
-                return true;
-            }
-        }
-        if let Some(bridge) = world.resource_mut::<PhysicsSyncBridge>() {
-            if let Some(pos) = bridge.jolt.body(handle).map(|b| b.position) {
-                bridge.jolt.apply_impulse_at_point(handle, impulse, pos);
-                return true;
-            }
-        }
-    }
-    let tick = world.tick;
-    let cur = world
-        .velocities
-        .get(entity)
-        .map_or(Vec3::ZERO, |v| v.linear);
-    world
-        .velocities
-        .insert_tracked(entity, Velocity::from_linear(cur + impulse), tick);
-    true
+    apply_ecs_linear_impulse(world, entity, impulse)
 }
 
 pub(crate) fn apply_entity_torque_impulse(
@@ -1627,36 +1570,7 @@ pub(crate) fn apply_entity_torque_impulse(
     entity: monorok_ecs::Entity,
     torque: Vec3,
 ) -> bool {
-    if !world.is_alive(entity) {
-        return false;
-    }
-    if let Some(PhysicsBodyLink(handle)) = world.get_custom::<PhysicsBodyLink>(entity).copied() {
-        if let Some(jolt) = world.resource_mut::<JoltWorld>() {
-            if let Some(b) = jolt.body_mut(handle) {
-                let iw = world_inv_inertia_tensor(b.orientation, b.inv_inertia_local);
-                b.angular_velocity = b
-                    .locked_axes
-                    .filter_angular(b.angular_velocity + iw.mul_vec3(torque));
-                b.sleeping = false;
-                return true;
-            }
-        }
-        if let Some(bridge) = world.resource_mut::<PhysicsSyncBridge>() {
-            if let Some(b) = bridge.jolt.body_mut(handle) {
-                let iw = world_inv_inertia_tensor(b.orientation, b.inv_inertia_local);
-                b.angular_velocity = b
-                    .locked_axes
-                    .filter_angular(b.angular_velocity + iw.mul_vec3(torque));
-                b.sleeping = false;
-                return true;
-            }
-        }
-    }
-    let tick = world.tick;
-    let mut vel = world.velocities.get(entity).copied().unwrap_or_default();
-    vel.angular_y += torque.y;
-    world.velocities.insert_tracked(entity, vel, tick);
-    true
+    apply_ecs_angular_impulse(world, entity, torque)
 }
 
 pub(crate) fn set_entity_audio_emitter(
