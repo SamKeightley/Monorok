@@ -698,6 +698,16 @@ impl<'w> EntityView<'w> {
     pub fn custom<T: Component>(self) -> Option<&'w T> {
         self.world.get_custom::<T>(self.entity)
     }
+
+    #[must_use]
+    pub fn get<T: Component>(self) -> Option<&'w T> {
+        self.world.get_custom::<T>(self.entity)
+    }
+
+    #[must_use]
+    pub fn contains<T: Component>(self) -> bool {
+        self.world.contains_custom::<T>(self.entity)
+    }
 }
 
 // ============================================================================
@@ -898,6 +908,50 @@ impl World {
             .downcast_ref::<SparseSet<T>>()
     }
 
+    #[must_use]
+    pub fn custom_column_mut<T: Component>(&mut self) -> Option<&mut SparseSet<T>> {
+        self.custom_columns
+            .get_mut(&TypeId::of::<T>())?
+            .as_any_mut()
+            .downcast_mut::<SparseSet<T>>()
+    }
+
+    #[must_use]
+    pub fn contains_custom<T: Component>(&self, entity: Entity) -> bool {
+        self.get_custom::<T>(entity).is_some()
+    }
+
+    /// Removes and returns custom component `T` from `entity`, if present.
+    pub fn remove_custom<T: Component>(&mut self, entity: Entity) -> Option<T> {
+        let col = self.custom_columns.get_mut(&TypeId::of::<T>())?;
+        col.as_any_mut()
+            .downcast_mut::<SparseSet<T>>()?
+            .remove(entity)
+    }
+
+    /// Despawns all entities and resets entity allocator indices while preserving singleton
+    /// resources and registered reflection metadata.
+    pub fn clear_entities(&mut self) {
+        self.generations.clear();
+        self.alive.clear();
+        self.free_indices.clear();
+        self.live_count = 0;
+        self.stable_ids.clear();
+        self.entity_stable_ids = SparseSet::new();
+        self.transforms = SparseSet::new();
+        self.previous_transforms = SparseSet::new();
+        self.world_positions_64 = SparseSet::new();
+        self.velocities = SparseSet::new();
+        self.physics_bodies = SparseSet::new();
+        self.renderables = SparseSet::new();
+        self.audio_emitters = SparseSet::new();
+        self.point_lights = SparseSet::new();
+        self.spot_lights = SparseSet::new();
+        self.parents = SparseSet::new();
+        self.children = SparseSet::new();
+        self.custom_columns.clear();
+    }
+
     /// Computes interpolated visual transform for `entity` at `alpha` in `[0.0, 1.0]` (`PHY-003`).
     #[must_use]
     pub fn interpolated_transform(&self, entity: Entity, alpha: f32) -> Option<Transform> {
@@ -1014,14 +1068,35 @@ impl World {
         self.resources.insert(resource);
     }
 
+    /// Inserts `R::default()` if singleton resource `R` is not yet registered (`ENT-008`).
+    pub fn init_resource<R: Resource + Default>(&mut self) {
+        if self.resources.get::<R>().is_none() {
+            self.resources.insert(R::default());
+        }
+    }
+
     #[must_use]
     pub fn resource<R: Resource>(&self) -> Option<&R> {
         self.resources.get::<R>()
     }
 
     #[must_use]
+    pub fn get_resource<R: Resource>(&self) -> Option<&R> {
+        self.resources.get::<R>()
+    }
+
+    #[must_use]
     pub fn resource_mut<R: Resource>(&mut self) -> Option<&mut R> {
         self.resources.get_mut::<R>()
+    }
+
+    #[must_use]
+    pub fn get_resource_mut<R: Resource>(&mut self) -> Option<&mut R> {
+        self.resources.get_mut::<R>()
+    }
+
+    pub fn remove_resource<R: Resource>(&mut self) -> Option<R> {
+        self.resources.remove::<R>()
     }
 
     /// Emits a frame event `E` into the double-buffered [`EventBus`] (`ENT-008`).

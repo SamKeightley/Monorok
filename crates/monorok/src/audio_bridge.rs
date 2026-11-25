@@ -235,6 +235,16 @@ impl LiveAudioBridge {
         AudioClipId(id)
     }
 
+    /// Replaces the PCM buffer of an existing [`AudioClipId`] slot in place (for streaming/swapping
+    /// music tracks or FMV audio without growing the clip bank).
+    pub fn replace_mono_clip(&mut self, id: AudioClipId, mono_pcm: Vec<f32>) -> bool {
+        let Some(slot) = self.sfx_bank.get_mut(usize::from(id.0)) else {
+            return false;
+        };
+        *slot = mono_pcm;
+        true
+    }
+
     /// Queues a one-shot 2D or 3D spatial sound effect to be spawned on the next audio step.
     pub fn queue_one_shot(&mut self, cmd: OneShotAudioCmd) {
         self.one_shot_queue.push(cmd);

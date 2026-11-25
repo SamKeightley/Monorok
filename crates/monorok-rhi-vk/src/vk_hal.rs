@@ -1028,6 +1028,10 @@ pub(crate) mod imp {
         pub(crate) extent: VkExtent2D,
         pub(crate) acquire_fence: VkFence,
         pub(crate) render_done_semaphores: Vec<VkSemaphore>,
+        pub(crate) present_stage_buf: VkBuffer,
+        pub(crate) present_stage_mem: VkDeviceMemory,
+        pub(crate) present_stage_mapped: usize,
+        pub(crate) present_stage_cap: usize,
     }
 
     pub(crate) struct VulkanHardwareRuntime {
@@ -2185,6 +2189,15 @@ pub(crate) mod imp {
                     if sc.acquire_fence != 0 {
                         (self.dev_fns.destroy_fence)(self.device, sc.acquire_fence, null());
                     }
+                    if sc.present_stage_mapped != 0 {
+                        (self.dev_fns.unmap_memory)(self.device, sc.present_stage_mem);
+                    }
+                    if sc.present_stage_buf != 0 {
+                        (self.dev_fns.destroy_buffer)(self.device, sc.present_stage_buf, null());
+                    }
+                    if sc.present_stage_mem != 0 {
+                        (self.dev_fns.free_memory)(self.device, sc.present_stage_mem, null());
+                    }
                     if let Some(destroy_sc) = self.dev_fns.destroy_swapchain_khr {
                         destroy_sc(self.device, sc.swapchain, null());
                     }
@@ -2402,6 +2415,14 @@ pub(crate) mod imp {
                 render_done_semaphores.push(s);
             }
 
+            let stage_cap = (u64::from(extent.width) * u64::from(extent.height) * 4).max(64);
+            let (present_stage_buf, present_stage_mem, present_stage_mapped, _) = self
+                .create_persistent_mapped_buffer(
+                    stage_cap,
+                    crate::vk_rt::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    None,
+                )?;
+
             self.swapchain = Some(SwapchainState {
                 surface,
                 swapchain,
@@ -2410,6 +2431,10 @@ pub(crate) mod imp {
                 extent,
                 acquire_fence,
                 render_done_semaphores,
+                present_stage_buf,
+                present_stage_mem,
+                present_stage_mapped,
+                present_stage_cap: stage_cap as usize,
             });
             Ok(())
         }
@@ -3141,6 +3166,17 @@ mod imp {
             _src_w: u32,
             _src_h: u32,
             _rgba8: &[u8],
+            next_timeline_value: u64,
+        ) -> Result<u64, RhiError> {
+            Ok(next_timeline_value)
+        }
+
+        pub(crate) fn present_rgba8_letterboxed(
+            &mut self,
+            _src_w: u32,
+            _src_h: u32,
+            _rgba8: &[u8],
+            _dst_rect: Option<[u32; 4]>,
             next_timeline_value: u64,
         ) -> Result<u64, RhiError> {
             Ok(next_timeline_value)

@@ -15,16 +15,80 @@ use monorok_core::{Fnv64Hasher, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeyCode {
-    KeyW,
     KeyA,
-    KeyS,
+    KeyB,
+    KeyC,
     KeyD,
     KeyE,
     KeyF,
+    KeyG,
+    KeyH,
+    KeyI,
+    KeyJ,
+    KeyK,
+    KeyL,
+    KeyM,
+    KeyN,
+    KeyO,
+    KeyP,
     KeyQ,
+    KeyR,
+    KeyS,
+    KeyT,
+    KeyU,
+    KeyV,
+    KeyW,
+    KeyX,
+    KeyY,
+    KeyZ,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Insert,
+    Delete,
+    Backspace,
+    Tab,
+    Enter,
     Space,
     ShiftLeft,
+    ShiftRight,
     ControlLeft,
+    ControlRight,
+    AltLeft,
+    AltRight,
+    Minus,
+    Equal,
+    BracketLeft,
+    BracketRight,
+    Slash,
+    Backquote,
     Escape,
 }
 
@@ -98,6 +162,7 @@ pub struct RawInputState {
     pub mouse_delta: (f32, f32),
     pub cursor_position: (f32, f32),
     pub cursor_uv: (f32, f32),
+    pub cursor_inside: bool,
     pub mouse_wheel_y: f32,
     pub gamepad_axes: BTreeMap<GamepadAxis, f32>,
     events: Vec<InputEvent>,
@@ -158,10 +223,18 @@ impl RawInputState {
     /// Updates client-space cursor coordinates `(x, y)` and normalized `[0, 1]` `cursor_uv` (`PLAT-002`, `TOOL-003`).
     pub fn set_cursor_position(&mut self, x: f32, y: f32, client_width: u32, client_height: u32) {
         self.cursor_position = (x, y);
-        let u = (x / (client_width.max(1) as f32)).clamp(0.0, 1.0);
-        let v = (y / (client_height.max(1) as f32)).clamp(0.0, 1.0);
+        let cw = client_width.max(1) as f32;
+        let ch = client_height.max(1) as f32;
+        self.cursor_inside = x >= 0.0 && y >= 0.0 && x < cw && y < ch;
+        let u = (x / cw).clamp(0.0, 1.0);
+        let v = (y / ch).clamp(0.0, 1.0);
         self.cursor_uv = (u, v);
         self.events.push(InputEvent::CursorMoved { x, y });
+    }
+
+    /// Marks the OS cursor as having left the client window rect (`WM_MOUSELEAVE`).
+    pub fn set_cursor_outside(&mut self) {
+        self.cursor_inside = false;
     }
 
     pub fn add_mouse_wheel(&mut self, wheel_y: f32) {

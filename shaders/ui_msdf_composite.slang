@@ -61,6 +61,10 @@ Texture2D<float4> gSpriteAtlas;
 [[vk::binding(7, 0)]]
 RWStructuredBuffer<uint> gUiTileBins;
 
+// Optional dynamic `RGBA8` HUD / Split-Screen overlay (`[0]=ovW, [1]=ovH, [2]=dstX, [3]=dstY, [4]=dstW, [5]=dstH, [6]=flags, [7]=pad, [8..]=pixels`).
+[[vk::binding(8, 0)]]
+StructuredBuffer<uint> gOverlayRgba;
+
 float sdRoundedRect(float2 p, float2 rectPos, float2 rectSize, float radius)
 {
     float2 halfSize = max(rectSize * 0.5, float2(0.5, 0.5));
@@ -316,24 +320,57 @@ void csCompositeUiSpritesAndMsdf(
     uint tileIdx = groupId.y * tilesX + groupId.x;
     uint baseOff = tileIdx * UI_BIN_STRIDE;
     uint hdr = gUiTileBins[baseOff];
+    uint ovW = gOverlayRgba[0];
 
-    // Fast-path: 0 overlapping UI quads/sprites/glyphs in this 16×16 tile -> zero VRAM read/write!
-    if (hdr == 0u)
+    // Fast-path: 0 overlapping UI quads/sprites/glyphs and no active RGBA8 overlay -> zero VRAM read/write!
+    if (hdr == 0u && ovW == 0u)
     {
         return;
     }
 
     bool bgraSwizzle = (u.quadCount & 0x80000000u) != 0u;
-    uint tilePxDiv16 = (u.quadCount >> 24u) & 0x7Fu;
-    uint spriteTilePx = (tilePxDiv16 > 0u) ? (tilePxDiv16 * 16u) : 256u;
-    uint totalQuads = u.quadCount & 0x00FFFFFFu;
-
-    uint spriteTexW = 64u;
-    uint spriteTexH = 64u;
-    gSpriteAtlas.GetDimensions(spriteTexW, spriteTexH);
-
     uint pxIdx = py * u.width + px;
-    float2 p = float2(float(px) + 0.5, float(py) + 0.5);
+
+    uint ovH = 0u;
+    uint dstX = 0u;
+    uint dstY = 0u;
+    uint dstW = 0u;
+    uint dstH = 0u;
+    uint ovFlags = 0u;
+    bool inOverlayDst = false;
+    bool inOverlayLetterbox = false;
+    uint ovPacked = 0u;
+
+    if (ovW > 0u)
+    {
+        ovH = gOverlayRgba[1];
+        dstX = gOverlayRgba[2];
+        dstY = gOverlayRgba[3];
+        dstW = gOverlayRgba[4];
+        dstH = gOverlayRgba[5];
+        ovFlags = gOverlayRgba[6];
+        if (px >= dstX && py >= dstY && px < dstX + dstW && py < dstY + dstH && dstW > 0u && dstH > 0u && ovH > 0u)
+        {
+            uint ox = min(((px - dstX) * ovW) / dstW, ovW - 1u);
+            uint oy = min(((py - dstY) * ovH) / dstH, ovH - 1u);
+            ovPacked = gOverlayRgba[8u + oy * ovW + ox];
+            inOverlayDst = ((ovPacked >> 24u) & 0xFFu) > 0u;
+        }
+        else if ((ovFlags & 1u) != 0u)
+        {
+            inOverlayLetterbox = true;
+        }
+        if (hdr == 0u && !inOverlayDst && !inOverlayLetterbox)
+        {
+            return;
+        }
+    }
+
+    if (hdr == 0u && inOverlayLetterbox)
+    {
+        gRgba8Target[pxIdx] = 0xFF000000u;
+        return;
+    }
 
     uint packedIn = gRgba8Target[pxIdx];
     float c0 = float(packedIn & 0xFFu) / 255.0;
@@ -341,38 +378,65 @@ void csCompositeUiSpritesAndMsdf(
     float c2 = float((packedIn >> 16u) & 0xFFu) / 255.0;
     float3 rgb = bgraSwizzle ? float3(c2, c1, c0) : float3(c0, c1, c2);
 
-    if ((hdr & UI_FLAG_QUAD_OVERFLOW) != 0u)
+    if (hdr != 0u)
     {
-        for (uint qi = 0u; qi < totalQuads; ++qi)
+        uint tilePxDiv16 = (u.quadCount >> 24u) & 0x7Fu;
+        uint spriteTilePx = (tilePxDiv16 > 0u) ? (tilePxDiv16 * 16u) : 256u;
+        uint totalQuads = u.quadCount & 0x00FFFFFFu;
+
+        uint spriteTexW = 64u;
+        uint spriteTexH = 64u;
+        gSpriteAtlas.GetDimensions(spriteTexW, spriteTexH);
+        float2 p = float2(float(px) + 0.5, float(py) + 0.5);
+
+        if ((hdr & UI_FLAG_QUAD_OVERFLOW) != 0u)
         {
-            shadeOneQuad(gQuads[qi], p, spriteTexW, spriteTilePx, rgb);
+            for (uint qi = 0u; qi < totalQuads; ++qi)
+            {
+                shadeOneQuad(gQuads[qi], p, spriteTexW, spriteTilePx, rgb);
+            }
         }
-    }
-    else
-    {
-        uint qCount = hdr & 0x3FFFu;
-        for (uint slot = 0u; slot < qCount; ++slot)
+        else
         {
-            uint qi = gUiTileBins[baseOff + 1u + slot];
-            shadeOneQuad(gQuads[qi], p, spriteTexW, spriteTilePx, rgb);
+            uint qCount = hdr & 0x3FFFu;
+            for (uint slot = 0u; slot < qCount; ++slot)
+            {
+                uint qi = gUiTileBins[baseOff + 1u + slot];
+                shadeOneQuad(gQuads[qi], p, spriteTexW, spriteTilePx, rgb);
+            }
+        }
+
+        if ((hdr & UI_FLAG_GLYPH_OVERFLOW) != 0u)
+        {
+            for (uint gi = 0u; gi < u.glyphCount; ++gi)
+            {
+                shadeOneGlyph(gGlyphs[gi], p, rgb);
+            }
+        }
+        else
+        {
+            uint gCount = (hdr >> 15u) & 0x3FFFu;
+            for (uint slot = 0u; slot < gCount; ++slot)
+            {
+                uint gi = gUiTileBins[baseOff + 1u + UI_MAX_BIN_QUADS + slot];
+                shadeOneGlyph(gGlyphs[gi], p, rgb);
+            }
         }
     }
 
-    if ((hdr & UI_FLAG_GLYPH_OVERFLOW) != 0u)
+    if (inOverlayLetterbox)
     {
-        for (uint gi = 0u; gi < u.glyphCount; ++gi)
-        {
-            shadeOneGlyph(gGlyphs[gi], p, rgb);
-        }
+        rgb = float3(0.0, 0.0, 0.0);
     }
-    else
+    else if (inOverlayDst)
     {
-        uint gCount = (hdr >> 15u) & 0x3FFFu;
-        for (uint slot = 0u; slot < gCount; ++slot)
-        {
-            uint gi = gUiTileBins[baseOff + 1u + UI_MAX_BIN_QUADS + slot];
-            shadeOneGlyph(gGlyphs[gi], p, rgb);
-        }
+        float4 ovCol = float4(
+            float(ovPacked & 0xFFu) / 255.0,
+            float((ovPacked >> 8u) & 0xFFu) / 255.0,
+            float((ovPacked >> 16u) & 0xFFu) / 255.0,
+            float((ovPacked >> 24u) & 0xFFu) / 255.0
+        );
+        rgb = blendOver(rgb, ovCol);
     }
 
     uint r8 = uint(round(clamp(rgb.r, 0.0, 1.0) * 255.0));

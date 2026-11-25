@@ -33,16 +33,25 @@ mod imp {
     const CS_VREDRAW: Uint = 0x0001;
     const WS_OVERLAPPEDWINDOW: Dword = 0x00CF_0000;
     const WS_POPUP: Dword = 0x8000_0000;
+    const WS_VISIBLE: Dword = 0x1000_0000;
     const CW_USEDEFAULT: i32 = -2_147_483_648;
     const SW_SHOW: i32 = 5;
     const PM_REMOVE: Uint = 0x0001;
+    const GWL_STYLE: i32 = -16;
     const GWLP_USERDATA: i32 = -21;
     const IDC_ARROW: *const u16 = 32_512 as *const u16;
+    const HTCLIENT: usize = 1;
+    const TME_LEAVE: Dword = 0x0000_0002;
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    const SWP_NOZORDER: Uint = 0x0004;
+    const SWP_FRAMECHANGED: Uint = 0x0020;
 
     const WM_DESTROY: Uint = 0x0002;
     const WM_SIZE: Uint = 0x0005;
     const WM_CLOSE: Uint = 0x0010;
     const WM_QUIT: Uint = 0x0012;
+    const WM_SETCURSOR: Uint = 0x0020;
     const WM_INPUT: Uint = 0x00FF;
     const WM_KEYDOWN: Uint = 0x0100;
     const WM_KEYUP: Uint = 0x0101;
@@ -57,6 +66,7 @@ mod imp {
     const WM_MBUTTONDOWN: Uint = 0x0207;
     const WM_MBUTTONUP: Uint = 0x0208;
     const WM_MOUSEWHEEL: Uint = 0x020A;
+    const WM_MOUSELEAVE: Uint = 0x02A3;
     const WM_DPICHANGED: Uint = 0x02E0;
 
     const RID_INPUT: Uint = 0x1000_0003;
@@ -117,6 +127,14 @@ mod imp {
         time: Dword,
         pt: Point,
         l_private: Dword,
+    }
+
+    #[repr(C)]
+    struct TrackMouseEventDesc {
+        cb_size: Dword,
+        dw_flags: Dword,
+        hwnd_track: Hwnd,
+        dw_hover_time: Dword,
     }
 
     #[repr(C)]
@@ -235,6 +253,19 @@ mod imp {
         fn ClientToScreen(h_wnd: Hwnd, lp_point: *mut Point) -> Bool;
         fn ClipCursor(lp_rect: *const Rect) -> Bool;
         fn ShowCursor(b_show: Bool) -> i32;
+        fn SetCursor(h_cursor: Hcursor) -> Hcursor;
+        fn TrackMouseEvent(lp_event_track: *mut TrackMouseEventDesc) -> Bool;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn GetWindowRect(h_wnd: Hwnd, lp_rect: *mut Rect) -> Bool;
+        fn SetWindowPos(
+            h_wnd: Hwnd,
+            h_wnd_insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: Uint,
+        ) -> Bool;
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -243,6 +274,7 @@ mod imp {
         KeyUp(KeyCode),
         Char(char),
         CursorPos(f32, f32),
+        CursorLeft,
         MouseDown(MouseButton),
         MouseUp(MouseButton),
         MouseDelta(f32, f32),
@@ -260,6 +292,8 @@ mod imp {
         height: u32,
         dpi_scale_percent: u16,
         close_requested: bool,
+        cursor_visible: bool,
+        tracking_mouse_leave: bool,
         events: Vec<QueuedEvent>,
     }
 
@@ -267,18 +301,83 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn map_vk_to_keycode(vk: usize) -> Option<KeyCode> {
         match vk {
-            0x57 => Some(KeyCode::KeyW),
             0x41 => Some(KeyCode::KeyA),
-            0x53 => Some(KeyCode::KeyS),
+            0x42 => Some(KeyCode::KeyB),
+            0x43 => Some(KeyCode::KeyC),
             0x44 => Some(KeyCode::KeyD),
             0x45 => Some(KeyCode::KeyE),
             0x46 => Some(KeyCode::KeyF),
+            0x47 => Some(KeyCode::KeyG),
+            0x48 => Some(KeyCode::KeyH),
+            0x49 => Some(KeyCode::KeyI),
+            0x4A => Some(KeyCode::KeyJ),
+            0x4B => Some(KeyCode::KeyK),
+            0x4C => Some(KeyCode::KeyL),
+            0x4D => Some(KeyCode::KeyM),
+            0x4E => Some(KeyCode::KeyN),
+            0x4F => Some(KeyCode::KeyO),
+            0x50 => Some(KeyCode::KeyP),
             0x51 => Some(KeyCode::KeyQ),
+            0x52 => Some(KeyCode::KeyR),
+            0x53 => Some(KeyCode::KeyS),
+            0x54 => Some(KeyCode::KeyT),
+            0x55 => Some(KeyCode::KeyU),
+            0x56 => Some(KeyCode::KeyV),
+            0x57 => Some(KeyCode::KeyW),
+            0x58 => Some(KeyCode::KeyX),
+            0x59 => Some(KeyCode::KeyY),
+            0x5A => Some(KeyCode::KeyZ),
+            0x30 | 0x60 => Some(KeyCode::Digit0),
+            0x31 | 0x61 => Some(KeyCode::Digit1),
+            0x32 | 0x62 => Some(KeyCode::Digit2),
+            0x33 | 0x63 => Some(KeyCode::Digit3),
+            0x34 | 0x64 => Some(KeyCode::Digit4),
+            0x35 | 0x65 => Some(KeyCode::Digit5),
+            0x36 | 0x66 => Some(KeyCode::Digit6),
+            0x37 | 0x67 => Some(KeyCode::Digit7),
+            0x38 | 0x68 => Some(KeyCode::Digit8),
+            0x39 | 0x69 => Some(KeyCode::Digit9),
+            0x70 => Some(KeyCode::F1),
+            0x71 => Some(KeyCode::F2),
+            0x72 => Some(KeyCode::F3),
+            0x73 => Some(KeyCode::F4),
+            0x74 => Some(KeyCode::F5),
+            0x75 => Some(KeyCode::F6),
+            0x76 => Some(KeyCode::F7),
+            0x77 => Some(KeyCode::F8),
+            0x78 => Some(KeyCode::F9),
+            0x79 => Some(KeyCode::F10),
+            0x7A => Some(KeyCode::F11),
+            0x7B => Some(KeyCode::F12),
+            0x26 => Some(KeyCode::ArrowUp),
+            0x28 => Some(KeyCode::ArrowDown),
+            0x25 => Some(KeyCode::ArrowLeft),
+            0x27 => Some(KeyCode::ArrowRight),
+            0x24 => Some(KeyCode::Home),
+            0x23 => Some(KeyCode::End),
+            0x21 => Some(KeyCode::PageUp),
+            0x22 => Some(KeyCode::PageDown),
+            0x2D => Some(KeyCode::Insert),
+            0x2E => Some(KeyCode::Delete),
+            0x08 => Some(KeyCode::Backspace),
+            0x09 => Some(KeyCode::Tab),
+            0x0D => Some(KeyCode::Enter),
             0x20 => Some(KeyCode::Space),
             0x10 | 0xA0 => Some(KeyCode::ShiftLeft),
+            0xA1 => Some(KeyCode::ShiftRight),
             0x11 | 0xA2 => Some(KeyCode::ControlLeft),
+            0xA3 => Some(KeyCode::ControlRight),
+            0x12 | 0xA4 => Some(KeyCode::AltLeft),
+            0xA5 => Some(KeyCode::AltRight),
+            0xBD | 0x6D => Some(KeyCode::Minus),
+            0xBB | 0x6B => Some(KeyCode::Equal),
+            0xDB => Some(KeyCode::BracketLeft),
+            0xDD => Some(KeyCode::BracketRight),
+            0xBF | 0x6F => Some(KeyCode::Slash),
+            0xC0 => Some(KeyCode::Backquote),
             0x1B => Some(KeyCode::Escape),
             _ => None,
         }
@@ -385,6 +484,15 @@ mod imp {
                     }
                     return 0;
                 }
+                WM_SETCURSOR => {
+                    if !state.cursor_visible && (l_param as usize & 0xFFFF) == HTCLIENT {
+                        // SAFETY: Hides the OS cursor inside the client area so custom software/GPU cursors render cleanly.
+                        unsafe {
+                            let _ = SetCursor(0);
+                        }
+                        return 1;
+                    }
+                }
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     if let Some(kc) = map_vk_to_keycode(w_param) {
                         state.events.push(QueuedEvent::KeyDown(kc));
@@ -406,8 +514,26 @@ mod imp {
                     return 0;
                 }
                 WM_MOUSEMOVE => {
+                    if !state.tracking_mouse_leave {
+                        let mut tme = TrackMouseEventDesc {
+                            cb_size: size_of::<TrackMouseEventDesc>() as Dword,
+                            dw_flags: TME_LEAVE,
+                            hwnd_track: hwnd,
+                            dw_hover_time: 0,
+                        };
+                        // SAFETY: `tme` is a valid stack `TRACKMOUSEEVENT` requesting `WM_MOUSELEAVE` for `hwnd`.
+                        unsafe {
+                            let _ = TrackMouseEvent(addr_of_mut!(tme));
+                        }
+                        state.tracking_mouse_leave = true;
+                    }
                     let (cx, cy) = decode_mouse_lparam(l_param);
                     state.events.push(QueuedEvent::CursorPos(cx, cy));
+                    return 0;
+                }
+                WM_MOUSELEAVE => {
+                    state.tracking_mouse_leave = false;
+                    state.events.push(QueuedEvent::CursorLeft);
                     return 0;
                 }
                 WM_LBUTTONDOWN => {
@@ -568,11 +694,14 @@ mod imp {
         xinput: XInputLoader,
         visible: bool,
         cursor_locked: bool,
+        borderless_fullscreen: bool,
+        windowed_rect: Rect,
     }
 
     static REGISTER_CLASS: Once = Once::new();
 
     impl PlatformWindowInner {
+        #[allow(clippy::too_many_lines)]
         pub(super) fn create(config: &WindowConfig, visible: bool) -> Result<Self, String> {
             enable_per_monitor_dpi_v2();
             // SAFETY: Passing `null()` returns the current process `HINSTANCE`.
@@ -646,6 +775,8 @@ mod imp {
                 height: config.height.max(64),
                 dpi_scale_percent,
                 close_requested: false,
+                cursor_visible: true,
+                tracking_mouse_leave: false,
                 events: Vec::with_capacity(32),
             });
             let state_ptr = Box::into_raw(cb_state);
@@ -669,9 +800,26 @@ mod imp {
                 );
             }
 
+            let mut windowed_rect = Rect {
+                left: 100,
+                top: 100,
+                right: 100 + (rect.right - rect.left),
+                bottom: 100 + (rect.bottom - rect.top),
+            };
+            // SAFETY: Queries initial window bounds for `hwnd`.
+            unsafe {
+                let _ = GetWindowRect(hwnd, addr_of_mut!(windowed_rect));
+            }
+
             if visible {
                 // SAFETY: `hwnd` is a valid window handle.
                 unsafe {
+                    if config.borderless_fullscreen {
+                        let sw = GetSystemMetrics(SM_CXSCREEN).max(64);
+                        let sh = GetSystemMetrics(SM_CYSCREEN).max(64);
+                        let _ =
+                            SetWindowPos(hwnd, 0, 0, 0, sw, sh, SWP_NOZORDER | SWP_FRAMECHANGED);
+                    }
                     let _ = ShowWindow(hwnd, SW_SHOW);
                 }
             }
@@ -683,6 +831,8 @@ mod imp {
                 xinput: XInputLoader::load(),
                 visible,
                 cursor_locked: false,
+                borderless_fullscreen: config.borderless_fullscreen,
+                windowed_rect,
             })
         }
 
@@ -730,6 +880,75 @@ mod imp {
                         let _ = ClipCursor(null());
                         let _ = ShowCursor(1);
                     }
+                }
+            }
+        }
+
+        pub(super) fn is_cursor_visible(&self) -> bool {
+            // SAFETY: `self.state_ptr` is valid for the lifetime of `self`.
+            let s = unsafe { &*self.state_ptr };
+            s.cursor_visible
+        }
+
+        pub(super) fn set_cursor_visible(&mut self, visible: bool) {
+            // SAFETY: `self.state_ptr` is valid for the lifetime of `self`.
+            let s = unsafe { &mut *self.state_ptr };
+            if s.cursor_visible == visible {
+                return;
+            }
+            s.cursor_visible = visible;
+            if self.visible && self.hwnd != 0 {
+                // SAFETY: Updates cursor immediately on visible interactive windows without touching global ShowCursor reference count.
+                unsafe {
+                    if visible {
+                        let arrow = LoadCursorW(0, IDC_ARROW);
+                        let _ = SetCursor(arrow);
+                    } else {
+                        let _ = SetCursor(0);
+                    }
+                }
+            }
+        }
+
+        pub(super) const fn is_borderless_fullscreen(&self) -> bool {
+            self.borderless_fullscreen
+        }
+
+        pub(super) fn set_borderless_fullscreen(&mut self, fullscreen: bool) {
+            if self.borderless_fullscreen == fullscreen || self.hwnd == 0 {
+                return;
+            }
+            self.borderless_fullscreen = fullscreen;
+            if !self.visible {
+                return;
+            }
+            // SAFETY: Toggles `WS_POPUP` vs `WS_OVERLAPPEDWINDOW` and repositions `self.hwnd` cleanly.
+            unsafe {
+                if fullscreen {
+                    let _ = GetWindowRect(self.hwnd, addr_of_mut!(self.windowed_rect));
+                    let sw = GetSystemMetrics(SM_CXSCREEN).max(64);
+                    let sh = GetSystemMetrics(SM_CYSCREEN).max(64);
+                    let _ =
+                        SetWindowLongPtrW(self.hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
+                    let _ =
+                        SetWindowPos(self.hwnd, 0, 0, 0, sw, sh, SWP_NOZORDER | SWP_FRAMECHANGED);
+                } else {
+                    let _ = SetWindowLongPtrW(
+                        self.hwnd,
+                        GWL_STYLE,
+                        (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize,
+                    );
+                    let w = (self.windowed_rect.right - self.windowed_rect.left).max(320);
+                    let h = (self.windowed_rect.bottom - self.windowed_rect.top).max(200);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        0,
+                        self.windowed_rect.left,
+                        self.windowed_rect.top,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_FRAMECHANGED,
+                    );
                 }
             }
         }
@@ -823,6 +1042,7 @@ mod imp {
                     QueuedEvent::KeyUp(k) => out_input.release_key(k),
                     QueuedEvent::Char(c) => out_input.push_text_input(c),
                     QueuedEvent::CursorPos(cx, cy) => out_input.set_cursor_position(cx, cy, cw, ch),
+                    QueuedEvent::CursorLeft => out_input.set_cursor_outside(),
                     QueuedEvent::MouseDown(b) => out_input.press_mouse_button(b),
                     QueuedEvent::MouseUp(b) => out_input.release_mouse_button(b),
                     QueuedEvent::MouseDelta(dx, dy) => out_input.add_mouse_delta(dx, dy),
@@ -874,6 +1094,8 @@ mod imp {
         dpi_scale_percent: u16,
         close_requested: bool,
         cursor_locked: bool,
+        cursor_visible: bool,
+        borderless_fullscreen: bool,
         synthetic_keys: Vec<u16>,
         synthetic_chars: Vec<char>,
         synthetic_clicks: Vec<(i16, i16)>,
@@ -887,6 +1109,8 @@ mod imp {
                 dpi_scale_percent: config.dpi_scale_percent.max(100),
                 close_requested: false,
                 cursor_locked: false,
+                cursor_visible: true,
+                borderless_fullscreen: config.borderless_fullscreen,
                 synthetic_keys: Vec::new(),
                 synthetic_chars: Vec::new(),
                 synthetic_clicks: Vec::new(),
@@ -899,6 +1123,22 @@ mod imp {
 
         pub(super) fn set_cursor_locked(&mut self, locked: bool) {
             self.cursor_locked = locked;
+        }
+
+        pub(super) const fn is_cursor_visible(&self) -> bool {
+            self.cursor_visible
+        }
+
+        pub(super) fn set_cursor_visible(&mut self, visible: bool) {
+            self.cursor_visible = visible;
+        }
+
+        pub(super) const fn is_borderless_fullscreen(&self) -> bool {
+            self.borderless_fullscreen
+        }
+
+        pub(super) fn set_borderless_fullscreen(&mut self, fullscreen: bool) {
+            self.borderless_fullscreen = fullscreen;
         }
 
         pub(super) fn set_title(&self, _title: &str) {}
@@ -1020,6 +1260,26 @@ impl Win32Window {
     #[must_use]
     pub fn is_cursor_locked(&self) -> bool {
         self.inner.is_cursor_locked()
+    }
+
+    /// Hides or shows the OS cursor inside the client area without locking mouse movement (for RTS/custom cursors).
+    pub fn set_cursor_visible(&mut self, visible: bool) {
+        self.inner.set_cursor_visible(visible);
+    }
+
+    #[must_use]
+    pub fn is_cursor_visible(&self) -> bool {
+        self.inner.is_cursor_visible()
+    }
+
+    /// Toggles borderless fullscreen mode (`Alt+Enter`) at runtime.
+    pub fn set_borderless_fullscreen(&mut self, fullscreen: bool) {
+        self.inner.set_borderless_fullscreen(fullscreen);
+    }
+
+    #[must_use]
+    pub fn is_borderless_fullscreen(&self) -> bool {
+        self.inner.is_borderless_fullscreen()
     }
 
     /// Updates the OS window title bar text dynamically at runtime.

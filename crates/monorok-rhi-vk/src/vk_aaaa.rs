@@ -42,8 +42,9 @@ use crate::vk_hal::imp::{
     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHADER_STAGE_COMPUTE_BIT, VK_SUCCESS,
 };
 use crate::vk_persistent_rt::{
-    build_persistent_blas_ex, compile_cached_pso, upload_mipmapped_rgba8_sampled_atlas,
-    upload_rgba8_sampled_atlas, CachedComputePso, PersistentBlasEntry,
+    build_persistent_blas_ex, compile_cached_pso, update_mipmapped_rgba8_atlas_tile,
+    upload_mipmapped_rgba8_sampled_atlas, upload_rgba8_sampled_atlas, CachedComputePso,
+    PersistentBlasEntry,
 };
 use crate::vk_rt::{
     inverse_transpose_3x3_rows, GpuRtInstanceMeta, GpuRtPackedVertex, VkAccelerationStructureKHR,
@@ -78,6 +79,7 @@ const MAX_RING_LIGHTS: usize = 256;
 const MAX_RING_STAMPS: usize = 64;
 const MAX_RING_UI_QUADS: usize = 4_096;
 const MAX_RING_UI_GLYPHS: usize = 16_384;
+const MAX_RING_OVERLAY_BYTES: usize = 32 + 1_920 * 1_080 * 4;
 
 /// Creation parameters for [`VulkanAaaaPipeline`].
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +113,18 @@ pub struct AaaaPipelineInitDesc<'a> {
     pub msdf_atlas_rgba8: &'a [u8],
 }
 
+/// Dynamic `RGBA8` HUD / Split-Screen overlay composited directly on GPU in Pass 3.
+#[derive(Clone, Copy, Debug)]
+pub struct AaaaOverlayDesc<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Target viewport rectangle `[x, y, width, height]` in swapchain/render pixels.
+    pub dst_rect: [u32; 4],
+    /// When `true`, pixels outside `dst_rect` are cleared to solid black (`4:3 CRT` pillarbox/letterbox).
+    pub letterbox_bars: bool,
+    pub rgba8: &'a [u8],
+}
+
 /// Per-frame render + physics stamps + UI/sprite composite + zero-copy presentation inputs.
 #[derive(Clone, Copy, Debug)]
 pub struct AaaaFrameDesc<'a> {
@@ -122,6 +136,7 @@ pub struct AaaaFrameDesc<'a> {
     pub ui_quads_bytes: &'a [u8],
     pub ui_glyph_count: u32,
     pub ui_glyphs_bytes: &'a [u8],
+    pub overlay_rgba: Option<AaaaOverlayDesc<'a>>,
     pub present_to_swapchain: bool,
     pub readback_rgba: bool,
 }
@@ -136,12 +151,19 @@ struct PersistentUploadBuf {
 
 impl PersistentUploadBuf {
     fn write_bytes(&self, src: &[u8]) {
-        let len = src.len().min(self.cap_bytes);
-        if len > 0 && self.mapped_addr != 0 {
+        self.write_at(0, src);
+    }
+
+    fn write_at(&self, offset: usize, src: &[u8]) {
+        if offset >= self.cap_bytes || self.mapped_addr == 0 || src.is_empty() {
+            return;
+        }
+        let len = src.len().min(self.cap_bytes - offset);
+        if len > 0 {
             // SAFETY: `mapped_addr` points to a persistently mapped `HOST_COHERENT` region of `cap_bytes`
-            // synchronized via `FrameInFlightSlot::in_flight_timeline`.
+            // synchronized via `FrameInFlightSlot::in_flight_timeline`, and `offset + len <= cap_bytes`.
             unsafe {
-                copy_nonoverlapping(src.as_ptr(), self.mapped_addr as *mut u8, len);
+                copy_nonoverlapping(src.as_ptr(), (self.mapped_addr + offset) as *mut u8, len);
             }
         }
     }
@@ -166,6 +188,7 @@ struct FrameInFlightSlot {
     ui_u_upload: PersistentUploadBuf,
     ui_q_upload: PersistentUploadBuf,
     ui_g_upload: PersistentUploadBuf,
+    overlay_upload: PersistentUploadBuf,
     in_flight_timeline: u64,
 }
 
@@ -175,6 +198,8 @@ pub struct VulkanAaaaPipeline {
     hw: Arc<Mutex<VulkanHardwareRuntime>>,
     width: u32,
     height: u32,
+    atlas_w: u32,
+    atlas_h: u32,
     atlas_tile_px: u32,
     atlas_mip_levels: u32,
     blas_entries: Vec<PersistentBlasEntry>,
@@ -530,6 +555,7 @@ impl VulkanAaaaPipeline {
                 p_immutable_samplers: null(),
             },
             sbo_binding(7),
+            sbo_binding(8),
         ];
 
         let photon_pso =
@@ -597,6 +623,14 @@ impl VulkanAaaaPipeline {
             let ui_g_upload = alloc_persistent_upload(
                 &guard,
                 MAX_RING_UI_GLYPHS * 48,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?;
+            let overlay_cap =
+                MAX_RING_OVERLAY_BYTES.max(32 + (desc.width as usize) * (desc.height as usize) * 4);
+            let overlay_upload = alloc_persistent_upload(
+                &guard,
+                overlay_cap,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 None,
             )?;
@@ -773,6 +807,7 @@ impl VulkanAaaaPipeline {
                 ui_u_upload,
                 ui_q_upload,
                 ui_g_upload,
+                overlay_upload,
                 in_flight_timeline: 0,
             });
         }
@@ -782,6 +817,8 @@ impl VulkanAaaaPipeline {
             hw,
             width: desc.width,
             height: desc.height,
+            atlas_w: desc.pbr_atlas_w,
+            atlas_h: desc.pbr_atlas_h,
             atlas_tile_px: desc.pbr_atlas_tile_px.max(16),
             atlas_mip_levels,
             blas_entries,
@@ -897,6 +934,33 @@ impl VulkanAaaaPipeline {
             unsafe { std::slice::from_raw_parts(materials.as_ptr().cast::<u8>(), byte_len) };
         self.mats_upload.write_bytes(bytes);
         Ok(())
+    }
+
+    /// Updates a single `tile_index` inside the mipmapped PBR/sprite `VkImage` atlas in place
+    /// without rebuilding `BLAS`es or resetting temporal GI reservoirs.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if `tile_index` is out of bounds or image upload fails.
+    pub fn update_pbr_atlas_tile(
+        &mut self,
+        tile_index: u32,
+        src_w: u32,
+        src_h: u32,
+        rgba8: &[u8],
+    ) -> Result<(), RhiError> {
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        update_mipmapped_rgba8_atlas_tile(
+            &guard,
+            self.pbr_atlas_img,
+            self.atlas_w,
+            self.atlas_h,
+            self.atlas_tile_px,
+            self.atlas_mip_levels,
+            tile_index,
+            src_w,
+            src_h,
+            rgba8,
+        )
     }
 
     /// Executes an in-place hardware `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` refit on a
@@ -1171,7 +1235,7 @@ impl VulkanAaaaPipeline {
         } else {
             flags_low &= !GpuAaaaFrameUniforms::FLAG_BGRA_SWAPCHAIN_SWIZZLE;
         }
-        eff_uni.counts_and_flags[3] = flags_low | ((self.atlas_tile_px & 0x03FF) << 16);
+        eff_uni.counts_and_flags[3] = flags_low | ((self.atlas_tile_px & 0xFFFF) << 16);
 
         let dummy_light = GpuAaaaPunctualLight {
             pos_range: [0.0, 0.0, 0.0, 0.1],
@@ -1223,6 +1287,18 @@ impl VulkanAaaaPipeline {
         let clamped_ui_quads = frame.ui_quad_count.min(MAX_RING_UI_QUADS as u32);
         let clamped_ui_glyphs = frame.ui_glyph_count.min(MAX_RING_UI_GLYPHS as u32);
         let has_ui = clamped_ui_quads > 0 || clamped_ui_glyphs > 0;
+        let mut overlay_range_bytes = 32u64;
+        let has_overlay = if let Some(ov) = frame.overlay_rgba {
+            let expected = (ov.width as usize)
+                .saturating_mul(ov.height as usize)
+                .saturating_mul(4);
+            ov.width > 0
+                && ov.height > 0
+                && ov.rgba8.len() >= expected
+                && 32 + expected <= self.ring_slots[slot_idx].overlay_upload.cap_bytes
+        } else {
+            false
+        };
         let tile_div16 = (self.atlas_tile_px / 16).min(127);
         let packed_ui_quad_hdr = (clamped_ui_quads & 0x00FF_FFFF)
             | (tile_div16 << 24)
@@ -1241,6 +1317,24 @@ impl VulkanAaaaPipeline {
             }
             if !frame.ui_glyphs_bytes.is_empty() {
                 slot_ref.ui_g_upload.write_bytes(frame.ui_glyphs_bytes);
+            }
+            if has_overlay {
+                if let Some(ov) = frame.overlay_rgba {
+                    let px_bytes = (ov.width as usize) * (ov.height as usize) * 4;
+                    let mut hdr = [0u8; 32];
+                    hdr[0..4].copy_from_slice(&ov.width.to_le_bytes());
+                    hdr[4..8].copy_from_slice(&ov.height.to_le_bytes());
+                    hdr[8..12].copy_from_slice(&ov.dst_rect[0].to_le_bytes());
+                    hdr[12..16].copy_from_slice(&ov.dst_rect[1].to_le_bytes());
+                    hdr[16..20].copy_from_slice(&ov.dst_rect[2].to_le_bytes());
+                    hdr[20..24].copy_from_slice(&ov.dst_rect[3].to_le_bytes());
+                    hdr[24..28].copy_from_slice(&u32::from(ov.letterbox_bars).to_le_bytes());
+                    slot_ref.overlay_upload.write_at(0, &hdr);
+                    slot_ref.overlay_upload.write_at(32, &ov.rgba8[..px_bytes]);
+                    overlay_range_bytes = (32 + px_bytes) as u64;
+                }
+            } else {
+                slot_ref.overlay_upload.write_at(0, &[0u8; 32]);
             }
         }
 
@@ -1398,6 +1492,11 @@ impl VulkanAaaaPipeline {
                 offset: 0,
                 range: self.ui_tile_bins_size,
             };
+            let ui_ov_bi = VkDescriptorBufferInfo {
+                buffer: slot.overlay_upload.buf,
+                offset: 0,
+                range: overlay_range_bytes,
+            };
 
             let sbo_write =
                 |set: u64, binding: u32, bi: *const VkDescriptorBufferInfo| VkWriteDescriptorSet {
@@ -1513,6 +1612,7 @@ impl VulkanAaaaPipeline {
                     p_texel_buffer_view: null(),
                 },
                 sbo_write(slot.desc_sets[2], 7, addr_of!(ui_bins_bi)),
+                sbo_write(slot.desc_sets[2], 8, addr_of!(ui_ov_bi)),
             ];
             (guard.dev_fns.update_descriptor_sets)(
                 guard.device,
@@ -1749,8 +1849,8 @@ impl VulkanAaaaPipeline {
             );
             (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
 
-            // Step F (`Pass 3`): `16×16` Screen-Tile UI Binning + Early-Exit Sprite/MSDF Compositor!
-            if has_ui {
+            // Step F (`Pass 3`): `16×16` Screen-Tile UI Binning + Early-Exit Sprite/MSDF/Overlay Compositor!
+            if has_ui || has_overlay {
                 let tiles16_x = self.width.div_ceil(16);
                 let tiles16_y = self.height.div_ceil(16);
                 let total_tiles16 = tiles16_x * tiles16_y;
@@ -2116,6 +2216,7 @@ impl Drop for VulkanAaaaPipeline {
                     &slot.ui_u_upload,
                     &slot.ui_q_upload,
                     &slot.ui_g_upload,
+                    &slot.overlay_upload,
                 ] {
                     if up.mapped_addr != 0 {
                         (guard.dev_fns.unmap_memory)(guard.device, up.mem);

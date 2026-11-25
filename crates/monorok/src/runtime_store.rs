@@ -285,6 +285,16 @@ impl SurfaceInteractionStamp {
     }
 }
 
+/// Dynamic `RGBA8` HUD / Split-Screen overlay layer composited on GPU after Pass 2 post-processing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayLayerDesc {
+    pub width: u32,
+    pub height: u32,
+    pub dst_rect: [u32; 4],
+    pub letterbox_bars: bool,
+    pub rgba8: Vec<u8>,
+}
+
 /// Retains runtime meshes, Disney PBR materials, decoded `RGBA8` textures, skeletal rigs, and
 /// coupled physics surface interaction stamps registered via `EngineContext`.
 #[derive(Clone, Debug)]
@@ -293,9 +303,11 @@ pub struct EngineAssetStore {
     materials: Vec<RuntimeMaterialDesc>,
     textures: Vec<RuntimeTextureAsset>,
     surface_stamps: Vec<SurfaceInteractionStamp>,
+    overlay_layer: Option<OverlayLayerDesc>,
     #[cfg(feature = "animation")]
     skinned_rigs: BTreeMap<u32, RuntimeSkinnedRig>,
     dirty_deformable_meshes: Vec<u32>,
+    dirty_textures: Vec<u32>,
     materials_dirty: bool,
     topology_generation: u64,
 }
@@ -323,9 +335,11 @@ impl Default for EngineAssetStore {
             materials,
             textures: Vec::new(),
             surface_stamps: Vec::new(),
+            overlay_layer: None,
             #[cfg(feature = "animation")]
             skinned_rigs: BTreeMap::new(),
             dirty_deformable_meshes: Vec::new(),
+            dirty_textures: Vec::new(),
             materials_dirty: false,
             topology_generation: 1,
         }
@@ -419,6 +433,60 @@ impl EngineAssetStore {
         });
         self.topology_generation = self.topology_generation.wrapping_add(1);
         id
+    }
+
+    /// Updates an existing `RGBA8` texture slot in place (e.g. live fog-of-war shroud or procedural
+    /// animated textures) without bumping `topology_generation` or rebuilding `BLAS`es.
+    pub fn update_rgba8_texture(
+        &mut self,
+        texture_id: u32,
+        width: u32,
+        height: u32,
+        rgba8: Vec<u8>,
+    ) -> bool {
+        let Some(entry) = self.textures.get_mut(texture_id as usize) else {
+            return false;
+        };
+        entry.width = width.max(1);
+        entry.height = height.max(1);
+        entry.rgba8 = rgba8;
+        if !self.dirty_textures.contains(&texture_id) {
+            self.dirty_textures.push(texture_id);
+        }
+        true
+    }
+
+    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    pub(crate) fn take_dirty_textures(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.dirty_textures)
+    }
+
+    /// Sets or updates the dynamic `RGBA8` HUD / Split-Screen overlay composited on GPU in Pass 3.
+    pub fn set_overlay_rgba8(
+        &mut self,
+        width: u32,
+        height: u32,
+        dst_rect: [u32; 4],
+        letterbox_bars: bool,
+        rgba8: Vec<u8>,
+    ) {
+        self.overlay_layer = Some(OverlayLayerDesc {
+            width,
+            height,
+            dst_rect,
+            letterbox_bars,
+            rgba8,
+        });
+    }
+
+    /// Clears any active `RGBA8` HUD / Split-Screen overlay layer.
+    pub fn clear_overlay_rgba8(&mut self) {
+        self.overlay_layer = None;
+    }
+
+    #[must_use]
+    pub fn overlay_rgba8(&self) -> Option<&OverlayLayerDesc> {
+        self.overlay_layer.as_ref()
     }
 
     /// Registers a multi-lobe Disney PBR material and returns its `material_slot` (`Renderable::material_slot`).
@@ -628,7 +696,8 @@ impl EngineAssetStore {
 
 /// Output of [`WindowedPersistentGpuCache::render_aaaa_frame`].
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
-pub(crate) enum AaaaFrameOutcome {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AaaaFrameOutcome {
     /// Frame executed & presented directly on GPU via zero-copy `vkCmdCopyBufferToImage`.
     PresentedZeroCopy,
     /// Frame executed on GPU and read back to CPU (`RGBA8`) for screenshot saving or off-screen testing.
@@ -709,8 +778,9 @@ fn encode_store_gpu_materials(
         .collect()
 }
 
+/// Persistent hardware ray-traced GPU pipeline cache (`VulkanAaaaPipeline` + compiled SPIR-V + MSDF atlas).
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
-pub(crate) struct WindowedPersistentGpuCache {
+pub struct WindowedPersistentGpuCache {
     photon_spirv: Option<Vec<u8>>,
     rt_spirv: Option<Vec<u8>>,
     hist_build_spirv: Option<Vec<u8>>,
@@ -732,8 +802,20 @@ pub(crate) struct WindowedPersistentGpuCache {
 }
 
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+impl std::fmt::Debug for WindowedPersistentGpuCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowedPersistentGpuCache")
+            .field("has_pipeline", &self.pipeline.is_some())
+            .field("built_generation", &self.built_generation)
+            .field("built_extent", &self.built_extent)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
 impl WindowedPersistentGpuCache {
-    pub(crate) fn initialize(vk_gpu: &monorok_rhi_vk::Vulkan13Device) -> Self {
+    #[must_use]
+    pub fn initialize(vk_gpu: &monorok_rhi_vk::Vulkan13Device) -> Self {
         let mut sc = monorok_shader::SlangCompiler::discover();
         let shaders_dir = crate::engine_shaders_dir();
         let has_rt = monorok_rhi::GraphicsDevice::capabilities(vk_gpu).hardware_ray_tracing;
@@ -812,7 +894,7 @@ impl WindowedPersistentGpuCache {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub(crate) fn render_aaaa_frame(
+    pub fn render_aaaa_frame(
         &mut self,
         vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
         store: &mut EngineAssetStore,
@@ -852,9 +934,15 @@ impl WindowedPersistentGpuCache {
             || self.built_generation != store.topology_generation()
             || camera_cut
         {
-            // Use crisp 256×256 tiles for interactive windows & HD gallery captures, and fast 64×64 tiles for tiny CI tests.
+            let max_tex_dim = store
+                .textures()
+                .iter()
+                .map(|t| t.width.max(t.height))
+                .max()
+                .unwrap_or(256);
+            // Auto-scale PBR atlas tiles up to 1024×1024 when high-res terrain/sprite textures are registered!
             let tile_px = if present_to_swapchain || width >= 640 {
-                256
+                max_tex_dim.next_power_of_two().clamp(256, 1024)
             } else {
                 64
             };
@@ -924,12 +1012,22 @@ impl WindowedPersistentGpuCache {
                 self.prev_view_proj = None;
             }
             let _ = store.take_dirty_deformable_meshes();
+            let _ = store.take_dirty_textures();
             let _ = store.take_materials_dirty();
         }
 
         let Some(pipeline) = self.pipeline.as_mut() else {
             return AaaaFrameOutcome::Unavailable;
         };
+
+        for dirty_tex in store.take_dirty_textures() {
+            if let (Some(&tile_idx), Some(tex)) = (
+                self.tex_slot_to_tile.get(dirty_tex as usize),
+                store.textures().get(dirty_tex as usize),
+            ) {
+                let _ = pipeline.update_pbr_atlas_tile(tile_idx, tex.width, tex.height, &tex.rgba8);
+            }
+        }
 
         if store.take_materials_dirty() {
             let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile);
@@ -1169,6 +1267,16 @@ impl WindowedPersistentGpuCache {
             })
             .collect();
 
+        let overlay_rgba = store
+            .overlay_rgba8()
+            .map(|ov| monorok_rhi_vk::AaaaOverlayDesc {
+                width: ov.width,
+                height: ov.height,
+                dst_rect: ov.dst_rect,
+                letterbox_bars: ov.letterbox_bars,
+                rgba8: &ov.rgba8,
+            });
+
         match pipeline.render_frame(&monorok_rhi_vk::AaaaFrameDesc {
             uniforms: &uniforms,
             instances: &instances,
@@ -1178,6 +1286,7 @@ impl WindowedPersistentGpuCache {
             ui_quads_bytes: &ui_quads_bytes,
             ui_glyph_count,
             ui_glyphs_bytes: &ui_glyphs_bytes,
+            overlay_rgba,
             present_to_swapchain,
             readback_rgba,
         }) {
