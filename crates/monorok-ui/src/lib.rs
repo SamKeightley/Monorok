@@ -3,11 +3,13 @@
 //! (`TXT-002`), hot-reloadable localization `StringTable` (`A11Y-001`), and resolution-independent
 //! retained Flexbox UI layout + `AccessRole` semantic accessibility tree (`UI-001`, `A11Y-002`).
 
+pub mod canvas2d;
 pub mod gpu_batch;
 pub mod msdf;
 pub mod text_bidi;
 pub mod tilemap;
 
+pub use canvas2d::{CameraCanvas2D, Canvas2D};
 pub use gpu_batch::{
     build_ui_gpu_batches, encode_msdf_glyphs_bytes, encode_ui_quads_bytes, GpuMsdfGlyphCmd,
     GpuUiPassUniforms, GpuUiQuadCmd,

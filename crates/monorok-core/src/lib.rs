@@ -12,12 +12,17 @@
 pub mod fixed_math;
 pub mod jobs;
 pub mod profiler;
+pub mod spatial2d;
 pub mod world_pos;
 
 pub use fixed_math::{Fix32, FixVec2};
 pub use jobs::{ComponentAccess, JobPool, TaskGraph, TaskGraphError, TaskId};
 pub use profiler::{
     FrameTelemetrySummary, MemoryBudgetTracker, ProfileSpan, Profiler, SubsystemMemoryStats,
+};
+pub use spatial2d::{
+    point_in_triangle_2d, segment_intersection_2d, world_to_screen_px, Camera2D, Circle, Color,
+    Ease, Rect, ViewportRay,
 };
 pub use world_pos::{det_cos, det_sin, WorldPos64};
 
@@ -763,6 +768,11 @@ impl Vec2 {
     }
 
     #[must_use]
+    pub const fn splat(v: f32) -> Self {
+        Self { x: v, y: v }
+    }
+
+    #[must_use]
     pub fn dot(self, rhs: Self) -> f32 {
         self.x * rhs.x + self.y * rhs.y
     }
@@ -818,6 +828,34 @@ impl Div<f32> for Vec2 {
     type Output = Self;
     fn div(self, rhs: f32) -> Self {
         Self::new(self.x / rhs, self.y / rhs)
+    }
+}
+
+impl AddAssign for Vec2 {
+    fn add_assign(&mut self, rhs: Self) {
+        self.x += rhs.x;
+        self.y += rhs.y;
+    }
+}
+
+impl SubAssign for Vec2 {
+    fn sub_assign(&mut self, rhs: Self) {
+        self.x -= rhs.x;
+        self.y -= rhs.y;
+    }
+}
+
+impl MulAssign<f32> for Vec2 {
+    fn mul_assign(&mut self, rhs: f32) {
+        self.x *= rhs;
+        self.y *= rhs;
+    }
+}
+
+impl Neg for Vec2 {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self::new(-self.x, -self.y)
     }
 }
 

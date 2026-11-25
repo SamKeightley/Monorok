@@ -1,0 +1,77 @@
+[package]
+name = "monorok-examples"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+monorok = { workspace = true }
+
+# 1. Core Input, Easing & Picking (2D & 3D)
+[[example]]
+name = "core_input_and_picking_2d"
+path = "2d/core_input_and_picking_2d.rs"
+
+[[example]]
+name = "core_input_and_picking_3d"
+path = "3d/core_input_and_picking_3d.rs"
+
+# 2. Camera Systems (2D Platformer & 3D Multi-Mode Rig)
+[[example]]
+name = "camera_platformer_2d"
+path = "2d/camera_platformer_2d.rs"
+
+[[example]]
+name = "camera_modes_3d"
+path = "3d/camera_modes_3d.rs"
+
+# 3. Shapes, Splines & Parametric Mesh Generation (2D & 3D)
+[[example]]
+name = "shapes_and_splines_2d"
+path = "2d/shapes_and_splines_2d.rs"
+
+[[example]]
+name = "models_mesh_generation_3d"
+path = "3d/models_mesh_generation_3d.rs"
+
+# 4. Geometric Collisions & Rigid-Body Physics (2D & 3D)
+[[example]]
+name = "collision_arena_2d"
+path = "2d/collision_arena_2d.rs"
+
+[[example]]
+name = "collision_physics_3d"
+path = "3d/collision_physics_3d.rs"
+
+# 5. Procedural Textures, Sprites, Particles & Heightmaps (2D & 3D)
+[[example]]
+name = "textures_and_particles_2d"
+path = "2d/textures_and_particles_2d.rs"
+
+[[example]]
+name = "textures_and_terrain_3d"
+path = "3d/textures_and_terrain_3d.rs"
+
+# 6. Shaders, Color Palettes, PBR Optics & Art Styles (2D & 3D)
+[[example]]
+name = "palettes_and_postfx_2d"
+path = "2d/palettes_and_postfx_2d.rs"
+
+[[example]]
+name = "shaders_pbr_and_optics_3d"
+path = "3d/shaders_pbr_and_optics_3d.rs"
+
+# 7. Procedural Synthesis, Panning & 3D Portal/Doppler Audio (2D & 3D)
+[[example]]
+name = "audio_synth_and_panning_2d"
+path = "2d/audio_synth_and_panning_2d.rs"
+
+[[example]]
+name = "audio_spatial_doppler_3d"
+path = "3d/audio_spatial_doppler_3d.rs"

@@ -536,7 +536,7 @@ pub(crate) fn solve_6dof_contact_impulse(
         let max_friction = mu * new_jn;
         let jt_len = new_jt.length();
         if jt_len > max_friction && jt_len > 1e-7 {
-            new_jt = new_jt * (max_friction / jt_len);
+            new_jt *= max_friction / jt_len;
         }
         let delta_jt = new_jt - old_jt;
         m.tangent_impulses[idx] = new_jt;
