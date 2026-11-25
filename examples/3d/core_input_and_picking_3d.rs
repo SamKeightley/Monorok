@@ -24,7 +24,6 @@ struct CoreInputPicking3D {
     hero_pos: Vec3,
     nodes: Vec<PickableNode>,
     selected: Option<usize>,
-    prev_lmb: bool,
 }
 
 impl Game for CoreInputPicking3D {
@@ -74,7 +73,6 @@ impl Game for CoreInputPicking3D {
             hero_pos,
             nodes,
             selected: Some(0),
-            prev_lmb: false,
         }
     }
 
@@ -84,21 +82,9 @@ impl Game for CoreInputPicking3D {
             return;
         }
 
-        let mut move_xz = Vec3::ZERO;
-        if ctx.is_key_down(KeyCode::KeyW) || ctx.is_key_down(KeyCode::ArrowUp) {
-            move_xz.z -= 1.0;
-        }
-        if ctx.is_key_down(KeyCode::KeyS) || ctx.is_key_down(KeyCode::ArrowDown) {
-            move_xz.z += 1.0;
-        }
-        if ctx.is_key_down(KeyCode::KeyA) || ctx.is_key_down(KeyCode::ArrowLeft) {
-            move_xz.x -= 1.0;
-        }
-        if ctx.is_key_down(KeyCode::KeyD) || ctx.is_key_down(KeyCode::ArrowRight) {
-            move_xz.x += 1.0;
-        }
-        if move_xz.length_sq() > 0.0 {
-            self.hero_pos += move_xz.normalize_or_zero() * (4.5 * dt);
+        let mv = ctx.wasd_or_arrows_2d();
+        if mv.length_sq() > 0.0 {
+            self.hero_pos += Vec3::new(mv.x, 0.0, mv.y) * (4.5 * dt);
             if let Some(tr) = ctx.world.transforms.get_mut(self.hero) {
                 tr.position = self.hero_pos;
             }
@@ -114,14 +100,12 @@ impl Game for CoreInputPicking3D {
             }
         }
 
-        let lmb = ctx.is_mouse_down(MouseButton::Left);
-        if lmb && !self.prev_lmb {
+        if ctx.mouse_just_pressed(MouseButton::Left) {
             if let Some((idx, _)) = hovered_idx {
                 self.selected = Some(idx);
                 self.nodes[idx].bounce_t = 0.0;
             }
         }
-        self.prev_lmb = lmb;
 
         ctx.canvas_2d.text(
             "3D RAYCAST OBJECT PICKING & 2D WORLD LABELS (WASD CUBE | LMB CLICK ORBS)",
@@ -149,15 +133,17 @@ impl Game for CoreInputPicking3D {
         }
 
         for (_idx, world_pos, name, col, is_hov, is_sel) in hud_markers {
-            if let Some(screen_pt) = ctx.world_to_screen(world_pos + Vec3::Y * 0.95) {
-                if is_sel || is_hov {
+            if is_sel || is_hov {
+                if let Some(orb_center_px) = ctx.world_to_screen(world_pos) {
                     ctx.canvas_2d.circle_stroke(
-                        screen_pt + Vec2::new(0.0, 42.0),
-                        if is_sel { 36.0 } else { 28.0 },
+                        orb_center_px,
+                        if is_sel { 44.0 } else { 36.0 },
                         2.5,
                         if is_sel { Color::GOLD } else { Color::WHITE },
                     );
                 }
+            }
+            if let Some(screen_pt) = ctx.world_to_screen(world_pos + Vec3::Y * 0.95) {
                 ctx.canvas_2d
                     .text(name, screen_pt - Vec2::new(42.0, 8.0), 14.0, col);
             }

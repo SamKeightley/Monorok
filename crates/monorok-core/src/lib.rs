@@ -21,8 +21,8 @@ pub use profiler::{
     FrameTelemetrySummary, MemoryBudgetTracker, ProfileSpan, Profiler, SubsystemMemoryStats,
 };
 pub use spatial2d::{
-    point_in_triangle_2d, segment_intersection_2d, world_to_screen_px, Camera2D, Circle, Color,
-    Ease, Rect, ViewportRay,
+    point_in_triangle_2d, segment_intersection_2d, world_to_screen_px, Camera2D, CameraRig3D,
+    CameraRigMode3D, Circle, Color, Ease, Rect, ViewportRay,
 };
 pub use world_pos::{det_cos, det_sin, WorldPos64};
 

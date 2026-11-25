@@ -5,26 +5,27 @@
 //! Run with: `cargo run --release -p monorok-examples --example audio_spatial_doppler_3d`
 
 use monorok::ecs::AudioEmitter;
-use monorok::input::InputEvent;
-use monorok::physics::{BodyHandle, JoltWorld, RigidBodyDesc};
 use monorok::prelude::*;
 use monorok::{AudioClipBinding, AudioClipId};
 
 #[derive(Debug)]
 struct AudioSpatialDoppler3D {
     orbiter: Entity,
+    orbiter_light: Entity,
     door_entity: Entity,
     door_body: BodyHandle,
-    jolt: JoltWorld,
     door_open: bool,
+    sonar_timer: f32,
     time_sec: f32,
 }
 
 impl Game for AudioSpatialDoppler3D {
     #[allow(clippy::too_many_lines)]
     fn setup(ctx: &mut EngineContext) -> Self {
-        ctx.environment.camera_eye = Vec3::new(0.0, 2.8, 7.8);
-        ctx.environment.camera_target = Vec3::new(0.0, 1.4, -2.0);
+        ctx.environment.camera_eye = Vec3::new(0.0, 6.2, 8.8);
+        ctx.environment.camera_target = Vec3::new(0.0, 1.0, -1.6);
+        ctx.environment.sun_illuminance_lux = 4_800.0;
+        ctx.environment.sky_intensity = 0.22;
         ctx.stop_music(0.0);
 
         let floor_id = ctx
@@ -42,7 +43,6 @@ impl Game for AudioSpatialDoppler3D {
             0.70,
         );
 
-        let mut jolt = JoltWorld::new();
         // Left & right stone baffle walls leaving a central doorway (`x in [-1.5, 1.5]`) and two outer corridors!
         for x in [-4.0_f32, 4.0_f32] {
             let _ = ctx.spawn_pbr_prop(
@@ -53,7 +53,7 @@ impl Game for AudioSpatialDoppler3D {
                 0.05,
                 0.78,
             );
-            let _ = jolt.add_body(RigidBodyDesc {
+            let _ = ctx.physics_mut().add_body(RigidBodyDesc {
                 position: Vec3::new(x, 1.6, 0.0),
                 velocity: Vec3::ZERO,
                 half_extents: Vec3::new(2.5, 1.6, 0.25),
@@ -71,7 +71,7 @@ impl Game for AudioSpatialDoppler3D {
             0.85,
             0.20,
         );
-        let door_body = jolt.add_body(RigidBodyDesc {
+        let door_body = ctx.physics_mut().add_body(RigidBodyDesc {
             position: Vec3::new(0.0, 1.6, 0.0),
             velocity: Vec3::ZERO,
             half_extents: Vec3::new(1.5, 1.6, 0.18),
@@ -79,7 +79,6 @@ impl Game for AudioSpatialDoppler3D {
             restitution: 0.4,
             friction: 0.5,
         });
-        ctx.world.insert_resource(jolt.clone());
 
         let mut portals = vec![
             AcousticPortal::new(1, Vec3::new(0.0, 1.5, 0.0), 1.4),
@@ -104,13 +103,28 @@ impl Game for AudioSpatialDoppler3D {
         }
         let drone_clip = ctx.register_audio_pcm_48k(chord);
 
-        let orbiter = ctx.spawn_pbr_prop(
+        let orbiter_mat = ctx.assets.register_material(RuntimeMaterialDesc {
+            base_color: Color::CYAN.to_array(),
+            emissive: [0.4, 2.6, 3.4],
+            metallic: 0.1,
+            roughness: 0.2,
+            ..RuntimeMaterialDesc::default()
+        });
+        let orbiter = ctx.spawn_mesh_with_material(
             Vec3::new(0.0, 1.5, -4.2),
             Vec3::ONE,
             sphere_id,
-            Color::CYAN,
-            0.2,
-            0.2,
+            orbiter_mat,
+        );
+        let orbiter_light = ctx.spawn_point_light(
+            Vec3::new(0.0, 2.0, -4.0),
+            PointLight {
+                color: Vec3::new(0.2, 0.85, 1.0),
+                intensity_lumens: 120.0,
+                range_m: 12.0,
+                source_radius_m: 0.2,
+                cast_shadows: true,
+            },
         );
         ctx.world
             .velocities
@@ -126,13 +140,19 @@ impl Game for AudioSpatialDoppler3D {
         );
         ctx.world
             .insert_custom(orbiter, AudioClipBinding(drone_clip));
+        ctx.push_surface_stamp(SurfaceInteractionStamp::sonar_wavefront(
+            Vec3::new(0.0, 0.6, -3.6),
+            22.0,
+            1.0,
+        ));
 
         Self {
             orbiter,
+            orbiter_light,
             door_entity,
             door_body,
-            jolt,
             door_open: false,
+            sonar_timer: 1.8,
             time_sec: 0.0,
         }
     }
@@ -143,40 +163,31 @@ impl Game for AudioSpatialDoppler3D {
             return;
         }
         self.time_sec += dt;
+        self.sonar_timer -= dt;
 
-        for ev in ctx.input_events().to_vec() {
-            if let InputEvent::TextInput(ch) = ev {
-                match ch.to_ascii_lowercase() {
-                    'g' => {
-                        self.door_open = !self.door_open;
-                        let x = if self.door_open { 2.8 } else { 0.0 };
-                        let p = Vec3::new(x, 1.6, 0.0);
-                        if let Some(tr) = ctx.world.transforms.get_mut(self.door_entity) {
-                            tr.position = p;
-                        }
-                        if let Some(b) = self.jolt.body_mut(self.door_body) {
-                            b.position = p;
-                            b.prev_position = p;
-                        }
-                        ctx.set_acoustic_portal_open(1, self.door_open);
-                        ctx.world.insert_resource(self.jolt.clone());
-                        ctx.play_sfx_3d(
-                            AudioClipId::MODAL_METAL,
-                            Vec3::new(0.0, 1.5, 0.0),
-                            Vec3::ZERO,
-                            -2.0,
-                        );
-                    }
-                    'f' | ' ' => {
-                        let p = Vec3::new(0.0, 1.2, 4.5);
-                        ctx.play_sfx_3d(AudioClipId::MODAL_GLASS, p, Vec3::ZERO, -1.0);
-                        ctx.push_surface_stamp(SurfaceInteractionStamp::sonar_wavefront(
-                            p, 22.0, 1.0,
-                        ));
-                    }
-                    _ => {}
-                }
+        if ctx.key_just_pressed(KeyCode::KeyG) {
+            self.door_open = !self.door_open;
+            let x = if self.door_open { 2.8 } else { 0.0 };
+            let p = Vec3::new(x, 1.6, 0.0);
+            if let Some(tr) = ctx.world.transforms.get_mut(self.door_entity) {
+                tr.position = p;
             }
+            if let Some(b) = ctx.physics_mut().body_mut(self.door_body) {
+                b.position = p;
+                b.prev_position = p;
+            }
+            ctx.set_acoustic_portal_open(1, self.door_open);
+            ctx.play_sfx_3d(
+                AudioClipId::MODAL_METAL,
+                Vec3::new(0.0, 1.5, 0.0),
+                Vec3::ZERO,
+                -2.0,
+            );
+        }
+        if ctx.key_just_pressed(KeyCode::KeyF) || ctx.key_just_pressed(KeyCode::Space) {
+            let p = Vec3::new(0.0, 1.2, 4.5);
+            ctx.play_sfx_3d(AudioClipId::MODAL_GLASS, p, Vec3::ZERO, -1.0);
+            ctx.push_surface_stamp(SurfaceInteractionStamp::sonar_wavefront(p, 22.0, 1.0));
         }
 
         let omega = 1.65_f32;
@@ -185,8 +196,19 @@ impl Game for AudioSpatialDoppler3D {
         if let Some(tr) = ctx.world.transforms.get_mut(self.orbiter) {
             tr.position = Vec3::new(x, 1.5, -4.0);
         }
+        if let Some(tr) = ctx.world.transforms.get_mut(self.orbiter_light) {
+            tr.position = Vec3::new(x, 2.2, -3.8);
+        }
         if let Some(v) = ctx.world.velocities.get_mut(self.orbiter) {
             v.linear = Vec3::new(vx, 0.0, 0.0);
+        }
+        if self.sonar_timer <= 0.0 {
+            self.sonar_timer = 1.8;
+            ctx.push_surface_stamp(SurfaceInteractionStamp::sonar_wavefront(
+                Vec3::new(x, 0.6, -3.8),
+                22.0,
+                1.0,
+            ));
         }
 
         ctx.canvas_2d.text(

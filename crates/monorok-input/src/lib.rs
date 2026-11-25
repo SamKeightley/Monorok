@@ -165,6 +165,12 @@ pub struct RawInputState {
     pub cursor_inside: bool,
     pub mouse_wheel_y: f32,
     pub gamepad_axes: BTreeMap<GamepadAxis, f32>,
+    keys_just_pressed: BTreeSet<KeyCode>,
+    keys_just_released: BTreeSet<KeyCode>,
+    mouse_just_pressed: BTreeSet<MouseButton>,
+    mouse_just_released: BTreeSet<MouseButton>,
+    gamepad_just_pressed: BTreeSet<GamepadButton>,
+    gamepad_just_released: BTreeSet<GamepadButton>,
     events: Vec<InputEvent>,
 }
 
@@ -174,21 +180,29 @@ impl RawInputState {
         Self::default()
     }
 
-    /// Clears transient per-frame deltas and ordered events while preserving held button states.
+    /// Clears transient per-frame deltas, edge-transition sets, and ordered events while preserving held button states.
     pub fn begin_frame(&mut self) {
         self.mouse_delta = (0.0, 0.0);
         self.mouse_wheel_y = 0.0;
+        self.keys_just_pressed.clear();
+        self.keys_just_released.clear();
+        self.mouse_just_pressed.clear();
+        self.mouse_just_released.clear();
+        self.gamepad_just_pressed.clear();
+        self.gamepad_just_released.clear();
         self.events.clear();
     }
 
     pub fn press_key(&mut self, key: KeyCode) {
         if self.keys_down.insert(key) {
+            self.keys_just_pressed.insert(key);
             self.events.push(InputEvent::KeyPressed(key));
         }
     }
 
     pub fn release_key(&mut self, key: KeyCode) {
         if self.keys_down.remove(&key) {
+            self.keys_just_released.insert(key);
             self.events.push(InputEvent::KeyReleased(key));
         }
     }
@@ -199,12 +213,14 @@ impl RawInputState {
 
     pub fn press_mouse_button(&mut self, button: MouseButton) {
         if self.mouse_buttons_down.insert(button) {
+            self.mouse_just_pressed.insert(button);
             self.events.push(InputEvent::MouseButtonPressed(button));
         }
     }
 
     pub fn release_mouse_button(&mut self, button: MouseButton) {
         if self.mouse_buttons_down.remove(&button) {
+            self.mouse_just_released.insert(button);
             self.events.push(InputEvent::MouseButtonReleased(button));
         }
     }
@@ -247,18 +263,110 @@ impl RawInputState {
 
     pub fn press_gamepad_button(&mut self, button: GamepadButton) {
         if self.gamepad_buttons_down.insert(button) {
+            self.gamepad_just_pressed.insert(button);
             self.events.push(InputEvent::GamepadButtonPressed(button));
         }
     }
 
     pub fn release_gamepad_button(&mut self, button: GamepadButton) {
         if self.gamepad_buttons_down.remove(&button) {
+            self.gamepad_just_released.insert(button);
             self.events.push(InputEvent::GamepadButtonReleased(button));
         }
     }
 
     pub fn set_gamepad_axis(&mut self, axis: GamepadAxis, value: f32) {
         self.gamepad_axes.insert(axis, value.clamp(-1.0, 1.0));
+    }
+
+    #[must_use]
+    pub fn is_key_down(&self, key: KeyCode) -> bool {
+        self.keys_down.contains(&key)
+    }
+
+    /// Returns `true` only on the frame `key` transitioned from up to down (ignoring OS key-repeat).
+    #[must_use]
+    pub fn key_just_pressed(&self, key: KeyCode) -> bool {
+        self.keys_just_pressed.contains(&key)
+    }
+
+    /// Returns `true` only on the frame `key` transitioned from down to up.
+    #[must_use]
+    pub fn key_just_released(&self, key: KeyCode) -> bool {
+        self.keys_just_released.contains(&key)
+    }
+
+    #[must_use]
+    pub fn is_mouse_down(&self, button: MouseButton) -> bool {
+        self.mouse_buttons_down.contains(&button)
+    }
+
+    /// Returns `true` only on the frame `button` was initially pressed.
+    #[must_use]
+    pub fn mouse_just_pressed(&self, button: MouseButton) -> bool {
+        self.mouse_just_pressed.contains(&button)
+    }
+
+    /// Returns `true` only on the frame `button` was released.
+    #[must_use]
+    pub fn mouse_just_released(&self, button: MouseButton) -> bool {
+        self.mouse_just_released.contains(&button)
+    }
+
+    #[must_use]
+    pub fn gamepad_just_pressed(&self, button: GamepadButton) -> bool {
+        self.gamepad_just_pressed.contains(&button)
+    }
+
+    #[must_use]
+    pub fn gamepad_just_released(&self, button: GamepadButton) -> bool {
+        self.gamepad_just_released.contains(&button)
+    }
+
+    /// Evaluates a digital 1D axis in `[-1.0, 1.0]` from opposing `negative` and `positive` keys.
+    #[must_use]
+    pub fn axis_1d(&self, negative: KeyCode, positive: KeyCode) -> f32 {
+        f32::from(u8::from(self.is_key_down(positive)))
+            - f32::from(u8::from(self.is_key_down(negative)))
+    }
+
+    /// Evaluates a unit-clamped 2D axis vector from four directional keys (`neg_x`, `pos_x`, `neg_y`, `pos_y`).
+    #[must_use]
+    pub fn axis_2d(&self, neg_x: KeyCode, pos_x: KeyCode, neg_y: KeyCode, pos_y: KeyCode) -> Vec2 {
+        let v = Vec2::new(self.axis_1d(neg_x, pos_x), self.axis_1d(neg_y, pos_y));
+        if v.length_sq() > 1.0 {
+            v.normalize_or_zero()
+        } else {
+            v
+        }
+    }
+
+    /// Returns a unit-clamped 2D movement vector combining `WASD` and Arrow keys:
+    /// `x` in `[-1, +1]` (`A`/`Left` -> `-1`, `D`/`Right` -> `+1`),
+    /// `y` in `[-1, +1]` (`W`/`Up` -> `-1`, `S`/`Down` -> `+1`), matching both 2D screen `(x, y)`
+    /// and right-handed 3D ground `(x, z)` (`-Z` forward).
+    #[must_use]
+    pub fn wasd_or_arrows_2d(&self) -> Vec2 {
+        let mut x = 0.0_f32;
+        let mut y = 0.0_f32;
+        if self.is_key_down(KeyCode::KeyA) || self.is_key_down(KeyCode::ArrowLeft) {
+            x -= 1.0;
+        }
+        if self.is_key_down(KeyCode::KeyD) || self.is_key_down(KeyCode::ArrowRight) {
+            x += 1.0;
+        }
+        if self.is_key_down(KeyCode::KeyW) || self.is_key_down(KeyCode::ArrowUp) {
+            y -= 1.0;
+        }
+        if self.is_key_down(KeyCode::KeyS) || self.is_key_down(KeyCode::ArrowDown) {
+            y += 1.0;
+        }
+        let v = Vec2::new(x, y);
+        if v.length_sq() > 1.0 {
+            v.normalize_or_zero()
+        } else {
+            v
+        }
     }
 
     #[must_use]
@@ -632,5 +740,21 @@ mod tests {
         assert!(coyote.can_jump());
         coyote.consume();
         assert!(!coyote.can_jump());
+
+        let mut edge_raw = RawInputState::new();
+        edge_raw.press_key(KeyCode::KeyY);
+        edge_raw.press_key(KeyCode::KeyD);
+        edge_raw.press_key(KeyCode::ArrowUp);
+        edge_raw.press_mouse_button(MouseButton::Left);
+        assert!(edge_raw.key_just_pressed(KeyCode::KeyY));
+        assert!(edge_raw.mouse_just_pressed(MouseButton::Left));
+        let diag = edge_raw.wasd_or_arrows_2d();
+        assert!((diag.length() - 1.0).abs() < 1e-4 && diag.x > 0.7 && diag.y < -0.7);
+        edge_raw.begin_frame();
+        assert!(edge_raw.is_key_down(KeyCode::KeyY));
+        assert!(!edge_raw.key_just_pressed(KeyCode::KeyY));
+        assert!(!edge_raw.mouse_just_pressed(MouseButton::Left));
+        edge_raw.release_key(KeyCode::KeyY);
+        assert!(edge_raw.key_just_released(KeyCode::KeyY));
     }
 }

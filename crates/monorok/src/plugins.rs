@@ -179,6 +179,32 @@ fn default_app_actions() -> ActionMap {
     actions
 }
 
+/// Singleton `World` resource allowing Bevy-style [`Plugin`] systems to control OS cursor lock/visibility,
+/// borderless fullscreen, window title, clean shutdown, and PNG screenshot capture.
+#[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct WindowHostControl {
+    pub cursor_locked: bool,
+    pub cursor_visible: bool,
+    pub borderless_fullscreen: bool,
+    pub pending_window_title: Option<String>,
+    pub quit_requested: bool,
+    pub pending_screenshot: Option<std::path::PathBuf>,
+}
+
+impl Default for WindowHostControl {
+    fn default() -> Self {
+        Self {
+            cursor_locked: false,
+            cursor_visible: true,
+            borderless_fullscreen: false,
+            pending_window_title: None,
+            quit_requested: false,
+            pending_screenshot: None,
+        }
+    }
+}
+
 /// Composable application builder assembling [`Plugin`]s, resources, states, assets, UI, and systems
 /// with full `Engine::run_app_windowed` AAAA rendering parity (`ENT-009`, `D-014`).
 #[derive(Debug)]
@@ -192,6 +218,8 @@ pub struct AppBuilder {
     pub ui_tree: monorok_ui::UiTree,
     #[cfg(feature = "ui")]
     pub sprite_batcher: monorok_ui::SpriteBatcher,
+    #[cfg(feature = "ui")]
+    pub canvas_2d: monorok_ui::Canvas2D,
     plugin_count: usize,
 }
 
@@ -204,8 +232,10 @@ impl Default for AppBuilder {
 impl AppBuilder {
     #[must_use]
     pub fn new() -> Self {
+        let mut world = World::new();
+        world.insert_resource(WindowHostControl::default());
         Self {
-            world: World::new(),
+            world,
             schedule: FrameSchedule::new(),
             environment: SceneEnvironment::default(),
             assets: EngineAssetStore::default(),
@@ -214,6 +244,8 @@ impl AppBuilder {
             ui_tree: monorok_ui::UiTree::new(1.0),
             #[cfg(feature = "ui")]
             sprite_batcher: monorok_ui::SpriteBatcher::default(),
+            #[cfg(feature = "ui")]
+            canvas_2d: monorok_ui::Canvas2D::new(),
             plugin_count: 0,
         }
     }

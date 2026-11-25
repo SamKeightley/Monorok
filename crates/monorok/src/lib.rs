@@ -36,7 +36,9 @@ pub use monorok_ecs as ecs;
 pub use monorok_input as input;
 pub use monorok_platform as platform;
 pub use monorok_scene as scene;
-pub use plugins::{AppBuilder, AppState, Plugin, RunIfInState, State, StateMachine};
+pub use plugins::{
+    AppBuilder, AppState, Plugin, RunIfInState, State, StateMachine, WindowHostControl,
+};
 #[cfg(feature = "animation")]
 pub use runtime_store::RuntimeSkinnedRig;
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
@@ -137,6 +139,7 @@ pub mod prelude {
         AppBuilder, AppState, ArtStyleMode, DisplayTonemap, Engine, EngineContext,
         EngineRunSummary, Game, Plugin, RunIfInState, RuntimeMaterialDesc, RuntimeMeshAsset,
         SceneEnvironment, State, StateMachine, SurfaceInteractionStamp, WeatherMode,
+        WindowHostControl,
     };
     #[cfg(feature = "ai")]
     pub use monorok_ai::{
@@ -151,8 +154,9 @@ pub mod prelude {
         ReverbZone3D,
     };
     pub use monorok_core::{
-        point_in_triangle_2d, segment_intersection_2d, world_to_screen_px, Camera2D, Circle, Color,
-        Ease, FixedClock, Handle, Mat4, Quat, Rect, StableId, Vec2, Vec3, Vec4, ViewportRay,
+        point_in_triangle_2d, segment_intersection_2d, world_to_screen_px, Camera2D, CameraRig3D,
+        CameraRigMode3D, Circle, Color, Ease, FixedClock, Handle, Mat4, Quat, Rect, StableId, Vec2,
+        Vec3, Vec4, ViewportRay,
     };
     pub use monorok_ecs::{
         ArchetypeFilter, ArchetypeMask, Entity, Event, Events, PointLight, Renderable, Resource,
@@ -161,8 +165,8 @@ pub mod prelude {
     pub use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, MouseButton};
     #[cfg(feature = "physics")]
     pub use monorok_physics::{
-        ColliderShape, CollisionEvent, CollisionLayers, JointConstraint, LockedAxes,
-        PhysicsSyncBridge, Sensor, SpatialQueryFilter,
+        BodyHandle, ColliderShape, CollisionEvent, CollisionLayers, JointConstraint, LockedAxes,
+        PhysicsBodyLink, PhysicsSyncBridge, RigidBodyDesc, Sensor, SpatialQueryFilter,
     };
     pub use monorok_scene::{Prefab, Scene, SceneId, SceneManager};
     #[cfg(feature = "ui")]
@@ -363,6 +367,7 @@ impl Default for SceneEnvironment {
 /// and optional [`monorok_ui::UiTree`] / [`monorok_ui::SpriteBatcher`], all of which remain
 /// directly accessible when dropping down a layer.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct EngineContext {
     pub world: World,
     pub actions: ActionMap,
@@ -378,6 +383,10 @@ pub struct EngineContext {
     raw_input: RawInputState,
     window_extent: (u32, u32),
     cursor_locked: bool,
+    cursor_visible: bool,
+    borderless_fullscreen: bool,
+    #[cfg(feature = "physics")]
+    auto_step_physics: bool,
     pending_window_title: Option<String>,
     quit_requested: bool,
     pending_screenshot: Option<std::path::PathBuf>,
@@ -431,6 +440,10 @@ impl Default for EngineContext {
             raw_input: raw,
             window_extent: (1280, 720),
             cursor_locked: false,
+            cursor_visible: true,
+            borderless_fullscreen: false,
+            #[cfg(feature = "physics")]
+            auto_step_physics: false,
             pending_window_title: None,
             quit_requested: false,
             pending_screenshot: None,
@@ -668,6 +681,61 @@ impl EngineContext {
             self.environment.camera_target,
             self.environment.fov_y_degrees,
         )
+    }
+
+    /// Applies `(camera_eye, camera_target)` from a reusable [`monorok_core::CameraRig3D`].
+    pub fn apply_camera_rig(&mut self, rig: &monorok_core::CameraRig3D) {
+        let (eye, target) = rig.eye_and_target();
+        self.environment.camera_eye = eye;
+        self.environment.camera_target = target;
+    }
+
+    /// Read-only access to the `World`-hosted [`monorok_physics::JoltWorld`], if initialized.
+    #[cfg(feature = "physics")]
+    #[must_use]
+    pub fn physics(&self) -> Option<&monorok_physics::JoltWorld> {
+        self.world.resource::<monorok_physics::JoltWorld>()
+    }
+
+    /// Mutable access to the `World`-hosted [`monorok_physics::JoltWorld`] (lazily initialized on first
+    /// call and automatically stepped + synced to ECS `Transform`s every `fixed_update` with zero cloning).
+    #[cfg(feature = "physics")]
+    #[allow(clippy::missing_panics_doc)]
+    pub fn physics_mut(&mut self) -> &mut monorok_physics::JoltWorld {
+        self.auto_step_physics = true;
+        self.world.init_resource::<monorok_physics::JoltWorld>();
+        self.world
+            .resource_mut::<monorok_physics::JoltWorld>()
+            .expect("JoltWorld resource initialized")
+    }
+
+    /// Binds `entity` to `handle` via [`monorok_physics::PhysicsBodyLink`] so `fixed_update`
+    /// automatically synchronizes its 6-DOF `Transform` and `PreviousTransform`.
+    #[cfg(feature = "physics")]
+    pub fn bind_physics_body(&mut self, entity: Entity, handle: monorok_physics::BodyHandle) {
+        self.auto_step_physics = true;
+        self.world
+            .insert_custom(entity, monorok_physics::PhysicsBodyLink(handle));
+    }
+
+    /// Spawns a PBR-shaded 3D mesh entity + coupled `JoltWorld` rigid body in one call, automatically
+    /// syncing its `Transform` and triggering modal collision audio on impacts.
+    #[cfg(feature = "physics")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_pbr_rigid_body(
+        &mut self,
+        desc: monorok_physics::RigidBodyDesc,
+        shape: monorok_physics::ColliderShape,
+        scale: Vec3,
+        mesh_id: u32,
+        color: monorok_core::Color,
+        metallic: f32,
+        roughness: f32,
+    ) -> (Entity, monorok_physics::BodyHandle) {
+        let entity = self.spawn_pbr_prop(desc.position, scale, mesh_id, color, metallic, roughness);
+        let handle = self.physics_mut().add_shaped_body(desc, shape);
+        self.bind_physics_body(entity, handle);
+        (entity, handle)
     }
 
     /// Projects a 3D world-space point onto 2D viewport pixel coordinates (`None` if behind camera).
@@ -1052,12 +1120,60 @@ impl EngineContext {
 
     #[must_use]
     pub fn is_key_down(&self, key: KeyCode) -> bool {
-        self.raw_input.keys_down.contains(&key)
+        self.raw_input.is_key_down(key)
+    }
+
+    /// Returns `true` only on the frame `key` transitioned from up to down.
+    #[must_use]
+    pub fn key_just_pressed(&self, key: KeyCode) -> bool {
+        self.raw_input.key_just_pressed(key)
+    }
+
+    /// Returns `true` only on the frame `key` transitioned from down to up.
+    #[must_use]
+    pub fn key_just_released(&self, key: KeyCode) -> bool {
+        self.raw_input.key_just_released(key)
     }
 
     #[must_use]
     pub fn is_mouse_down(&self, button: monorok_input::MouseButton) -> bool {
-        self.raw_input.mouse_buttons_down.contains(&button)
+        self.raw_input.is_mouse_down(button)
+    }
+
+    /// Returns `true` only on the frame `button` was initially pressed.
+    #[must_use]
+    pub fn mouse_just_pressed(&self, button: monorok_input::MouseButton) -> bool {
+        self.raw_input.mouse_just_pressed(button)
+    }
+
+    /// Returns `true` only on the frame `button` was released.
+    #[must_use]
+    pub fn mouse_just_released(&self, button: monorok_input::MouseButton) -> bool {
+        self.raw_input.mouse_just_released(button)
+    }
+
+    /// Evaluates a digital 1D axis in `[-1.0, 1.0]` from opposing `negative` and `positive` keys.
+    #[must_use]
+    pub fn axis_1d(&self, negative: KeyCode, positive: KeyCode) -> f32 {
+        self.raw_input.axis_1d(negative, positive)
+    }
+
+    /// Evaluates a unit-clamped 2D axis vector from four directional keys.
+    #[must_use]
+    pub fn axis_2d(
+        &self,
+        neg_x: KeyCode,
+        pos_x: KeyCode,
+        neg_y: KeyCode,
+        pos_y: KeyCode,
+    ) -> monorok_core::Vec2 {
+        self.raw_input.axis_2d(neg_x, pos_x, neg_y, pos_y)
+    }
+
+    /// Unit-clamped 2D movement vector combining `WASD` and Arrow keys (`A/Left=-X`, `D/Right=+X`, `W/Up=-Y`, `S/Down=+Y`).
+    #[must_use]
+    pub fn wasd_or_arrows_2d(&self) -> monorok_core::Vec2 {
+        self.raw_input.wasd_or_arrows_2d()
     }
 
     /// Current window client dimensions `(width, height)` in pixels.
@@ -1074,6 +1190,26 @@ impl EngineContext {
     #[must_use]
     pub const fn is_cursor_locked(&self) -> bool {
         self.cursor_locked
+    }
+
+    /// Shows or hides the OS cursor inside the client area without locking mouse movement (RTS/custom cursors).
+    pub fn set_cursor_visible(&mut self, visible: bool) {
+        self.cursor_visible = visible;
+    }
+
+    #[must_use]
+    pub const fn is_cursor_visible(&self) -> bool {
+        self.cursor_visible
+    }
+
+    /// Toggles borderless fullscreen mode at runtime (`Alt+Enter` is also handled automatically).
+    pub fn set_borderless_fullscreen(&mut self, fullscreen: bool) {
+        self.borderless_fullscreen = fullscreen;
+    }
+
+    #[must_use]
+    pub const fn is_borderless_fullscreen(&self) -> bool {
+        self.borderless_fullscreen
     }
 
     /// Updates the OS window title bar on the next frame pump.
@@ -1397,14 +1533,67 @@ impl Engine {
     /// skeletal `BLAS` refitting) interactively at native resolution up to `4K` (`PLAT-001`, `GPU-001`).
     ///
     /// Pass `visible = false` with `Some(n)` frames for off-screen automated integration tests.
+    /// Runs a [`Game`] inside a live OS desktop window (`visible = true`) or off-screen test window
+    /// (`visible = false`), delegating to the unified Win32 + WASAPI + Vulkan 1.3 AAAA host loop.
     ///
     /// # Errors
     /// Returns an actionable error string if OS window creation fails.
-    #[allow(clippy::too_many_lines)]
     pub fn run_windowed<G: Game>(
         &self,
         visible: bool,
         max_frames: Option<u64>,
+    ) -> Result<EngineRunSummary, String> {
+        let mut core_schedule = DeterministicSchedule::new();
+        core_schedule
+            .add_system(CapturePreviousTransformSystem)
+            .add_system(PhysicsIntegrationSystem)
+            .add_system(RenderCullAndSortSystem::default());
+        let mut ctx = EngineContext {
+            borderless_fullscreen: self.window.borderless_fullscreen,
+            window_extent: (self.window.width, self.window.height),
+            ..EngineContext::default()
+        };
+        let clock = FixedClock::new(self.fixed_dt_nanos);
+
+        self.drive_windowed_session(visible, max_frames, |init_extent| {
+            ctx.window_extent = init_extent;
+            let game = G::setup(&mut ctx);
+            GameHostSession {
+                ctx,
+                game,
+                clock,
+                core_schedule,
+                #[cfg(feature = "render")]
+                extract_packet: monorok_render::RenderExtractPacket::default(),
+            }
+        })
+    }
+
+    /// Runs a plugin-assembled [`AppBuilder`] (`Plugin`s, `State<S>`, `Events<E>`, `Resources`,
+    /// `app.assets`, `app.environment`, `app.ui_tree`, `app.sprite_batcher`, `app.canvas_2d`)
+    /// on the exact same unified Win32 + Vulkan 1.3 + WASAPI host loop as [`Self::run_windowed`] (`ENT-009`, `D-014`).
+    ///
+    /// # Errors
+    /// Returns an actionable error string if OS window creation fails.
+    pub fn run_app_windowed(
+        &self,
+        app: &mut AppBuilder,
+        visible: bool,
+        max_frames: Option<u64>,
+    ) -> Result<EngineRunSummary, String> {
+        app.world.init_resource::<WindowHostControl>();
+        if let Some(ctrl) = app.world.resource_mut::<WindowHostControl>() {
+            ctrl.borderless_fullscreen = self.window.borderless_fullscreen;
+        }
+        self.drive_windowed_session(visible, max_frames, |_init_extent| AppHostSession { app })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn drive_windowed_session<S: WindowedHostSession>(
+        &self,
+        visible: bool,
+        max_frames: Option<u64>,
+        build_session: impl FnOnce((u32, u32)) -> S,
     ) -> Result<EngineRunSummary, String> {
         let mut window = Win32Window::create(&self.window, visible)?;
         let audio_ring =
@@ -1419,15 +1608,7 @@ impl Engine {
         let hw_clock = HardwareClock::new();
         let mut last_nanos = hw_clock.elapsed_nanos();
         let mut elapsed_sec = 0.0_f32;
-        let mut clock = FixedClock::new(self.fixed_dt_nanos);
         let mut raw_input = RawInputState::new();
-        let mut ctx = EngineContext::default();
-
-        let mut core_schedule = DeterministicSchedule::new();
-        core_schedule
-            .add_system(CapturePreviousTransformSystem)
-            .add_system(PhysicsIntegrationSystem)
-            .add_system(RenderCullAndSortSystem::default());
 
         let mut last_surface_extent = window.client_size();
         #[cfg(feature = "backend-vulkan")]
@@ -1449,22 +1630,16 @@ impl Engine {
         #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
         let mut gpu_cache = runtime_store::WindowedPersistentGpuCache::initialize(&vk_gpu);
 
-        #[cfg(feature = "render")]
-        let mut extract_packet = monorok_render::RenderExtractPacket::default();
-
-        ctx.window_extent = window.client_size();
-        let mut game = G::setup(&mut ctx);
-        let fixed_dt = clock.dt_seconds();
+        let mut session = build_session(window.client_size());
         let mut frames_rendered = 0u64;
         let mut fixed_ticks_run = 0u64;
 
         while window.pump_messages(&mut raw_input) {
-            if max_frames.is_some_and(|limit| frames_rendered >= limit) || ctx.quit_requested {
+            if max_frames.is_some_and(|limit| frames_rendered >= limit) || session.quit_requested()
+            {
                 break;
             }
             let (cw, ch) = window.client_size();
-            ctx.window_extent = (cw, ch);
-            ctx.raw_input = raw_input.clone();
 
             #[cfg(feature = "backend-vulkan")]
             if visible && cw > 0 && ch > 0 && last_surface_extent != (cw, ch) {
@@ -1478,6 +1653,8 @@ impl Engine {
                 });
                 last_surface_extent = (cw, ch);
             }
+            #[cfg(not(feature = "backend-vulkan"))]
+            let _ = (cw, ch);
 
             let now_nanos = hw_clock.elapsed_nanos();
             let frame_nanos = if visible {
@@ -1489,69 +1666,30 @@ impl Engine {
             let frame_dt = (frame_nanos as f32) / 1_000_000_000.0;
             elapsed_sec += frame_dt;
 
-            ctx.current_input = ctx
-                .actions
-                .sample_frame_stateful(&raw_input, frames_rendered);
+            let alt_held =
+                raw_input.is_key_down(KeyCode::AltLeft) || raw_input.is_key_down(KeyCode::AltRight);
+            let alt_enter = alt_held && raw_input.key_just_pressed(KeyCode::Enter);
 
-            let steps = clock.accumulate(frame_nanos, 4);
-            for _ in 0..steps {
-                game.fixed_update(&mut ctx, fixed_dt);
-                core_schedule.step(&mut ctx.world, fixed_dt);
-                fixed_ticks_run += 1;
+            session.step_frame(
+                &raw_input,
+                (cw, ch),
+                frames_rendered,
+                frame_nanos,
+                frame_dt,
+                visible,
+                &mut fixed_ticks_run,
+            );
+            if session.quit_requested() {
+                break;
             }
-
-            game.update(&mut ctx, frame_dt);
-            game.late_update(&mut ctx, frame_dt);
-            #[cfg(feature = "animation")]
-            let _ = ctx.assets.step_all_skinned_rigs(frame_dt);
-            ctx.assets.step_surface_stamps(frame_dt);
-
-            window.set_cursor_locked(ctx.cursor_locked);
-            if let Some(new_title) = ctx.pending_window_title.take() {
-                window.set_title(&new_title);
-            }
+            session.sync_window(&mut window, alt_enter);
 
             #[cfg(feature = "audio")]
-            {
-                for pcm in ctx.pending_audio_clips.drain(..) {
-                    let _ = live_audio.register_mono_clip(pcm);
-                }
-                for (bus, db) in ctx.pending_bus_gains.drain(..) {
-                    live_audio.graph.set_bus_gain_db(bus, db);
-                }
-                if ctx.pending_clear_reverb_zones {
-                    live_audio.reverb_zones.clear();
-                    ctx.pending_clear_reverb_zones = false;
-                }
-                for zone in ctx.pending_reverb_zones.drain(..) {
-                    live_audio.reverb_zones.push(zone);
-                }
-                if let Some(portals) = ctx.pending_portals.take() {
-                    live_audio.portal_graph =
-                        monorok_audio::AcousticPortalGraph::from_portals(portals);
-                }
-                for (pid, open) in ctx.pending_portal_toggles.drain(..) {
-                    let _ = live_audio.portal_graph.set_portal_open(pid, open);
-                }
-                for lcmd in ctx.pending_loop_cmds.drain(..) {
-                    live_audio.queue_loop_cmd(lcmd);
-                }
-                for cmd in ctx.pending_one_shots.drain(..) {
-                    live_audio.queue_one_shot(cmd);
-                }
-                let _ = live_audio.step_and_push_to_ring(
-                    &mut ctx.world,
-                    ctx.environment.camera_eye,
-                    ctx.environment.camera_target,
-                    frame_dt,
-                    &audio_ring,
-                );
-            }
+            session.step_audio(&mut live_audio, frame_dt, &audio_ring);
             #[cfg(not(feature = "audio"))]
             let _ = (&audio_ring, elapsed_sec);
 
-            #[cfg(feature = "render")]
-            extract_packet.extract_from_world(&ctx.world, clock.alpha());
+            let pending_shot = session.take_screenshot_request();
 
             #[cfg(feature = "backend-vulkan")]
             {
@@ -1563,20 +1701,12 @@ impl Engine {
                 } else {
                     (320, 180)
                 };
-                let want_shot = ctx.pending_screenshot.is_some();
+                let want_shot = pending_shot.is_some();
 
                 #[cfg(all(feature = "shaders", target_os = "windows"))]
-                let outcome = gpu_cache.render_aaaa_frame(
+                let outcome = session.render_aaaa(
+                    &mut gpu_cache,
                     &mut vk_gpu,
-                    &mut ctx.assets,
-                    &ctx.world,
-                    &ctx.environment,
-                    #[cfg(feature = "ui")]
-                    Some(&mut ctx.ui_tree),
-                    #[cfg(feature = "ui")]
-                    Some(&mut ctx.sprite_batcher),
-                    #[cfg(feature = "ui")]
-                    Some(&mut ctx.canvas_2d),
                     rw,
                     rh,
                     elapsed_sec,
@@ -1591,7 +1721,7 @@ impl Engine {
                     runtime_store::AaaaFrameOutcome::PresentedZeroCopy => {}
                     runtime_store::AaaaFrameOutcome::ReadbackRgba(rgba) => {
                         #[cfg(feature = "assets")]
-                        if let Some(shot_path) = ctx.pending_screenshot.take() {
+                        if let Some(shot_path) = pending_shot {
                             let _ = save_screenshot_png(&shot_path, rw, rh, &rgba);
                         }
                         if !visible {
@@ -1599,17 +1729,9 @@ impl Engine {
                         }
                     }
                     runtime_store::AaaaFrameOutcome::Unavailable => {
-                        let view = monorok_render::PresenterViewDesc {
-                            width: rw,
-                            height: rh,
-                            camera_eye: ctx.environment.camera_eye,
-                            camera_target: ctx.environment.camera_target,
-                            sun_direction: ctx.environment.sun_direction,
-                            selected_entity: None,
-                        };
-                        let fb = monorok_render::render_world_rgba8_frame(&ctx.world, &view, &[]);
+                        let fb = session.render_software_fallback(rw, rh);
                         #[cfg(feature = "assets")]
-                        if let Some(shot_path) = ctx.pending_screenshot.take() {
+                        if let Some(shot_path) = pending_shot {
                             let _ = save_screenshot_png(&shot_path, rw, rh, &fb);
                         }
                         let _ = vk_gpu.present_rgba8_frame(rw, rh, &fb);
@@ -1618,224 +1740,382 @@ impl Engine {
                 #[cfg(not(all(feature = "shaders", target_os = "windows")))]
                 {
                     let _ = (outcome, want_shot);
-                    let view = monorok_render::PresenterViewDesc {
-                        width: rw,
-                        height: rh,
-                        camera_eye: ctx.environment.camera_eye,
-                        camera_target: ctx.environment.camera_target,
-                        sun_direction: ctx.environment.sun_direction,
-                        selected_entity: None,
-                    };
-                    let fb = monorok_render::render_world_rgba8_frame(&ctx.world, &view, &[]);
+                    let fb = session.render_software_fallback(rw, rh);
                     #[cfg(feature = "assets")]
-                    if let Some(shot_path) = ctx.pending_screenshot.take() {
+                    if let Some(shot_path) = pending_shot {
                         let _ = save_screenshot_png(&shot_path, rw, rh, &fb);
                     }
                     let _ = vk_gpu.present_rgba8_frame(rw, rh, &fb);
                 }
             }
             #[cfg(all(feature = "assets", not(feature = "backend-vulkan")))]
-            if let Some(shot_path) = ctx.pending_screenshot.take() {
+            if let Some(shot_path) = pending_shot {
                 let _ = save_screenshot_png(&shot_path, 2, 2, &[0u8; 16]);
             }
+            #[cfg(all(not(feature = "assets"), not(feature = "backend-vulkan")))]
+            let _ = pending_shot;
 
             frames_rendered += 1;
         }
 
-        #[cfg(feature = "render")]
-        let extracted_instances = extract_packet.instances.len();
-        #[cfg(not(feature = "render"))]
-        let extracted_instances = ctx.world.renderables.len();
+        Ok(session.into_summary(frames_rendered, fixed_ticks_run))
+    }
+}
 
-        Ok(EngineRunSummary {
+trait WindowedHostSession {
+    fn quit_requested(&self) -> bool;
+    #[allow(clippy::too_many_arguments)]
+    fn step_frame(
+        &mut self,
+        raw_input: &RawInputState,
+        window_extent: (u32, u32),
+        frames_rendered: u64,
+        frame_nanos: u64,
+        frame_dt: f32,
+        visible: bool,
+        fixed_ticks_run: &mut u64,
+    );
+    fn sync_window(&mut self, window: &mut Win32Window, alt_enter_toggled: bool);
+    #[cfg(feature = "audio")]
+    fn step_audio(
+        &mut self,
+        live_audio: &mut audio_bridge::LiveAudioBridge,
+        frame_dt: f32,
+        audio_ring: &monorok_platform::SpscSampleRing,
+    );
+    fn take_screenshot_request(&mut self) -> Option<std::path::PathBuf>;
+    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    #[allow(clippy::too_many_arguments)]
+    fn render_aaaa(
+        &mut self,
+        gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
+        vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
+        width: u32,
+        height: u32,
+        elapsed_sec: f32,
+        present_to_swapchain: bool,
+        readback_rgba: bool,
+    ) -> runtime_store::AaaaFrameOutcome;
+    #[cfg(feature = "backend-vulkan")]
+    fn render_software_fallback(&self, width: u32, height: u32) -> Vec<u8>;
+    fn into_summary(self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary;
+}
+
+struct GameHostSession<G: Game> {
+    ctx: EngineContext,
+    game: G,
+    clock: FixedClock,
+    core_schedule: DeterministicSchedule,
+    #[cfg(feature = "render")]
+    extract_packet: monorok_render::RenderExtractPacket,
+}
+
+impl<G: Game> WindowedHostSession for GameHostSession<G> {
+    fn quit_requested(&self) -> bool {
+        self.ctx.quit_requested
+    }
+
+    fn step_frame(
+        &mut self,
+        raw_input: &RawInputState,
+        window_extent: (u32, u32),
+        frames_rendered: u64,
+        frame_nanos: u64,
+        frame_dt: f32,
+        _visible: bool,
+        fixed_ticks_run: &mut u64,
+    ) {
+        self.ctx.window_extent = window_extent;
+        self.ctx.raw_input = raw_input.clone();
+        self.ctx.current_input = self
+            .ctx
+            .actions
+            .sample_frame_stateful(raw_input, frames_rendered);
+
+        let fixed_dt = self.clock.dt_seconds();
+        let steps = self.clock.accumulate(frame_nanos, 4);
+        for _ in 0..steps {
+            self.game.fixed_update(&mut self.ctx, fixed_dt);
+            #[cfg(feature = "physics")]
+            if self.ctx.auto_step_physics {
+                if let Some(mut jolt) = self
+                    .ctx
+                    .world
+                    .remove_resource::<monorok_physics::JoltWorld>()
+                {
+                    monorok_physics::sync_jolt_world_step(&mut jolt, &mut self.ctx.world, fixed_dt);
+                    self.ctx.world.insert_resource(jolt);
+                }
+            }
+            self.core_schedule.step(&mut self.ctx.world, fixed_dt);
+            *fixed_ticks_run += 1;
+        }
+
+        self.game.update(&mut self.ctx, frame_dt);
+        self.game.late_update(&mut self.ctx, frame_dt);
+        #[cfg(feature = "animation")]
+        let _ = self.ctx.assets.step_all_skinned_rigs(frame_dt);
+        self.ctx.assets.step_surface_stamps(frame_dt);
+
+        #[cfg(feature = "render")]
+        self.extract_packet
+            .extract_from_world(&self.ctx.world, self.clock.alpha());
+    }
+
+    fn sync_window(&mut self, window: &mut Win32Window, alt_enter_toggled: bool) {
+        if alt_enter_toggled {
+            self.ctx.borderless_fullscreen = !self.ctx.borderless_fullscreen;
+        }
+        window.set_cursor_locked(self.ctx.cursor_locked);
+        window.set_cursor_visible(self.ctx.cursor_visible);
+        window.set_borderless_fullscreen(self.ctx.borderless_fullscreen);
+        if let Some(new_title) = self.ctx.pending_window_title.take() {
+            window.set_title(&new_title);
+        }
+    }
+
+    #[cfg(feature = "audio")]
+    fn step_audio(
+        &mut self,
+        live_audio: &mut audio_bridge::LiveAudioBridge,
+        frame_dt: f32,
+        audio_ring: &monorok_platform::SpscSampleRing,
+    ) {
+        for pcm in self.ctx.pending_audio_clips.drain(..) {
+            let _ = live_audio.register_mono_clip(pcm);
+        }
+        for (bus, db) in self.ctx.pending_bus_gains.drain(..) {
+            live_audio.graph.set_bus_gain_db(bus, db);
+        }
+        if self.ctx.pending_clear_reverb_zones {
+            live_audio.reverb_zones.clear();
+            self.ctx.pending_clear_reverb_zones = false;
+        }
+        for zone in self.ctx.pending_reverb_zones.drain(..) {
+            live_audio.reverb_zones.push(zone);
+        }
+        if let Some(portals) = self.ctx.pending_portals.take() {
+            live_audio.portal_graph = monorok_audio::AcousticPortalGraph::from_portals(portals);
+        }
+        for (pid, open) in self.ctx.pending_portal_toggles.drain(..) {
+            let _ = live_audio.portal_graph.set_portal_open(pid, open);
+        }
+        for lcmd in self.ctx.pending_loop_cmds.drain(..) {
+            live_audio.queue_loop_cmd(lcmd);
+        }
+        for cmd in self.ctx.pending_one_shots.drain(..) {
+            live_audio.queue_one_shot(cmd);
+        }
+        let _ = live_audio.step_and_push_to_ring(
+            &mut self.ctx.world,
+            self.ctx.environment.camera_eye,
+            self.ctx.environment.camera_target,
+            frame_dt,
+            audio_ring,
+        );
+    }
+
+    fn take_screenshot_request(&mut self) -> Option<std::path::PathBuf> {
+        self.ctx.pending_screenshot.take()
+    }
+
+    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    fn render_aaaa(
+        &mut self,
+        gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
+        vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
+        width: u32,
+        height: u32,
+        elapsed_sec: f32,
+        present_to_swapchain: bool,
+        readback_rgba: bool,
+    ) -> runtime_store::AaaaFrameOutcome {
+        gpu_cache.render_aaaa_frame(
+            vk_gpu,
+            &mut self.ctx.assets,
+            &self.ctx.world,
+            &self.ctx.environment,
+            #[cfg(feature = "ui")]
+            Some(&mut self.ctx.ui_tree),
+            #[cfg(feature = "ui")]
+            Some(&mut self.ctx.sprite_batcher),
+            #[cfg(feature = "ui")]
+            Some(&mut self.ctx.canvas_2d),
+            width,
+            height,
+            elapsed_sec,
+            present_to_swapchain,
+            readback_rgba,
+        )
+    }
+
+    #[cfg(feature = "backend-vulkan")]
+    fn render_software_fallback(&self, width: u32, height: u32) -> Vec<u8> {
+        #[cfg(feature = "render")]
+        {
+            monorok_render::render_world_rgba8_frame(
+                &self.ctx.world,
+                &monorok_render::PresenterViewDesc {
+                    width,
+                    height,
+                    camera_eye: self.ctx.environment.camera_eye,
+                    camera_target: self.ctx.environment.camera_target,
+                    sun_direction: self.ctx.environment.sun_direction,
+                    selected_entity: None,
+                },
+                &[],
+            )
+        }
+        #[cfg(not(feature = "render"))]
+        {
+            vec![0u8; (width as usize) * (height as usize) * 4]
+        }
+    }
+
+    fn into_summary(self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary {
+        #[cfg(feature = "render")]
+        let extracted_instances = self.extract_packet.instances.len();
+        #[cfg(not(feature = "render"))]
+        let extracted_instances = self.ctx.world.renderables.len();
+        EngineRunSummary {
             frames_rendered,
             fixed_ticks_run,
             extracted_instances,
-            world_state_hash: ctx.world.state_hash(),
-        })
+            world_state_hash: self.ctx.world.state_hash(),
+        }
+    }
+}
+
+struct AppHostSession<'a> {
+    app: &'a mut AppBuilder,
+}
+
+impl WindowedHostSession for AppHostSession<'_> {
+    fn quit_requested(&self) -> bool {
+        self.app
+            .world
+            .resource::<WindowHostControl>()
+            .is_some_and(|c| c.quit_requested)
     }
 
-    /// Runs a plugin-assembled [`AppBuilder`] (`Plugin`s, `State<S>`, `Events<E>`, `Resources`,
-    /// `app.assets`, `app.environment`, `app.ui_tree`, `app.sprite_batcher`) inside a live Win32 +
-    /// Vulkan 1.3 + WASAPI window with full AAAA zero-copy rendering & native resize parity (`ENT-009`, `D-014`).
-    ///
-    /// Automatically injects and updates [`RawInputState`] and [`DeterministicInputFrame`] as
-    /// typed `World` resources every frame so `Plugin` systems can read live OS input directly.
-    ///
-    /// # Errors
-    /// Returns an actionable error string if OS window creation fails.
-    #[allow(clippy::too_many_lines)]
-    pub fn run_app_windowed(
-        &self,
-        app: &mut AppBuilder,
+    fn step_frame(
+        &mut self,
+        raw_input: &RawInputState,
+        _window_extent: (u32, u32),
+        frames_rendered: u64,
+        _frame_nanos: u64,
+        frame_dt: f32,
         visible: bool,
-        max_frames: Option<u64>,
-    ) -> Result<EngineRunSummary, String> {
-        let mut window = Win32Window::create(&self.window, visible)?;
-        let audio_ring =
-            std::sync::Arc::new(monorok_platform::SpscSampleRing::with_power_of_two_capacity(8192));
-        let _wasapi = monorok_platform::WasapiAudioStream::start(
-            AudioStreamConfig::default(),
-            std::sync::Arc::clone(&audio_ring),
-            !visible,
-        );
-        #[cfg(feature = "audio")]
-        let mut live_audio = audio_bridge::LiveAudioBridge::default();
-        let hw_clock = HardwareClock::new();
-        let mut last_nanos = hw_clock.elapsed_nanos();
-        let mut elapsed_sec = 0.0_f32;
-        let mut last_surface_extent = window.client_size();
+        fixed_ticks_run: &mut u64,
+    ) {
+        let det_input = self
+            .app
+            .actions
+            .sample_frame_stateful(raw_input, frames_rendered);
+        self.app.world.insert_resource(raw_input.clone());
+        self.app.world.insert_resource(det_input);
+        let step_dt = if visible { frame_dt } else { 1.0 / 60.0 };
+        self.app.step_frame(step_dt);
+        *fixed_ticks_run += 1;
+    }
 
-        #[cfg(feature = "backend-vulkan")]
-        let mut vk_gpu = {
-            let mut dev = monorok_rhi_vk::Vulkan13Device::new_hardware_or_headless(false);
-            let _ = dev.attach_surface(&monorok_rhi::SurfaceDesc {
-                hinstance: window.hinstance(),
-                hwnd: window.hwnd(),
-                width: last_surface_extent.0,
-                height: last_surface_extent.1,
-                vsync: true,
-                hdr_scrgb: self.window.hdr_scrgb,
-            });
-            dev
-        };
-        #[cfg(not(feature = "backend-vulkan"))]
-        let _ = &mut last_surface_extent;
-
-        #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
-        let mut gpu_cache = runtime_store::WindowedPersistentGpuCache::initialize(&vk_gpu);
-
-        let mut raw_input = RawInputState::new();
-        let fixed_dt = (self.fixed_dt_nanos as f32) / 1_000_000_000.0;
-        let mut frames_rendered = 0u64;
-
-        while window.pump_messages(&mut raw_input) {
-            if max_frames.is_some_and(|limit| frames_rendered >= limit) {
-                break;
+    fn sync_window(&mut self, window: &mut Win32Window, alt_enter_toggled: bool) {
+        if let Some(ctrl) = self.app.world.resource_mut::<WindowHostControl>() {
+            if alt_enter_toggled {
+                ctrl.borderless_fullscreen = !ctrl.borderless_fullscreen;
             }
-            let (cw, ch) = window.client_size();
-            #[cfg(not(feature = "backend-vulkan"))]
-            let _ = (cw, ch);
-            #[cfg(feature = "backend-vulkan")]
-            if visible && cw > 0 && ch > 0 && last_surface_extent != (cw, ch) {
-                let _ = vk_gpu.attach_surface(&monorok_rhi::SurfaceDesc {
-                    hinstance: window.hinstance(),
-                    hwnd: window.hwnd(),
-                    width: cw,
-                    height: ch,
-                    vsync: true,
-                    hdr_scrgb: self.window.hdr_scrgb,
-                });
-                last_surface_extent = (cw, ch);
+            window.set_cursor_locked(ctrl.cursor_locked);
+            window.set_cursor_visible(ctrl.cursor_visible);
+            window.set_borderless_fullscreen(ctrl.borderless_fullscreen);
+            if let Some(new_title) = ctrl.pending_window_title.take() {
+                window.set_title(&new_title);
             }
-
-            let now_nanos = hw_clock.elapsed_nanos();
-            let frame_dt = if visible {
-                (now_nanos.saturating_sub(last_nanos).max(1_000_000) as f32) / 1_000_000_000.0
-            } else {
-                fixed_dt
-            };
-            last_nanos = now_nanos;
-            elapsed_sec += frame_dt;
-
-            let det_input = app
-                .actions
-                .sample_frame_stateful(&raw_input, frames_rendered);
-            app.world.insert_resource(raw_input.clone());
-            app.world.insert_resource(det_input);
-
-            app.step_frame(if visible { frame_dt } else { fixed_dt });
-
-            #[cfg(feature = "audio")]
-            let _ = live_audio.step_and_push_to_ring(
-                &mut app.world,
-                app.environment.camera_eye,
-                app.environment.camera_target,
-                frame_dt,
-                &audio_ring,
-            );
-            #[cfg(not(feature = "audio"))]
-            let _ = (&audio_ring, elapsed_sec);
-
-            #[cfg(feature = "backend-vulkan")]
-            {
-                let (rw, rh) = if visible {
-                    let (sw, sh) = vk_gpu.swapchain_extent().unwrap_or((cw, ch));
-                    (sw.clamp(64, 3840), sh.clamp(64, 2160))
-                } else if cw <= 1600 && ch <= 900 {
-                    (cw.max(64), ch.max(64))
-                } else {
-                    (320, 180)
-                };
-
-                #[cfg(all(feature = "shaders", target_os = "windows"))]
-                let outcome = gpu_cache.render_aaaa_frame(
-                    &mut vk_gpu,
-                    &mut app.assets,
-                    &app.world,
-                    &app.environment,
-                    #[cfg(feature = "ui")]
-                    Some(&mut app.ui_tree),
-                    #[cfg(feature = "ui")]
-                    Some(&mut app.sprite_batcher),
-                    #[cfg(feature = "ui")]
-                    None,
-                    rw,
-                    rh,
-                    elapsed_sec,
-                    visible,
-                    !visible,
-                );
-                #[cfg(all(feature = "shaders", target_os = "windows"))]
-                match outcome {
-                    runtime_store::AaaaFrameOutcome::PresentedZeroCopy => {}
-                    runtime_store::AaaaFrameOutcome::ReadbackRgba(rgba) => {
-                        if !visible {
-                            let _ = vk_gpu.present_rgba8_frame(rw, rh, &rgba);
-                        }
-                    }
-                    runtime_store::AaaaFrameOutcome::Unavailable => {
-                        let fb = monorok_render::render_world_rgba8_frame(
-                            &app.world,
-                            &monorok_render::PresenterViewDesc {
-                                width: rw,
-                                height: rh,
-                                camera_eye: app.environment.camera_eye,
-                                camera_target: app.environment.camera_target,
-                                sun_direction: app.environment.sun_direction,
-                                selected_entity: None,
-                            },
-                            &[],
-                        );
-                        let _ = vk_gpu.present_rgba8_frame(rw, rh, &fb);
-                    }
-                }
-                #[cfg(not(all(feature = "shaders", target_os = "windows")))]
-                {
-                    let fb = monorok_render::render_world_rgba8_frame(
-                        &app.world,
-                        &monorok_render::PresenterViewDesc {
-                            width: rw,
-                            height: rh,
-                            camera_eye: app.environment.camera_eye,
-                            camera_target: app.environment.camera_target,
-                            sun_direction: app.environment.sun_direction,
-                            selected_entity: None,
-                        },
-                        &[],
-                    );
-                    let _ = vk_gpu.present_rgba8_frame(rw, rh, &fb);
-                }
-            }
-            frames_rendered += 1;
         }
+    }
 
-        Ok(EngineRunSummary {
+    #[cfg(feature = "audio")]
+    fn step_audio(
+        &mut self,
+        live_audio: &mut audio_bridge::LiveAudioBridge,
+        frame_dt: f32,
+        audio_ring: &monorok_platform::SpscSampleRing,
+    ) {
+        let _ = live_audio.step_and_push_to_ring(
+            &mut self.app.world,
+            self.app.environment.camera_eye,
+            self.app.environment.camera_target,
+            frame_dt,
+            audio_ring,
+        );
+    }
+
+    fn take_screenshot_request(&mut self) -> Option<std::path::PathBuf> {
+        self.app
+            .world
+            .resource_mut::<WindowHostControl>()
+            .and_then(|c| c.pending_screenshot.take())
+    }
+
+    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    fn render_aaaa(
+        &mut self,
+        gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
+        vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
+        width: u32,
+        height: u32,
+        elapsed_sec: f32,
+        present_to_swapchain: bool,
+        readback_rgba: bool,
+    ) -> runtime_store::AaaaFrameOutcome {
+        gpu_cache.render_aaaa_frame(
+            vk_gpu,
+            &mut self.app.assets,
+            &self.app.world,
+            &self.app.environment,
+            #[cfg(feature = "ui")]
+            Some(&mut self.app.ui_tree),
+            #[cfg(feature = "ui")]
+            Some(&mut self.app.sprite_batcher),
+            #[cfg(feature = "ui")]
+            Some(&mut self.app.canvas_2d),
+            width,
+            height,
+            elapsed_sec,
+            present_to_swapchain,
+            readback_rgba,
+        )
+    }
+
+    #[cfg(feature = "backend-vulkan")]
+    fn render_software_fallback(&self, width: u32, height: u32) -> Vec<u8> {
+        #[cfg(feature = "render")]
+        {
+            monorok_render::render_world_rgba8_frame(
+                &self.app.world,
+                &monorok_render::PresenterViewDesc {
+                    width,
+                    height,
+                    camera_eye: self.app.environment.camera_eye,
+                    camera_target: self.app.environment.camera_target,
+                    sun_direction: self.app.environment.sun_direction,
+                    selected_entity: None,
+                },
+                &[],
+            )
+        }
+        #[cfg(not(feature = "render"))]
+        {
+            vec![0u8; (width as usize) * (height as usize) * 4]
+        }
+    }
+
+    fn into_summary(self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary {
+        EngineRunSummary {
             frames_rendered,
-            fixed_ticks_run: frames_rendered,
-            extracted_instances: app.world.renderables.len(),
-            world_state_hash: app.world.state_hash(),
-        })
+            fixed_ticks_run,
+            extracted_instances: self.app.world.renderables.len(),
+            world_state_hash: self.app.world.state_hash(),
+        }
     }
 }
 

@@ -5,7 +5,6 @@
 //!
 //! Run with: `cargo run --release -p monorok-examples --example shaders_pbr_and_optics_3d`
 
-use monorok::input::InputEvent;
 use monorok::prelude::*;
 
 #[derive(Debug)]
@@ -106,23 +105,20 @@ impl Game for ShadersPbrOptics3D {
         }
         self.time_sec += dt;
 
-        for ev in ctx.input_events().to_vec() {
-            if let InputEvent::TextInput(ch) = ev {
-                match ch.to_ascii_lowercase() {
-                    'y' => ctx.environment.art_style = ctx.environment.art_style.next(),
-                    'm' => {
-                        ctx.environment.weather_mode = ctx.environment.weather_mode.next();
-                        ctx.environment.weather_intensity =
-                            if ctx.environment.weather_mode == WeatherMode::Clear {
-                                0.0
-                            } else {
-                                0.82
-                            };
-                    }
-                    't' => ctx.environment.tonemap_mode = ctx.environment.tonemap_mode.next(),
-                    _ => {}
-                }
-            }
+        if ctx.key_just_pressed(KeyCode::KeyY) {
+            ctx.environment.art_style = ctx.environment.art_style.next();
+        }
+        if ctx.key_just_pressed(KeyCode::KeyM) {
+            ctx.environment.weather_mode = ctx.environment.weather_mode.next();
+            ctx.environment.weather_intensity =
+                if ctx.environment.weather_mode == WeatherMode::Clear {
+                    0.0
+                } else {
+                    0.82
+                };
+        }
+        if ctx.key_just_pressed(KeyCode::KeyT) {
+            ctx.environment.tonemap_mode = ctx.environment.tonemap_mode.next();
         }
 
         if let Some(tr) = ctx.world.transforms.get_mut(self.knot) {

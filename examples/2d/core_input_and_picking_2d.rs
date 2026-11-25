@@ -20,7 +20,6 @@ struct CoreInputPicking2D {
     player_pos: Vec2,
     cards: [EasedCard; 4],
     selected_idx: Option<usize>,
-    prev_lmb: bool,
     trail: [Vec2; 16],
     trail_head: usize,
 }
@@ -61,7 +60,6 @@ impl Game for CoreInputPicking2D {
                 },
             ],
             selected_idx: Some(1),
-            prev_lmb: false,
             trail: [start; 16],
             trail_head: 0,
         }
@@ -74,21 +72,9 @@ impl Game for CoreInputPicking2D {
         }
 
         let vp = ctx.viewport_size_vec2();
-        let mut dir = Vec2::ZERO;
-        if ctx.is_key_down(KeyCode::KeyW) || ctx.is_key_down(KeyCode::ArrowUp) {
-            dir.y -= 1.0;
-        }
-        if ctx.is_key_down(KeyCode::KeyS) || ctx.is_key_down(KeyCode::ArrowDown) {
-            dir.y += 1.0;
-        }
-        if ctx.is_key_down(KeyCode::KeyA) || ctx.is_key_down(KeyCode::ArrowLeft) {
-            dir.x -= 1.0;
-        }
-        if ctx.is_key_down(KeyCode::KeyD) || ctx.is_key_down(KeyCode::ArrowRight) {
-            dir.x += 1.0;
-        }
+        let dir = ctx.wasd_or_arrows_2d();
         if dir.length_sq() > 0.0 {
-            self.player_pos += dir.normalize_or_zero() * (340.0 * dt);
+            self.player_pos += dir * (340.0 * dt);
             self.player_pos = Vec2::new(
                 self.player_pos.x.clamp(32.0, vp.x - 32.0),
                 self.player_pos.y.clamp(80.0, vp.y - 32.0),
@@ -99,8 +85,7 @@ impl Game for CoreInputPicking2D {
         self.trail[self.trail_head] = self.player_pos;
 
         let mouse = ctx.mouse_pos();
-        let lmb = ctx.is_mouse_down(MouseButton::Left);
-        if lmb && !self.prev_lmb {
+        if ctx.mouse_just_pressed(MouseButton::Left) {
             for (idx, card) in self.cards.iter_mut().enumerate() {
                 if card.base_rect.contains(mouse) {
                     self.selected_idx = Some(idx);
@@ -108,7 +93,6 @@ impl Game for CoreInputPicking2D {
                 }
             }
         }
-        self.prev_lmb = lmb;
 
         ctx.canvas_2d.clear(Color::SLATE);
         ctx.canvas_2d.text(

@@ -280,51 +280,10 @@ pub struct AaaaInteractiveShowcase {
     hud_map: HudWidgetMap,
 }
 
-/// Generates a smooth analytical-normal UV sphere (`rings × sectors`) for optical refraction & caustics.
+/// Generates a smooth analytical-normal UV sphere (`rings × sectors`) by delegating to [`RuntimeMeshAsset::uv_sphere`].
 #[must_use]
 pub fn build_uv_sphere_mesh(rings: u32, sectors: u32, radius: f32) -> RuntimeMeshAsset {
-    let r_cnt = rings.max(6);
-    let s_cnt = sectors.max(8);
-    let mut positions = Vec::with_capacity(((r_cnt + 1) * (s_cnt + 1)) as usize);
-    let mut normals = Vec::with_capacity(((r_cnt + 1) * (s_cnt + 1)) as usize);
-    let mut uvs = Vec::with_capacity(((r_cnt + 1) * (s_cnt + 1)) as usize);
-    let mut indices = Vec::with_capacity((r_cnt * s_cnt * 6) as usize);
-
-    for r in 0..=r_cnt {
-        let v = (r as f32) / (r_cnt as f32);
-        let phi = v * PI;
-        let (sin_p, cos_p) = phi.sin_cos();
-        for s in 0..=s_cnt {
-            let u = (s as f32) / (s_cnt as f32);
-            let theta = u * TAU;
-            let (sin_t, cos_t) = theta.sin_cos();
-            let nx = sin_p * cos_t;
-            let ny = cos_p;
-            let nz = sin_p * sin_t;
-            positions.push([nx * radius, ny * radius, nz * radius]);
-            normals.push([nx, ny, nz]);
-            uvs.push([u, v]);
-        }
-    }
-
-    let stride = s_cnt + 1;
-    for r in 0..r_cnt {
-        for s in 0..s_cnt {
-            let i0 = r * stride + s;
-            let i1 = i0 + 1;
-            let i2 = (r + 1) * stride + s;
-            let i3 = i2 + 1;
-            indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
-        }
-    }
-
-    RuntimeMeshAsset {
-        positions,
-        normals,
-        uvs,
-        indices,
-        deformable: false,
-    }
+    RuntimeMeshAsset::uv_sphere(radius, rings, sectors)
 }
 
 /// Generates a smooth biconvex optical lens focusing collimated sun & spotlight beams into caustics.
@@ -523,72 +482,23 @@ pub fn build_fluted_goblet_mesh(
     }
 }
 
-/// Generates a smooth-normal cylinder (`[-height/2, +height/2]`) for candles, pillars, & steel rods.
+/// Generates a smooth-normal cylinder (`[-height/2, +height/2]`) by delegating to [`RuntimeMeshAsset::cylinder`].
 #[must_use]
 pub fn build_smooth_cylinder_mesh(sectors: u32, radius: f32, height: f32) -> RuntimeMeshAsset {
-    let s_cnt = sectors.max(12);
-    let half_h = height * 0.5;
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut uvs = Vec::new();
-    let mut indices = Vec::new();
-
-    for s in 0..=s_cnt {
-        let u = (s as f32) / (s_cnt as f32);
-        let (sin_t, cos_t) = (u * TAU).sin_cos();
-        positions.push([radius * cos_t, -half_h, radius * sin_t]);
-        normals.push([cos_t, 0.0, sin_t]);
-        uvs.push([u, 1.0]);
-        positions.push([radius * cos_t, half_h, radius * sin_t]);
-        normals.push([cos_t, 0.0, sin_t]);
-        uvs.push([u, 0.0]);
-    }
-    for s in 0..s_cnt {
-        let b = s * 2;
-        indices.extend_from_slice(&[b, b + 2, b + 1, b + 1, b + 2, b + 3]);
-    }
-
-    for (cap_y, ny, flip) in [(half_h, 1.0_f32, true), (-half_h, -1.0_f32, false)] {
-        let c_idx = positions.len() as u32;
-        positions.push([0.0, cap_y, 0.0]);
-        normals.push([0.0, ny, 0.0]);
-        uvs.push([0.5, 0.5]);
-        for s in 0..=s_cnt {
-            let (sin_t, cos_t) = (((s as f32) / (s_cnt as f32)) * TAU).sin_cos();
-            positions.push([radius * cos_t, cap_y, radius * sin_t]);
-            normals.push([0.0, ny, 0.0]);
-            uvs.push([0.5 + 0.5 * cos_t, 0.5 + 0.5 * sin_t]);
-        }
-        for s in 0..s_cnt {
-            let a = c_idx + 1 + s;
-            let b = a + 1;
-            if flip {
-                indices.extend_from_slice(&[c_idx, b, a]);
-            } else {
-                indices.extend_from_slice(&[c_idx, a, b]);
-            }
-        }
-    }
-
-    RuntimeMeshAsset {
-        positions,
-        normals,
-        uvs,
-        indices,
-        deformable: false,
-    }
+    RuntimeMeshAsset::cylinder(radius, height, sectors)
 }
 
 fn build_checkerboard_rgba8(size: u32, checks: u32, c0: [u8; 4], c1: [u8; 4]) -> Vec<u8> {
-    let cell = (size / checks.max(2)).max(1);
-    let mut out = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let parity = ((x / cell) + (y / cell)) & 1;
-            out.extend_from_slice(if parity == 0 { &c0 } else { &c1 });
-        }
-    }
-    out
+    let n = checks.max(2);
+    ProceduralImage::checkerboard(
+        size,
+        size,
+        n,
+        n,
+        Color::rgba8(c0[0], c0[1], c0[2], c0[3]),
+        Color::rgba8(c1[0], c1[1], c1[2], c1[3]),
+    )
+    .rgba8
 }
 
 fn build_wood_grain_rgba8(size: u32) -> Vec<u8> {

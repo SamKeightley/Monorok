@@ -1522,22 +1522,12 @@ impl WindowedPersistentGpuCache {
         let (ui_quad_count, ui_quads_bytes, ui_glyph_count, ui_glyphs_bytes) =
             (0u32, Vec::new(), 0u32, Vec::new());
 
-        if instances.is_empty() {
-            if ui_quad_count == 0 && ui_glyph_count == 0 && store.overlay_rgba8().is_none() {
-                return AaaaFrameOutcome::Unavailable;
-            }
-            // Pure-2D scene (`Canvas2D` / `SpriteBatcher` / `UiTree` active without 3D entities):
-            // inject a tiny subterranean sentinel instance so hardware tiled UI/2D presentation runs!
-            instances.push(monorok_rhi_vk::GpuRtMeshInstance {
-                mesh_index: 0,
-                material_index: 0,
-                custom_id: 1,
-                transform_3x4: [
-                    [0.001, 0.0, 0.0, 0.0],
-                    [0.0, 0.001, 0.0, -10_000.0],
-                    [0.0, 0.0, 0.001, 0.0],
-                ],
-            });
+        if instances.is_empty()
+            && ui_quad_count == 0
+            && ui_glyph_count == 0
+            && store.overlay_rgba8().is_none()
+        {
+            return AaaaFrameOutcome::Unavailable;
         }
 
         // Gather dynamic ECS `PointLight` and `SpotLight` emitters for GPU ReSTIR DI & volumetrics!
