@@ -29,6 +29,7 @@ pub mod runtime_store;
 #[cfg(feature = "audio")]
 pub use audio_bridge::{
     AudioClipBinding, AudioClipId, LiveAudioBridge, LoopStreamCmd, OneShotAudioCmd,
+    BUILTIN_AUDIO_CLIP_COUNT,
 };
 pub use monorok_core as core;
 pub use monorok_ecs as ecs;
@@ -135,8 +136,16 @@ pub mod prelude {
         EngineRunSummary, Game, Plugin, RunIfInState, SceneEnvironment, State, StateMachine,
         SurfaceInteractionStamp, WeatherMode,
     };
+    #[cfg(feature = "ai")]
+    pub use monorok_ai::{
+        AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, NavMesh,
+        NavMeshBuildConfig,
+    };
     #[cfg(feature = "audio")]
-    pub use monorok_audio::{AcousticPortal, AcousticPortalGraph, ReverbZone3D};
+    pub use monorok_audio::{
+        extract_portals_from_wall_aabbs, AcousticMaterial, AcousticPortal, AcousticPortalGraph,
+        ReverbZone3D,
+    };
     pub use monorok_core::{FixedClock, Handle, Mat4, Quat, StableId, Vec2, Vec3, Vec4};
     pub use monorok_ecs::{
         ArchetypeFilter, ArchetypeMask, Entity, Event, Events, PointLight, Renderable, Resource,
@@ -415,7 +424,7 @@ impl Default for EngineContext {
             #[cfg(feature = "audio")]
             pending_audio_clips: Vec::new(),
             #[cfg(feature = "audio")]
-            next_audio_clip_id: 4,
+            next_audio_clip_id: audio_bridge::BUILTIN_AUDIO_CLIP_COUNT,
             #[cfg(feature = "audio")]
             pending_one_shots: Vec::new(),
             #[cfg(feature = "audio")]
@@ -1084,11 +1093,24 @@ impl EngineContext {
         velocity: Vec3,
         gain_db: f32,
     ) {
+        self.play_sfx_3d_pitched(clip, position, velocity, gain_db, 1.0);
+    }
+
+    /// Triggers a pitch-varied 3D spatialized sound effect with portal diffraction & speed-of-sound delay.
+    #[cfg(feature = "audio")]
+    pub fn play_sfx_3d_pitched(
+        &mut self,
+        clip: audio_bridge::AudioClipId,
+        position: Vec3,
+        velocity: Vec3,
+        gain_db: f32,
+        pitch: f32,
+    ) {
         self.pending_one_shots.push(audio_bridge::OneShotAudioCmd {
             clip,
             bus: monorok_audio::AudioBus::Sfx,
             gain_db,
-            pitch: 1.0,
+            pitch,
             spatial_3d: Some((position, velocity)),
         });
     }

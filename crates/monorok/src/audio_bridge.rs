@@ -1,22 +1,28 @@
-//! Live ECS-to-WASAPI real-time 3D audio bridge (`AUD-002`..`AUD-006`).
+//! Live ECS-to-WASAPI real-time 3D audio bridge (`AUD-002`..`AUD-010`).
 //!
 //! Synchronizes `World::audio_emitters` (3D `Transform`, `Velocity` Doppler, custom [`AudioClipBinding`],
-//! and optional `JoltWorld` 5-ray stone-wall acoustic obstruction), evaluates overlapping
-//! [`ReverbZone3D`] volumes, manages smooth crossfaded looping `Music` and `Ambient` streams,
-//! drains `ScriptSfxEvent`s and gameplay one-shot 2D/3D SFX commands, and pushes lock-free stereo
-//! blocks into [`monorok_platform::SpscSampleRing`].
+//! Top-K multi-path `AcousticPortalGraph` diffraction + `stereo_spread`, and 3D Pinna HRTF),
+//! casts 6 local listener geometry rays into `JoltWorld` for dynamic early reflections & Sabine `RT60`,
+//! automatically synthesizes 3D modal collision audio from `JoltWorld::collision_events()`,
+//! manages crossfaded looping `Music`/`Ambient` streams, and pushes lock-free stereo blocks into
+//! [`monorok_platform::SpscSampleRing`].
 
 use std::collections::BTreeMap;
 
 use monorok_audio::{
-    evaluate_reverb_zones, synthesize_builtin_sfx_bank, AcousticPortalGraph, AudioBus,
-    AudioListener3d, ReverbZone3D, SpatialAudioGraph, SpatialVoiceDesc,
+    evaluate_listener_room_acoustics, evaluate_reverb_zones, synthesize_builtin_sfx_bank,
+    synthesize_footstep_pcm, synthesize_modal_impact_pcm, AcousticMaterial, AcousticPortalGraph,
+    AudioBus, AudioListener3d, DynamicRoomAcoustics, ListenerRoomProbe, ReverbZone3D,
+    SpatialAudioGraph, SpatialVoiceDesc,
 };
 use monorok_core::Vec3;
 use monorok_ecs::{Entity, World};
 use monorok_platform::SpscSampleRing;
 
-/// Strongly typed handle into [`LiveAudioBridge`]'s runtime PCM clip bank (`AUD-002`, `AUD-004`).
+/// Total number of built-in procedural + modal + footstep clips pre-registered in [`LiveAudioBridge`].
+pub const BUILTIN_AUDIO_CLIP_COUNT: u16 = 13;
+
+/// Strongly typed handle into [`LiveAudioBridge`]'s runtime PCM clip bank (`AUD-002`, `AUD-004`, `AUD-010`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AudioClipId(pub u16);
 
@@ -25,10 +31,30 @@ impl AudioClipId {
     pub const CHIME_PING: Self = Self(1);
     pub const WARM_PAD_LOOP: Self = Self(2);
     pub const ALERT_PULSE: Self = Self(3);
+    pub const MODAL_STONE: Self = Self(4);
+    pub const MODAL_METAL: Self = Self(5);
+    pub const MODAL_GLASS: Self = Self(6);
+    pub const MODAL_WOOD: Self = Self(7);
+    pub const MODAL_WATER: Self = Self(8);
+    pub const MODAL_SNOW: Self = Self(9);
+    pub const FOOTSTEP_STONE: Self = Self(10);
+    pub const FOOTSTEP_METAL: Self = Self(11);
+    pub const FOOTSTEP_SNOW: Self = Self(12);
+
+    #[must_use]
+    pub const fn for_modal_material(mat: AcousticMaterial) -> Self {
+        match mat {
+            AcousticMaterial::Stone | AcousticMaterial::Velvet => Self::MODAL_STONE,
+            AcousticMaterial::Metal => Self::MODAL_METAL,
+            AcousticMaterial::Glass => Self::MODAL_GLASS,
+            AcousticMaterial::Wood => Self::MODAL_WOOD,
+            AcousticMaterial::Water => Self::MODAL_WATER,
+            AcousticMaterial::Snow => Self::MODAL_SNOW,
+        }
+    }
 }
 
-/// Optional custom ECS component binding a specific [`AudioClipId`] (e.g. a loaded `.wav` or `.ogg`
-/// clip) to an entity's `AudioEmitter`.
+/// Optional custom ECS component binding a specific [`AudioClipId`] to an entity's `AudioEmitter`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioClipBinding(pub AudioClipId);
 
@@ -77,16 +103,41 @@ fn bus_from_id(bus_id: u16) -> AudioBus {
     }
 }
 
+#[cfg(feature = "physics")]
+fn infer_body_acoustic_material(
+    restitution: f32,
+    friction: f32,
+    inv_mass: f32,
+) -> AcousticMaterial {
+    if restitution >= 0.58 && friction <= 0.32 {
+        if inv_mass > 0.0 {
+            AcousticMaterial::Glass
+        } else {
+            AcousticMaterial::Metal
+        }
+    } else if friction <= 0.18 {
+        AcousticMaterial::Snow
+    } else if restitution >= 0.48 {
+        AcousticMaterial::Metal
+    } else {
+        AcousticMaterial::Stone
+    }
+}
+
 /// Bridges `monorok_ecs::World` emitters, custom `.wav`/`.ogg` clips, crossfaded `Music`/`Ambient`
-/// loops, `ReverbZone3D`s, `AcousticPortalGraph` tunnel diffraction, and script SFX events into a
-/// lock-free WASAPI sample ring.
+/// loops, `ReverbZone3D`s, 6-ray listener room probes, Top-K `AcousticPortalGraph` tunnel
+/// diffraction, coupled `JoltWorld` modal impact synthesis, and script SFX events into WASAPI.
 #[derive(Debug)]
 pub struct LiveAudioBridge {
     pub graph: SpatialAudioGraph,
     pub reverb_zones: Vec<ReverbZone3D>,
     pub portal_graph: AcousticPortalGraph,
     pub outdoor_reverb: (f32, f32),
+    pub auto_physics_impact_audio: bool,
+    pub last_room_probe: ListenerRoomProbe,
+    pub last_room_acoustics: DynamicRoomAcoustics,
     prev_listener_pos: Option<Vec3>,
+    last_physics_event_frame: Option<u64>,
     sfx_bank: Vec<Vec<f32>>,
     one_shot_queue: Vec<OneShotAudioCmd>,
     loop_cmd_queue: Vec<LoopStreamCmd>,
@@ -107,13 +158,51 @@ impl LiveAudioBridge {
     #[must_use]
     pub fn new(sample_rate: f32) -> Self {
         let sr = sample_rate.max(8_000.0);
+        let mut sfx_bank = synthesize_builtin_sfx_bank(sr);
+        sfx_bank.push(synthesize_modal_impact_pcm(
+            sr,
+            AcousticMaterial::Stone,
+            0.9,
+        ));
+        sfx_bank.push(synthesize_modal_impact_pcm(
+            sr,
+            AcousticMaterial::Metal,
+            1.1,
+        ));
+        sfx_bank.push(synthesize_modal_impact_pcm(
+            sr,
+            AcousticMaterial::Glass,
+            1.25,
+        ));
+        sfx_bank.push(synthesize_modal_impact_pcm(
+            sr,
+            AcousticMaterial::Wood,
+            0.85,
+        ));
+        sfx_bank.push(synthesize_modal_impact_pcm(
+            sr,
+            AcousticMaterial::Water,
+            0.6,
+        ));
+        sfx_bank.push(synthesize_modal_impact_pcm(sr, AcousticMaterial::Snow, 0.5));
+        sfx_bank.push(synthesize_footstep_pcm(sr, AcousticMaterial::Stone));
+        sfx_bank.push(synthesize_footstep_pcm(sr, AcousticMaterial::Metal));
+        sfx_bank.push(synthesize_footstep_pcm(sr, AcousticMaterial::Snow));
+        debug_assert_eq!(sfx_bank.len(), usize::from(BUILTIN_AUDIO_CLIP_COUNT));
+
+        let default_probe = ListenerRoomProbe::default();
+        let default_room = evaluate_listener_room_acoustics(&default_probe);
         Self {
             graph: SpatialAudioGraph::new(sr),
             reverb_zones: Vec::new(),
             portal_graph: AcousticPortalGraph::new(),
             outdoor_reverb: (0.18, 0.65),
+            auto_physics_impact_audio: true,
+            last_room_probe: default_probe,
+            last_room_acoustics: default_room,
             prev_listener_pos: None,
-            sfx_bank: synthesize_builtin_sfx_bank(sr),
+            last_physics_event_frame: None,
+            sfx_bank,
             one_shot_queue: Vec::new(),
             loop_cmd_queue: Vec::new(),
             active_loops: Vec::new(),
@@ -172,7 +261,6 @@ impl LiveAudioBridge {
                     crossfade_sec,
                 } => {
                     let fade = crossfade_sec.max(0.0);
-                    // Ramp any currently active non-stopping loop on `bus` down to -60 dB and stop it.
                     for lv in &mut self.active_loops {
                         if lv.bus == bus && !lv.stop_at_target {
                             if fade <= 1e-3 {
@@ -265,8 +353,81 @@ impl LiveAudioBridge {
         }
     }
 
-    /// Synchronizes ECS 3D emitters, crossfaded `Music`/`Ambient` loops, `ReverbZone3D`s, one-shot
-    /// SFX, and `ScriptSfxEvent`s, mixes one frame's stereo block, and pushes into `ring` (`AUD-005`).
+    #[cfg(feature = "physics")]
+    fn probe_room_and_coupled_impacts(
+        &mut self,
+        jolt: &monorok_physics::JoltWorld,
+        camera_eye: Vec3,
+        right: Vec3,
+        fwd: Vec3,
+        up: Vec3,
+    ) {
+        let dirs = [right, -right, up, -up, fwd, -fwd];
+        let mut probe = ListenerRoomProbe::default();
+        for (i, &dir) in dirs.iter().enumerate() {
+            if let Some(hit) = jolt.cast_ray(camera_eye, dir, 28.0) {
+                probe.wall_distances_m[i] = hit.distance;
+                if let Some(b) = jolt.body(hit.body) {
+                    probe.wall_materials[i] =
+                        infer_body_acoustic_material(b.restitution, b.friction, b.inv_mass);
+                }
+            }
+        }
+        let dyn_room = evaluate_listener_room_acoustics(&probe);
+        self.last_room_probe = probe;
+        self.last_room_acoustics = dyn_room;
+
+        self.graph.slapback.set_dynamic_taps(
+            self.sample_rate,
+            dyn_room.tap_left_sec,
+            dyn_room.tap_right_sec,
+            dyn_room.slapback_mix,
+            dyn_room.slapback_feedback,
+        );
+
+        if self.auto_physics_impact_audio && self.last_physics_event_frame != Some(jolt.frame) {
+            self.last_physics_event_frame = Some(jolt.frame);
+            for ev in jolt.collision_events() {
+                if let monorok_physics::CollisionEvent::Started(ha, hb) = *ev {
+                    let (Some(ba), Some(bb)) = (jolt.body(ha), jolt.body(hb)) else {
+                        continue;
+                    };
+                    let rel_speed = (ba.velocity - bb.velocity).length();
+                    if rel_speed < 0.70 {
+                        continue;
+                    }
+                    let dyn_body = if ba.inv_mass >= bb.inv_mass { ba } else { bb };
+                    let mat = infer_body_acoustic_material(
+                        dyn_body.restitution.max(ba.restitution.max(bb.restitution)),
+                        dyn_body.friction.min(ba.friction.min(bb.friction)),
+                        dyn_body.inv_mass,
+                    );
+                    let contact_pos = if ba.inv_mass > 0.0 && bb.inv_mass == 0.0 {
+                        ba.position
+                    } else if bb.inv_mass > 0.0 && ba.inv_mass == 0.0 {
+                        bb.position
+                    } else {
+                        (ba.position + bb.position) * 0.5
+                    };
+                    let speed_norm = ((rel_speed - 0.70) / 8.5).clamp(0.0, 1.0);
+                    let gain_db = -17.0 + speed_norm * 15.5;
+                    let radius = dyn_body.shape.bounding_radius().clamp(0.15, 1.5);
+                    let pitch = (0.62 / radius.sqrt()).clamp(0.72, 1.45);
+                    self.one_shot_queue.push(OneShotAudioCmd {
+                        clip: AudioClipId::for_modal_material(mat),
+                        bus: AudioBus::Sfx,
+                        gain_db,
+                        pitch,
+                        spatial_3d: Some((contact_pos, dyn_body.velocity * 0.25)),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Synchronizes ECS 3D emitters, crossfaded `Music`/`Ambient` loops, 6-ray geometry reverb,
+    /// `ReverbZone3D`s, coupled `JoltWorld` modal impacts, one-shot SFX, and `ScriptSfxEvent`s,
+    /// mixes one frame's stereo block, and pushes into `ring` (`AUD-005`, `AUD-010`).
     #[allow(clippy::too_many_lines)]
     pub fn step_and_push_to_ring(
         &mut self,
@@ -276,7 +437,14 @@ impl LiveAudioBridge {
         dt_sec: f32,
         ring: &SpscSampleRing,
     ) -> usize {
-        let fwd = (camera_target - camera_eye).normalize_or_zero();
+        let fwd = {
+            let f = (camera_target - camera_eye).normalize_or_zero();
+            if f == Vec3::ZERO {
+                Vec3::NEG_Z
+            } else {
+                f
+            }
+        };
         let right = {
             let r = fwd.cross(Vec3::Y).normalize_or_zero();
             if r == Vec3::ZERO {
@@ -285,6 +453,7 @@ impl LiveAudioBridge {
                 r
             }
         };
+        let up = right.cross(fwd).normalize_or_zero();
         let listener_vel = self.prev_listener_pos.map_or(Vec3::ZERO, |prev| {
             ((camera_eye - prev) / dt_sec.max(1e-3))
                 .max(Vec3::splat(-45.0))
@@ -295,29 +464,63 @@ impl LiveAudioBridge {
         self.graph.set_listener(AudioListener3d {
             position: camera_eye,
             right,
+            forward: fwd,
+            up,
             velocity: listener_vel,
         });
 
-        if self.reverb_zones.is_empty() {
-            self.graph
-                .reverb
-                .set_room_params(self.outdoor_reverb.0, self.outdoor_reverb.1);
-            self.graph.slapback.mix = 0.12;
+        #[cfg(feature = "physics")]
+        let has_physics_probe = if let Some(jolt) = world.resource::<monorok_physics::JoltWorld>() {
+            self.probe_room_and_coupled_impacts(jolt, camera_eye, right, fwd, up);
+            true
         } else {
-            let (wet, fb) = evaluate_reverb_zones(
-                &self.reverb_zones,
-                camera_eye,
-                self.outdoor_reverb.0,
-                self.outdoor_reverb.1,
-            );
+            false
+        };
+        #[cfg(not(feature = "physics"))]
+        let has_physics_probe = false;
+
+        if self.reverb_zones.is_empty() {
+            if has_physics_probe && self.last_room_acoustics.enclosure_factor > 0.20 {
+                self.graph.reverb.set_room_params(
+                    self.last_room_acoustics.reverb_wet,
+                    self.last_room_acoustics.reverb_feedback,
+                );
+            } else {
+                self.graph
+                    .reverb
+                    .set_room_params(self.outdoor_reverb.0, self.outdoor_reverb.1);
+                if !has_physics_probe {
+                    self.graph.slapback.mix = 0.12;
+                }
+            }
+        } else {
+            let base_wet = if has_physics_probe {
+                self.last_room_acoustics.reverb_wet
+            } else {
+                self.outdoor_reverb.0
+            };
+            let base_fb = if has_physics_probe {
+                self.last_room_acoustics.reverb_feedback
+            } else {
+                self.outdoor_reverb.1
+            };
+            let (wet, fb) =
+                evaluate_reverb_zones(&self.reverb_zones, camera_eye, base_wet, base_fb);
             self.graph.reverb.set_room_params(wet, fb);
-            self.graph.slapback.mix = (wet * 0.56).clamp(0.08, 0.52);
+            if has_physics_probe {
+                self.graph.slapback.mix = self
+                    .last_room_acoustics
+                    .slapback_mix
+                    .max((wet * 0.45).clamp(0.08, 0.48));
+            } else {
+                self.graph.slapback.mix = (wet * 0.56).clamp(0.08, 0.52);
+            }
         }
 
         // 0. Advance crossfaded `Music` and `Ambient` looping channels.
         self.process_loop_fades(dt_sec);
 
-        // Retire voices whose ECS `AudioEmitter` entity was despawned (e.g. scene switches!).
+        // Retire voices whose ECS `AudioEmitter` entity was despawned.
         let mut stale_entities = Vec::new();
         for (&ent, &slot) in &self.emitter_slots {
             if world.audio_emitters.get(ent).is_none() {
@@ -329,7 +532,7 @@ impl LiveAudioBridge {
             self.emitter_slots.remove(&ent);
         }
 
-        // 1. Sync persistent ECS `AudioEmitter` components (3D portal diffraction, Doppler, & wall occlusion).
+        // 1. Sync persistent ECS `AudioEmitter` components (Top-K portal diffraction, stereo spread, Doppler, & Pinna HRTF).
         for (entity, emitter) in world.audio_emitters.iter() {
             let pos = world
                 .transforms
@@ -341,7 +544,7 @@ impl LiveAudioBridge {
                 .map_or(Vec3::ZERO, |v| v.linear);
 
             #[cfg(feature = "physics")]
-            let (apparent_pos, obstruction, cutoff_hz, dry_gain, rev_send) =
+            let (apparent_pos, obstruction, cutoff_hz, dry_gain, rev_send, spread) =
                 if let Some(jolt) = world.resource::<monorok_physics::JoltWorld>() {
                     let prop =
                         self.portal_graph
@@ -366,21 +569,22 @@ impl LiveAudioBridge {
                         fc,
                         prop.dry_transmission_gain,
                         prop.reverb_send,
+                        prop.stereo_spread,
                     )
                 } else {
                     let obs = if emitter.occluded { 0.85 } else { 0.0 };
                     let fc = 18_000.0 * (450.0_f32 / 18_000.0).powf(obs);
-                    (pos, obs, fc, 1.0 - obs * 0.55, 0.30)
+                    (pos, obs, fc, 1.0 - obs * 0.55, 0.30, 0.0)
                 };
             #[cfg(not(feature = "physics"))]
-            let (apparent_pos, obstruction, cutoff_hz, dry_gain, rev_send) = {
+            let (apparent_pos, obstruction, cutoff_hz, dry_gain, rev_send, spread) = {
                 let obs = if emitter.occluded { 0.85 } else { 0.0 };
                 let fc = 18_000.0 * (450.0_f32 / 18_000.0).powf(obs);
-                (pos, obs, fc, 1.0 - obs * 0.55, 0.30)
+                (pos, obs, fc, 1.0 - obs * 0.55, 0.30, 0.0)
             };
 
             if let Some(&slot) = self.emitter_slots.get(&entity) {
-                self.graph.update_voice_propagation(
+                self.graph.update_voice_propagation_ex(
                     slot,
                     apparent_pos,
                     vel,
@@ -388,6 +592,7 @@ impl LiveAudioBridge {
                     cutoff_hz,
                     dry_gain,
                     rev_send,
+                    spread,
                 );
             } else {
                 let bus = bus_from_id(emitter.bus_id);
@@ -410,11 +615,13 @@ impl LiveAudioBridge {
                     doppler_scale: 1.0,
                     obstruction,
                     reverb_send: rev_send,
+                    stereo_spread: spread,
+                    spawn_delay_ms: 0.0,
                     spatialized: true,
                     looping: true,
                     priority: 16,
                 }) {
-                    self.graph.update_voice_propagation(
+                    self.graph.update_voice_propagation_ex(
                         slot,
                         apparent_pos,
                         vel,
@@ -422,18 +629,19 @@ impl LiveAudioBridge {
                         cutoff_hz,
                         dry_gain,
                         rev_send,
+                        spread,
                     );
                     self.emitter_slots.insert(entity, slot);
                 }
             }
         }
 
-        // 2. Drain gameplay one-shot 2D / 3D spatial audio commands (also portal-diffracted!).
+        // 2. Drain gameplay & physics modal one-shot 2D / 3D commands (portal-diffracted + speed-of-sound delayed!).
         for cmd in self.one_shot_queue.drain(..) {
             match cmd.spatial_3d {
                 Some((p, v)) => {
                     #[cfg(feature = "physics")]
-                    let (app_pos, obs, fc, dg, rsend) = if let Some(jolt) =
+                    let (app_pos, obs, fc, dg, rsend, spread, delay_ms) = if let Some(jolt) =
                         world.resource::<monorok_physics::JoltWorld>()
                     {
                         let prop =
@@ -450,12 +658,34 @@ impl LiveAudioBridge {
                             prop.lowpass_cutoff_hz,
                             prop.dry_transmission_gain,
                             prop.reverb_send,
+                            prop.stereo_spread,
+                            prop.arrival_delay_ms,
                         )
                     } else {
-                        (p, 0.0, 18_000.0, 1.0, 0.38)
+                        let d = (p - camera_eye).length();
+                        (
+                            p,
+                            0.0,
+                            18_000.0,
+                            1.0,
+                            0.38,
+                            0.0,
+                            (d / monorok_audio::SPEED_OF_SOUND_MPS) * 1_000.0,
+                        )
                     };
                     #[cfg(not(feature = "physics"))]
-                    let (app_pos, obs, fc, dg, rsend) = (p, 0.0, 18_000.0, 1.0, 0.38);
+                    let (app_pos, obs, fc, dg, rsend, spread, delay_ms) = {
+                        let d = (p - camera_eye).length();
+                        (
+                            p,
+                            0.0,
+                            18_000.0,
+                            1.0,
+                            0.38,
+                            0.0,
+                            (d / monorok_audio::SPEED_OF_SOUND_MPS) * 1_000.0,
+                        )
+                    };
 
                     if let Some(slot) = self.graph.spawn_voice(SpatialVoiceDesc {
                         clip_id: cmd.clip.0,
@@ -466,13 +696,16 @@ impl LiveAudioBridge {
                         velocity: v,
                         obstruction: obs,
                         reverb_send: rsend,
+                        stereo_spread: spread,
+                        spawn_delay_ms: delay_ms,
                         spatialized: true,
                         looping: false,
                         priority: 22,
                         ..SpatialVoiceDesc::default()
                     }) {
-                        self.graph
-                            .update_voice_propagation(slot, app_pos, v, obs, fc, dg, rsend);
+                        self.graph.update_voice_propagation_ex(
+                            slot, app_pos, v, obs, fc, dg, rsend, spread,
+                        );
                     }
                 }
                 None => {
@@ -546,6 +779,7 @@ mod tests {
         }
 
         let mut bridge = LiveAudioBridge::default();
+        assert_eq!(bridge.clip_count(), usize::from(BUILTIN_AUDIO_CLIP_COUNT));
         let custom_clip = bridge.register_mono_clip(vec![0.4_f32; 2048]);
         bridge.reverb_zones.push(ReverbZone3D {
             center: Vec3::new(0.0, 1.5, 5.0),
@@ -600,7 +834,6 @@ mod tests {
         assert!(bridge.graph.active_voice_count() >= 3);
         assert!((bridge.graph.reverb.wet_mix - 0.72).abs() < 1e-4);
 
-        // Trigger a 0.05s crossfade to `custom_clip`, step past fade duration, and confirm old voice retired!
         bridge.queue_loop_cmd(LoopStreamCmd::Play {
             bus: AudioBus::Music,
             clip: custom_clip,

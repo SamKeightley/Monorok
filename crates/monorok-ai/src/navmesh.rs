@@ -261,6 +261,130 @@ impl NavMesh {
         self.polys.iter().filter(|p| !p.carved_disabled).count()
     }
 
+    /// Automatically extracts 3D [`monorok_audio::AcousticPortal`] doorway and corridor corner
+    /// apertures from narrow chokepoints and obstacle boundaries on this [`NavMesh`] (`AUD-010`, `AI-005`).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn extract_acoustic_portals(
+        &self,
+        max_aperture_width_m: f32,
+        min_separation_m: f32,
+        eye_height_offset_m: f32,
+    ) -> Vec<monorok_audio::AcousticPortal> {
+        let mut wall_edges: Vec<(Vec3, Vec3)> = Vec::new();
+        for poly in &self.polys {
+            if poly.carved_disabled {
+                continue;
+            }
+            for e_idx in 0..3 {
+                let is_boundary = match poly.neighbors[e_idx] {
+                    None => true,
+                    Some(nb) => self
+                        .polys
+                        .get(nb as usize)
+                        .is_none_or(|np| np.carved_disabled),
+                };
+                if is_boundary {
+                    let va = poly.vertices[e_idx];
+                    let vb = poly.vertices[(e_idx + 1) % 3];
+                    wall_edges.push((va, vb));
+                }
+            }
+        }
+        if wall_edges.is_empty() {
+            return Vec::new();
+        }
+
+        let max_w = max_aperture_width_m.max(1.0);
+        let min_sep2 = min_separation_m.max(0.5) * min_separation_m.max(0.5);
+        let mut candidates: Vec<(Vec3, f32, f32)> = Vec::new();
+
+        for poly in &self.polys {
+            if poly.carved_disabled {
+                continue;
+            }
+            for e_idx in 0..3 {
+                let Some(nb_id) = poly.neighbors[e_idx] else {
+                    continue;
+                };
+                if nb_id <= poly.id {
+                    continue;
+                }
+                let Some(nb_poly) = self.polys.get(nb_id as usize) else {
+                    continue;
+                };
+                if nb_poly.carved_disabled {
+                    continue;
+                }
+
+                let va = poly.vertices[e_idx];
+                let vb = poly.vertices[(e_idx + 1) % 3];
+                let mid = (va + vb) * 0.5;
+                let flow_xz = Vec2::new(
+                    nb_poly.center.x - poly.center.x,
+                    nb_poly.center.z - poly.center.z,
+                )
+                .normalize_or_zero();
+                let side_xz = Vec2::new(-flow_xz.y, flow_xz.x);
+
+                let mut left_d = f32::INFINITY;
+                let mut right_d = f32::INFINITY;
+                for &(wa, wb) in &wall_edges {
+                    let wmid = (wa + wb) * 0.5;
+                    let rel = Vec2::new(wmid.x - mid.x, wmid.z - mid.z);
+                    let dist = rel.length();
+                    if dist > max_w {
+                        continue;
+                    }
+                    let side_proj = rel.dot(side_xz);
+                    if side_proj > 0.15 {
+                        left_d = left_d.min(dist);
+                    } else if side_proj < -0.15 {
+                        right_d = right_d.min(dist);
+                    }
+                }
+
+                let span = left_d + right_d;
+                let min_wall = left_d.min(right_d);
+                // Match either a two-sided doorway/corridor chokepoint OR a tight wall-end diffraction corner!
+                if span <= max_w || min_wall <= 1.25 {
+                    let half_w = if span.is_finite() {
+                        (span * 0.5).clamp(0.45, max_w * 0.5)
+                    } else {
+                        min_wall.clamp(0.55, 1.45)
+                    };
+                    let score = if span.is_finite() {
+                        span
+                    } else {
+                        min_wall * 2.2
+                    };
+                    candidates.push((
+                        Vec3::new(mid.x, mid.y + eye_height_offset_m, mid.z),
+                        half_w,
+                        score,
+                    ));
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let mut portals = Vec::new();
+        for (pos, hw, _) in candidates {
+            if portals
+                .iter()
+                .any(|p: &monorok_audio::AcousticPortal| (p.position - pos).length_sq() < min_sep2)
+            {
+                continue;
+            }
+            let id = (portals.len() as u16).saturating_add(200);
+            portals.push(monorok_audio::AcousticPortal::new(id, pos, hw));
+            if portals.len() >= monorok_audio::MAX_ACOUSTIC_PORTALS {
+                break;
+            }
+        }
+        portals
+    }
+
     /// Finds the closest non-carved [`NavPoly`] and clamped surface point to `query`.
     #[must_use]
     pub fn find_nearest_poly(&self, query: Vec3) -> Option<(u32, Vec3)> {

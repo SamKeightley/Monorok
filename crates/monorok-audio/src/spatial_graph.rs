@@ -1,16 +1,21 @@
-//! Per-voice 3D spatial audio graph (`AUD-001`..`AUD-007`):
-//! - 4-point Catmull-Rom / Hermite cubic pitch & Doppler resampling (`sample_hermite_4pt`).
+//! Per-voice 3D spatial audio graph (`AUD-001`..`AUD-010`):
+//! - 4-point Catmull-Rom / Hermite cubic pitch & Doppler resampling (`sample_hermite_4pt`) with
+//!   zero-allocation speed-of-sound pre-arrival propagation delay (`cursor_frames < 0.0`).
 //! - Exact 3D relative-velocity Doppler shift (`compute_doppler_pitch_ratio`).
-//! - 5-ray portal/head acoustic obstruction & diffraction solver (`compute_multi_ray_obstruction`).
-//! - Per-voice Woodworth ITD binaural panner + 2-pole Butterworth occlusion/air-absorption filter.
-//! - Multi-bus submixer (`Master`, `Music`, `Sfx`, `Voice`, `Ambient`) with sidechain envelope ducking
-//!   (`Voice` + `Sfx` -> `Music`), `HadamardFdnReverb` send, and `LookaheadTruePeakLimiter`.
+//! - 5-ray portal/head acoustic obstruction (`compute_multi_ray_obstruction`).
+//! - 6-ray dynamic listener geometry reverb & Sabine `RT60` solver (`evaluate_listener_room_acoustics`).
+//! - Per-voice Woodworth ITD + stereo-spread panner, 3D Pinna elevation/front-back HRTF filter,
+//!   and 2-pole Butterworth occlusion/diffraction lowpass.
+//! - 4-mode procedural resonant modal impact & footstep synthesis (`synthesize_modal_impact_pcm`).
+//! - Multi-bus submixer (`Master`, `Music`, `Sfx`, `Voice`, `Ambient`) with sidechain ducking,
+//!   dynamic `TunnelSlapbackDelay`, `HadamardFdnReverb`, and `LookaheadTruePeakLimiter`.
 
 use monorok_core::Vec3;
 
 use crate::{
-    db_to_linear, spatialize_emitter_3d, AudioBus, BinauralPanner, BiquadLowpass,
-    HadamardFdnReverb, OnePoleSmoother, DEFAULT_SAMPLE_RATE, MAX_HARDWARE_VOICES,
+    db_to_linear, spatialize_emitter_3d_full, AcousticMaterial, AudioBus, BinauralPanner,
+    BiquadLowpass, HadamardFdnReverb, OnePoleSmoother, PinnaHrtfFilter, DEFAULT_SAMPLE_RATE,
+    MAX_HARDWARE_VOICES,
 };
 
 /// Speed of sound in dry air at 20 °C (`m/s`).
@@ -19,16 +24,26 @@ const LIMITER_LOOKAHEAD_FRAMES: usize = 64;
 const MAX_BLOCK_FRAMES: usize = 512;
 
 /// 4-point Hermite / Catmull-Rom cubic interpolation of `pcm` at fractional frame `cursor`.
+///
+/// For non-looping voices, negative `cursor` in `[-240_000.0, 0.0)` outputs `Some(0.0)` to model
+/// physical speed-of-sound propagation delay before the wavefront arrives at the listener (`AUD-010`).
 #[must_use]
 pub fn sample_hermite_4pt(pcm: &[f32], cursor: f64, looping: bool) -> Option<f32> {
     let len = pcm.len();
     if len == 0 {
         return None;
     }
+    if !looping && cursor < 0.0 {
+        return if cursor >= -240_000.0 {
+            Some(0.0)
+        } else {
+            None
+        };
+    }
     let idx0 = if looping {
         (cursor.rem_euclid(len as f64)) as usize
     } else {
-        if cursor < 0.0 || (cursor as usize) >= len {
+        if (cursor as usize) >= len {
             return None;
         }
         cursor as usize
@@ -53,7 +68,6 @@ pub fn sample_hermite_4pt(pcm: &[f32], cursor: f64, looping: bool) -> Option<f32
     let y1 = fetch(1);
     let y2 = fetch(2);
 
-    // 4-point, 3rd-order Hermite polynomial (`Olli Niemitalo` formulation).
     let c0 = y0;
     let c1 = 0.5 * (y1 - ym1);
     let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
@@ -119,9 +133,103 @@ where
         }
     }
     let obstruction = blocked_weight.clamp(0.0, 1.0);
-    // Exponential frequency mapping: 18 kHz clear -> 450 Hz fully occluded behind stone wall.
     let cutoff_hz = 18_000.0 * (450.0_f32 / 18_000.0).powf(obstruction);
     (obstruction, cutoff_hz)
+}
+
+/// 6-ray listener-local room geometry probe (`[+right, -right, +up, -up, +fwd, -fwd]`) (`AUD-010`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListenerRoomProbe {
+    /// Hit distances (`m`) along `[+right, -right, +up, -up, +fwd, -fwd]`, or `f32::INFINITY` if open air.
+    pub wall_distances_m: [f32; 6],
+    /// Surface material hit along each of the 6 probe axes.
+    pub wall_materials: [AcousticMaterial; 6],
+}
+
+impl Default for ListenerRoomProbe {
+    fn default() -> Self {
+        Self {
+            wall_distances_m: [f32::INFINITY; 6],
+            wall_materials: [AcousticMaterial::Stone; 6],
+        }
+    }
+}
+
+/// Dynamic image-source early-reflection taps and Sabine `RT60` reverb parameters derived from a
+/// [`ListenerRoomProbe`] without requiring manual `ReverbZone3D` authoring (`AUD-010`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicRoomAcoustics {
+    pub tap_left_sec: f32,
+    pub tap_right_sec: f32,
+    pub slapback_mix: f32,
+    pub slapback_feedback: f32,
+    pub reverb_wet: f32,
+    pub reverb_feedback: f32,
+    pub estimated_rt60_sec: f32,
+    pub enclosure_factor: f32,
+}
+
+/// Evaluates Sabine `RT60` and first-order lateral wall early reflections from 6 local geometry rays (`AUD-010`).
+#[must_use]
+pub fn evaluate_listener_room_acoustics(probe: &ListenerRoomProbe) -> DynamicRoomAcoustics {
+    let max_probe_m = 28.0_f32;
+    let mut hit_count = 0u32;
+    let mut alpha_sum = 0.0_f32;
+    let mut clamped_d = [max_probe_m; 6];
+
+    for i in 0..6 {
+        let d = probe.wall_distances_m[i];
+        if d.is_finite() && d < max_probe_m {
+            hit_count += 1;
+            clamped_d[i] = d.clamp(0.35, max_probe_m);
+            alpha_sum += probe.wall_materials[i].absorption_coeff();
+        } else {
+            // Open sky / unenclosed escape aperture acts as a 100% absorptive window (`alpha = 1.0`).
+            alpha_sum += 1.0;
+        }
+    }
+
+    let enclosure = (hit_count as f32) / 6.0;
+    let mean_alpha = (alpha_sum / 6.0).clamp(0.04, 1.0);
+
+    let width = (clamped_d[0] + clamped_d[1]).clamp(0.8, 56.0);
+    let height = (clamped_d[2] + clamped_d[3]).clamp(1.2, 56.0);
+    let depth = (clamped_d[4] + clamped_d[5]).clamp(0.8, 56.0);
+    let volume = width * height * depth;
+    let surface_area = 2.0 * (width * height + width * depth + height * depth);
+
+    // Sabine reverberation equation: `RT60 = 0.161 * V / (S * mean_alpha)`.
+    let rt60 = ((0.161 * volume) / (surface_area * mean_alpha).max(0.5)).clamp(0.12, 4.8);
+
+    // First-order image-source round-trip delay `tau = 2 * d / c` for right (`0`) and left (`1`) walls!
+    let tap_right_sec = ((2.0 * clamped_d[0]) / SPEED_OF_SOUND_MPS).clamp(0.004, 0.056);
+    let tap_left_sec = ((2.0 * clamped_d[1]) / SPEED_OF_SOUND_MPS).clamp(0.004, 0.056);
+
+    let lateral_reflectivity = 1.0
+        - f32::midpoint(
+            probe.wall_materials[0].absorption_coeff(),
+            probe.wall_materials[1].absorption_coeff(),
+        );
+    let corridor_narrowness = (1.0 - (width / 16.0)).clamp(0.0, 1.0);
+    let slapback_mix =
+        (0.08 + corridor_narrowness * lateral_reflectivity * enclosure * 0.46).clamp(0.06, 0.54);
+    let slapback_feedback =
+        (0.16 + lateral_reflectivity * corridor_narrowness * 0.34).clamp(0.12, 0.52);
+
+    let reverb_wet = (0.10 + enclosure * (rt60 / 2.6).clamp(0.10, 1.0) * 0.68).clamp(0.10, 0.82);
+    let reverb_feedback =
+        (0.48 + (rt60 / 3.2).clamp(0.0, 1.0) * 0.43 * enclosure).clamp(0.45, 0.92);
+
+    DynamicRoomAcoustics {
+        tap_left_sec,
+        tap_right_sec,
+        slapback_mix,
+        slapback_feedback,
+        reverb_wet,
+        reverb_feedback,
+        estimated_rt60_sec: rt60,
+        enclosure_factor: enclosure,
+    }
 }
 
 /// 3D axis-aligned acoustic reverb volume (`Daggerfall` dungeons, `Noolith` concrete bunkers)
@@ -249,8 +357,8 @@ impl SidechainCompressor {
     }
 }
 
-/// Zero-allocation stereo lateral wall early-reflection / tunnel slapback delay (`19 ms` L / `28 ms` R)
-/// modeling close parallel corridor walls before the diffuse `HadamardFdnReverb` tail (`AUD-009`).
+/// Zero-allocation stereo lateral wall early-reflection / tunnel slapback delay (`AUD-009`, `AUD-010`)
+/// supporting dynamic geometry-probed left/right delay tap times before `HadamardFdnReverb`.
 #[derive(Clone, Debug)]
 pub struct TunnelSlapbackDelay {
     ring_l: Vec<f32>,
@@ -266,7 +374,7 @@ impl TunnelSlapbackDelay {
     #[must_use]
     pub fn new(sample_rate: f32, mix: f32) -> Self {
         let sr = sample_rate.max(8_000.0);
-        let cap = ((sr * 0.060) as usize).max(256);
+        let cap = ((sr * 0.065) as usize).max(256);
         let tap_l = ((sr * 0.019) as usize).clamp(32, cap - 1);
         let tap_r = ((sr * 0.028) as usize).clamp(48, cap - 1);
         Self {
@@ -280,6 +388,32 @@ impl TunnelSlapbackDelay {
         }
     }
 
+    /// Updates left/right wall reflection tap delays (`sec`), `mix`, and cross-wall `feedback` dynamically.
+    pub fn set_dynamic_taps(
+        &mut self,
+        sample_rate: f32,
+        left_sec: f32,
+        right_sec: f32,
+        mix: f32,
+        feedback: f32,
+    ) {
+        let sr = sample_rate.max(8_000.0);
+        let cap = self.ring_l.len().max(64);
+        self.tap_l = ((sr * left_sec.clamp(0.003, 0.060)).round() as usize).clamp(16, cap - 1);
+        self.tap_r = ((sr * right_sec.clamp(0.003, 0.060)).round() as usize).clamp(16, cap - 1);
+        self.mix = mix.clamp(0.0, 0.85);
+        self.feedback = feedback.clamp(0.0, 0.65);
+    }
+
+    #[must_use]
+    pub fn tap_times_ms(&self, sample_rate: f32) -> (f32, f32) {
+        let sr = sample_rate.max(8_000.0);
+        (
+            (self.tap_l as f32 / sr) * 1_000.0,
+            (self.tap_r as f32 / sr) * 1_000.0,
+        )
+    }
+
     #[inline]
     pub fn process_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
         let cap = self.ring_l.len();
@@ -287,7 +421,6 @@ impl TunnelSlapbackDelay {
         let idx_r = (self.cursor + cap - self.tap_r) % cap;
         let dl = self.ring_l[idx_l];
         let dr = self.ring_r[idx_r];
-        // Cross-lateral corridor wall bounce (`L -> R` and `R -> L`).
         self.ring_l[self.cursor] = in_l + dr * self.feedback;
         self.ring_r[self.cursor] = in_r + dl * self.feedback;
         self.cursor = (self.cursor + 1) % cap;
@@ -335,7 +468,6 @@ impl LookaheadTruePeakLimiter {
             1.0
         };
         if target_gain < self.gain {
-            // Instant brickwall attack so peak at lookahead horizon never overshoots ceiling.
             self.gain = target_gain;
         } else {
             self.gain = 1.0 + self.release_coeff * (self.gain - 1.0);
@@ -366,11 +498,13 @@ impl LookaheadTruePeakLimiter {
     }
 }
 
-/// 3D listener state updated from the active camera / player transform + velocity (`AUD-003`).
+/// 3D listener state updated from the active camera / player transform + velocity (`AUD-003`, `AUD-010`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioListener3d {
     pub position: Vec3,
     pub right: Vec3,
+    pub forward: Vec3,
+    pub up: Vec3,
     pub velocity: Vec3,
 }
 
@@ -379,12 +513,14 @@ impl Default for AudioListener3d {
         Self {
             position: Vec3::ZERO,
             right: Vec3::X,
+            forward: Vec3::NEG_Z,
+            up: Vec3::Y,
             velocity: Vec3::ZERO,
         }
     }
 }
 
-/// Descriptor for spawning a 3D spatialized or 2D bus voice (`AUD-002`, `AUD-003`).
+/// Descriptor for spawning a 3D spatialized or 2D bus voice (`AUD-002`, `AUD-003`, `AUD-010`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpatialVoiceDesc {
     pub clip_id: u16,
@@ -397,6 +533,9 @@ pub struct SpatialVoiceDesc {
     pub doppler_scale: f32,
     pub obstruction: f32,
     pub reverb_send: f32,
+    pub stereo_spread: f32,
+    /// Physical speed-of-sound arrival delay (`ms`) applied before frame 0 of a one-shot clip (`AUD-010`).
+    pub spawn_delay_ms: f32,
     pub spatialized: bool,
     pub looping: bool,
     pub priority: u8,
@@ -415,6 +554,8 @@ impl Default for SpatialVoiceDesc {
             doppler_scale: 1.0,
             obstruction: 0.0,
             reverb_send: 0.25,
+            stereo_spread: 0.0,
+            spawn_delay_ms: 0.0,
             spatialized: true,
             looping: false,
             priority: 10,
@@ -431,6 +572,7 @@ struct SpatialVoiceSlot {
     cursor_frames: f64,
     gain_smoother: OnePoleSmoother,
     panner: BinauralPanner,
+    pinna: PinnaHrtfFilter,
     lowpass: BiquadLowpass,
     effective_pitch: f32,
 }
@@ -445,15 +587,17 @@ impl SpatialVoiceSlot {
             cursor_frames: 0.0,
             gain_smoother: OnePoleSmoother::new(0.0, sample_rate, 6.0),
             panner: BinauralPanner::with_sample_rate(sample_rate, 0.0),
+            pinna: PinnaHrtfFilter::new(sample_rate),
             lowpass: BiquadLowpass::new(sample_rate, 18_000.0),
             effective_pitch: 1.0,
         }
     }
 }
 
-/// Real-time zero-allocation 3D spatial audio graph with per-voice Woodworth ITD, Butterworth
-/// occlusion/diffraction, 3D Doppler pitch, 4-point Hermite resampling, tunnel slapback early
-/// reflections, sidechain bus ducking, and FDN reverb.
+/// Real-time zero-allocation 3D spatial audio graph with per-voice Woodworth ITD + stereo spread,
+/// 3D Pinna elevation/front-back HRTF, Butterworth occlusion/diffraction, speed-of-sound delay,
+/// 3D Doppler pitch, 4-point Hermite resampling, dynamic geometry-probed tunnel slapback,
+/// sidechain bus ducking, and FDN reverb.
 #[derive(Clone, Debug)]
 pub struct SpatialAudioGraph {
     sample_rate: f32,
@@ -560,6 +704,7 @@ impl SpatialAudioGraph {
                 v.desc.position = position;
                 v.desc.velocity = velocity;
                 v.desc.obstruction = obstruction.clamp(0.0, 1.0);
+                v.desc.stereo_spread = 0.0;
                 v.cutoff_override_hz = None;
                 v.transmission_gain = 1.0 - v.desc.obstruction * 0.55;
                 self.refresh_voice_spatial_params(slot);
@@ -567,7 +712,7 @@ impl SpatialAudioGraph {
         }
     }
 
-    /// Updates a 3D voice using full portal/tunnel diffraction output (`AUD-009`).
+    /// Updates a 3D voice using portal/tunnel diffraction output (`AUD-009`).
     #[allow(clippy::too_many_arguments)]
     pub fn update_voice_propagation(
         &mut self,
@@ -579,12 +724,38 @@ impl SpatialAudioGraph {
         dry_transmission_gain: f32,
         reverb_send: f32,
     ) {
+        self.update_voice_propagation_ex(
+            slot,
+            apparent_position,
+            velocity,
+            obstruction,
+            cutoff_hz,
+            dry_transmission_gain,
+            reverb_send,
+            0.0,
+        );
+    }
+
+    /// Updates a 3D voice using full Top-K multi-path diffraction + `stereo_spread` (`AUD-010`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_voice_propagation_ex(
+        &mut self,
+        slot: usize,
+        apparent_position: Vec3,
+        velocity: Vec3,
+        obstruction: f32,
+        cutoff_hz: f32,
+        dry_transmission_gain: f32,
+        reverb_send: f32,
+        stereo_spread: f32,
+    ) {
         if let Some(v) = self.voices.get_mut(slot) {
             if v.active {
                 v.desc.position = apparent_position;
                 v.desc.velocity = velocity;
                 v.desc.obstruction = obstruction.clamp(0.0, 1.0);
                 v.desc.reverb_send = reverb_send.clamp(0.0, 1.0);
+                v.desc.stereo_spread = stereo_spread.clamp(0.0, 1.0);
                 v.cutoff_override_hz = Some(cutoff_hz.clamp(120.0, 20_000.0));
                 v.transmission_gain = dry_transmission_gain.clamp(0.04, 1.0);
                 self.refresh_voice_spatial_params(slot);
@@ -598,12 +769,8 @@ impl SpatialAudioGraph {
         let v = &mut self.voices[slot];
         let base_lin = db_to_linear(v.desc.gain_db);
         if v.desc.spatialized {
-            let (az_deg, dist_att) = spatialize_emitter_3d(
-                listener.position,
-                listener.right,
-                v.desc.position,
-                v.desc.falloff_scale,
-            );
+            let (az_deg, elev_deg, front_dot, dist_att) =
+                spatialize_emitter_3d_full(&listener, v.desc.position, v.desc.falloff_scale);
             let doppler = compute_doppler_pitch_ratio(
                 listener.position,
                 listener.velocity,
@@ -620,12 +787,15 @@ impl SpatialAudioGraph {
             } else {
                 1.0 - obs * 0.55
             };
-            v.panner.set_azimuth(az_deg);
+            v.panner
+                .set_azimuth_and_spread(az_deg, v.desc.stereo_spread);
+            v.pinna.set_direction_cues(sr, elev_deg, front_dot);
             v.lowpass.set_cutoff(sr, cutoff);
             v.gain_smoother.set_target(base_lin * dist_att * obs_gain);
             v.effective_pitch = (v.desc.base_pitch * doppler).clamp(0.125, 4.0);
         } else {
             v.panner.set_azimuth(0.0);
+            v.pinna.set_direction_cues(sr, 0.0, 1.0);
             v.lowpass.set_cutoff(sr, 18_000.0);
             v.gain_smoother.set_target(base_lin);
             v.effective_pitch = v.desc.base_pitch.clamp(0.125, 4.0);
@@ -653,6 +823,10 @@ impl SpatialAudioGraph {
         let mut slot = SpatialVoiceSlot::new_inactive(sr);
         slot.active = true;
         slot.desc = desc;
+        if !desc.looping && desc.spawn_delay_ms > 0.0 {
+            let delay_frames = f64::from(desc.spawn_delay_ms.clamp(0.0, 2_500.0) * 0.001 * sr);
+            slot.cursor_frames = -delay_frames;
+        }
         self.voices[slot_idx] = slot;
         self.refresh_voice_spatial_params(slot_idx);
         Some(slot_idx)
@@ -704,7 +878,12 @@ impl SpatialAudioGraph {
                 };
                 let g = voice.gain_smoother.next_value();
                 let (pan_l, pan_r) = voice.panner.pan_mono(mono * g);
-                let (flt_l, flt_r) = voice.lowpass.process_stereo(pan_l, pan_r);
+                let (hrtf_l, hrtf_r) = if voice.desc.spatialized {
+                    voice.pinna.process_stereo(pan_l, pan_r)
+                } else {
+                    (pan_l, pan_r)
+                };
+                let (flt_l, flt_r) = voice.lowpass.process_stereo(hrtf_l, hrtf_r);
                 self.bus_scratch_l[bus_idx][f] += flt_l;
                 self.bus_scratch_r[bus_idx][f] += flt_r;
                 self.reverb_send_l[f] += flt_l * rev_send;
@@ -727,7 +906,6 @@ impl SpatialAudioGraph {
             let amb_l = self.bus_scratch_l[AudioBus::Ambient as usize][f] * amb_g;
             let amb_r = self.bus_scratch_r[AudioBus::Ambient as usize][f] * amb_g;
 
-            // Sidechain ducking: Voice + SFX transients automatically duck Music!
             let key_peak = (vox_l.abs().max(vox_r.abs())) + 0.65 * (sfx_l.abs().max(sfx_r.abs()));
             let duck = self.music_ducker.next_duck_gain(key_peak);
             let mus_l = self.bus_scratch_l[AudioBus::Music as usize][f] * music_g * duck;
@@ -746,6 +924,90 @@ impl SpatialAudioGraph {
 
         self.master_limiter.limit_block_in_place(out);
     }
+}
+
+/// Synthesizes a physical 4-mode resonant modal impact clip (`Stone`, `Metal`, `Glass`, `Wood`,
+/// `Velvet`, `Water`, `Snow`) excited by a hardness-shaped contact transient (`AUD-010`).
+#[must_use]
+pub fn synthesize_modal_impact_pcm(
+    sample_rate: f32,
+    material: AcousticMaterial,
+    hardness: f32,
+) -> Vec<f32> {
+    let sr = sample_rate.max(8_000.0);
+    let dur = match material {
+        AcousticMaterial::Metal | AcousticMaterial::Glass => 0.36,
+        AcousticMaterial::Water => 0.28,
+        _ => 0.20,
+    };
+    let len = (sr * dur) as usize;
+    let modes = material.modal_modes();
+    let hard = hardness.clamp(0.1, 1.5);
+    let tau = std::f32::consts::TAU;
+    let mut lfsr = 0x9E37_79B9_u32 ^ (material as u32 + 1).wrapping_mul(0x85EB_CA6B);
+    let mut out = Vec::with_capacity(len);
+
+    for i in 0..len {
+        let t = (i as f32) / sr;
+        lfsr = lfsr.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = ((lfsr >> 16) as f32 / 32768.0) - 1.0;
+
+        let mut modal_sum = 0.0_f32;
+        for &(freq, decay, amp) in &modes {
+            let pitch_mod = if material == AcousticMaterial::Water {
+                1.0 + 0.35 * (t * 18.0).min(1.0) // Rising bubble pitch chirp!
+            } else {
+                1.0
+            };
+            modal_sum += (tau * freq * pitch_mod * t).sin() * (-t * decay).exp() * amp;
+        }
+
+        let grit_decay = if material == AcousticMaterial::Snow {
+            24.0
+        } else {
+            78.0 / hard
+        };
+        let contact_burst = noise * (-t * grit_decay).exp() * 0.28 * hard;
+        out.push((modal_sum + contact_burst).clamp(-0.94, 0.94));
+    }
+    out
+}
+
+/// Synthesizes a surface-accurate player/AI footstep clip (`Stone` boot crunch/thud, `Metal` grate
+/// clank, `Snow` crisp compression, `Water` puddle slosh) (`AUD-010`).
+#[must_use]
+pub fn synthesize_footstep_pcm(sample_rate: f32, material: AcousticMaterial) -> Vec<f32> {
+    let sr = sample_rate.max(8_000.0);
+    let len = (sr * 0.16) as usize;
+    let tau = std::f32::consts::TAU;
+    let modes = material.modal_modes();
+    let mut lfsr = 0x517C_C1B7_u32 ^ (material as u32 + 3).wrapping_mul(0x27D4_EB2F);
+    let mut lp = 0.0_f32;
+    let mut out = Vec::with_capacity(len);
+
+    for i in 0..len {
+        let t = (i as f32) / sr;
+        lfsr ^= lfsr << 13;
+        lfsr ^= lfsr >> 17;
+        lfsr ^= lfsr << 5;
+        let white = ((lfsr & 0xFFFF) as f32 / 32768.0) - 1.0;
+        lp = lp * 0.48 + white * 0.52;
+
+        // Heel strike (`t = 0`) + subtle sole roll (`t = 38 ms`)!
+        let heel = (-t * 48.0).exp();
+        let sole = (-(t - 0.038).max(0.0) * 62.0).exp() * f32::from(u8::from(t >= 0.038)) * 0.55;
+        let step_env = heel + sole;
+
+        let body = (tau * modes[0].0 * 0.85 * t).sin() * (-t * 28.0).exp() * 0.45
+            + (tau * modes[1].0 * t).sin() * step_env * 0.22;
+        let texture = if material == AcousticMaterial::Snow {
+            (white - lp * 0.4) * step_env * 0.52
+        } else {
+            lp * step_env * 0.42
+        };
+        out.push((body + texture).clamp(-0.90, 0.90));
+    }
+    out
 }
 
 /// Synthesizes 4 deterministic procedural mono PCM clips (`stone_impact`, `chime_ping`,
@@ -773,7 +1035,6 @@ pub fn synthesize_builtin_sfx_bank(sample_rate: f32) -> Vec<Vec<f32>> {
     let mut warm_pad = Vec::with_capacity(len_loop);
     for i in 0..len_loop {
         let t = (i as f32) / sr;
-        // Seamless 0.5s loop (`110 Hz` + `165 Hz` + `220 Hz` integer cycle counts over 0.5s!).
         let s = (tau * 110.0 * t).sin() * 0.35
             + (tau * 165.0 * t).sin() * 0.22
             + (tau * 220.0 * t).sin() * 0.15;
@@ -781,4 +1042,65 @@ pub fn synthesize_builtin_sfx_bank(sample_rate: f32) -> Vec<Vec<f32>> {
     }
 
     vec![stone_impact, chime_ping, warm_pad, alert_pulse]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_listener_room_probe_scales_slapback_and_sabine_rt60() {
+        let narrow_stone_tunnel = ListenerRoomProbe {
+            wall_distances_m: [1.6, 1.6, 2.0, 1.6, 12.0, 12.0],
+            wall_materials: [AcousticMaterial::Stone; 6],
+        };
+        let open_snow_field = ListenerRoomProbe {
+            wall_distances_m: [
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+                1.6,
+                f32::INFINITY,
+                f32::INFINITY,
+            ],
+            wall_materials: [AcousticMaterial::Snow; 6],
+        };
+
+        let tun = evaluate_listener_room_acoustics(&narrow_stone_tunnel);
+        let out = evaluate_listener_room_acoustics(&open_snow_field);
+
+        assert!(tun.slapback_mix > out.slapback_mix * 2.5);
+        assert!(tun.reverb_wet > out.reverb_wet * 2.0);
+        assert!(tun.estimated_rt60_sec > 0.6);
+        assert!((tun.tap_left_sec - (3.2 / SPEED_OF_SOUND_MPS)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn speed_of_sound_spawn_delay_holds_silence_until_wavefront_arrival() {
+        let mut graph = SpatialAudioGraph::new(48_000.0);
+        let impulse = vec![0.9_f32; 64];
+        let clips = [impulse.as_slice()];
+
+        // 10 ms arrival delay at 48 kHz = 480 silent frames before transient arrives!
+        graph.spawn_voice(SpatialVoiceDesc {
+            clip_id: 0,
+            bus: AudioBus::Sfx,
+            gain_db: 0.0,
+            spatialized: false,
+            looping: false,
+            reverb_send: 0.0,
+            spawn_delay_ms: 10.0,
+            ..SpatialVoiceDesc::default()
+        });
+
+        let mut early = vec![0.0_f32; 400 * 2];
+        graph.render_stereo_block(&clips, &mut early);
+        let early_peak = early.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(early_peak < 1e-6, "early_peak={early_peak}");
+
+        let mut arrived = vec![0.0_f32; 200 * 2];
+        graph.render_stereo_block(&clips, &mut arrived);
+        let arrived_peak = arrived.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(arrived_peak > 0.05, "arrived_peak={arrived_peak}");
+    }
 }
