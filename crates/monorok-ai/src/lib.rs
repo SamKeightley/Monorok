@@ -3,11 +3,15 @@
 //! obstacle carving, off-mesh links, A* + Simple Stupid Funnel string-pulling), ORCA/RVO local
 //! crowd avoidance, Behavior Trees, and Infinite-Axis Utility AI (`SPEC.md AI-001`..`AI-004`).
 
+pub mod acoustic;
 pub mod behavior;
 pub mod crowd;
 pub mod navmesh;
 pub mod rts_grid;
 
+pub use acoustic::{
+    AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, HeardSoundReport,
+};
 pub use behavior::{
     Blackboard, BlackboardValue, BtNode, BtStatus, ResponseCurve, UtilityAction, UtilityBrain,
     UtilityConsideration,
@@ -202,5 +206,63 @@ mod tests {
         assert_eq!(wedge.len(), 6);
         assert!((wedge[0] - monorok_core::Vec2::new(10.0, 10.0)).length() < 1e-4);
         assert!(wedge[1].y < 10.0 && wedge[2].y < 10.0);
+    }
+
+    #[test]
+    fn navmesh_auto_portals_and_acoustic_ai_sensor_hear_around_corners_and_respect_doors() {
+        let hf = HeightFieldCollider::new(8, 8, 2.0, &[0.0; 64]);
+        let mut nav = NavMesh::build_from_heightfield(&hf, &NavMeshBuildConfig::default());
+        let _ = nav.carve_aabb_obstacle(&Aabb {
+            min: Vec3::new(-4.5, -1.0, -0.8),
+            max: Vec3::new(1.5, 3.0, 0.8),
+        });
+        let auto_portals = nav.extract_acoustic_portals(5.5, 1.8, 1.5);
+        assert!(
+            !auto_portals.is_empty(),
+            "expected NavMesh chokepoint portals"
+        );
+
+        let mut graph = monorok_audio::AcousticPortalGraph::from_portals(vec![
+            monorok_audio::AcousticPortal::new(10, Vec3::new(0.0, 1.5, 0.0), 1.2),
+            monorok_audio::AcousticPortal::new(20, Vec3::new(5.0, 1.5, 0.0), 1.2),
+        ]);
+
+        let mut sensor = AcousticAiSensor::new(30.0, 56.0);
+        let mut bb = Blackboard::new();
+        let ai_pos = Vec3::new(0.0, 1.5, -5.0);
+        let step_stim = AcousticStimulus::new(
+            Vec3::new(0.0, 1.5, 5.0),
+            62.0, // Moderate footstep behind closed center door (`z = 0`), audible via East gap `(5, 1.5, 0)`!
+            AcousticStimulusKind::Footstep,
+        );
+
+        // Shut center door `10`; East corridor `20` remains open!
+        assert!(graph.set_portal_open(10, false));
+        let heard = sensor
+            .ingest_stimulus(ai_pos, Vec3::X, &step_stim, &mut graph, |a, b| {
+                if (a.z < 0.0 && b.z > 0.0) || (a.z > 0.0 && b.z < 0.0) {
+                    let t = (0.0 - a.z) / (b.z - a.z);
+                    let x = a.x + (b.x - a.x) * t;
+                    return !(3.8..=6.2).contains(&x);
+                }
+                false
+            })
+            .expect("AI should hear footstep diffracting around open East portal");
+
+        assert_eq!(heard.portal_hops, 1);
+        assert!(heard.investigate_portal_pos.x > 3.5);
+        assert_eq!(sensor.alert_state, AiAlertState::Suspicious);
+        sensor.sync_to_blackboard(&mut bb);
+        assert!(bb.get_float("suspicion").unwrap_or(0.0) >= 0.22);
+
+        // Now shut East corridor `20` as well -> quiet footstep (`48 dB`) is completely muffled below threshold!
+        assert!(graph.set_portal_open(20, false));
+        let quiet_step = AcousticStimulus::new(
+            Vec3::new(0.0, 1.5, 5.0),
+            48.0,
+            AcousticStimulusKind::Footstep,
+        );
+        let blocked = sensor.ingest_stimulus(ai_pos, Vec3::X, &quiet_step, &mut graph, |_, _| true);
+        assert!(blocked.is_none());
     }
 }

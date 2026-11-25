@@ -6,15 +6,25 @@
 
 use std::f32::consts::{PI, TAU};
 
+use monorok::ai::{
+    AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, NavMesh,
+    NavMeshBuildConfig,
+};
 use monorok::{
     prelude::*, ArtStyleMode, AudioClipBinding, AudioClipId, EngineContext, RuntimeMaterialDesc,
     RuntimeMeshAsset, SurfaceInteractionStamp, WeatherMode,
 };
 use monorok_assets::{encode_glb_skinned_scene, ExtractedGlbMesh, GlbPbrMaterial};
-use monorok_audio::{AcousticPortal, AcousticPortalGraph, ReverbZone3D, DEFAULT_SAMPLE_RATE};
+use monorok_audio::{
+    evaluate_listener_room_acoustics, extract_portals_from_wall_aabbs, AcousticMaterial,
+    AcousticPortal, AcousticPortalGraph, DynamicRoomAcoustics, ListenerRoomProbe, ReverbZone3D,
+    DEFAULT_SAMPLE_RATE,
+};
 use monorok_ecs::AudioEmitter;
 use monorok_input::InputEvent;
-use monorok_physics::{BodyHandle, ColliderShape, JoltWorld, RigidBodyDesc};
+use monorok_physics::{
+    Aabb, BodyHandle, ColliderShape, HeightFieldCollider, JoltWorld, RigidBodyDesc,
+};
 use monorok_ui::{AccessRole, FlexDirection, Sprite, UiNodeId, UiStyle};
 
 /// Six curated showcase scenes: 5 ray-tracing optical/weather benches + 1 subterranean acoustic tunnel lab.
@@ -208,7 +218,7 @@ struct HudWidgetMap {
     sliders: Vec<(UiNodeId, SliderParam)>,
 }
 
-/// Interactive 6-scene Monorok v6.1 AAAA Renderer & Acoustic Tunnel Propagation Lab (`Game`).
+/// Interactive 6-scene Monorok v6.2 AAAA Renderer, Multi-Path Acoustic Propagation & AI Stealth Lab (`Game`).
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AaaaInteractiveShowcase {
@@ -226,6 +236,26 @@ pub struct AaaaInteractiveShowcase {
     tunnel_door_entity: Option<Entity>,
     tunnel_door_body: Option<BodyHandle>,
     doppler_drone_entity: Option<Entity>,
+    sentinel_body_entity: Option<Entity>,
+    sentinel_halo_entity: Option<Entity>,
+    sentinel_light_entity: Option<Entity>,
+    sentinel_pos: Vec3,
+    sentinel_yaw: f32,
+    sentinel_patrol_idx: usize,
+    sentinel_sensor: AcousticAiSensor,
+    sentinel_prev_alert: AiAlertState,
+    tunnel_navmesh: NavMesh,
+    flashlight_entity: Option<Entity>,
+    flashlight_on: bool,
+    echolocation_dark_mode: bool,
+    footstep_dist_accum: f32,
+    footstep_left_foot: bool,
+    last_room_probe: ListenerRoomProbe,
+    last_room_acoustics: DynamicRoomAcoustics,
+    last_primary_az_deg: f32,
+    last_secondary_az_deg: Option<f32>,
+    last_stereo_spread: f32,
+    last_arrival_delay_ms: f32,
     viz_path_orbs: Vec<Entity>,
     show_acoustic_viz: bool,
     local_portal_graph: AcousticPortalGraph,
@@ -942,12 +972,21 @@ impl AaaaInteractiveShowcase {
         let _ = self
             .local_portal_graph
             .set_portal_open(10, self.tunnel_door_open);
+        self.local_portal_graph.mark_visibility_dirty();
+        self.rebuild_tunnel_navmesh_obstacles();
         ctx.world.insert_resource(self.physics_world.clone());
-        ctx.play_sfx_3d(
-            AudioClipId::STONE_IMPACT,
-            Vec3::new(0.0, 1.6, -2.5),
-            Vec3::ZERO,
-            -2.0,
+        let door_sound_pos = Vec3::new(0.0, 1.6, -2.5);
+        ctx.play_sfx_3d(AudioClipId::MODAL_METAL, door_sound_pos, Vec3::ZERO, -1.5);
+        ctx.push_surface_stamp(SurfaceInteractionStamp::sonar_wavefront(
+            door_sound_pos,
+            18.0,
+            0.75,
+        ));
+        self.emit_ai_acoustic_stimulus(
+            ctx,
+            door_sound_pos,
+            74.0,
+            AcousticStimulusKind::DoorMechanism,
         );
     }
 
@@ -957,6 +996,78 @@ impl AaaaInteractiveShowcase {
         let fwd = Vec3::new(sin_y * cos_p, sin_p, -cos_y * cos_p).normalize_or_zero();
         let src = ctx.environment.camera_eye + fwd * 1.4;
         ctx.play_sfx_3d(self.audio_clips.sonar_clap, src, Vec3::ZERO, 0.0);
+        ctx.push_surface_stamp(SurfaceInteractionStamp::sonar_wavefront(src, 26.0, 1.0));
+        self.emit_ai_acoustic_stimulus(ctx, src, 84.0, AcousticStimulusKind::SonarClap);
+    }
+
+    fn emit_ai_acoustic_stimulus(
+        &mut self,
+        ctx: &mut EngineContext,
+        source_pos: Vec3,
+        power_db: f32,
+        kind: AcousticStimulusKind,
+    ) {
+        if self.preset != ShowcasePreset::AcousticTunnels || self.sentinel_body_entity.is_none() {
+            return;
+        }
+        let s_right = Vec3::new(self.sentinel_yaw.cos(), 0.0, self.sentinel_yaw.sin());
+        let stim = AcousticStimulus::new(source_pos, power_db, kind);
+        let physics_ref = &self.physics_world;
+        let _ = self.sentinel_sensor.ingest_stimulus(
+            self.sentinel_pos + Vec3::Y * 1.5,
+            s_right,
+            &stim,
+            &mut self.local_portal_graph,
+            |o, d| {
+                let delta = d - o;
+                let dist = delta.length();
+                dist > 0.06 && physics_ref.cast_ray(o, delta / dist, dist - 0.03).is_some()
+            },
+        );
+        if self.sentinel_sensor.alert_state != self.sentinel_prev_alert {
+            let new_state = self.sentinel_sensor.alert_state;
+            self.sentinel_prev_alert = new_state;
+            match new_state {
+                AiAlertState::Hunting => {
+                    ctx.play_sfx_3d(
+                        AudioClipId::ALERT_PULSE,
+                        self.sentinel_pos + Vec3::Y * 1.6,
+                        Vec3::ZERO,
+                        -1.0,
+                    );
+                }
+                AiAlertState::Suspicious => {
+                    ctx.play_sfx_3d(
+                        AudioClipId::CHIME_PING,
+                        self.sentinel_pos + Vec3::Y * 1.6,
+                        Vec3::ZERO,
+                        -4.0,
+                    );
+                }
+                AiAlertState::Patrol => {}
+            }
+        }
+    }
+
+    fn rebuild_tunnel_navmesh_obstacles(&mut self) {
+        if self.tunnel_navmesh.polys.is_empty() {
+            return;
+        }
+        self.tunnel_navmesh.clear_carved_obstacles();
+        for &(bmin, bmax) in &self.wall_aabbs {
+            if bmin.y <= 1.2 && bmax.y >= 0.4 {
+                let _ = self.tunnel_navmesh.carve_aabb_obstacle(&Aabb {
+                    min: bmin - Vec3::new(0.28, 0.5, 0.28),
+                    max: bmax + Vec3::new(0.28, 0.5, 0.28),
+                });
+            }
+        }
+        if !self.tunnel_door_open {
+            let _ = self.tunnel_navmesh.carve_aabb_obstacle(&Aabb {
+                min: Vec3::new(-1.8, -0.5, -2.85),
+                max: Vec3::new(1.8, 3.8, -2.15),
+            });
+        }
     }
 
     fn clear_active_scene(&mut self, ctx: &mut EngineContext) {
@@ -970,6 +1081,14 @@ impl AaaaInteractiveShowcase {
         self.tunnel_door_entity = None;
         self.tunnel_door_body = None;
         self.doppler_drone_entity = None;
+        self.sentinel_body_entity = None;
+        self.sentinel_halo_entity = None;
+        self.sentinel_light_entity = None;
+        self.sentinel_sensor = AcousticAiSensor::default();
+        self.sentinel_prev_alert = AiAlertState::Patrol;
+        self.tunnel_navmesh = NavMesh::new();
+        self.flashlight_entity = None;
+        self.echolocation_dark_mode = false;
         self.viz_path_orbs.clear();
         self.local_portal_graph.clear();
         self.last_acoustic_hud.clear();
@@ -1186,8 +1305,38 @@ impl AaaaInteractiveShowcase {
             self.mats.clear_glass,
         );
 
-        // Register 3D Acoustic Portals for UTD Wedge Diffraction & Closed-Door Rerouting!
-        let mut portals = vec![
+        // Build walkable subterranean `NavMesh` & auto-extract doorway/corridor `AcousticPortal`s!
+        let hf = HeightFieldCollider::new(21, 29, 1.0, &[0.0; 21 * 29]);
+        let mut nav = NavMesh::build_from_heightfield(&hf, &NavMeshBuildConfig::default());
+        // Shift heightfield navmesh center from `(0, 0, 0)` to `(0, 0, -4.5)` covering `z in [-18.5, 9.5]`.
+        for poly in &mut nav.polys {
+            poly.center.z -= 4.5;
+            for v in &mut poly.vertices {
+                v.z -= 4.5;
+            }
+        }
+        self.tunnel_navmesh = nav;
+        self.rebuild_tunnel_navmesh_obstacles();
+
+        let mut portals = extract_portals_from_wall_aabbs(
+            Vec3::new(-9.0, 0.0, -17.0),
+            Vec3::new(9.0, 4.0, 8.0),
+            &self.wall_aabbs,
+            1.5,
+        );
+        for np in self.tunnel_navmesh.extract_acoustic_portals(4.6, 2.4, 1.5) {
+            if portals.len() < 48
+                && !portals
+                    .iter()
+                    .any(|p| (p.position - np.position).length_sq() < 2.2 * 2.2)
+            {
+                portals.push(np);
+            }
+        }
+        // Remove any auto-portal overlapping the dynamic Bulkhead Door (`id = 10` at `(0, 1.5, -2.5)`),
+        // then insert explicit key junction portals + gateable Bulkhead Door `id = 10`!
+        portals.retain(|p| (p.position - Vec3::new(0.0, 1.5, -2.5)).length_sq() > 2.0 * 2.0);
+        for fixed in [
             AcousticPortal::new(1, Vec3::new(-5.8, 1.5, 2.2), 1.3),
             AcousticPortal::new(2, Vec3::new(-6.8, 1.5, -3.4), 1.3),
             AcousticPortal::new(3, Vec3::new(-5.8, 1.5, -8.8), 1.3),
@@ -1197,7 +1346,11 @@ impl AaaaInteractiveShowcase {
             AcousticPortal::new(7, Vec3::new(5.8, 1.5, -8.8), 1.3),
             AcousticPortal::new(10, Vec3::new(0.0, 1.5, -2.5), 1.4),
             AcousticPortal::new(11, Vec3::new(0.0, 1.5, -8.6), 1.4),
-        ];
+        ] {
+            portals.retain(|p| (p.position - fixed.position).length_sq() > 1.6 * 1.6);
+            portals.push(fixed);
+        }
+        portals.truncate(monorok_audio::MAX_ACOUSTIC_PORTALS);
         for p in &mut portals {
             if p.id == 10 {
                 p.open = self.tunnel_door_open;
@@ -1205,6 +1358,63 @@ impl AaaaInteractiveShowcase {
         }
         self.local_portal_graph = AcousticPortalGraph::from_portals(portals.clone());
         ctx.set_acoustic_portals(portals);
+        self.flashlight_on = true;
+
+        // Spawn Patrolling `AcousticAiSensor` Subterranean Sentinel Construct (`Thief`/`Alien` AI)!
+        self.sentinel_pos = Vec3::new(-5.8, 0.0, -11.2);
+        self.sentinel_yaw = 1.57;
+        self.sentinel_patrol_idx = 0;
+        self.sentinel_sensor = AcousticAiSensor::new(31.0, 56.0);
+        let s_body = self.spawn_prop(
+            ctx,
+            self.sentinel_pos + Vec3::Y * 0.95,
+            Quat::IDENTITY,
+            Vec3::new(0.68, 1.55, 0.68),
+            self.meshes.cylinder,
+            self.mats.brushed_steel,
+        );
+        let s_halo = self.spawn_prop(
+            ctx,
+            self.sentinel_pos + Vec3::Y * 1.98,
+            Quat::IDENTITY,
+            Vec3::splat(0.42),
+            self.meshes.sphere,
+            self.mats.emissive_cyan,
+        );
+        let s_light = ctx.spawn_spot_light(
+            self.sentinel_pos + Vec3::Y * 1.65,
+            Vec3::X,
+            SpotLight {
+                color: Vec3::new(0.35, 0.90, 1.0),
+                intensity_lumens: 38.0,
+                range_m: 16.0,
+                inner_cone_rad: 0.16,
+                outer_cone_rad: 0.44,
+                source_radius_m: 0.06,
+                cast_shadows: true,
+            },
+        );
+        self.scene_entities.push(s_light);
+        self.sentinel_body_entity = Some(s_body);
+        self.sentinel_halo_entity = Some(s_halo);
+        self.sentinel_light_entity = Some(s_light);
+
+        // Spawn First-Person Handheld Volumetric Flashlight (`L` toggles)!
+        let fl_ent = ctx.spawn_spot_light(
+            ctx.environment.camera_eye,
+            Vec3::NEG_Z,
+            SpotLight {
+                color: Vec3::new(1.0, 0.94, 0.82),
+                intensity_lumens: 58.0,
+                range_m: 24.0,
+                inner_cone_rad: 0.15,
+                outer_cone_rad: 0.42,
+                source_radius_m: 0.04,
+                cast_shadows: true,
+            },
+        );
+        self.scene_entities.push(fl_ent);
+        self.flashlight_entity = Some(fl_ent);
 
         // Register 3 Distinct 3D Reverb Volumes (`Entry Gallery`, `Slapback Tunnels`, `Echo Rotunda`)!
         ctx.add_reverb_zone(ReverbZone3D {
@@ -2169,6 +2379,7 @@ impl AaaaInteractiveShowcase {
             WeatherMode::HeavyRain | WeatherMode::Thunderstorm
         );
 
+        let mut pending_ai_impacts: Vec<(Vec3, f32)> = Vec::new();
         for orb in &mut self.physics_orbs {
             let Some(st) = self.physics_world.body(orb.body).copied() else {
                 continue;
@@ -2183,13 +2394,23 @@ impl AaaaInteractiveShowcase {
 
             if bounced {
                 let impact_strength = ((-orb.prev_vy) * 0.24).clamp(0.42, 1.0);
-                ctx.push_surface_stamp(SurfaceInteractionStamp {
-                    position: Vec3::new(st.position.x, 0.0, st.position.z),
-                    radius_m: if is_snow { orb.radius * 1.65 } else { 3.6 },
-                    age_sec: 0.0,
-                    strength: impact_strength,
-                    is_snow_track: is_snow,
-                });
+                if self.preset == ShowcasePreset::AcousticTunnels {
+                    ctx.push_surface_stamp(SurfaceInteractionStamp::sonar_wavefront(
+                        Vec3::new(st.position.x, 0.15, st.position.z),
+                        16.0 * impact_strength.max(0.6),
+                        impact_strength,
+                    ));
+                    pending_ai_impacts.push((st.position, 52.0 + impact_strength * 24.0));
+                } else {
+                    ctx.push_surface_stamp(SurfaceInteractionStamp {
+                        position: Vec3::new(st.position.x, 0.0, st.position.z),
+                        radius_m: if is_snow { orb.radius * 1.65 } else { 3.6 },
+                        age_sec: 0.0,
+                        strength: impact_strength,
+                        is_snow_track: is_snow,
+                        is_sonar_wavefront: false,
+                    });
+                }
             } else if near_ground && horiz_speed > 0.18 {
                 if is_snow {
                     ctx.push_surface_stamp(SurfaceInteractionStamp {
@@ -2198,6 +2419,7 @@ impl AaaaInteractiveShowcase {
                         age_sec: 0.0,
                         strength: 0.94,
                         is_snow_track: true,
+                        is_sonar_wavefront: false,
                     });
                 } else if is_wet {
                     ctx.push_surface_stamp(SurfaceInteractionStamp {
@@ -2206,11 +2428,21 @@ impl AaaaInteractiveShowcase {
                         age_sec: 0.0,
                         strength: (horiz_speed * 0.18).clamp(0.32, 0.85),
                         is_snow_track: false,
+                        is_sonar_wavefront: false,
                     });
                 }
             }
             orb.prev_vy = st.velocity.y;
         }
+        for (imp_pos, imp_db) in pending_ai_impacts {
+            self.emit_ai_acoustic_stimulus(
+                ctx,
+                imp_pos,
+                imp_db,
+                AcousticStimulusKind::PhysicsImpact,
+            );
+        }
+        ctx.world.insert_resource(self.physics_world.clone());
     }
 
     fn slider_value(&self, env: &SceneEnvironment, param: SliderParam) -> f32 {
@@ -2419,7 +2651,7 @@ impl AaaaInteractiveShowcase {
         let _ = ctx.ui_tree.add_child(
             panel,
             AccessRole::Heading,
-            "MONOROK V6.0 AAAA RENDER LAB",
+            "MONOROK V6.2 AAAA LAB",
             UiStyle {
                 fixed_height: Some(21.0),
                 ..UiStyle::default()
@@ -2621,6 +2853,169 @@ impl AaaaInteractiveShowcase {
                 }
             }
         }
+
+        // Render Bottom-Right Live Binaural Polar Azimuth + Sabine Impulse-Response Scope in Scene 6!
+        if self.preset == ShowcasePreset::AcousticTunnels && vw >= 680 && vh >= 360 {
+            let box_w = 276.0_f32;
+            let box_h = 104.0_f32;
+            let bx = (vw as f32) - box_w - 14.0;
+            let by = (vh as f32) - box_h - 14.0;
+
+            // Scope backdrop + subtle top status accent bar (`Cyan` Patrol, `Gold` Suspicious, `Crimson` Hunting).
+            ctx.sprite_batcher.push(Sprite {
+                position: Vec2::new(bx, by),
+                size: Vec2::new(box_w, box_h),
+                uv_min: Vec2::ZERO,
+                uv_max: Vec2::ONE,
+                tint: Vec4::new(0.04, 0.06, 0.09, 0.82),
+                layer: 11,
+                z_order: 0,
+                atlas_texture_id: u32::MAX,
+            });
+            let alert_tint = match self.sentinel_sensor.alert_state {
+                AiAlertState::Patrol => Vec4::new(0.18, 0.85, 0.98, 0.92),
+                AiAlertState::Suspicious => Vec4::new(0.98, 0.76, 0.20, 0.95),
+                AiAlertState::Hunting => Vec4::new(0.98, 0.22, 0.42, 0.96),
+            };
+            ctx.sprite_batcher.push(Sprite {
+                position: Vec2::new(bx, by),
+                size: Vec2::new(box_w, 3.0),
+                uv_min: Vec2::ZERO,
+                uv_max: Vec2::ONE,
+                tint: alert_tint,
+                layer: 11,
+                z_order: 1,
+                atlas_texture_id: u32::MAX,
+            });
+
+            // 1. Binaural Azimuth & Multi-Path Stereo-Spread Track (`[-90 deg .. +90 deg]`).
+            let track_x = bx + 12.0;
+            let track_y = by + 16.0;
+            let track_w = box_w - 24.0;
+            ctx.sprite_batcher.push(Sprite {
+                position: Vec2::new(track_x, track_y),
+                size: Vec2::new(track_w, 8.0),
+                uv_min: Vec2::ZERO,
+                uv_max: Vec2::ONE,
+                tint: Vec4::new(0.14, 0.20, 0.28, 0.90),
+                layer: 11,
+                z_order: 2,
+                atlas_texture_id: u32::MAX,
+            });
+            let az_norm = ((self.last_primary_az_deg / 90.0) * 0.5 + 0.5).clamp(0.0, 1.0);
+            let spread_px = (self.last_stereo_spread * track_w * 0.65).max(6.0);
+            let center_px = track_x + az_norm * track_w;
+            let band_x = (center_px - spread_px * 0.5).clamp(track_x, track_x + track_w - 4.0);
+            let band_w = spread_px.min(track_x + track_w - band_x);
+            ctx.sprite_batcher.push(Sprite {
+                position: Vec2::new(band_x, track_y + 1.0),
+                size: Vec2::new(band_w, 6.0),
+                uv_min: Vec2::ZERO,
+                uv_max: Vec2::ONE,
+                tint: Vec4::new(0.18, 0.75, 0.95, 0.50),
+                layer: 11,
+                z_order: 3,
+                atlas_texture_id: u32::MAX,
+            });
+            if let Some(sec_az) = self.last_secondary_az_deg {
+                let sec_norm = ((sec_az / 90.0) * 0.5 + 0.5).clamp(0.0, 1.0);
+                ctx.sprite_batcher.push(Sprite {
+                    position: Vec2::new(track_x + sec_norm * (track_w - 5.0), track_y - 1.0),
+                    size: Vec2::new(5.0, 10.0),
+                    uv_min: Vec2::ZERO,
+                    uv_max: Vec2::ONE,
+                    tint: Vec4::new(0.95, 0.35, 0.85, 0.92),
+                    layer: 11,
+                    z_order: 4,
+                    atlas_texture_id: u32::MAX,
+                });
+            }
+            ctx.sprite_batcher.push(Sprite {
+                position: Vec2::new(
+                    (center_px - 3.0).clamp(track_x, track_x + track_w - 6.0),
+                    track_y - 2.0,
+                ),
+                size: Vec2::new(6.0, 12.0),
+                uv_min: Vec2::ZERO,
+                uv_max: Vec2::ONE,
+                tint: Vec4::new(0.35, 0.98, 1.0, 1.0),
+                layer: 11,
+                z_order: 5,
+                atlas_texture_id: u32::MAX,
+            });
+
+            // 2. Impulse-Response Stem Plot (`Direct`, `6-Ray L/R Early Reflections`, + `Sabine RT60` Tail).
+            let ir_base_y = by + box_h - 10.0;
+            let ir_max_h = 56.0_f32;
+            let time_window_ms = 120.0_f32;
+            ctx.sprite_batcher.push(Sprite {
+                position: Vec2::new(track_x, ir_base_y),
+                size: Vec2::new(track_w, 2.0),
+                uv_min: Vec2::ZERO,
+                uv_max: Vec2::ONE,
+                tint: Vec4::new(0.28, 0.36, 0.46, 0.90),
+                layer: 11,
+                z_order: 2,
+                atlas_texture_id: u32::MAX,
+            });
+
+            let direct_ms = self.last_arrival_delay_ms.clamp(2.0, 95.0);
+            let tap_l_ms = direct_ms + self.last_room_acoustics.tap_left_sec * 1_000.0;
+            let tap_r_ms = direct_ms + self.last_room_acoustics.tap_right_sec * 1_000.0;
+            let stems = [
+                (direct_ms, 0.95_f32, Vec4::new(0.30, 0.96, 1.0, 0.98)),
+                (
+                    tap_l_ms,
+                    (self.last_room_acoustics.slapback_mix * 1.45).clamp(0.22, 0.82),
+                    Vec4::new(0.98, 0.72, 0.28, 0.92),
+                ),
+                (
+                    tap_r_ms,
+                    (self.last_room_acoustics.slapback_mix * 1.35).clamp(0.20, 0.78),
+                    Vec4::new(0.96, 0.42, 0.84, 0.92),
+                ),
+            ];
+            for (si, &(t_ms, amp, col)) in stems.iter().enumerate() {
+                let u = (t_ms / time_window_ms).clamp(0.02, 0.94);
+                let h = (amp * ir_max_h).max(4.0);
+                ctx.sprite_batcher.push(Sprite {
+                    position: Vec2::new(track_x + u * (track_w - 4.0), ir_base_y - h),
+                    size: Vec2::new(4.0, h),
+                    uv_min: Vec2::ZERO,
+                    uv_max: Vec2::ONE,
+                    tint: col,
+                    layer: 11,
+                    z_order: 6 + si as i32,
+                    atlas_texture_id: u32::MAX,
+                });
+            }
+
+            let rt60 = self.last_room_acoustics.estimated_rt60_sec.max(0.15);
+            for ti in 0..10 {
+                let tail_ms = tap_l_ms.max(tap_r_ms) + 6.0 + (ti as f32) * 8.0;
+                if tail_ms > time_window_ms {
+                    break;
+                }
+                let u = (tail_ms / time_window_ms).clamp(0.05, 0.98);
+                let decay = (-((ti as f32) * 0.08) / (rt60 * 0.35)).exp();
+                let h = (self.last_room_acoustics.reverb_wet * decay * ir_max_h * 0.78).max(3.0);
+                ctx.sprite_batcher.push(Sprite {
+                    position: Vec2::new(track_x + u * (track_w - 3.0), ir_base_y - h),
+                    size: Vec2::new(3.0, h),
+                    uv_min: Vec2::ZERO,
+                    uv_max: Vec2::ONE,
+                    tint: Vec4::new(
+                        alert_tint.x * 0.75,
+                        alert_tint.y * 0.75,
+                        alert_tint.z * 0.85,
+                        0.58,
+                    ),
+                    layer: 11,
+                    z_order: 5,
+                    atlas_texture_id: u32::MAX,
+                });
+            }
+        }
     }
 }
 
@@ -2805,6 +3200,26 @@ impl Game for AaaaInteractiveShowcase {
             tunnel_door_entity: None,
             tunnel_door_body: None,
             doppler_drone_entity: None,
+            sentinel_body_entity: None,
+            sentinel_halo_entity: None,
+            sentinel_light_entity: None,
+            sentinel_pos: Vec3::new(-5.8, 0.0, -11.2),
+            sentinel_yaw: 0.0,
+            sentinel_patrol_idx: 0,
+            sentinel_sensor: AcousticAiSensor::default(),
+            sentinel_prev_alert: AiAlertState::Patrol,
+            tunnel_navmesh: NavMesh::new(),
+            flashlight_entity: None,
+            flashlight_on: true,
+            echolocation_dark_mode: false,
+            footstep_dist_accum: 0.0,
+            footstep_left_foot: false,
+            last_room_probe: ListenerRoomProbe::default(),
+            last_room_acoustics: evaluate_listener_room_acoustics(&ListenerRoomProbe::default()),
+            last_primary_az_deg: 0.0,
+            last_secondary_az_deg: None,
+            last_stereo_spread: 0.0,
+            last_arrival_delay_ms: 0.0,
             viz_path_orbs: Vec::new(),
             show_acoustic_viz: true,
             local_portal_graph: AcousticPortalGraph::new(),
@@ -2864,6 +3279,17 @@ impl Game for AaaaInteractiveShowcase {
                 '6' => self.load_preset(ctx, ShowcasePreset::AcousticTunnels),
                 'g' => self.toggle_tunnel_bulkhead_door(ctx),
                 'f' => self.fire_sonar_clap(ctx),
+                'l' => self.flashlight_on = !self.flashlight_on,
+                'n' => {
+                    if self.preset == ShowcasePreset::AcousticTunnels {
+                        self.echolocation_dark_mode = !self.echolocation_dark_mode;
+                        self.light_power_scale = if self.echolocation_dark_mode {
+                            0.08
+                        } else {
+                            1.0
+                        };
+                    }
+                }
                 'v' => self.show_acoustic_viz = !self.show_acoustic_viz,
                 'h' | '\t' => self.hud_visible = !self.hud_visible,
                 'm' => {
@@ -2924,6 +3350,7 @@ impl Game for AaaaInteractiveShowcase {
         if ctx.is_key_down(KeyCode::KeyQ) || ctx.is_key_down(KeyCode::ShiftLeft) {
             move_vec -= Vec3::Y;
         }
+        let prev_cam_eye = ctx.environment.camera_eye;
         if move_vec.length_sq() > 1e-5 {
             let boost = if ctx.is_key_down(KeyCode::ControlLeft) {
                 2.5
@@ -2972,8 +3399,181 @@ impl Game for AaaaInteractiveShowcase {
         self.sync_camera_target(ctx);
         self.step_coupled_physics_stamps(ctx, clamped_dt);
 
-        // Step Scene 6 patrolling Doppler drone + live 3D diffracted wavefront path visualization!
+        // Update first-person handheld volumetric spotlight (`L`)!
+        if let Some(fl_ent) = self.flashlight_entity {
+            let up = right.cross(fwd).normalize_or_zero();
+            let fl_pos = ctx.environment.camera_eye + right * 0.20 - up * 0.14;
+            if let Some(tr) = ctx.world.transforms.get_mut(fl_ent) {
+                tr.position = fl_pos;
+                let fwd_n = fwd.normalize_or_zero();
+                let cos_a = Vec3::NEG_Z.dot(fwd_n).clamp(-1.0, 1.0);
+                let axis = Vec3::NEG_Z.cross(fwd_n);
+                tr.rotation = if axis.length_sq() < 1e-8 {
+                    if cos_a > 0.0 {
+                        Quat::IDENTITY
+                    } else {
+                        Quat::from_rotation_y(PI)
+                    }
+                } else {
+                    Quat::from_axis_angle(axis, cos_a.acos())
+                };
+            }
+            if let Some(sl) = ctx.world.spot_lights.get_mut(fl_ent) {
+                sl.intensity_lumens = if self.flashlight_on { 62.0 } else { 0.0 };
+            }
+        }
+
+        // Step Scene 6: 6-Ray Room Probe, Footsteps, Patrolling `AcousticAiSensor` Sentinel, & Multi-Path HUD!
         if self.preset == ShowcasePreset::AcousticTunnels {
+            // 1. Player rhythmic footsteps (`WASD` walk vs `Ctrl` sprint vs `Shift` stealth crouch)!
+            let horiz_delta = Vec2::new(
+                ctx.environment.camera_eye.x - prev_cam_eye.x,
+                ctx.environment.camera_eye.z - prev_cam_eye.z,
+            )
+            .length();
+            if horiz_delta > 1e-4 && ctx.environment.camera_eye.y < 3.5 {
+                self.footstep_dist_accum += horiz_delta;
+                let sprinting = ctx.is_key_down(KeyCode::ControlLeft);
+                let crouching =
+                    ctx.is_key_down(KeyCode::ShiftLeft) || ctx.is_key_down(KeyCode::KeyQ);
+                let stride = if sprinting { 2.35 } else { 1.85 };
+                if self.footstep_dist_accum >= stride {
+                    self.footstep_dist_accum %= stride;
+                    self.footstep_left_foot = !self.footstep_left_foot;
+                    let foot_pos = Vec3::new(
+                        ctx.environment.camera_eye.x
+                            + right.x * if self.footstep_left_foot { -0.16 } else { 0.16 },
+                        0.08,
+                        ctx.environment.camera_eye.z
+                            + right.z * if self.footstep_left_foot { -0.16 } else { 0.16 },
+                    );
+                    let (gain_db, stim_db) = if sprinting {
+                        (-3.5, 68.0)
+                    } else if crouching {
+                        (-15.0, 34.0)
+                    } else {
+                        (-8.5, 53.0)
+                    };
+                    let pitch = if self.footstep_left_foot { 0.96 } else { 1.05 };
+                    ctx.play_sfx_3d_pitched(
+                        AudioClipId::FOOTSTEP_STONE,
+                        foot_pos,
+                        Vec3::ZERO,
+                        gain_db,
+                        pitch,
+                    );
+                    if sprinting || self.echolocation_dark_mode {
+                        ctx.push_surface_stamp(SurfaceInteractionStamp::sonar_wavefront(
+                            foot_pos + Vec3::Y * 0.1,
+                            if sprinting { 14.0 } else { 8.5 },
+                            if sprinting { 0.65 } else { 0.38 },
+                        ));
+                    }
+                    self.emit_ai_acoustic_stimulus(
+                        ctx,
+                        foot_pos + Vec3::Y * 0.4,
+                        stim_db,
+                        AcousticStimulusKind::Footstep,
+                    );
+                }
+            }
+
+            // 2. 6-Ray Listener Geometry Probe (`+R, -R, +U, -U, +F, -F`) for live HUD Impulse-Response!
+            let up_v = right.cross(fwd).normalize_or_zero();
+            let dirs = [right, -right, up_v, -up_v, fwd, -fwd];
+            let mut probe = ListenerRoomProbe::default();
+            for (di, &dir) in dirs.iter().enumerate() {
+                if let Some(hit) =
+                    self.physics_world
+                        .cast_ray(ctx.environment.camera_eye, dir, 28.0)
+                {
+                    probe.wall_distances_m[di] = hit.distance;
+                    probe.wall_materials[di] = AcousticMaterial::Stone;
+                }
+            }
+            self.last_room_probe = probe;
+            self.last_room_acoustics = evaluate_listener_room_acoustics(&probe);
+
+            // 3. Step Patrolling / Investigating `AcousticAiSensor` Subterranean Sentinel!
+            self.sentinel_sensor.step_decay(clamped_dt);
+            let patrol_pts = [
+                Vec3::new(-5.8, 0.0, -11.2),
+                Vec3::new(5.8, 0.0, -11.2),
+                Vec3::new(6.6, 0.0, -7.2),
+                Vec3::new(-6.6, 0.0, -7.2),
+            ];
+            let goal_pos = if let Some(inv_target) = self.sentinel_sensor.investigate_target {
+                Vec3::new(inv_target.x, 0.0, inv_target.z)
+            } else {
+                let wp = patrol_pts[self.sentinel_patrol_idx % patrol_pts.len()];
+                if (Vec2::new(self.sentinel_pos.x - wp.x, self.sentinel_pos.z - wp.z)).length()
+                    < 0.65
+                {
+                    self.sentinel_patrol_idx = (self.sentinel_patrol_idx + 1) % patrol_pts.len();
+                }
+                patrol_pts[self.sentinel_patrol_idx % patrol_pts.len()]
+            };
+
+            let next_steer = self
+                .tunnel_navmesh
+                .find_path(self.sentinel_pos, goal_pos)
+                .and_then(|p| p.waypoints.get(1).map(|w| w.position))
+                .unwrap_or(goal_pos);
+            let to_steer = Vec3::new(
+                next_steer.x - self.sentinel_pos.x,
+                0.0,
+                next_steer.z - self.sentinel_pos.z,
+            );
+            let steer_len = to_steer.length();
+            let sentinel_speed = match self.sentinel_sensor.alert_state {
+                AiAlertState::Patrol => 2.1,
+                AiAlertState::Suspicious => 3.2,
+                AiAlertState::Hunting => 4.8,
+            };
+            if steer_len > 0.12 {
+                let dir_xz = to_steer / steer_len;
+                self.sentinel_pos += dir_xz * (sentinel_speed * clamped_dt).min(steer_len);
+                self.sentinel_yaw = dir_xz.x.atan2(-dir_xz.z);
+            } else if self.sentinel_sensor.investigate_target.is_some() {
+                self.sentinel_yaw = (self.sentinel_yaw + clamped_dt * 1.8) % TAU;
+            }
+
+            let bob = (self.time_sec * 3.2).sin() * 0.07;
+            if let Some(sb) = self.sentinel_body_entity {
+                if let Some(tr) = ctx.world.transforms.get_mut(sb) {
+                    tr.position = self.sentinel_pos + Vec3::Y * (0.95 + bob);
+                    tr.rotation = Quat::from_rotation_y(-self.sentinel_yaw);
+                }
+            }
+            let (halo_mat, cone_col) = match self.sentinel_sensor.alert_state {
+                AiAlertState::Patrol => (self.mats.emissive_cyan, Vec3::new(0.30, 0.88, 1.0)),
+                AiAlertState::Suspicious => (self.mats.emissive_orb, Vec3::new(1.0, 0.74, 0.22)),
+                AiAlertState::Hunting => (self.mats.emissive_magenta, Vec3::new(1.0, 0.22, 0.45)),
+            };
+            if let Some(sh) = self.sentinel_halo_entity {
+                if let Some(tr) = ctx.world.transforms.get_mut(sh) {
+                    tr.position = self.sentinel_pos + Vec3::Y * (1.98 + bob);
+                }
+                if let Some(r) = ctx.world.renderables.get_mut(sh) {
+                    r.material_slot = halo_mat;
+                }
+            }
+            if let Some(sl_ent) = self.sentinel_light_entity {
+                let s_fwd = Vec3::new(self.sentinel_yaw.sin(), -0.18, -self.sentinel_yaw.cos())
+                    .normalize_or_zero();
+                if let Some(tr) = ctx.world.transforms.get_mut(sl_ent) {
+                    tr.position = self.sentinel_pos + Vec3::Y * (1.65 + bob);
+                    let axis = Vec3::NEG_Z.cross(s_fwd);
+                    let cos_a = Vec3::NEG_Z.dot(s_fwd).clamp(-1.0, 1.0);
+                    if axis.length_sq() > 1e-8 {
+                        tr.rotation = Quat::from_axis_angle(axis, cos_a.acos());
+                    }
+                }
+                if let Some(sl) = ctx.world.spot_lights.get_mut(sl_ent) {
+                    sl.color = cone_col;
+                }
+            }
+
             if let Some(drone) = self.doppler_drone_entity {
                 let omega = 1.35_f32;
                 let amp = 6.2_f32;
@@ -3002,10 +3602,33 @@ impl Game for AaaaInteractiveShowcase {
                             .is_some()
                 },
             );
+            let (az_primary, _) = monorok_audio::spatialize_emitter_3d(
+                ctx.environment.camera_eye,
+                right,
+                prop.apparent_position,
+                0.06,
+            );
+            self.last_primary_az_deg = az_primary;
+            self.last_secondary_az_deg = prop.secondary_apparent_position.map(|sp| {
+                monorok_audio::spatialize_emitter_3d(ctx.environment.camera_eye, right, sp, 0.06).0
+            });
+            self.last_stereo_spread = prop.stereo_spread;
+            self.last_arrival_delay_ms = prop.arrival_delay_ms;
+
             let door_str = if self.tunnel_door_open { "OPN" } else { "SHT" };
+            let ai_short = match self.sentinel_sensor.alert_state {
+                AiAlertState::Patrol => "PAT",
+                AiAlertState::Suspicious => "SUS",
+                AiAlertState::Hunting => "HNT",
+            };
             self.last_acoustic_hud = format!(
-                "{}HOP {:.0}HZ {:.1}M D:{} (G/F/V)",
-                prop.portal_hops, prop.lowpass_cutoff_hz, prop.path_distance_m, door_str
+                "{}P/{}H {:.0}HZ RT{:.1}S AI:{} D:{}",
+                prop.multi_path_count,
+                prop.portal_hops,
+                prop.lowpass_cutoff_hz,
+                self.last_room_acoustics.estimated_rt60_sec,
+                ai_short,
+                door_str
             );
 
             let orb_mat = if prop.sealed {
@@ -3083,7 +3706,7 @@ impl Game for AaaaInteractiveShowcase {
         }
 
         ctx.set_window_title(format!(
-            "Monorok v6.1 Showcase — {} | {} | [1-6] Scene [G] Door [F] Sonar Ping [V] Acoustic Path [Y] Art",
+            "Monorok v6.2 Showcase — {} | {} | [1-6] Scene [G] Door [F] Sonar [L] Light [N] Dark [V] Viz",
             self.preset.label(),
             if self.preset == ShowcasePreset::AcousticTunnels {
                 self.last_acoustic_hud.as_str()
@@ -3165,6 +3788,9 @@ impl Game for GalleryCaptureRunner {
     }
 
     fn update(&mut self, ctx: &mut EngineContext, dt: f32) {
+        if self.inner.preset == ShowcasePreset::AcousticTunnels && self.frame_idx == 8 {
+            self.inner.fire_sonar_clap(ctx);
+        }
         self.inner.update(ctx, dt);
         self.frame_idx += 1;
         if self.frame_idx == self.warmup_frames {

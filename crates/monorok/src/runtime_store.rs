@@ -250,11 +250,12 @@ pub struct RuntimeSkinnedRig {
     pub dual_buffer: monorok_anim::DualSkinnedMeshBuffer,
 }
 
-/// Coupled `monorok-physics` -> GPU surface interaction stamp (`REN-M10`).
+/// Coupled `monorok-physics` & `monorok-audio` -> GPU surface interaction stamp (`REN-M10`, `AUD-010`).
 ///
-/// In `HeavyRain`/`Thunderstorm`, `is_snow_track = false` spawns a physical expanding 3D water wave
-/// packet that bends mirror/sky reflections AND focuses caustic photons. In `SnowBlizzard`,
-/// `is_snow_track = true` carves a persistent compressed glazed snow track.
+/// - Water ripple (`is_snow_track = false`, `is_sonar_wavefront = false`): expanding 3D water wave in rain.
+/// - Snow track (`is_snow_track = true`): persistent compressed glazed snow track in blizzards.
+/// - Sonar wavefront (`is_sonar_wavefront = true`): expanding 3D spherical echolocation pulse ring sweeping
+///   across subterranean tunnel walls, floors, ceilings, and mirror reflections!
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SurfaceInteractionStamp {
     pub position: monorok_core::Vec3,
@@ -262,6 +263,26 @@ pub struct SurfaceInteractionStamp {
     pub age_sec: f32,
     pub strength: f32,
     pub is_snow_track: bool,
+    pub is_sonar_wavefront: bool,
+}
+
+impl SurfaceInteractionStamp {
+    /// Creates an expanding 3D GPU acoustic echolocation / sonar wavefront ring (`AUD-010`).
+    #[must_use]
+    pub const fn sonar_wavefront(
+        position: monorok_core::Vec3,
+        max_radius_m: f32,
+        strength: f32,
+    ) -> Self {
+        Self {
+            position,
+            radius_m: max_radius_m,
+            age_sec: 0.0,
+            strength,
+            is_snow_track: false,
+            is_sonar_wavefront: true,
+        }
+    }
 }
 
 /// Retains runtime meshes, Disney PBR materials, decoded `RGBA8` textures, skeletal rigs, and
@@ -433,22 +454,31 @@ impl EngineAssetStore {
         self.surface_stamps.clear();
     }
 
-    /// Emits or refreshes a coupled physics -> GPU surface interaction stamp (ring-capped at `32`).
+    /// Emits or refreshes a coupled physics/audio -> GPU surface interaction stamp (ring-capped at `32`).
     pub fn push_surface_stamp(&mut self, stamp: SurfaceInteractionStamp) {
+        if stamp.is_sonar_wavefront {
+            if self.surface_stamps.len() >= 32 {
+                self.surface_stamps.remove(0);
+            }
+            self.surface_stamps.push(stamp);
+            return;
+        }
         if stamp.is_snow_track {
-            if let Some(existing) = self
-                .surface_stamps
-                .iter_mut()
-                .rev()
-                .find(|s| s.is_snow_track && (s.position - stamp.position).length_sq() < 0.12)
-            {
+            if let Some(existing) = self.surface_stamps.iter_mut().rev().find(|s| {
+                s.is_snow_track
+                    && !s.is_sonar_wavefront
+                    && (s.position - stamp.position).length_sq() < 0.12
+            }) {
                 existing.strength = existing.strength.max(stamp.strength);
                 existing.radius_m = existing.radius_m.max(stamp.radius_m);
                 existing.age_sec = existing.age_sec.min(stamp.age_sec);
                 return;
             }
         } else if let Some(existing) = self.surface_stamps.iter_mut().rev().find(|s| {
-            !s.is_snow_track && s.age_sec < 0.16 && (s.position - stamp.position).length_sq() < 0.16
+            !s.is_snow_track
+                && !s.is_sonar_wavefront
+                && s.age_sec < 0.16
+                && (s.position - stamp.position).length_sq() < 0.16
         }) {
             existing.strength = existing.strength.max(stamp.strength);
             return;
@@ -459,7 +489,7 @@ impl EngineAssetStore {
         self.surface_stamps.push(stamp);
     }
 
-    /// Advances active water ripples (`<= 4.2s`) and snow tracks (`<= 18.0s`) by `dt_sec`.
+    /// Advances active water ripples (`<= 4.2s`), sonar wavefronts (`<= 2.6s`), and snow tracks (`<= 18.0s`).
     pub fn step_surface_stamps(&mut self, dt_sec: f32) {
         if self.surface_stamps.is_empty() || dt_sec <= 0.0 {
             return;
@@ -467,8 +497,16 @@ impl EngineAssetStore {
         for s in &mut self.surface_stamps {
             s.age_sec += dt_sec;
         }
-        self.surface_stamps
-            .retain(|s| s.age_sec < if s.is_snow_track { 18.0 } else { 4.2 });
+        self.surface_stamps.retain(|s| {
+            let max_age = if s.is_sonar_wavefront {
+                2.6
+            } else if s.is_snow_track {
+                18.0
+            } else {
+                4.2
+            };
+            s.age_sec < max_age
+        });
     }
 
     #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
@@ -1119,7 +1157,13 @@ impl WindowedPersistentGpuCache {
                 age_strength_kind: [
                     s.age_sec,
                     s.strength,
-                    if s.is_snow_track { 1.0 } else { 0.0 },
+                    if s.is_sonar_wavefront {
+                        2.0
+                    } else if s.is_snow_track {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     0.0,
                 ],
             })

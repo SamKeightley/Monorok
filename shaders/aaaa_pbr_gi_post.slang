@@ -486,7 +486,7 @@ void evalPhysicsSurfaceCoupling(
                     rippleGrad += (dXZ / dist) * wave;
                 }
             }
-            else if (st.ageStrengthKind.z >= 0.5 && allowSnowTracks)
+            else if (st.ageStrengthKind.z >= 0.5 && st.ageStrengthKind.z < 1.5 && allowSnowTracks)
             {
                 float track = smoothstep(maxR, maxR * 0.25, dist) * st.ageStrengthKind.y * exp(-st.ageStrengthKind.x * 0.08);
                 outSnowDepression = max(outSnowDepression, clamp(track, 0.0, 0.95));
@@ -497,6 +497,40 @@ void evalPhysicsSurfaceCoupling(
     {
         ioNormal = normalize(float3(ioNormal.x + rippleGrad.x, ioNormal.y, ioNormal.z + rippleGrad.y));
     }
+}
+
+// Coupled `monorok-audio` 3D spherical echolocation / sonar wavefront ring (`kind == 2.0`, `AUD-010`)!
+float3 evalAcousticWavefrontGlow(float3 hitPos)
+{
+    uint stampCount = min((gUniforms[0].countsAndFlags.z >> 10u) & 0x3Fu, 32u);
+    float3 glow = float3(0.0, 0.0, 0.0);
+    for (uint si = 0u; si < stampCount; ++si)
+    {
+        GpuPhysicsSurfaceStamp st = gSurfaceStamps[si];
+        if (st.ageStrengthKind.z >= 1.5)
+        {
+            float d3 = length(hitPos - st.posRadius.xyz);
+            float maxR = max(2.0, st.posRadius.w);
+            if (d3 < maxR)
+            {
+                float age = st.ageStrengthKind.x;
+                float front = age * 13.5;
+                float distToFront = d3 - front;
+                float leadShell = exp(-pow(distToFront * 3.4, 2.0));
+                float wakeMask = smoothstep(-3.4, 0.0, distToFront) * smoothstep(0.35, -0.05, distToFront);
+                float harmonicRing = max(0.0, cos(distToFront * 12.5)) * wakeMask * 0.55;
+                float gx = hitPos.x * 1.5 - floor(hitPos.x * 1.5) - 0.5;
+                float gz = hitPos.z * 1.5 - floor(hitPos.z * 1.5) - 0.5;
+                float gridLine = max(exp(-gx * gx * 85.0), exp(-gz * gz * 85.0)) * wakeMask * 0.26;
+                float atten = (1.0 - d3 / maxR) * exp(-age * 0.58) * st.ageStrengthKind.y;
+                float3 crestCol = float3(0.22, 1.85, 2.35) * leadShell
+                    + float3(1.45, 0.38, 1.65) * harmonicRing
+                    + float3(0.18, 0.95, 1.25) * gridLine;
+                glow += crestCol * atten * 2.4;
+            }
+        }
+    }
+    return glow;
 }
 
 // ============================================================================
@@ -853,6 +887,7 @@ float3 shadeSecondaryHit(
     float3 sunBounce = sunColor * (sunScale * 0.06) * max(0.0, dot(nWorld, float3(-toSun.x, abs(toSun.y) * 0.35, -toSun.z)));
     float3 secCaustics = queryCausticPhotonGrid(hitPos);
     hdr += albedo * (1.0 - metal) * (skyHemi + sunBounce + secCaustics / PI);
+    hdr += evalAcousticWavefrontGlow(hitPos);
     return hdr;
 }
 
@@ -1730,7 +1765,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 }
             }
 
-            finalRadiance = directHdr + indirectDiffuse + indirectSpec + mat.emissiveMetallic.xyz;
+            finalRadiance = directHdr + indirectDiffuse + indirectSpec + mat.emissiveMetallic.xyz + evalAcousticWavefrontGlow(hitPos);
 
             if ((mat.tiles.w & 1u) != 0u)
             {

@@ -1012,6 +1012,7 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
             position: player_pos,
             right: Vec3::X,
             velocity: Vec3::ZERO,
+            ..AudioListener3d::default()
         });
         for _notify in anim_sm.drain_notifies() {
             let (obs, _fc) =
