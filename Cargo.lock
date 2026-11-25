@@ -118,6 +118,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "monorok-examples"
+version = "0.2.0"
+dependencies = [
+ "monorok",
+]
+
+[[package]]
 name = "monorok-input"
 version = "0.2.0"
 dependencies = [

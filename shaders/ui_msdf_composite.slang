@@ -74,6 +74,15 @@ float sdRoundedRect(float2 p, float2 rectPos, float2 rectSize, float radius)
     return length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+float sdSegment2D(float2 p, float2 a, float2 b)
+{
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float denom = max(dot(ba, ba), 1e-4);
+    float h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
 float sampleMedian3(float3 m)
 {
     return max(min(m.r, m.g), min(max(m.r, m.g), m.b));
@@ -127,6 +136,16 @@ void csCompositeUiAndMsdf(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (p.x < q.rectPx.x - 1.0 || p.y < q.rectPx.y - 1.0 ||
             p.x > q.rectPx.x + q.rectPx.z + 1.0 || p.y > q.rectPx.y + q.rectPx.w + 1.0)
         {
+            continue;
+        }
+        if (q.cornerBorderPad.z >= 1.5)
+        {
+            float sdLine = sdSegment2D(p, q.fillRgba.xy, q.fillRgba.zw) - max(q.cornerBorderPad.x, 0.5);
+            float covLine = clamp(0.5 - sdLine, 0.0, 1.0);
+            if (covLine > 0.0)
+            {
+                rgb = blendOver(rgb, float4(q.borderRgba.rgb, q.borderRgba.a * covLine));
+            }
             continue;
         }
         float sd = sdRoundedRect(p, q.rectPx.xy, q.rectPx.zw, q.cornerBorderPad.x);
@@ -248,7 +267,16 @@ void shadeOneQuad(
         return;
     }
 
-    if (q.cornerBorderPad.z >= 0.5)
+    if (q.cornerBorderPad.z >= 1.5)
+    {
+        float sdLine = sdSegment2D(p, q.fillRgba.xy, q.fillRgba.zw) - max(q.cornerBorderPad.x, 0.5);
+        float covLine = clamp(0.5 - sdLine, 0.0, 1.0);
+        if (covLine > 0.0)
+        {
+            rgb = blendOver(rgb, float4(q.borderRgba.rgb, q.borderRgba.a * covLine));
+        }
+    }
+    else if (q.cornerBorderPad.z >= 0.5)
     {
         if (p.x >= q.rectPx.x && p.y >= q.rectPx.y &&
             p.x <= q.rectPx.x + q.rectPx.z && p.y <= q.rectPx.y + q.rectPx.w)

@@ -25,6 +25,7 @@ members = [
   "crates/monorok-studio",
   "crates/monorok-cli",
   "games/game-bastion",
+  "examples",
 ]
 
 [workspace.package]

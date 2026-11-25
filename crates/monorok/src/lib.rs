@@ -135,20 +135,25 @@ use monorok_platform::{
 pub mod prelude {
     pub use crate::{
         AppBuilder, AppState, ArtStyleMode, DisplayTonemap, Engine, EngineContext,
-        EngineRunSummary, Game, Plugin, RunIfInState, SceneEnvironment, State, StateMachine,
-        SurfaceInteractionStamp, WeatherMode,
+        EngineRunSummary, Game, Plugin, RunIfInState, RuntimeMaterialDesc, RuntimeMeshAsset,
+        SceneEnvironment, State, StateMachine, SurfaceInteractionStamp, WeatherMode,
     };
     #[cfg(feature = "ai")]
     pub use monorok_ai::{
         AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, NavMesh,
         NavMeshBuildConfig,
     };
+    #[cfg(feature = "assets")]
+    pub use monorok_assets::ProceduralImage;
     #[cfg(feature = "audio")]
     pub use monorok_audio::{
         extract_portals_from_wall_aabbs, AcousticMaterial, AcousticPortal, AcousticPortalGraph,
         ReverbZone3D,
     };
-    pub use monorok_core::{FixedClock, Handle, Mat4, Quat, StableId, Vec2, Vec3, Vec4};
+    pub use monorok_core::{
+        point_in_triangle_2d, segment_intersection_2d, world_to_screen_px, Camera2D, Circle, Color,
+        Ease, FixedClock, Handle, Mat4, Quat, Rect, StableId, Vec2, Vec3, Vec4, ViewportRay,
+    };
     pub use monorok_ecs::{
         ArchetypeFilter, ArchetypeMask, Entity, Event, Events, PointLight, Renderable, Resource,
         RigidBodyMode, ScheduleStage, SpotLight, Transform, Velocity, World,
@@ -160,6 +165,8 @@ pub mod prelude {
         PhysicsSyncBridge, Sensor, SpatialQueryFilter,
     };
     pub use monorok_scene::{Prefab, Scene, SceneId, SceneManager};
+    #[cfg(feature = "ui")]
+    pub use monorok_ui::{CameraCanvas2D, Canvas2D};
 }
 
 /// Signature Monorok v6.0 Art-Direction Resolve Mode on [`SceneEnvironment`] (`REN-M09`).
@@ -365,6 +372,8 @@ pub struct EngineContext {
     pub ui_tree: monorok_ui::UiTree,
     #[cfg(feature = "ui")]
     pub sprite_batcher: monorok_ui::SpriteBatcher,
+    #[cfg(feature = "ui")]
+    pub canvas_2d: monorok_ui::Canvas2D,
     current_input: DeterministicInputFrame,
     raw_input: RawInputState,
     window_extent: (u32, u32),
@@ -416,6 +425,8 @@ impl Default for EngineContext {
             ui_tree: monorok_ui::UiTree::new(1.0),
             #[cfg(feature = "ui")]
             sprite_batcher: monorok_ui::SpriteBatcher::default(),
+            #[cfg(feature = "ui")]
+            canvas_2d: monorok_ui::Canvas2D::new(),
             current_input,
             raw_input: raw,
             window_extent: (1280, 720),
@@ -588,6 +599,87 @@ impl EngineContext {
             tick,
         );
         entity
+    }
+
+    /// Spawns a scaled mesh entity bound to `material_slot`.
+    pub fn spawn_mesh_with_material(
+        &mut self,
+        position: Vec3,
+        scale: Vec3,
+        mesh_id: u32,
+        material_slot: u32,
+    ) -> Entity {
+        let e = self.spawn_lit_mesh(position, mesh_id);
+        if let Some(tr) = self.world.transforms.get_mut(e) {
+            tr.scale = scale;
+        }
+        if let Some(r) = self.world.renderables.get_mut(e) {
+            r.material_slot = material_slot;
+        }
+        e
+    }
+
+    /// Registers a PBR material from `(color, metallic, roughness)` and spawns a scaled mesh entity.
+    pub fn spawn_pbr_prop(
+        &mut self,
+        position: Vec3,
+        scale: Vec3,
+        mesh_id: u32,
+        color: monorok_core::Color,
+        metallic: f32,
+        roughness: f32,
+    ) -> Entity {
+        let mat_slot = self.assets.register_material(RuntimeMaterialDesc {
+            base_color: color.to_array(),
+            metallic: metallic.clamp(0.0, 1.0),
+            roughness: roughness.clamp(0.03, 1.0),
+            ..RuntimeMaterialDesc::default()
+        });
+        self.spawn_mesh_with_material(position, scale, mesh_id, mat_slot)
+    }
+
+    /// Uploads a [`monorok_assets::ProceduralImage`] into the runtime texture atlas and returns its ID.
+    #[cfg(feature = "assets")]
+    pub fn register_image(&mut self, img: &monorok_assets::ProceduralImage) -> u32 {
+        self.assets
+            .register_rgba8_texture(img.width, img.height, img.rgba8.clone())
+    }
+
+    /// Current mouse cursor position as a [`monorok_core::Vec2`] in window pixels.
+    #[must_use]
+    pub fn mouse_pos(&self) -> monorok_core::Vec2 {
+        let (mx, my) = self.cursor_position_px();
+        monorok_core::Vec2::new(mx, my)
+    }
+
+    /// Current client viewport size as a [`monorok_core::Vec2`] in pixels.
+    #[must_use]
+    pub fn viewport_size_vec2(&self) -> monorok_core::Vec2 {
+        monorok_core::Vec2::new(self.window_extent.0 as f32, self.window_extent.1 as f32)
+    }
+
+    /// Builds a 3D [`monorok_core::ViewportRay`] from `screen_px` using the active camera.
+    #[must_use]
+    pub fn screen_ray(&self, screen_px: monorok_core::Vec2) -> monorok_core::ViewportRay {
+        monorok_core::ViewportRay::from_screen_px(
+            screen_px,
+            self.viewport_size_vec2(),
+            self.environment.camera_eye,
+            self.environment.camera_target,
+            self.environment.fov_y_degrees,
+        )
+    }
+
+    /// Projects a 3D world-space point onto 2D viewport pixel coordinates (`None` if behind camera).
+    #[must_use]
+    pub fn world_to_screen(&self, world_pos: Vec3) -> Option<monorok_core::Vec2> {
+        monorok_core::world_to_screen_px(
+            world_pos,
+            self.viewport_size_vec2(),
+            self.environment.camera_eye,
+            self.environment.camera_target,
+            self.environment.fov_y_degrees,
+        )
     }
 
     /// Spawns a dynamic omnidirectional [`PointLight`] entity consumed by GPU `ReSTIR DI` & volumetrics (`REN-003`, `REN-M04`).
@@ -1483,6 +1575,8 @@ impl Engine {
                     Some(&mut ctx.ui_tree),
                     #[cfg(feature = "ui")]
                     Some(&mut ctx.sprite_batcher),
+                    #[cfg(feature = "ui")]
+                    Some(&mut ctx.canvas_2d),
                     rw,
                     rh,
                     elapsed_sec,
@@ -1684,6 +1778,8 @@ impl Engine {
                     Some(&mut app.ui_tree),
                     #[cfg(feature = "ui")]
                     Some(&mut app.sprite_batcher),
+                    #[cfg(feature = "ui")]
+                    None,
                     rw,
                     rh,
                     elapsed_sec,

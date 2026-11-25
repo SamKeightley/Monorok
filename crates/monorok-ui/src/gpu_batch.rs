@@ -73,6 +73,45 @@ impl GpuUiPassUniforms {
 }
 
 impl GpuUiQuadCmd {
+    /// Builds an analytical SDF rounded/stroked rectangle (or circle/ring when `w == h == 2*r`).
+    #[must_use]
+    pub const fn sdf_rounded_rect(
+        rect_px: [f32; 4],
+        corner_radius_px: f32,
+        border_width_px: f32,
+        fill_rgba: [f32; 4],
+        border_rgba: [f32; 4],
+    ) -> Self {
+        Self {
+            rect_px,
+            fill_rgba,
+            border_rgba,
+            corner_border_pad: [corner_radius_px, border_width_px, 0.0, 0.0],
+        }
+    }
+
+    /// Builds an analytical GPU capsule-SDF 2D line segment (`corner_border_pad.z = 2.0`).
+    #[must_use]
+    pub fn sdf_line(
+        start_px: monorok_core::Vec2,
+        end_px: monorok_core::Vec2,
+        thickness_px: f32,
+        color_rgba: [f32; 4],
+    ) -> Self {
+        let half_t = (thickness_px * 0.5).max(0.5);
+        let pad = half_t + 1.5;
+        let min_x = start_px.x.min(end_px.x) - pad;
+        let min_y = start_px.y.min(end_px.y) - pad;
+        let max_x = start_px.x.max(end_px.x) + pad;
+        let max_y = start_px.y.max(end_px.y) + pad;
+        Self {
+            rect_px: [min_x, min_y, max_x - min_x, max_y - min_y],
+            fill_rgba: [start_px.x, start_px.y, end_px.x, end_px.y],
+            border_rgba: color_rgba,
+            corner_border_pad: [half_t, 0.0, 2.0, 0.0],
+        }
+    }
+
     /// Builds a textured 2D sprite / tilemap GPU command (`corner_border_pad.z = 1.0`) sampling
     /// `uv_rect` (`[u_min, v_min, u_max, v_max]`) from `atlas_tile_index` in `gSpriteAtlas`.
     #[must_use]

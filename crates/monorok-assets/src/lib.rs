@@ -7,6 +7,7 @@ pub mod codecs;
 pub mod gltf_mesh;
 pub mod gltf_scene_anim;
 pub mod hdr_bc6h;
+pub mod image_gen;
 pub mod jpeg_ogg;
 pub mod pack_archive;
 pub mod png_bc7;
@@ -27,6 +28,7 @@ pub use hdr_bc6h::{
     compress_hdr_to_bc6h_uf16, decode_radiance_hdr, encode_radiance_hdr, f32_to_uf16_bits,
     uf16_bits_to_f32,
 };
+pub use image_gen::ProceduralImage;
 pub use jpeg_ogg::{
     cook_jpeg_to_mipmapped_bc7_mrk, decode_jpeg_to_rgba8, decode_ogg_audio, encode_ogg_adpcm,
     encode_rgba8_to_jpeg, ogg_crc32,
