@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! 3D Counterpart to `collision_arena_2d` (inspired by `raylib/examples/models/models_box_collisions`,
-//! upgraded with zero-clone `EngineContext::spawn_pbr_rigid_body` 6-DOF Jolt dynamics & modal audio!).
+//! upgraded with zero-clone `EngineContext::spawn_pbr_rigid_body` 6-DOF `monorok-physics` dynamics & modal audio!).
 //!
 //! Run with: `cargo run --release -p monorok-examples --example collision_physics_3d`
 
@@ -115,7 +115,7 @@ impl Game for CollisionPhysics3D {
         }
         ctx.canvas_2d.text(
             format!(
-                "3D 6-DOF JOLT COLLISIONS & MODAL IMPACT AUDIO | BODIES: {} | LMB/SPACE FIRE ORB",
+                "3D 6-DOF PHYSICS COLLISIONS & MODAL IMPACT AUDIO | BODIES: {} | LMB/SPACE FIRE ORB",
                 self.body_count
             ),
             Vec2::new(24.0, 20.0),

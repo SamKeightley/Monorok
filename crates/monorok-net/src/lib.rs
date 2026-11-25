@@ -12,7 +12,8 @@ pub use protocol::{
     NET_PROTOCOL_VERSION,
 };
 pub use rollback::{
-    combined_world_jolt_digest, DesyncReport, RollbackConfig, RollbackSession, RollbackStepOutcome,
+    combined_world_jolt_digest, combined_world_physics_digest, DesyncReport, RollbackConfig,
+    RollbackSession, RollbackStepOutcome,
 };
 pub use transport::{
     apply_entity_deltas, build_spatial_interest_deltas, NetConditioner, UdpNetEndpoint,
@@ -24,7 +25,7 @@ mod tests {
     use monorok_core::Vec3;
     use monorok_ecs::{Transform, World};
     use monorok_input::{ActionId, DeterministicInputFrame};
-    use monorok_physics::{JoltWorld, RigidBodyDesc};
+    use monorok_physics::{PhysicsWorld, RigidBodyDesc};
     use std::collections::{BTreeMap, BTreeSet};
 
     fn make_axis_frame(tick: u64, move_milli: i16) -> DeterministicInputFrame {
@@ -49,7 +50,7 @@ mod tests {
                 .insert_tracked(e0, Transform::from_xyz(-3.0, 0.0, 0.0), 0);
             w.transforms
                 .insert_tracked(e1, Transform::from_xyz(3.0, 0.0, 0.0), 0);
-            let mut j = JoltWorld::new();
+            let mut j = PhysicsWorld::new();
             let b0 = j.add_body(RigidBodyDesc {
                 position: Vec3::new(-3.0, 1.0, 0.0),
                 velocity: Vec3::ZERO,
@@ -88,7 +89,7 @@ mod tests {
                         tick: u64,
                         inputs: &[DeterministicInputFrame],
                         w: &mut World,
-                        j: &mut JoltWorld| {
+                        j: &mut PhysicsWorld| {
             w.tick = tick;
             for p in 0..2 {
                 let ax = inputs[p].axis_f32(ActionId(1));
@@ -166,8 +167,8 @@ mod tests {
 
         assert!(sess_a.total_rollbacks > 0 && sess_b.total_rollbacks > 0);
         // Both peers MUST converge to the exact same 64-bit FNV-1a World + Jolt digest!
-        let hash_a = combined_world_jolt_digest(&w_a, &j_a);
-        let hash_b = combined_world_jolt_digest(&w_b, &j_b);
+        let hash_a = combined_world_physics_digest(&w_a, &j_a);
+        let hash_b = combined_world_physics_digest(&w_b, &j_b);
         assert_eq!(hash_a, hash_b);
         assert_eq!(sess_a.verify_peer_digest(40, hash_b), Ok(true));
     }

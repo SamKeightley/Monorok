@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use monorok_core::Fnv64Hasher;
 use monorok_ecs::{World, WorldSnapshot};
 use monorok_input::DeterministicInputFrame;
-use monorok_physics::JoltWorld;
+use monorok_physics::PhysicsWorld;
 use monorok_replay::ReplayLog;
 
 /// Configuration for a [`RollbackSession`].
@@ -47,11 +47,11 @@ pub struct RollbackStepOutcome {
 struct SavedRollbackState {
     tick: u64,
     world: WorldSnapshot,
-    jolt: JoltWorld,
+    physics: PhysicsWorld,
     digest: u64,
 }
 
-/// Deterministic snapshot-ring rollback & input-prediction session over `World` + `JoltWorld`.
+/// Deterministic snapshot-ring rollback & input-prediction session over `World` + `PhysicsWorld`.
 #[derive(Clone, Debug)]
 pub struct RollbackSession {
     pub config: RollbackConfig,
@@ -158,12 +158,12 @@ impl RollbackSession {
         out
     }
 
-    fn save_snapshot(&mut self, tick: u64, world: &World, jolt: &JoltWorld) -> u64 {
-        let digest = combined_world_jolt_digest(world, jolt);
+    fn save_snapshot(&mut self, tick: u64, world: &World, physics: &PhysicsWorld) -> u64 {
+        let digest = combined_world_physics_digest(world, physics);
         let entry = SavedRollbackState {
             tick,
             world: world.capture_snapshot(),
-            jolt: jolt.clone(),
+            physics: physics.clone(),
             digest,
         };
         if let Some(pos) = self.snapshots.iter().position(|s| s.tick == tick) {
@@ -181,14 +181,14 @@ impl RollbackSession {
     pub fn advance_frame<F>(
         &mut self,
         world: &mut World,
-        jolt: &mut JoltWorld,
+        physics: &mut PhysicsWorld,
         mut simulate_tick: F,
     ) -> RollbackStepOutcome
     where
-        F: FnMut(u64, &[DeterministicInputFrame], &mut World, &mut JoltWorld),
+        F: FnMut(u64, &[DeterministicInputFrame], &mut World, &mut PhysicsWorld),
     {
         if self.snapshots.is_empty() {
-            self.save_snapshot(self.current_tick, world, jolt);
+            self.save_snapshot(self.current_tick, world, physics);
         }
 
         let mut rolled_back_from = None;
@@ -197,16 +197,16 @@ impl RollbackSession {
         if let Some(rb_tick) = self.earliest_mispredicted_tick.take() {
             if let Some(snap_idx) = self.snapshots.iter().position(|s| s.tick == rb_tick) {
                 let saved_world = self.snapshots[snap_idx].world.clone();
-                let saved_jolt = self.snapshots[snap_idx].jolt.clone();
+                let saved_physics = self.snapshots[snap_idx].physics.clone();
                 world.restore_snapshot(saved_world);
-                *jolt = saved_jolt;
+                *physics = saved_physics;
                 rolled_back_from = Some(rb_tick);
                 self.total_rollbacks += 1;
 
                 for t in rb_tick..self.current_tick {
                     let inputs = self.gather_tick_inputs(t);
-                    simulate_tick(t, &inputs, world, jolt);
-                    self.save_snapshot(t + 1, world, jolt);
+                    simulate_tick(t, &inputs, world, physics);
+                    self.save_snapshot(t + 1, world, physics);
                     resim_ticks += 1;
                 }
                 self.total_resimulated_ticks += resim_ticks;
@@ -215,9 +215,9 @@ impl RollbackSession {
 
         let tick = self.current_tick;
         let live_inputs = self.gather_tick_inputs(tick);
-        simulate_tick(tick, &live_inputs, world, jolt);
+        simulate_tick(tick, &live_inputs, world, physics);
         self.current_tick += 1;
-        let state_digest = self.save_snapshot(self.current_tick, world, jolt);
+        let state_digest = self.save_snapshot(self.current_tick, world, physics);
 
         RollbackStepOutcome {
             simulated_tick: tick,
@@ -260,12 +260,14 @@ impl RollbackSession {
 }
 
 #[must_use]
-pub fn combined_world_jolt_digest(world: &World, jolt: &JoltWorld) -> u64 {
+pub fn combined_world_physics_digest(world: &World, physics: &PhysicsWorld) -> u64 {
     let mut h = Fnv64Hasher::new();
     h.write_u64(world.state_hash());
-    h.write_u64(jolt.state_hash());
+    h.write_u64(physics.state_hash());
     h.finish()
 }
+
+pub use combined_world_physics_digest as combined_world_jolt_digest;
 
 fn inputs_equivalent(a: &DeterministicInputFrame, b: &DeterministicInputFrame) -> bool {
     a.values_milli == b.values_milli

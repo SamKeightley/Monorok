@@ -3,7 +3,7 @@
 
 use monorok_core::{Quat, Vec3};
 
-use crate::{BodyHandle, ColliderShape, JointConstraint, JoltWorld, RigidBodyDesc};
+use crate::{BodyHandle, ColliderShape, JointConstraint, PhysicsWorld, RigidBodyDesc};
 
 /// Authoring descriptor for a single articulated limb in a [`Ragdoll`] (`Pelvis`, `Torso`, `UpperArm`, etc.).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,7 +25,7 @@ pub struct RagdollPartDesc {
     pub max_twist_rad: f32,
 }
 
-/// Live articulated ragdoll instance managing its rigid-body limb handles in [`JoltWorld`].
+/// Live articulated ragdoll instance managing its rigid-body limb handles in [`PhysicsWorld`].
 #[derive(Clone, Debug)]
 pub struct Ragdoll {
     pub bodies: Vec<BodyHandle>,
@@ -36,7 +36,7 @@ impl Ragdoll {
     /// parent-child limbs via [`JointConstraint::SwingTwist`].
     #[must_use]
     pub fn spawn(
-        world: &mut JoltWorld,
+        world: &mut PhysicsWorld,
         parts: &[RagdollPartDesc],
         root_pos: Vec3,
         root_rot: Quat,
@@ -169,7 +169,7 @@ impl Ragdoll {
     /// Applies a radial blast impulse from `blast_origin` across all limbs with inverse-distance falloff.
     pub fn apply_explosion_impulse(
         &self,
-        world: &mut JoltWorld,
+        world: &mut PhysicsWorld,
         blast_origin: Vec3,
         radius: f32,
         peak_impulse: f32,
@@ -190,7 +190,7 @@ impl Ragdoll {
 
     /// Reads out `(world_position, world_orientation)` for each ragdoll body to drive skeletal rendering.
     #[must_use]
-    pub fn sample_limb_poses(&self, world: &JoltWorld) -> Vec<(Vec3, Quat)> {
+    pub fn sample_limb_poses(&self, world: &PhysicsWorld) -> Vec<(Vec3, Quat)> {
         self.bodies
             .iter()
             .filter_map(|&h| world.body(h).map(|b| (b.position, b.orientation)))

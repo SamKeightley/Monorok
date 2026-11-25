@@ -24,7 +24,11 @@ pub use dynamics6dof::{
     compute_local_inv_inertia, integrate_orientation, world_inv_inertia_tensor, CollisionEvent,
     CollisionLayers, JointConstraint, LockedAxes, Mat3, SpatialQueryFilter,
 };
-pub use ecs_sync::{sync_jolt_world_step, PhysicsBodyLink, PhysicsSyncBridge, Sensor};
+pub use ecs_sync::{
+    apply_ecs_angular_impulse, apply_ecs_linear_impulse, cast_ecs_ray_distance,
+    sweep_ecs_sphere_distance, sync_physics_world_step,
+    sync_physics_world_step as sync_jolt_world_step, PhysicsBodyLink, PhysicsSyncBridge, Sensor,
+};
 pub use islands::{evaluate_island_sleep, IslandBuilder, IslandSleepAction, SimulationIsland};
 pub use narrowphase::{
     closest_points_segment_segment, CompoundCollider, CompoundSubShape, ConvexHullCollider,
@@ -265,6 +269,18 @@ impl RigidBodyDesc {
     }
 }
 
+/// Physical surface material archetype inferred or assigned on rigid bodies for coupled audio/VFX (`PHY-005`, `AUD-010`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PhysicsSurfaceKind {
+    #[default]
+    Stone,
+    Metal,
+    Glass,
+    Wood,
+    Water,
+    Snow,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RigidBodyState {
     pub prev_position: Vec3,
@@ -288,6 +304,28 @@ pub struct RigidBodyState {
     pub layers: CollisionLayers,
     pub sleeping: bool,
     sleep_frames: u16,
+}
+
+impl RigidBodyState {
+    /// Classifies the body's physical surface material from its restitution, friction, and mass properties.
+    #[must_use]
+    pub fn classify_surface(&self) -> PhysicsSurfaceKind {
+        if self.restitution >= 0.58 && self.friction <= 0.32 {
+            if self.inv_mass > 0.0 {
+                PhysicsSurfaceKind::Glass
+            } else {
+                PhysicsSurfaceKind::Metal
+            }
+        } else if self.friction <= 0.18 {
+            PhysicsSurfaceKind::Snow
+        } else if self.restitution >= 0.48 {
+            PhysicsSurfaceKind::Metal
+        } else if self.friction >= 0.62 && self.inv_mass > 0.0 {
+            PhysicsSurfaceKind::Wood
+        } else {
+            PhysicsSurfaceKind::Stone
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -344,12 +382,12 @@ pub trait PhysicsBackend {
     fn interpolated_position(&self, handle: BodyHandle, alpha: f32) -> Option<Vec3>;
 }
 
-/// Safe Rust deterministic 6-DOF physics world porting Jolt Physics's dual `NonMoving`/`Moving`
+/// Deterministic Safe Rust 6-DOF physics world (`monorok-physics`) with dual `NonMoving`/`Moving`
 /// broadphase BVHs, `IslandBuilder` connected-component sleeping & parallel solving, multi-point
 /// warm-started Sequential Impulses + split-impulse `NGS` position solver, `Compound`/`Cylinder`
 /// shapes, `CharacterVirtual`, `VehicleConstraint`, and `Ragdoll` (`PHY-001`..`PHY-007`).
 #[derive(Clone, Debug)]
-pub struct JoltWorld {
+pub struct PhysicsWorld {
     pub frame: u64,
     pub gravity: Vec3,
     pub solver_iterations: usize,
@@ -379,13 +417,16 @@ pub struct JoltWorld {
     events: Vec<CollisionEvent>,
 }
 
-impl Default for JoltWorld {
+/// Compatibility type alias preserving `JoltWorld` for downstream crates migrating onto [`PhysicsWorld`].
+pub type JoltWorld = PhysicsWorld;
+
+impl Default for PhysicsWorld {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl JoltWorld {
+impl PhysicsWorld {
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -417,6 +458,24 @@ impl JoltWorld {
             curr_contacts: BTreeSet::new(),
             events: Vec::new(),
         }
+    }
+
+    /// Applies a world-space angular torque impulse to `handle` through its world inverse inertia tensor,
+    /// respecting `locked_axes` and waking the body.
+    pub fn apply_angular_impulse(&mut self, handle: BodyHandle, torque_impulse: Vec3) -> bool {
+        let Some(b) = self.bodies.get_mut(handle) else {
+            return false;
+        };
+        if b.inv_mass <= 0.0 {
+            return false;
+        }
+        let iw = world_inv_inertia_tensor(b.orientation, b.inv_inertia_local);
+        b.angular_velocity = b
+            .locked_axes
+            .filter_angular(b.angular_velocity + iw.mul_vec3(torque_impulse));
+        b.sleeping = false;
+        b.sleep_frames = 0;
+        true
     }
 
     #[must_use]
@@ -1632,7 +1691,7 @@ impl JoltWorld {
     }
 }
 
-impl PhysicsBackend for JoltWorld {
+impl PhysicsBackend for PhysicsWorld {
     fn add_body(&mut self, desc: RigidBodyDesc) -> BodyHandle {
         Self::add_body(self, desc)
     }

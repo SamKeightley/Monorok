@@ -47,7 +47,7 @@ use monorok_input::{
 };
 use monorok_physics::{
     compute_ballistic_lead_intercept, BodyHandle, CharacterController, CharacterVirtual,
-    ColliderShape, CompoundSubShape, JoltWorld, PhysicsSyncBridge, Ragdoll, RigidBodyDesc,
+    ColliderShape, CompoundSubShape, PhysicsSyncBridge, PhysicsWorld, Ragdoll, RigidBodyDesc,
     SpaceflightConfig6Dof, SpaceflightInput, SpaceflightState6Dof, VehicleConstraint,
     VehicleControlInput, VehicleDriveMode, WheelSettings,
 };
@@ -478,7 +478,7 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
 
     // Exercise v4.0 Direct Jolt Physics Port (`Dual BroadPhase`, `IslandBuilder`, `Compound`/`Cylinder`,
     // `CharacterVirtual`, `VehicleConstraint` tracked tank, & `Ragdoll`)!
-    let mut jolt_v4 = JoltWorld::new();
+    let mut jolt_v4 = PhysicsWorld::new();
     let _ = jolt_v4.add_body(RigidBodyDesc {
         position: Vec3::new(0.0, -1.0, 0.0),
         velocity: Vec3::ZERO,
@@ -675,8 +675,8 @@ fn seed_bastion_world_and_studio_pie() -> (World, Entity, DeterministicSchedule)
     (world, player_entity, schedule)
 }
 
-fn seed_bastion_physics() -> (JoltWorld, BodyHandle) {
-    let mut jolt = JoltWorld::new();
+fn seed_bastion_physics() -> (PhysicsWorld, BodyHandle) {
+    let mut jolt = PhysicsWorld::new();
     jolt.add_body(RigidBodyDesc {
         position: Vec3::new(0.0, -1.0, 0.0),
         velocity: Vec3::ZERO,
@@ -784,7 +784,7 @@ fn build_bastion_anim_state_machine() -> (Skeleton, AnimStateMachine) {
 }
 
 fn update_bastion_spatial_audio(
-    jolt: &JoltWorld,
+    jolt: &PhysicsWorld,
     crate_body: BodyHandle,
     player_pos: Vec3,
     audio_mixer: &mut SpatialAudioMixer,

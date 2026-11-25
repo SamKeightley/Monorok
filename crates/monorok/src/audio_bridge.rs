@@ -104,29 +104,20 @@ fn bus_from_id(bus_id: u16) -> AudioBus {
 }
 
 #[cfg(feature = "physics")]
-fn infer_body_acoustic_material(
-    restitution: f32,
-    friction: f32,
-    inv_mass: f32,
-) -> AcousticMaterial {
-    if restitution >= 0.58 && friction <= 0.32 {
-        if inv_mass > 0.0 {
-            AcousticMaterial::Glass
-        } else {
-            AcousticMaterial::Metal
-        }
-    } else if friction <= 0.18 {
-        AcousticMaterial::Snow
-    } else if restitution >= 0.48 {
-        AcousticMaterial::Metal
-    } else {
-        AcousticMaterial::Stone
+const fn acoustic_from_surface(surface: monorok_physics::PhysicsSurfaceKind) -> AcousticMaterial {
+    match surface {
+        monorok_physics::PhysicsSurfaceKind::Stone => AcousticMaterial::Stone,
+        monorok_physics::PhysicsSurfaceKind::Metal => AcousticMaterial::Metal,
+        monorok_physics::PhysicsSurfaceKind::Glass => AcousticMaterial::Glass,
+        monorok_physics::PhysicsSurfaceKind::Wood => AcousticMaterial::Wood,
+        monorok_physics::PhysicsSurfaceKind::Water => AcousticMaterial::Water,
+        monorok_physics::PhysicsSurfaceKind::Snow => AcousticMaterial::Snow,
     }
 }
 
 /// Bridges `monorok_ecs::World` emitters, custom `.wav`/`.ogg` clips, crossfaded `Music`/`Ambient`
 /// loops, `ReverbZone3D`s, 6-ray listener room probes, Top-K `AcousticPortalGraph` tunnel
-/// diffraction, coupled `JoltWorld` modal impact synthesis, and script SFX events into WASAPI.
+/// diffraction, coupled `PhysicsWorld` modal impact synthesis, and script SFX events into WASAPI.
 #[derive(Debug)]
 pub struct LiveAudioBridge {
     pub graph: SpatialAudioGraph,
@@ -366,7 +357,7 @@ impl LiveAudioBridge {
     #[cfg(feature = "physics")]
     fn probe_room_and_coupled_impacts(
         &mut self,
-        jolt: &monorok_physics::JoltWorld,
+        physics: &monorok_physics::PhysicsWorld,
         camera_eye: Vec3,
         right: Vec3,
         fwd: Vec3,
@@ -375,11 +366,10 @@ impl LiveAudioBridge {
         let dirs = [right, -right, up, -up, fwd, -fwd];
         let mut probe = ListenerRoomProbe::default();
         for (i, &dir) in dirs.iter().enumerate() {
-            if let Some(hit) = jolt.cast_ray(camera_eye, dir, 28.0) {
+            if let Some(hit) = physics.cast_ray(camera_eye, dir, 28.0) {
                 probe.wall_distances_m[i] = hit.distance;
-                if let Some(b) = jolt.body(hit.body) {
-                    probe.wall_materials[i] =
-                        infer_body_acoustic_material(b.restitution, b.friction, b.inv_mass);
+                if let Some(b) = physics.body(hit.body) {
+                    probe.wall_materials[i] = acoustic_from_surface(b.classify_surface());
                 }
             }
         }
@@ -395,11 +385,11 @@ impl LiveAudioBridge {
             dyn_room.slapback_feedback,
         );
 
-        if self.auto_physics_impact_audio && self.last_physics_event_frame != Some(jolt.frame) {
-            self.last_physics_event_frame = Some(jolt.frame);
-            for ev in jolt.collision_events() {
+        if self.auto_physics_impact_audio && self.last_physics_event_frame != Some(physics.frame) {
+            self.last_physics_event_frame = Some(physics.frame);
+            for ev in physics.collision_events() {
                 if let monorok_physics::CollisionEvent::Started(ha, hb) = *ev {
-                    let (Some(ba), Some(bb)) = (jolt.body(ha), jolt.body(hb)) else {
+                    let (Some(ba), Some(bb)) = (physics.body(ha), physics.body(hb)) else {
                         continue;
                     };
                     let rel_speed = (ba.velocity - bb.velocity).length();
@@ -407,11 +397,10 @@ impl LiveAudioBridge {
                         continue;
                     }
                     let dyn_body = if ba.inv_mass >= bb.inv_mass { ba } else { bb };
-                    let mat = infer_body_acoustic_material(
-                        dyn_body.restitution.max(ba.restitution.max(bb.restitution)),
-                        dyn_body.friction.min(ba.friction.min(bb.friction)),
-                        dyn_body.inv_mass,
-                    );
+                    let mut combined = *dyn_body;
+                    combined.restitution = ba.restitution.max(bb.restitution);
+                    combined.friction = ba.friction.min(bb.friction);
+                    let mat = acoustic_from_surface(combined.classify_surface());
                     let contact_pos = if ba.inv_mass > 0.0 && bb.inv_mass == 0.0 {
                         ba.position
                     } else if bb.inv_mass > 0.0 && ba.inv_mass == 0.0 {
@@ -480,12 +469,13 @@ impl LiveAudioBridge {
         });
 
         #[cfg(feature = "physics")]
-        let has_physics_probe = if let Some(jolt) = world.resource::<monorok_physics::JoltWorld>() {
-            self.probe_room_and_coupled_impacts(jolt, camera_eye, right, fwd, up);
-            true
-        } else {
-            false
-        };
+        let has_physics_probe =
+            if let Some(jolt) = world.resource::<monorok_physics::PhysicsWorld>() {
+                self.probe_room_and_coupled_impacts(jolt, camera_eye, right, fwd, up);
+                true
+            } else {
+                false
+            };
         #[cfg(not(feature = "physics"))]
         let has_physics_probe = false;
 
@@ -555,7 +545,7 @@ impl LiveAudioBridge {
 
             #[cfg(feature = "physics")]
             let (apparent_pos, obstruction, cutoff_hz, dry_gain, rev_send, spread) =
-                if let Some(jolt) = world.resource::<monorok_physics::JoltWorld>() {
+                if let Some(jolt) = world.resource::<monorok_physics::PhysicsWorld>() {
                     let prop =
                         self.portal_graph
                             .solve_propagation(camera_eye, right, pos, |o, d| {
@@ -652,7 +642,7 @@ impl LiveAudioBridge {
                 Some((p, v)) => {
                     #[cfg(feature = "physics")]
                     let (app_pos, obs, fc, dg, rsend, spread, delay_ms) = if let Some(jolt) =
-                        world.resource::<monorok_physics::JoltWorld>()
+                        world.resource::<monorok_physics::PhysicsWorld>()
                     {
                         let prop =
                             self.portal_graph
@@ -776,7 +766,7 @@ mod tests {
         let mut world = World::new();
         #[cfg(feature = "physics")]
         {
-            let mut jolt = monorok_physics::JoltWorld::new();
+            let mut jolt = monorok_physics::PhysicsWorld::new();
             let _wall = jolt.add_body(monorok_physics::RigidBodyDesc {
                 position: Vec3::new(0.0, 1.5, -3.0),
                 velocity: Vec3::ZERO,
