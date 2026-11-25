@@ -38,7 +38,15 @@ impl Game for CollisionArena2D {
             self.drifter_vx = -self.drifter_vx;
         }
 
-        let mouse = ctx.mouse_pos();
+        let raw_mouse = ctx.mouse_pos();
+        let mouse = if raw_mouse.length_sq() > 1.0 {
+            raw_mouse
+        } else {
+            Vec2::new(
+                540.0 + (self.time_sec * 1.3).cos() * 210.0,
+                340.0 + (self.time_sec * 1.9).sin() * 110.0,
+            )
+        };
         let probe_box = Rect::from_center_size(mouse, Vec2::new(150.0, 110.0));
         let orbit_circle = Circle::new(
             mouse

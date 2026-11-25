@@ -20,7 +20,6 @@ struct WavePulse {
 #[derive(Debug)]
 struct AudioSynthPanning2D {
     pulses: Vec<WavePulse>,
-    prev_lmb: bool,
 }
 
 impl Game for AudioSynthPanning2D {
@@ -28,8 +27,11 @@ impl Game for AudioSynthPanning2D {
         ctx.environment.camera_eye = Vec3::new(0.0, 0.0, 6.0);
         ctx.environment.camera_target = Vec3::ZERO;
         Self {
-            pulses: Vec::new(),
-            prev_lmb: false,
+            pulses: vec![WavePulse {
+                origin: Vec2::new(539.0, 360.0),
+                color: Color::CYAN,
+                age: 0.15,
+            }],
         }
     }
 
@@ -80,7 +82,6 @@ impl Game for AudioSynthPanning2D {
 
         let vp = ctx.viewport_size_vec2();
         let mouse = ctx.mouse_pos();
-        let lmb = ctx.is_mouse_down(MouseButton::Left);
 
         ctx.canvas_2d.clear(Color::rgba8(15, 19, 28, 255));
         ctx.canvas_2d.text(
@@ -90,11 +91,13 @@ impl Game for AudioSynthPanning2D {
             Color::RAYWHITE,
         );
 
-        for (idx, &(label, clip, col, key)) in pads.iter().enumerate() {
+        for &(label, clip, col, key) in &pads {
+            let idx = (clip.0 - AudioClipId::MODAL_STONE.0) as usize;
             let x = 52.0 + (idx as f32) * 198.0;
             let r = Rect::new(x, 250.0, 178.0, 220.0);
             let hovered = r.contains(mouse);
-            let triggered = (hovered && lmb && !self.prev_lmb) || ctx.is_key_down(key);
+            let triggered =
+                (hovered && ctx.mouse_just_pressed(MouseButton::Left)) || ctx.key_just_pressed(key);
 
             if triggered && self.pulses.len() < 24 {
                 let trig_pt = if hovered { mouse } else { r.center() };
@@ -115,7 +118,6 @@ impl Game for AudioSynthPanning2D {
             ctx.canvas_2d
                 .text(label, Vec2::new(r.x + 24.0, r.y + 98.0), 18.0, Color::SLATE);
         }
-        self.prev_lmb = lmb;
 
         for p in &mut self.pulses {
             p.age += dt;

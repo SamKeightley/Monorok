@@ -24,7 +24,7 @@ pub use dynamics6dof::{
     compute_local_inv_inertia, integrate_orientation, world_inv_inertia_tensor, CollisionEvent,
     CollisionLayers, JointConstraint, LockedAxes, Mat3, SpatialQueryFilter,
 };
-pub use ecs_sync::{PhysicsBodyLink, PhysicsSyncBridge, Sensor};
+pub use ecs_sync::{sync_jolt_world_step, PhysicsBodyLink, PhysicsSyncBridge, Sensor};
 pub use islands::{evaluate_island_sleep, IslandBuilder, IslandSleepAction, SimulationIsland};
 pub use narrowphase::{
     closest_points_segment_segment, CompoundCollider, CompoundSubShape, ConvexHullCollider,

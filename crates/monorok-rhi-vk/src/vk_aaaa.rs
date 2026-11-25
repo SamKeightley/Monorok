@@ -1147,9 +1147,13 @@ impl VulkanAaaaPipeline {
     /// Returns [`RhiError`] on invalid instance/dimension inputs or GPU device loss.
     #[allow(clippy::too_many_lines)]
     pub fn render_frame(&mut self, frame: &AaaaFrameDesc<'_>) -> Result<Option<Vec<u8>>, RhiError> {
+        let pure_2d_only = frame.instances.is_empty();
         if frame.uniforms.counts_and_flags[0] != self.width
             || frame.uniforms.counts_and_flags[1] != self.height
-            || frame.instances.is_empty()
+            || (pure_2d_only
+                && frame.ui_quad_count == 0
+                && frame.ui_glyph_count == 0
+                && frame.overlay_rgba.is_none())
         {
             return Err(RhiError::InvalidDescriptorSlot);
         }
@@ -1390,7 +1394,7 @@ impl VulkanAaaaPipeline {
             let metas_bi = VkDescriptorBufferInfo {
                 buffer: slot.meta_upload.buf,
                 offset: 0,
-                range: (instance_metas.len() * size_of::<GpuRtInstanceMeta>()) as u64,
+                range: ((instance_metas.len().max(1)) * size_of::<GpuRtInstanceMeta>()) as u64,
             };
             let mats_bi = VkDescriptorBufferInfo {
                 buffer: self.mats_upload.buf,
@@ -1614,10 +1618,15 @@ impl VulkanAaaaPipeline {
                 sbo_write(slot.desc_sets[2], 7, addr_of!(ui_bins_bi)),
                 sbo_write(slot.desc_sets[2], 8, addr_of!(ui_ov_bi)),
             ];
+            let active_writes = if pure_2d_only {
+                &writes[22..]
+            } else {
+                &writes[..]
+            };
             (guard.dev_fns.update_descriptor_sets)(
                 guard.device,
-                writes.len() as u32,
-                writes.as_ptr(),
+                active_writes.len() as u32,
+                active_writes.as_ptr(),
                 0,
                 null(),
             );
@@ -1646,146 +1655,108 @@ impl VulkanAaaaPipeline {
             };
             let _ = (guard.dev_fns.begin_command_buffer)(slot.cmd_buf, addr_of!(begin));
 
-            // Step A: Build `TLAS` in-place + clear `256 KiB` Caustic Photon Grid inside the SAME command buffer!
-            let tlas_geom = VkAsGeometryKHR {
-                s_type: STYPE_AS_GEOMETRY_KHR,
-                p_next: null(),
-                geometry_type: VK_GEOMETRY_TYPE_INSTANCES_KHR,
-                geometry: VkAsGeometryDataKHR {
-                    instances: VkAsGeometryInstancesDataKHR {
-                        s_type: STYPE_AS_GEOMETRY_INSTANCES_DATA_KHR,
-                        p_next: null(),
-                        array_of_pointers: 0,
-                        data: slot.inst_upload.dev_addr,
+            if pure_2d_only {
+                // Pure-2D / Overlay Fast-Path: skip TLAS build, caustic photons, primary RT, GI,
+                // luminance histogram, and SVGF completely; clear target to opaque black and jump to Pass 3!
+                let clear_to_ui_barrier = VkMemoryBarrier {
+                    s_type: STYPE_MEMORY_BARRIER,
+                    p_next: null(),
+                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                };
+                (guard.dev_fns.cmd_fill_buffer)(
+                    slot.cmd_buf,
+                    self.final_rgba_buf,
+                    0,
+                    self.final_rgba_size,
+                    0xFF00_0000,
+                );
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    1,
+                    addr_of!(clear_to_ui_barrier).cast::<c_void>(),
+                    0,
+                    null(),
+                    0,
+                    null(),
+                );
+            } else {
+                // Step A: Build `TLAS` in-place + clear `256 KiB` Caustic Photon Grid inside the SAME command buffer!
+                let tlas_geom = VkAsGeometryKHR {
+                    s_type: STYPE_AS_GEOMETRY_KHR,
+                    p_next: null(),
+                    geometry_type: VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                    geometry: VkAsGeometryDataKHR {
+                        instances: VkAsGeometryInstancesDataKHR {
+                            s_type: STYPE_AS_GEOMETRY_INSTANCES_DATA_KHR,
+                            p_next: null(),
+                            array_of_pointers: 0,
+                            data: slot.inst_upload.dev_addr,
+                        },
                     },
-                },
-                flags: 0,
-            };
-            let tlas_bi = VkAsBuildGeometryInfoKHR {
-                s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
-                p_next: null(),
-                ty: VK_AS_TYPE_TOP_LEVEL_KHR,
-                flags: VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR,
-                mode: VK_BUILD_AS_MODE_BUILD_KHR,
-                src_as: 0,
-                dst_as: slot.tlas,
-                geometry_count: 1,
-                p_geometries: addr_of!(tlas_geom),
-                pp_geometries: null(),
-                scratch_data: slot.tlas_scratch_addr,
-            };
-            let tlas_range = VkAsBuildRangeInfoKHR {
-                primitive_count: vk_instances.len() as u32,
-                primitive_offset: 0,
-                first_vertex: 0,
-                transform_offset: 0,
-            };
-            let tlas_range_ptr: *const VkAsBuildRangeInfoKHR = addr_of!(tlas_range);
-            (rt.cmd_build_as)(slot.cmd_buf, 1, addr_of!(tlas_bi), addr_of!(tlas_range_ptr));
-            (guard.dev_fns.cmd_fill_buffer)(
-                slot.cmd_buf,
-                self.caustic_photon_buf,
-                0,
-                self.caustic_photon_size,
-                0,
-            );
-            (guard.dev_fns.cmd_pipeline_barrier)(
-                slot.cmd_buf,
-                VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0,
-                1,
-                addr_of!(tlas_and_clear_barrier).cast::<c_void>(),
-                0,
-                null(),
-                0,
-                null(),
-            );
+                    flags: 0,
+                };
+                let tlas_bi = VkAsBuildGeometryInfoKHR {
+                    s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
+                    p_next: null(),
+                    ty: VK_AS_TYPE_TOP_LEVEL_KHR,
+                    flags: VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR,
+                    mode: VK_BUILD_AS_MODE_BUILD_KHR,
+                    src_as: 0,
+                    dst_as: slot.tlas,
+                    geometry_count: 1,
+                    p_geometries: addr_of!(tlas_geom),
+                    pp_geometries: null(),
+                    scratch_data: slot.tlas_scratch_addr,
+                };
+                let tlas_range = VkAsBuildRangeInfoKHR {
+                    primitive_count: vk_instances.len() as u32,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                };
+                let tlas_range_ptr: *const VkAsBuildRangeInfoKHR = addr_of!(tlas_range);
+                (rt.cmd_build_as)(slot.cmd_buf, 1, addr_of!(tlas_bi), addr_of!(tlas_range_ptr));
+                (guard.dev_fns.cmd_fill_buffer)(
+                    slot.cmd_buf,
+                    self.caustic_photon_buf,
+                    0,
+                    self.caustic_photon_size,
+                    0,
+                );
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    1,
+                    addr_of!(tlas_and_clear_barrier).cast::<c_void>(),
+                    0,
+                    null(),
+                    0,
+                    null(),
+                );
 
-            // Step B (`Pass 0`): `4,096`-Ray Light-Space Snell Refractive & Mirror Photon Caustics!
-            (guard.dev_fns.cmd_bind_pipeline)(
-                slot.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.photon_pso.pipeline,
-            );
-            (guard.dev_fns.cmd_bind_descriptor_sets)(
-                slot.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.photon_pso.pipe_layout,
-                0,
-                1,
-                addr_of!(slot.desc_sets[0]),
-                0,
-                null(),
-            );
-            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, 64, 1, 1);
-
-            (guard.dev_fns.cmd_pipeline_barrier)(
-                slot.cmd_buf,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0,
-                1,
-                addr_of!(compute_barrier).cast::<c_void>(),
-                0,
-                null(),
-                0,
-                null(),
-            );
-
-            // Step C (`Pass 1`): `[numthreads(8, 8, 1)]` 2D-Tiled RT + Spectral + ReSTIR GI + Cascaded SHARC!
-            let tiles8_x = self.width.div_ceil(8);
-            let tiles8_y = self.height.div_ceil(8);
-            (guard.dev_fns.cmd_bind_pipeline)(
-                slot.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.rt_pso.pipeline,
-            );
-            (guard.dev_fns.cmd_bind_descriptor_sets)(
-                slot.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.rt_pso.pipe_layout,
-                0,
-                1,
-                addr_of!(slot.desc_sets[0]),
-                0,
-                null(),
-            );
-            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
-
-            (guard.dev_fns.cmd_pipeline_barrier)(
-                slot.cmd_buf,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0,
-                1,
-                addr_of!(compute_barrier).cast::<c_void>(),
-                0,
-                null(),
-                0,
-                null(),
-            );
-
-            // Step D (`Pass 1.5`): 256-Bin Luminance Histogram + Outlier-Trimmed Auto-Exposure!
-            if (flags_low & GpuAaaaFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE) != 0 {
-                let hist_gx = self.width.div_ceil(32);
-                let hist_gy = self.height.div_ceil(32);
+                // Step B (`Pass 0`): `4,096`-Ray Light-Space Snell Refractive & Mirror Photon Caustics!
                 (guard.dev_fns.cmd_bind_pipeline)(
                     slot.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.hist_build_pso.pipeline,
+                    self.photon_pso.pipeline,
                 );
                 (guard.dev_fns.cmd_bind_descriptor_sets)(
                     slot.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.hist_build_pso.pipe_layout,
+                    self.photon_pso.pipe_layout,
                     0,
                     1,
-                    addr_of!(slot.desc_sets[1]),
+                    addr_of!(slot.desc_sets[0]),
                     0,
                     null(),
                 );
-                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, hist_gx, hist_gy, 1);
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, 64, 1, 1);
 
                 (guard.dev_fns.cmd_pipeline_barrier)(
                     slot.cmd_buf,
@@ -1800,22 +1771,25 @@ impl VulkanAaaaPipeline {
                     null(),
                 );
 
+                // Step C (`Pass 1`): `[numthreads(8, 8, 1)]` 2D-Tiled RT + Spectral + ReSTIR GI + Cascaded SHARC!
+                let tiles8_x = self.width.div_ceil(8);
+                let tiles8_y = self.height.div_ceil(8);
                 (guard.dev_fns.cmd_bind_pipeline)(
                     slot.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.hist_resolve_pso.pipeline,
+                    self.rt_pso.pipeline,
                 );
                 (guard.dev_fns.cmd_bind_descriptor_sets)(
                     slot.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.hist_resolve_pso.pipe_layout,
+                    self.rt_pso.pipe_layout,
                     0,
                     1,
-                    addr_of!(slot.desc_sets[1]),
+                    addr_of!(slot.desc_sets[0]),
                     0,
                     null(),
                 );
-                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, 1, 1, 1);
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
 
                 (guard.dev_fns.cmd_pipeline_barrier)(
                     slot.cmd_buf,
@@ -1829,25 +1803,90 @@ impl VulkanAaaaPipeline {
                     0,
                     null(),
                 );
+
+                // Step D (`Pass 1.5`): 256-Bin Luminance Histogram + Outlier-Trimmed Auto-Exposure!
+                if (flags_low & GpuAaaaFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE) != 0 {
+                    let hist_gx = self.width.div_ceil(32);
+                    let hist_gy = self.height.div_ceil(32);
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        self.hist_build_pso.pipeline,
+                    );
+                    (guard.dev_fns.cmd_bind_descriptor_sets)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        self.hist_build_pso.pipe_layout,
+                        0,
+                        1,
+                        addr_of!(slot.desc_sets[1]),
+                        0,
+                        null(),
+                    );
+                    (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, hist_gx, hist_gy, 1);
+
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(compute_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        self.hist_resolve_pso.pipeline,
+                    );
+                    (guard.dev_fns.cmd_bind_descriptor_sets)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        self.hist_resolve_pso.pipe_layout,
+                        0,
+                        1,
+                        addr_of!(slot.desc_sets[1]),
+                        0,
+                        null(),
+                    );
+                    (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, 1, 1, 1);
+
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(compute_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+                }
+
+                // Step E (`Pass 2`): `[numthreads(8, 8, 1)]` `12×12` LDS SVGF + `ReBLUR` + Signature Art Modes!
+                (guard.dev_fns.cmd_bind_pipeline)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.post_pso.pipeline,
+                );
+                (guard.dev_fns.cmd_bind_descriptor_sets)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.post_pso.pipe_layout,
+                    0,
+                    1,
+                    addr_of!(slot.desc_sets[1]),
+                    0,
+                    null(),
+                );
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
             }
-
-            // Step E (`Pass 2`): `[numthreads(8, 8, 1)]` `12×12` LDS SVGF + `ReBLUR` + Signature Art Modes!
-            (guard.dev_fns.cmd_bind_pipeline)(
-                slot.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.post_pso.pipeline,
-            );
-            (guard.dev_fns.cmd_bind_descriptor_sets)(
-                slot.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.post_pso.pipe_layout,
-                0,
-                1,
-                addr_of!(slot.desc_sets[1]),
-                0,
-                null(),
-            );
-            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
 
             // Step F (`Pass 3`): `16×16` Screen-Tile UI Binning + Early-Exit Sprite/MSDF/Overlay Compositor!
             if has_ui || has_overlay {
@@ -1855,18 +1894,20 @@ impl VulkanAaaaPipeline {
                 let tiles16_y = self.height.div_ceil(16);
                 let total_tiles16 = tiles16_x * tiles16_y;
 
-                (guard.dev_fns.cmd_pipeline_barrier)(
-                    slot.cmd_buf,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0,
-                    1,
-                    addr_of!(compute_barrier).cast::<c_void>(),
-                    0,
-                    null(),
-                    0,
-                    null(),
-                );
+                if !pure_2d_only {
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(compute_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+                }
                 (guard.dev_fns.cmd_bind_pipeline)(
                     slot.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,

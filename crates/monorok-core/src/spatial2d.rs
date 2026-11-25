@@ -629,6 +629,221 @@ fn bounce_out_scalar(mut x: f32) -> f32 {
     }
 }
 
+// ============================================================================
+// 8. Reusable 3D Camera Rig (`Orbit`, `FreeFly`, `FirstPerson`, `ThirdPerson`, `RtsPanZoom`)
+// ============================================================================
+
+/// Canonical 3D camera control archetype shared across FPS, RPG, 3rd-person action, RTS, and orbital viewers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CameraRigMode3D {
+    #[default]
+    Orbit,
+    FreeFly,
+    FirstPerson,
+    ThirdPerson,
+    RtsPanZoom,
+}
+
+impl CameraRigMode3D {
+    pub const ALL: [Self; 5] = [
+        Self::Orbit,
+        Self::FreeFly,
+        Self::FirstPerson,
+        Self::ThirdPerson,
+        Self::RtsPanZoom,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Orbit => "ORBITAL",
+            Self::FreeFly => "FREE FLY",
+            Self::FirstPerson => "FIRST PERSON",
+            Self::ThirdPerson => "THIRD PERSON",
+            Self::RtsPanZoom => "RTS PAN/ZOOM",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Orbit => Self::FreeFly,
+            Self::FreeFly => Self::FirstPerson,
+            Self::FirstPerson => Self::ThirdPerson,
+            Self::ThirdPerson => Self::RtsPanZoom,
+            Self::RtsPanZoom => Self::Orbit,
+        }
+    }
+}
+
+/// Zero-allocation 3D camera controller unifying yaw/pitch mouselook, scroll zoom, orbital turntables,
+/// 6-DOF/WASD free-fly, FPS/TPS character follow, and RTS ground pan/zoom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraRig3D {
+    pub mode: CameraRigMode3D,
+    pub focus: Vec3,
+    pub eye: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub move_speed: f32,
+    pub look_sensitivity: f32,
+    pub zoom_speed: f32,
+    pub eye_height: f32,
+}
+
+impl Default for CameraRig3D {
+    fn default() -> Self {
+        Self::orbit(Vec3::ZERO, 8.5, 0.4, -0.28)
+    }
+}
+
+impl CameraRig3D {
+    #[must_use]
+    pub fn orbit(focus: Vec3, distance: f32, yaw: f32, pitch: f32) -> Self {
+        let mut rig = Self {
+            mode: CameraRigMode3D::Orbit,
+            focus,
+            eye: focus,
+            yaw,
+            pitch: pitch.clamp(-1.45, 1.45),
+            distance: distance.max(0.25),
+            move_speed: 6.5,
+            look_sensitivity: 0.0035,
+            zoom_speed: 0.75,
+            eye_height: 1.15,
+        };
+        let (eye, _) = rig.eye_and_target();
+        rig.eye = eye;
+        rig
+    }
+
+    #[must_use]
+    pub fn free_fly(eye: Vec3, yaw: f32, pitch: f32) -> Self {
+        Self {
+            mode: CameraRigMode3D::FreeFly,
+            focus: eye,
+            eye,
+            yaw,
+            pitch: pitch.clamp(-1.45, 1.45),
+            distance: 6.0,
+            move_speed: 7.5,
+            look_sensitivity: 0.0035,
+            zoom_speed: 0.75,
+            eye_height: 1.15,
+        }
+    }
+
+    #[must_use]
+    pub fn rts_pan_zoom(focus: Vec3, distance: f32, pitch: f32) -> Self {
+        let mut rig = Self::orbit(focus, distance, 0.0, pitch.clamp(-1.45, -0.25));
+        rig.mode = CameraRigMode3D::RtsPanZoom;
+        rig.move_speed = 14.0;
+        rig
+    }
+
+    /// 3D view forward unit vector derived from `(yaw, pitch)` (`0` yaw looks along `-Z`).
+    #[must_use]
+    pub fn forward(&self) -> Vec3 {
+        let (sp, cp) = self.pitch.sin_cos();
+        let (sy, cy) = self.yaw.sin_cos();
+        Vec3::new(sy * cp, sp, -cy * cp).normalize_or_zero()
+    }
+
+    /// Horizontal XZ forward unit vector (`y = 0`) for FPS/TPS/RTS ground movement.
+    #[must_use]
+    pub fn flat_forward(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        Vec3::new(sy, 0.0, -cy).normalize_or_zero()
+    }
+
+    /// Horizontal XZ right unit vector (`+X` when `yaw == 0`).
+    #[must_use]
+    pub fn right(&self) -> Vec3 {
+        self.flat_forward().cross(Vec3::Y).normalize_or_zero()
+    }
+
+    /// Applies raw `(dx, dy)` pixel mouse motion to `(yaw, pitch)` with pitch clamping.
+    pub fn rotate_mouse(&mut self, delta_px: (f32, f32)) {
+        self.yaw += delta_px.0 * self.look_sensitivity;
+        let min_p = if self.mode == CameraRigMode3D::RtsPanZoom {
+            -1.48
+        } else {
+            -1.42
+        };
+        let max_p = if self.mode == CameraRigMode3D::RtsPanZoom {
+            -0.22
+        } else {
+            1.42
+        };
+        self.pitch = (self.pitch - delta_px.1 * self.look_sensitivity).clamp(min_p, max_p);
+    }
+
+    /// Adjusts `distance` from vertical scroll wheel input within `[min_dist, max_dist]`.
+    pub fn zoom_wheel(&mut self, wheel_delta: f32, min_dist: f32, max_dist: f32) {
+        if wheel_delta.abs() > 1e-4 {
+            self.distance =
+                (self.distance - wheel_delta * self.zoom_speed).clamp(min_dist.max(0.1), max_dist);
+        }
+    }
+
+    /// Integrates directional input (`move_xz` where `x` = right, `y` = `-Z`/`+Z` from `wasd_or_arrows_2d`,
+    /// plus optional `vertical` lift for `FreeFly` `Q`/`E`) over `dt` seconds.
+    pub fn step(&mut self, move_xz: Vec2, vertical: f32, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        let right = self.right();
+        match self.mode {
+            CameraRigMode3D::FreeFly => {
+                let fwd = self.forward();
+                let wish = right * move_xz.x + fwd * (-move_xz.y) + Vec3::Y * vertical;
+                if wish.length_sq() > 0.0 {
+                    self.eye += wish.normalize_or_zero() * (self.move_speed * dt);
+                }
+            }
+            CameraRigMode3D::FirstPerson
+            | CameraRigMode3D::ThirdPerson
+            | CameraRigMode3D::RtsPanZoom
+            | CameraRigMode3D::Orbit => {
+                let flat_fwd = self.flat_forward();
+                let wish = right * move_xz.x + flat_fwd * (-move_xz.y);
+                if wish.length_sq() > 0.0 {
+                    let zoom_scale = if self.mode == CameraRigMode3D::RtsPanZoom {
+                        (self.distance * 0.12).clamp(0.5, 4.0)
+                    } else {
+                        1.0
+                    };
+                    self.focus += wish.normalize_or_zero() * (self.move_speed * zoom_scale * dt);
+                }
+            }
+        }
+    }
+
+    /// Evaluates `(camera_eye, camera_target)` for `SceneEnvironment`.
+    #[must_use]
+    pub fn eye_and_target(&self) -> (Vec3, Vec3) {
+        let fwd = self.forward();
+        match self.mode {
+            CameraRigMode3D::Orbit | CameraRigMode3D::RtsPanZoom => {
+                let target = self.focus;
+                let eye = target - fwd * self.distance;
+                (eye, target)
+            }
+            CameraRigMode3D::FreeFly => (self.eye, self.eye + fwd * 6.0),
+            CameraRigMode3D::FirstPerson => {
+                let eye = self.focus + Vec3::Y * self.eye_height;
+                (eye, eye + fwd * 6.0)
+            }
+            CameraRigMode3D::ThirdPerson => {
+                let target = self.focus + Vec3::Y * (self.eye_height * 0.72);
+                let eye = target - fwd * self.distance + Vec3::Y * 0.45;
+                (eye, target)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,5 +892,15 @@ mod tests {
         }
         let c = Color::from_hsv(120.0, 1.0, 1.0);
         assert!(c.g > 0.95 && c.r < 0.05 && c.b < 0.05);
+
+        let mut rig = CameraRig3D::orbit(Vec3::ZERO, 10.0, 0.0, -0.4);
+        rig.zoom_wheel(2.0, 2.0, 20.0);
+        assert!(rig.distance < 10.0);
+        for mode in CameraRigMode3D::ALL {
+            rig.mode = mode;
+            rig.step(Vec2::new(1.0, -1.0), 0.5, 1.0 / 60.0);
+            let (eye3, tgt3) = rig.eye_and_target();
+            assert!((tgt3 - eye3).length() > 0.1);
+        }
     }
 }
