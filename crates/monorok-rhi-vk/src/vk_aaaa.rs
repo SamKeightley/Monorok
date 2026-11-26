@@ -276,6 +276,7 @@ pub struct VulkanAaaaPipeline {
     queued_blas_refits: Vec<QueuedBlasRefit>,
     queued_tile_updates: Vec<QueuedTileUpdate>,
     ring_cursor: usize,
+    last_submitted_timeline: u64,
     frames_rendered: u64,
     blas_refits_executed: u64,
     zero_copy_presents: u64,
@@ -938,6 +939,7 @@ impl VulkanAaaaPipeline {
             queued_blas_refits: Vec::new(),
             queued_tile_updates: Vec::new(),
             ring_cursor: 0,
+            last_submitted_timeline: 0,
             frames_rendered: 0,
             blas_refits_executed: 0,
             zero_copy_presents: 0,
@@ -2565,29 +2567,51 @@ impl VulkanAaaaPipeline {
 
             let _ = (guard.dev_fns.end_command_buffer)(slot.cmd_buf);
 
+            let prev_submit_tl = self.last_submitted_timeline;
+            let wait_stage_mask: u32 = VK_PIPELINE_STAGE_TRANSFER_BIT
+                | VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR
+                | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            let wait_sems = [guard.timeline_semaphore];
+            let wait_vals = [prev_submit_tl];
+            let wait_count = u32::from(prev_submit_tl > 0);
             let sig_sems = [guard.timeline_semaphore, present_sem];
             let sig_vals = [sig_val, 0u64];
             let sig_count = if acquired_idx.is_some() { 2u32 } else { 1u32 };
             let tl_submit = VkTimelineSemaphoreSubmitInfo {
                 s_type: STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
                 p_next: null(),
-                wait_semaphore_value_count: 0,
-                p_wait_semaphore_values: null(),
+                wait_semaphore_value_count: wait_count,
+                p_wait_semaphore_values: if wait_count > 0 {
+                    wait_vals.as_ptr()
+                } else {
+                    null()
+                },
                 signal_semaphore_value_count: sig_count,
                 p_signal_semaphore_values: sig_vals.as_ptr(),
             };
             let submit = VkSubmitInfo {
                 s_type: STYPE_SUBMIT_INFO,
                 p_next: addr_of!(tl_submit).cast::<c_void>(),
-                wait_semaphore_count: 0,
-                p_wait_semaphores: null(),
-                p_wait_dst_stage_mask: null(),
+                wait_semaphore_count: wait_count,
+                p_wait_semaphores: if wait_count > 0 {
+                    wait_sems.as_ptr()
+                } else {
+                    null()
+                },
+                p_wait_dst_stage_mask: if wait_count > 0 {
+                    addr_of!(wait_stage_mask)
+                } else {
+                    null()
+                },
                 command_buffer_count: 1,
                 p_command_buffers: addr_of!(slot.cmd_buf),
                 signal_semaphore_count: sig_count,
                 p_signal_semaphores: sig_sems.as_ptr(),
             };
             let sr = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+            if sr == VK_SUCCESS {
+                self.last_submitted_timeline = sig_val;
+            }
 
             if let (Some(idx), Some(sc_ref), Some(pres_fn)) = (
                 acquired_idx,

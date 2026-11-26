@@ -221,11 +221,16 @@ pub struct BinauralPanner {
     sample_rate: f32,
     gain_l: f32,
     gain_r: f32,
+    cur_gain_l: f32,
+    cur_gain_r: f32,
     itd_microseconds: i32,
-    delay_samples_l: usize,
-    delay_samples_r: usize,
+    delay_samples_l: f32,
+    delay_samples_r: f32,
+    cur_delay_l: f32,
+    cur_delay_r: f32,
     delay_ring: [f32; MAX_ITD_DELAY_SAMPLES],
     write_cursor: usize,
+    primed: bool,
 }
 
 impl BinauralPanner {
@@ -240,11 +245,16 @@ impl BinauralPanner {
             sample_rate: sample_rate.max(8_000.0),
             gain_l: std::f32::consts::FRAC_1_SQRT_2,
             gain_r: std::f32::consts::FRAC_1_SQRT_2,
+            cur_gain_l: std::f32::consts::FRAC_1_SQRT_2,
+            cur_gain_r: std::f32::consts::FRAC_1_SQRT_2,
             itd_microseconds: 0,
-            delay_samples_l: 0,
-            delay_samples_r: 0,
+            delay_samples_l: 0.0,
+            delay_samples_r: 0.0,
+            cur_delay_l: 0.0,
+            cur_delay_r: 0.0,
             delay_ring: [0.0; MAX_ITD_DELAY_SAMPLES],
             write_cursor: 0,
+            primed: false,
         };
         p.set_azimuth(azimuth_deg);
         p
@@ -270,23 +280,30 @@ impl BinauralPanner {
             signed_us
         };
 
-        let base_delay =
-            ((itd_sec * self.sample_rate).round() as usize).min(MAX_ITD_DELAY_SAMPLES - 1);
-        let spread_decorrel = ((spread * 0.000_26 * self.sample_rate).round() as usize)
-            .min(MAX_ITD_DELAY_SAMPLES / 2);
+        let max_delay = (MAX_ITD_DELAY_SAMPLES - 2) as f32;
+        let base_delay = (itd_sec * self.sample_rate).clamp(0.0, max_delay);
+        let spread_decorrel =
+            (spread * 0.000_26 * self.sample_rate).clamp(0.0, (MAX_ITD_DELAY_SAMPLES / 2) as f32);
 
         if effective_az < 0.0 {
-            self.delay_samples_l = 0;
+            self.delay_samples_l = 0.0;
             self.delay_samples_r = base_delay.max(spread_decorrel);
         } else {
             self.delay_samples_l = base_delay.max(spread_decorrel);
-            self.delay_samples_r = 0;
+            self.delay_samples_r = 0.0;
         }
 
         let pan = (effective_az / 90.0 + 1.0) * 0.25 * PI;
         let center_eq = std::f32::consts::FRAC_1_SQRT_2;
         self.gain_l = pan.cos() * (1.0 - spread) + center_eq * spread;
         self.gain_r = pan.sin() * (1.0 - spread) + center_eq * spread;
+
+        if !self.primed {
+            self.cur_delay_l = self.delay_samples_l;
+            self.cur_delay_r = self.delay_samples_r;
+            self.cur_gain_l = self.gain_l;
+            self.cur_gain_r = self.gain_r;
+        }
     }
 
     #[must_use]
@@ -294,19 +311,31 @@ impl BinauralPanner {
         self.itd_microseconds
     }
 
-    /// Processes a mono sample with real contralateral ear sample delay and equal-power ILD.
+    #[inline]
+    fn sample_ring_fractional(&self, delay_samples: f32) -> f32 {
+        let d = delay_samples.clamp(0.0, (MAX_ITD_DELAY_SAMPLES - 2) as f32);
+        let d0 = d.floor() as usize;
+        let frac = d - (d0 as f32);
+        let idx0 = (self.write_cursor + MAX_ITD_DELAY_SAMPLES - d0) % MAX_ITD_DELAY_SAMPLES;
+        let idx1 = (self.write_cursor + MAX_ITD_DELAY_SAMPLES - (d0 + 1)) % MAX_ITD_DELAY_SAMPLES;
+        self.delay_ring[idx0] * (1.0 - frac) + self.delay_ring[idx1] * frac
+    }
+
+    /// Processes a mono sample with smoothed fractional contralateral ear delay and equal-power ILD.
     #[inline]
     pub fn pan_mono(&mut self, sample: f32) -> (f32, f32) {
+        const SMOOTH: f32 = 0.008;
+        self.primed = true;
+        self.cur_delay_l += (self.delay_samples_l - self.cur_delay_l) * SMOOTH;
+        self.cur_delay_r += (self.delay_samples_r - self.cur_delay_r) * SMOOTH;
+        self.cur_gain_l += (self.gain_l - self.cur_gain_l) * SMOOTH;
+        self.cur_gain_r += (self.gain_r - self.cur_gain_r) * SMOOTH;
+
         self.delay_ring[self.write_cursor] = sample;
-        let idx_l = (self.write_cursor + MAX_ITD_DELAY_SAMPLES - self.delay_samples_l)
-            % MAX_ITD_DELAY_SAMPLES;
-        let idx_r = (self.write_cursor + MAX_ITD_DELAY_SAMPLES - self.delay_samples_r)
-            % MAX_ITD_DELAY_SAMPLES;
+        let out_l = self.sample_ring_fractional(self.cur_delay_l) * self.cur_gain_l;
+        let out_r = self.sample_ring_fractional(self.cur_delay_r) * self.cur_gain_r;
         self.write_cursor = (self.write_cursor + 1) % MAX_ITD_DELAY_SAMPLES;
-        (
-            self.delay_ring[idx_l] * self.gain_l,
-            self.delay_ring[idx_r] * self.gain_r,
-        )
+        (out_l, out_r)
     }
 }
 

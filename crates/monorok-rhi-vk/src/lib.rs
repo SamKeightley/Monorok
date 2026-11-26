@@ -1699,6 +1699,8 @@ mod tests {
                     fog_params: [0.08, 0.62, 0.85, 1.0],
                     post_params0: [0.22, 0.001, 0.20, 0.004],
                     post_params1: [5.0, 0.15, 0.25, 1.0],
+                    fog_color_start: [0.0; 4],
+                    color_grade_params: [0.0, 1.0, 1.0, 0.0],
                     counts_and_flags: [
                         sc_w,
                         sc_h,

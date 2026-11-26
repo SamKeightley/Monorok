@@ -266,7 +266,8 @@ mod imp {
             let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            // 20 ms shared-mode buffer duration in 100-ns reference-time units (`200_000`).
+            // 50 ms shared-mode buffer duration in 100-ns reference-time units (`500_000`) so VSync
+            // waits or OS thread scheduling jitter never starve the hardware render client.
             // SAFETY: Slot 3 of `IAudioClient` is `Initialize`.
             let init_hr = unsafe {
                 let init_fn: InitializeFn = vtbl_fn(audio_client, 3);
@@ -274,7 +275,7 @@ mod imp {
                     audio_client,
                     AUDCLNT_SHAREMODE_SHARED,
                     flags,
-                    200_000,
+                    500_000,
                     0,
                     addr_of!(wfx),
                     null(),
@@ -359,6 +360,7 @@ mod imp {
             &mut self,
             ring: &SpscSampleRing,
             scratch: &mut [f32],
+            last_stereo: &mut [f32; 2],
             mute_hardware_output: bool,
         ) -> Result<u64, Hresult> {
             type GetCurrentPaddingFn =
@@ -396,7 +398,24 @@ mod imp {
             }
 
             let sample_count = (frames_avail as usize) * self.channels;
-            let _ = ring.pop_samples_or_silence(&mut scratch[..sample_count]);
+            let popped = ring.pop_samples_or_silence(&mut scratch[..sample_count]);
+            if self.channels >= 2 {
+                if popped >= self.channels {
+                    let base = popped - self.channels;
+                    last_stereo[0] = scratch[base];
+                    last_stereo[1] = scratch[base + 1];
+                }
+                // De-click any underrun tail (e.g. during multi-second level loads) via smooth decay
+                // instead of an abrupt step to `0.0`.
+                let mut idx = popped;
+                while idx + 1 < sample_count {
+                    last_stereo[0] *= 0.985;
+                    last_stereo[1] *= 0.985;
+                    scratch[idx] = last_stereo[0];
+                    scratch[idx + 1] = last_stereo[1];
+                    idx += self.channels;
+                }
+            }
 
             let release_flags = if mute_hardware_output {
                 AUDCLNT_BUFFERFLAGS_SILENT
@@ -503,8 +522,9 @@ mod imp {
         }
         ready.store(true, Ordering::Release);
 
-        // Pre-allocated stack/thread scratch buffer so zero heap allocations occur during playback (`AUD-005`).
-        let mut scratch = [0.0_f32; 4096];
+        // Pre-allocated thread scratch buffer so zero heap allocations occur during playback (`AUD-005`).
+        let mut scratch = vec![0.0_f32; 8192].into_boxed_slice();
+        let mut last_stereo = [0.0_f32; 2];
 
         while !stop.flag.load(Ordering::Acquire) {
             if let Some(sess) = session.as_mut() {
@@ -514,7 +534,12 @@ mod imp {
                 if wr == WAIT_OBJECT_0 {
                     break;
                 }
-                match sess.pump_available_frames(ring, &mut scratch, mute_hardware_output) {
+                match sess.pump_available_frames(
+                    ring,
+                    &mut scratch,
+                    &mut last_stereo,
+                    mute_hardware_output,
+                ) {
                     Ok(written) => {
                         frames_rendered.fetch_add(written, Ordering::Relaxed);
                     }

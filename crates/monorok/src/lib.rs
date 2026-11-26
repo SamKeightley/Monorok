@@ -207,6 +207,11 @@ pub struct SceneEnvironment {
     pub focus_distance_m: f32,
     pub aperture_coc_scale: f32,
     pub motion_blur_strength: f32,
+    pub fog_color: Option<Vec3>,
+    pub fog_start_m: f32,
+    pub fog_end_m: f32,
+    pub contrast: f32,
+    pub saturation: f32,
     pub tonemap_mode: DisplayTonemap,
     pub art_style: ArtStyleMode,
 }
@@ -238,6 +243,11 @@ impl Default for SceneEnvironment {
             focus_distance_m: 6.0,
             aperture_coc_scale: 0.0,
             motion_blur_strength: 0.30,
+            fog_color: None,
+            fog_start_m: 0.0,
+            fog_end_m: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
             tonemap_mode: DisplayTonemap::AgxPunchy,
             art_style: ArtStyleMode::Physical,
         }
@@ -1402,21 +1412,14 @@ impl Engine {
     ) -> Result<EngineRunSummary, String> {
         let mut window = Win32Window::create(&self.window, visible)?;
         let audio_ring = std::sync::Arc::new(
-            monorok_platform::SpscSampleRing::with_power_of_two_capacity(16_384),
-        );
-        // Pre-fill a 40 ms (`3,840`-sample stereo) cushion before starting WASAPI so startup or
-        // frame-time spikes never underrun the hardware audio consumer.
-        let _ = audio_ring.push_samples(&[0.0_f32; 3_840]);
-        let _wasapi = monorok_platform::WasapiAudioStream::start(
-            AudioStreamConfig::default(),
-            std::sync::Arc::clone(&audio_ring),
-            !visible,
+            monorok_platform::SpscSampleRing::with_power_of_two_capacity(65_536),
         );
         #[cfg(feature = "audio")]
-        let mut live_audio = audio_bridge::LiveAudioBridge::default();
-        let hw_clock = HardwareClock::new();
-        let mut last_nanos = hw_clock.elapsed_nanos();
-        let mut elapsed_sec = 0.0_f32;
+        let mut live_audio = {
+            let mut bridge = audio_bridge::LiveAudioBridge::default();
+            bridge.maintain_ring_cushion = visible;
+            bridge
+        };
         let mut raw_input = RawInputState::new();
 
         let mut last_surface_extent = window.client_size();
@@ -1440,6 +1443,19 @@ impl Engine {
         let mut gpu_cache = runtime_store::WindowedPersistentGpuCache::initialize(&vk_gpu);
 
         let mut session = build_session(window.client_size());
+
+        // Pre-fill an 80 ms (`7,680`-sample stereo) cushion and start WASAPI *after* Vulkan, shader
+        // compilation, and initial session setup complete so Frame 0 starts with a full cushion!
+        let _ = audio_ring.push_samples(&[0.0_f32; 3_840]);
+        let _ = audio_ring.push_samples(&[0.0_f32; 3_840]);
+        let _wasapi = monorok_platform::WasapiAudioStream::start(
+            AudioStreamConfig::default(),
+            std::sync::Arc::clone(&audio_ring),
+            !visible,
+        );
+        let hw_clock = HardwareClock::new();
+        let mut last_nanos = hw_clock.elapsed_nanos();
+        let mut elapsed_sec = 0.0_f32;
         let mut frames_rendered = 0u64;
         let mut fixed_ticks_run = 0u64;
 

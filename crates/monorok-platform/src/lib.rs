@@ -206,6 +206,14 @@ impl SpscSampleRing {
         self.mask + 1
     }
 
+    /// Returns the number of queued float samples currently available to read.
+    #[must_use]
+    pub fn available(&self) -> usize {
+        let r = self.read_idx.load(Ordering::Relaxed);
+        let w = self.write_idx.load(Ordering::Acquire);
+        w.wrapping_sub(r)
+    }
+
     /// Producer side: pushes as many samples from `src` as fit without blocking.
     pub fn push_samples(&self, src: &[f32]) -> usize {
         let mut w = self.write_idx.load(Ordering::Relaxed);

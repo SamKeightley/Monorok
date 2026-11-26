@@ -33,6 +33,8 @@ struct GpuAaaaFrameUniforms
     float4 fogParams;             // x = heightFalloff, y = anisotropyG, z = godRayIntensity, w = skyIntensity
     float4 postParams0;           // x = bloomIntensity, y = chromaticAberration, z = vignetteIntensity, w = filmGrain
     float4 postParams1;           // x = focusDistanceM, y = apertureCocScale, z = motionBlurStrength, w = tonemapMode + artStyle*4
+    float4 fogColorStart;         // xyz = linearFogColor (< 0 on x = auto sky horizon), w = fogStartM
+    float4 colorGradeParams;      // x = fogEndM (0 = disabled), y = contrast, z = saturation, w = pad
     uint4 countsAndFlags;         // x = width, y = height, z = lightCount10 | (stampCount6 << 10) | (frameIdx << 16), w = flags16 | (atlasTilePx << 16)
 };
 
@@ -155,8 +157,9 @@ float2 aaaaAtlasTileUv(uint tileIndex, float2 rawUv, uint texW, uint tilePx, flo
     uint gridDim = max(2u, texW / safeTilePx);
     float invGrid = 1.0 / float(gridDim);
     float2 wrapped = rawUv - floor(rawUv);
-    float mipScale = exp2(clamp(mipLod, 0.0, 4.0));
-    float pad = min(0.06 * invGrid, (0.75 * mipScale) / max(float(texW), 64.0));
+    float clampedMip = clamp(mipLod, 0.0, 3.0);
+    float mipScale = exp2(clampedMip);
+    float pad = min(0.08 * invGrid, (0.60 * mipScale) / max(float(texW), 64.0));
     float2 inset = float2(pad, pad) + wrapped * max(invGrid - 2.0 * pad, 1e-4);
     uint tx = tileIndex % gridDim;
     uint ty = tileIndex / gridDim;
@@ -206,14 +209,15 @@ float3 evalPhysicalSky(
     float cosTheta = clamp(dir.y, -1.0, 1.0);
     float rayleighT = pow(clamp(1.0 - max(0.0, cosTheta), 0.0, 1.0), 2.4);
     float sunElevation = clamp(toSun.y, -0.2, 1.0);
-    float sunsetFactor = clamp(1.0 - sunElevation * 1.8, 0.0, 1.0);
+    // Keep daytime/morning skies (`toSun.y >= 0.24`) crisp atmospheric blue; blend golden sunset only near horizon!
+    float sunsetFactor = pow(clamp(1.0 - max(0.0, sunElevation) / 0.25, 0.0, 1.0), 1.8);
     if (weatherMode == 1u)
     {
         sunsetFactor = max(sunsetFactor, 0.75 * weatherInt);
     }
 
-    float3 zenithBase = lerp(float3(0.07, 0.20, 0.56), float3(0.09, 0.10, 0.26), sunsetFactor);
-    float3 horizonBase = lerp(float3(0.46, 0.62, 0.86), float3(0.95, 0.44, 0.16), sunsetFactor);
+    float3 zenithBase = lerp(float3(0.055, 0.185, 0.56), float3(0.09, 0.10, 0.26), sunsetFactor);
+    float3 horizonBase = lerp(float3(0.35, 0.52, 0.80), float3(0.95, 0.44, 0.16), sunsetFactor);
     float3 groundBounce = float3(0.06, 0.055, 0.05) * max(0.0, -cosTheta);
     float3 sky = lerp(zenithBase, horizonBase, rayleighT) + groundBounce;
 
@@ -295,11 +299,15 @@ float3 evalDisneyMultiLobeBsdf(
     float3 multiscatterComp = float3(1.0, 1.0, 1.0) + f0 * (roughness * 0.45);
     float3 spec = ((dGgx * g1V * g1L * fresnel) / max(1e-4, 4.0 * ndv * ndl)) * multiscatterComp;
 
-    float fd90 = 0.5 + 2.0 * roughness * vdh * vdh;
+    // Energy-conserving Frostbite Disney diffuse (`Lagarde & de Rousiers, SIGGRAPH 2014`):
+    // prevents rough flat terrain from chalking out by `2.2x` at grazing view angles!
+    float energyBias = lerp(0.0, 0.5, roughness);
+    float energyFactor = lerp(1.0, 1.0 / 1.51, roughness);
+    float fd90 = energyBias + 2.0 * vdh * vdh * roughness;
     float lightScatter = 1.0 + (fd90 - 1.0) * pow(1.0 - ndl, 5.0);
     float viewScatter = 1.0 + (fd90 - 1.0) * pow(1.0 - ndv, 5.0);
     float3 kd = clamp(float3(1.0, 1.0, 1.0) - fresnel, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)) * (1.0 - metallic);
-    float3 diff = kd * (albedo / PI) * lightScatter * viewScatter;
+    float3 diff = kd * (albedo / PI) * (lightScatter * viewScatter * energyFactor);
 
     float3 coatSpec = float3(0.0, 0.0, 0.0);
     float coatAtten = 1.0;
@@ -480,7 +488,7 @@ float3 evalTerrainSplatAlbedo(
     float detailScale = max(0.5, mat.splatParams.y);
     float uvPerMetre = mat.splatParams.z;
     float effRepeatsPerM = (uvPerMetre > 0.0) ? uvPerMetre : 0.45;
-    float detailLod = clamp(log2(max(1.0, coneWidth * effRepeatsPerM * float(tilePx) * 0.35)), 0.0, 4.0);
+    float detailLod = clamp(log2(max(1.0, coneWidth * effRepeatsPerM * float(tilePx) * 0.35)), 0.0, 2.5);
 
     float2 uvTop = uvBase * detailScale;
     bool useTriplanar = false;
@@ -1260,7 +1268,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     primaryRay.Origin = camEye;
     primaryRay.Direction = rayDir;
     primaryRay.TMin = 0.02;
-    primaryRay.TMax = 300.0;
+    primaryRay.TMax = 450.0;
 
     RayQuery<RAY_FLAG_NONE> rqPrimary;
     rqPrimary.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x01u, primaryRay);
@@ -1282,10 +1290,10 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     }
 
     float3 finalRadiance = float3(0.0, 0.0, 0.0);
-    float hitDist = 300.0;
+    float hitDist = 450.0;
     float3 outNormal = -rayDir;
     float outRough = 1.0;
-    float3 reprojectionWorldPos = camEye + rayDir * 300.0;
+    float3 reprojectionWorldPos = camEye + rayDir * 450.0;
     float hitMask = 0.0;
     float4 nextReservoir = float4(0.0, 0.0, 0.0, 0.0);
 
@@ -1320,7 +1328,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
 
         // Ray-Cone Mip-LOD Selection (Ray Tracing Gems Ch. 20): eliminates distant checkerboard moiré!
         float coneWidth = (hitDist * fovTan * 2.0) / max(float(height), 64.0);
-        float rayMipLod = clamp(log2(max(1.0, coneWidth * uvScale * float(tilePx) * 0.28)), 0.0, 3.5);
+        float rayMipLod = clamp(log2(max(1.0, coneWidth * uvScale * float(tilePx) * 0.28)), 0.0, 3.0);
 
         float4 albedoTex = gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(mat.tiles.x, uv, texW, tilePx, rayMipLod), rayMipLod);
         float4 normalTex = gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(mat.tiles.y, uv, texW, tilePx, rayMipLod), rayMipLod);
@@ -1380,8 +1388,24 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 bitangent = cross(nGeom, tangent) * handedness;
             }
         }
-        float3 tsNormal = normalize(normalTex.xyz * 2.0 - float3(1.0, 1.0, 1.0));
-        float3 nWorld = normalize(tangent * (tsNormal.x * 0.68) + bitangent * (tsNormal.y * 0.68) + nGeom * max(0.30, tsNormal.z));
+        float3 nWorld = nGeom;
+        float2 normalDelta = normalTex.xy - float2(0.5019608, 0.5019608);
+        if (dot(normalDelta, normalDelta) > 0.00015)
+        {
+            float3 tsNormal = normalize(float3(normalDelta * 2.0, max(0.28, normalTex.z * 2.0 - 1.0)));
+            nWorld = normalize(tangent * (tsNormal.x * 0.58) + bitangent * (tsNormal.y * 0.58) + nGeom * tsNormal.z);
+            float viewDot = dot(nWorld, -rayDir);
+            if (viewDot < 0.02)
+            {
+                nWorld = normalize(nWorld + (-rayDir) * (0.02 - viewDot));
+            }
+            float3 tReortho = tangent - nWorld * dot(nWorld, tangent);
+            if (dot(tReortho, tReortho) > 1e-8)
+            {
+                tangent = normalize(tReortho);
+                bitangent = cross(nWorld, tangent);
+            }
+        }
 
         float triNormalSpread = length(v1.normal - v0.normal) + length(v2.normal - v0.normal);
 
@@ -1595,7 +1619,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                     nWorld, -rayDir, toSun, albedo, metallic, roughness,
                     clearcoat, clearcoatRough, sheenInt, sheenRough, subsurf, iridescenceInt, filmThickNm
                 );
-                directHdr += sunBsdf * sunColor * sunScale * (sunTrans * 0.97 + float3(0.03, 0.03, 0.03));
+                directHdr += sunBsdf * sunColor * sunScale * sunTrans;
             }
 
             // Add real Snell-refracted & mirror-reflected Light-Space Photon Caustics (`Pass 0`)!
@@ -1712,7 +1736,9 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             float3 giSampleIrr = float3(0.0, 0.0, 0.0);
             if (rqGi.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
-                float3 bouncePos = rayOriginBias + giDir * rqGi.CommittedRayT();
+                float giHitT = rqGi.CommittedRayT();
+                float contactAo = clamp(0.28 + 0.72 * smoothstep(0.0, 3.2, giHitT), 0.28, 1.0);
+                float3 bouncePos = rayOriginBias + giDir * giHitT;
                 uint bInst = rqGi.CommittedInstanceID();
                 uint bPrim = rqGi.CommittedPrimitiveIndex();
                 float2 bBary = rqGi.CommittedTriangleBarycentrics();
@@ -1724,12 +1750,12 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                     + float2(gVertices[bTri.y].u, gVertices[bTri.y].v) * bBary.x
                     + float2(gVertices[bTri.z].u, gVertices[bTri.z].v) * bBary.y) * max(0.05, bMat.roughUvCutoffCoat.y);
                 float3 bAlbedo = bMat.baseColor.xyz
-                    * gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(bMat.tiles.x, bUv, texW, tilePx, 3.0), 3.0).xyz;
+                    * gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(bMat.tiles.x, bUv, texW, tilePx, 2.5), 2.5).xyz;
                 float3 bnWorld = interpolateWorldNormal(bInst, bPrim, bBary);
                 uint bCell = hashCascadedSharcCell(bouncePos, bnWorld, camEye, rand01(rngSeed) - 0.5);
                 float4 cachedBounce = gRadianceCache[bCell];
                 float3 bounceDirect = bMat.emissiveMetallic.xyz + bAlbedo * max(0.0, dot(bnWorld, toSun)) * sunColor * (sunScale * 0.25);
-                giSampleIrr = (cachedBounce.w > 0.5) ? lerp(bounceDirect, cachedBounce.xyz, 0.80) : bounceDirect;
+                giSampleIrr = ((cachedBounce.w > 0.5) ? lerp(bounceDirect, cachedBounce.xyz, 0.80) : bounceDirect) * contactAo;
             }
             else
             {
@@ -1931,8 +1957,9 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     }
 
     // Ray-Marched Volumetric Height Fog, Spotlight Beams & Crepuscular Caustic God-Rays (`REN-M08`).
+    float fogEndM = u.colorGradeParams.x;
     float fogDensity = u.sunColorFogDensity.w;
-    if (weatherMode >= 2u)
+    if (weatherMode >= 2u && fogEndM <= 0.0)
     {
         fogDensity = max(fogDensity, 0.012 * weatherInt);
     }
@@ -1993,6 +2020,24 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             }
         }
         finalRadiance = finalRadiance * transmittance + fogScatter;
+    }
+
+    // Full-Range `fogStart .. fogEnd` Atmospheric Distance Aerial Perspective (`0 .. 450 m`):
+    // Keeps foreground (`0 .. fogStart`) 100% razor-sharp while progressively separating
+    // midground & distant depth planes into weather fog + horizon sky!
+    if (fogEndM > 0.0 && hitMask > 0.5)
+    {
+        float fogStartM = max(0.0, u.fogColorStart.w);
+        float span = max(fogEndM - fogStartM, 1.0);
+        float tFog = clamp((hitDist - fogStartM) / span, 0.0, 1.0);
+        float fogAmount = clamp(1.0 - exp(-2.5 * tFog * (0.45 + 0.55 * tFog)), 0.0, 0.97);
+        float3 horizonDir = normalize(float3(rayDir.x, max(0.03, rayDir.y * 0.25 + 0.04), rayDir.z));
+        float3 skyHorizon = evalPhysicalSky(horizonDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+        float3 baseFogCol = (u.fogColorStart.x >= 0.0)
+            ? lerp(u.fogColorStart.xyz, skyHorizon, 0.28)
+            : skyHorizon;
+        float sunForward = pow(max(0.0, dot(rayDir, toSun)), 6.0) * 0.14 * sunScale * (1.0 - float(weatherMode >= 2u) * 0.75);
+        finalRadiance = lerp(finalRadiance, baseFogCol + sunColor * sunForward, fogAmount);
     }
 
     float3 weatherLightTint = float3(0.55, 0.64, 0.78) * skyIntensity + sunColor * (sunScale * 0.18);
@@ -2439,6 +2484,24 @@ void csAaaaSvgfTemporalAndCinematicPost(
 
     float3 mapped = evalDisplayTonemap(postHdr, tonemapMode);
     float3 srgb = pow(clamp(mapped, 0.0, 1.0), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+
+    float gradeContrast = (u.colorGradeParams.y > 0.01) ? u.colorGradeParams.y : 1.0;
+    float gradeSaturation = (u.colorGradeParams.y > 0.01) ? u.colorGradeParams.z : 1.0;
+    if (abs(gradeContrast - 1.0) > 1e-3)
+    {
+        srgb = clamp(float3(0.5, 0.5, 0.5) + (srgb - float3(0.5, 0.5, 0.5)) * gradeContrast, 0.0, 1.0);
+    }
+    if (abs(gradeSaturation - 1.0) > 1e-3)
+    {
+        float sLuma = dot(srgb, float3(0.2126, 0.7152, 0.0722));
+        float maxCh = max(srgb.x, max(srgb.y, srgb.z));
+        float minCh = min(srgb.x, min(srgb.y, srgb.z));
+        float curSat = maxCh - minCh;
+        float vibWeight = (gradeSaturation > 1.0)
+            ? (1.0 + (gradeSaturation - 1.0) * (1.15 - 0.55 * curSat))
+            : gradeSaturation;
+        srgb = clamp(float3(sLuma, sLuma, sLuma) + (srgb - float3(sLuma, sLuma, sLuma)) * vibWeight, 0.0, 1.0);
+    }
 
     // Signature Monorok Art-Direction Mode 2: Physical Cel Banding + LDS Depth/Normal Sobel Ink Outlines!
     if (artStyleMode == 2)

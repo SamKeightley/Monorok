@@ -8,7 +8,7 @@ pub use monorok_core::{
     ArtStyleMode, ArtStyleMode as AaaaArtStyleMode, DisplayTonemap, WeatherMode,
 };
 
-/// 288-byte `#[repr(C, align(16))]` frame uniform block matching `GpuAaaaFrameUniforms` in
+/// 320-byte `#[repr(C, align(16))]` frame uniform block matching `GpuAaaaFrameUniforms` in
 /// `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,10 +24,12 @@ pub struct GpuAaaaFrameUniforms {
     pub fog_params: [f32; 4],
     pub post_params0: [f32; 4],
     pub post_params1: [f32; 4],
+    pub fog_color_start: [f32; 4],
+    pub color_grade_params: [f32; 4],
     pub counts_and_flags: [u32; 4],
 }
 
-const _: () = assert!(size_of::<GpuAaaaFrameUniforms>() == 288);
+const _: () = assert!(size_of::<GpuAaaaFrameUniforms>() == 320);
 
 impl GpuAaaaFrameUniforms {
     pub const FLAG_CAMERA_CUT_RESET: u32 = 1 << 0;
