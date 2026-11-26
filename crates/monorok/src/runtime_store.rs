@@ -1741,6 +1741,21 @@ impl WindowedPersistentGpuCache {
                 env.motion_blur_strength,
                 ((env.tonemap_mode as u32) + (env.art_style as u32) * 4) as f32,
             ],
+            fog_color_start: match env.fog_color {
+                Some(fc) => [
+                    fc.x.max(0.0),
+                    fc.y.max(0.0),
+                    fc.z.max(0.0),
+                    env.fog_start_m.max(0.0),
+                ],
+                None => [-1.0, 0.0, 0.0, env.fog_start_m.max(0.0)],
+            },
+            color_grade_params: [
+                env.fog_end_m.max(0.0),
+                env.contrast.clamp(0.25, 3.0),
+                env.saturation.clamp(0.0, 3.0),
+                0.0,
+            ],
             counts_and_flags: [width, height, 0, flags],
         };
 

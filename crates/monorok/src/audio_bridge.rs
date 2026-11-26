@@ -314,6 +314,7 @@ pub struct LiveAudioBridge {
     pub portal_graph: AcousticPortalGraph,
     pub outdoor_reverb: (f32, f32),
     pub auto_physics_impact_audio: bool,
+    pub maintain_ring_cushion: bool,
     pub last_room_probe: ListenerRoomProbe,
     pub last_room_acoustics: DynamicRoomAcoustics,
     prev_listener_pos: Option<Vec3>,
@@ -379,6 +380,7 @@ impl LiveAudioBridge {
             portal_graph: AcousticPortalGraph::new(),
             outdoor_reverb: (0.18, 0.65),
             auto_physics_impact_audio: true,
+            maintain_ring_cushion: false,
             last_room_probe: default_probe,
             last_room_acoustics: default_room,
             prev_listener_pos: None,
@@ -389,7 +391,7 @@ impl LiveAudioBridge {
             active_loops: Vec::new(),
             emitter_slots: BTreeMap::new(),
             stale_entities_scratch: Vec::new(),
-            stereo_scratch: vec![0.0; 4800 * 2],
+            stereo_scratch: vec![0.0; 9600 * 2],
             sample_rate: sr,
             samples_pushed_total: 0,
         }
@@ -645,9 +647,20 @@ impl LiveAudioBridge {
         };
         let up = right.cross(fwd).normalize_or_zero();
         let listener_vel = self.prev_listener_pos.map_or(Vec3::ZERO, |prev| {
-            ((camera_eye - prev) / dt_sec.max(1e-3))
-                .max(Vec3::splat(-45.0))
-                .min(Vec3::splat(45.0))
+            let delta = camera_eye - prev;
+            // Ignore sudden camera teleports / level spawns (> 2 m jump in a single frame)
+            // and cap listener Doppler speed to 12 m/s so frame-time spikes never warble pitch.
+            if delta.length_sq() > 4.0 {
+                Vec3::ZERO
+            } else {
+                let raw_v = delta / dt_sec.max(1e-3);
+                let spd = raw_v.length();
+                if spd > 12.0 {
+                    raw_v * (12.0 / spd)
+                } else {
+                    raw_v
+                }
+            }
         });
         self.prev_listener_pos = Some(camera_eye);
 
@@ -946,11 +959,46 @@ impl LiveAudioBridge {
         }
 
         // 4. Mix stereo render block over all registered clips without allocating `Vec<&[f32]>`.
-        let frames = ((self.sample_rate * dt_sec.clamp(0.002, 0.050)).round() as usize)
-            .clamp(64, self.stereo_scratch.len() / 2);
+        let max_frames = self.stereo_scratch.len() / 2;
+        let (frames, post_underrun_reseed) = if self.maintain_ring_cushion {
+            const TARGET_CUSHION_FRAMES: usize = 3_840; // 80 ms @ 48 kHz
+            const HIGH_WATER_FRAMES: usize = 6_720; // 140 ms @ 48 kHz
+            let avail_frames = ring.available() / 2;
+            let base = ((self.sample_rate * dt_sec.clamp(0.002, 0.100)).round() as usize)
+                .clamp(64, max_frames);
+            if avail_frames == 0 {
+                // Ring completely drained (e.g. after a multi-second level load): re-establish the
+                // 70 ms safety cushion before mixing and apply a short click-free fade-in ramp.
+                self.stereo_scratch[..6_720].fill(0.0);
+                let _ = ring.push_samples(&self.stereo_scratch[..6_720]);
+                (base, true)
+            } else if avail_frames < TARGET_CUSHION_FRAMES {
+                let nudge = ((TARGET_CUSHION_FRAMES - avail_frames) / 16).clamp(1, 64);
+                ((base + nudge).min(max_frames), false)
+            } else if avail_frames > HIGH_WATER_FRAMES {
+                let trim = ((avail_frames - HIGH_WATER_FRAMES) / 16).clamp(1, 48);
+                (base.saturating_sub(trim).max(64), false)
+            } else {
+                (base, false)
+            }
+        } else {
+            (
+                ((self.sample_rate * dt_sec.clamp(0.002, 0.050)).round() as usize)
+                    .clamp(64, max_frames),
+                false,
+            )
+        };
         let sample_len = frames * 2;
         self.graph
             .render_stereo_block(&self.sfx_bank, &mut self.stereo_scratch[..sample_len]);
+        if post_underrun_reseed {
+            let ramp_frames = frames.min(128);
+            for f in 0..ramp_frames {
+                let g = (f as f32) / (ramp_frames as f32);
+                self.stereo_scratch[f * 2] *= g;
+                self.stereo_scratch[f * 2 + 1] *= g;
+            }
+        }
         let pushed = ring.push_samples(&self.stereo_scratch[..sample_len]);
         self.samples_pushed_total += pushed as u64;
         pushed
