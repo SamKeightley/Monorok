@@ -8,7 +8,9 @@ use std::f32::consts::TAU;
 
 use monorok_core::{Camera2D, Color, Rect, Vec2};
 
-use crate::{GpuMsdfGlyphCmd, GpuUiQuadCmd, MsdfGlyphAtlas};
+use crate::{
+    GpuMsdfGlyphCmd, GpuUiQuadCmd, MsdfGlyphAtlas, SpriteBatcher, TilemapLayer, TilemapProjection,
+};
 
 #[derive(Clone, Debug)]
 enum CanvasDrawItem {
@@ -275,6 +277,51 @@ impl Canvas2D {
         });
     }
 
+    /// Sorts `batcher` by `(layer, atlas_texture_id, z_order)` and appends all queued sprites into
+    /// this canvas in deterministic painter order before clearing `batcher`.
+    pub fn extend_from_sprite_batcher(&mut self, batcher: &mut SpriteBatcher) {
+        let _ = batcher.build_batches();
+        for s in batcher.sorted_sprites() {
+            if s.size.x > 0.0 && s.size.y > 0.0 {
+                self.items.push(CanvasDrawItem::Sprite {
+                    rect_px: [s.position.x, s.position.y, s.size.x, s.size.y],
+                    uv_rect: [s.uv_min.x, s.uv_min.y, s.uv_max.x, s.uv_max.y],
+                    tint_rgba: [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
+                    texture_id: s.atlas_texture_id,
+                });
+            }
+        }
+        batcher.clear();
+    }
+
+    /// Emits view-culled, flipbook-animated, depth-sorted [`TilemapLayer`] sprites directly onto this canvas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tilemap_layer(
+        &mut self,
+        layer: &TilemapLayer,
+        projection: TilemapProjection,
+        tile_size: Vec2,
+        view_min: Vec2,
+        view_max: Vec2,
+        time_secs: f32,
+        atlas_cols: u32,
+        atlas_rows: u32,
+    ) -> usize {
+        let mut temp_batch = SpriteBatcher::new();
+        let count = layer.emit_visible_sprites(
+            projection,
+            tile_size,
+            view_min,
+            view_max,
+            time_secs,
+            atlas_cols,
+            atlas_rows,
+            &mut temp_batch,
+        );
+        self.extend_from_sprite_batcher(&mut temp_batch);
+        count
+    }
+
     /// Draws crisp 3-channel GPU MSDF vector text at `pos_px` (`font_size_px` height).
     pub fn text(
         &mut self,
@@ -468,6 +515,53 @@ impl CameraCanvas2D<'_> {
             self.camera.world_rect_to_screen(world_dst),
             tint,
         );
+    }
+
+    /// Emits view-culled, flipbook-animated, depth-sorted [`TilemapLayer`] tiles transformed through
+    /// this [`Camera2D`] onto the underlying [`Canvas2D`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn tilemap_layer(
+        &mut self,
+        layer: &TilemapLayer,
+        projection: TilemapProjection,
+        world_tile_size: Vec2,
+        viewport_size: Vec2,
+        time_secs: f32,
+        atlas_cols: u32,
+        atlas_rows: u32,
+    ) -> usize {
+        let view_min = self.camera.screen_to_world(Vec2::ZERO);
+        let view_max = self.camera.screen_to_world(viewport_size);
+        let min_xy = Vec2::new(view_min.x.min(view_max.x), view_min.y.min(view_max.y));
+        let max_xy = Vec2::new(view_min.x.max(view_max.x), view_min.y.max(view_max.y));
+        let mut temp_batch = SpriteBatcher::new();
+        let count = layer.emit_visible_sprites(
+            projection,
+            world_tile_size,
+            min_xy,
+            max_xy,
+            time_secs,
+            atlas_cols,
+            atlas_rows,
+            &mut temp_batch,
+        );
+        let _ = temp_batch.build_batches();
+        for s in temp_batch.sorted_sprites() {
+            let dst = self.camera.world_rect_to_screen(Rect::new(
+                s.position.x,
+                s.position.y,
+                s.size.x,
+                s.size.y,
+            ));
+            self.canvas.sprite_uv(
+                s.atlas_texture_id,
+                dst,
+                s.uv_min,
+                s.uv_max,
+                Color::new(s.tint.x, s.tint.y, s.tint.z, s.tint.w),
+            );
+        }
+        count
     }
 
     pub fn text(

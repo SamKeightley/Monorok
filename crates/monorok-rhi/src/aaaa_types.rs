@@ -4,6 +4,9 @@
 use std::mem::size_of;
 
 use monorok_core::Vec3;
+pub use monorok_core::{
+    ArtStyleMode, ArtStyleMode as AaaaArtStyleMode, DisplayTonemap, WeatherMode,
+};
 
 /// 288-byte `#[repr(C, align(16))]` frame uniform block matching `GpuAaaaFrameUniforms` in
 /// `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`).
@@ -33,118 +36,6 @@ impl GpuAaaaFrameUniforms {
     pub const FLAG_ENABLE_VOLUMETRIC_GOD_RAYS: u32 = 1 << 3;
     pub const FLAG_ENABLE_AUTO_EXPOSURE: u32 = 1 << 4;
     pub const FLAG_ENABLE_TAA_JITTER: u32 = 1 << 5;
-}
-
-/// Dynamic procedural GPU weather & atmospheric state packed into bits `6..=15` of
-/// `GpuAaaaFrameUniforms::counts_and_flags[3]` (`shaders/aaaa_pbr_gi_post.slang`, `REN-M08`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WeatherMode {
-    #[default]
-    Clear = 0,
-    GoldenHour = 1,
-    OvercastFog = 2,
-    HeavyRain = 3,
-    Thunderstorm = 4,
-    SnowBlizzard = 5,
-}
-
-impl WeatherMode {
-    pub const ALL: [Self; 6] = [
-        Self::Clear,
-        Self::GoldenHour,
-        Self::OvercastFog,
-        Self::HeavyRain,
-        Self::Thunderstorm,
-        Self::SnowBlizzard,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Clear => "CLEAR SKY",
-            Self::GoldenHour => "GOLDEN HOUR",
-            Self::OvercastFog => "OVERCAST FOG",
-            Self::HeavyRain => "HEAVY RAIN",
-            Self::Thunderstorm => "THUNDERSTORM",
-            Self::SnowBlizzard => "SNOW BLIZZARD",
-        }
-    }
-
-    #[must_use]
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Clear => Self::GoldenHour,
-            Self::GoldenHour => Self::OvercastFog,
-            Self::OvercastFog => Self::HeavyRain,
-            Self::HeavyRain => Self::Thunderstorm,
-            Self::Thunderstorm => Self::SnowBlizzard,
-            Self::SnowBlizzard => Self::Clear,
-        }
-    }
-
-    #[must_use]
-    pub const fn prev(self) -> Self {
-        match self {
-            Self::Clear => Self::SnowBlizzard,
-            Self::GoldenHour => Self::Clear,
-            Self::OvercastFog => Self::GoldenHour,
-            Self::HeavyRain => Self::OvercastFog,
-            Self::Thunderstorm => Self::HeavyRain,
-            Self::SnowBlizzard => Self::Thunderstorm,
-        }
-    }
-
-    /// Packs `weatherMode` (`bits 6..=8`) and quantized `intensity` in `[0.0, 1.0]` (`bits 9..=15`).
-    #[must_use]
-    pub fn pack_flags(self, intensity: f32) -> u32 {
-        let mode_bits = (self as u32) & 0x7;
-        let int_7bit = ((intensity.clamp(0.0, 1.0) * 127.0).round() as u32) & 0x7F;
-        (mode_bits << 6) | (int_7bit << 9)
-    }
-}
-
-/// Signature Monorok artistic & photorealistic resolve modes applied atop full hardware ray-traced
-/// GI, caustics, and specular reflections (`Pass 2` in `shaders/aaaa_pbr_gi_post.slang`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AaaaArtStyleMode {
-    /// Crisp zero-smear photorealistic ray-traced resolve.
-    #[default]
-    Physical = 0,
-    /// Anisotropic 4-sector Kuwahara painterly brushstroke resolve (*Kyprianidis et al. 2009*).
-    PainterlyKuwahara = 1,
-    /// Stylized cel-banded luminance + depth/normal ink outlines preserving real RT bounce & caustics.
-    PhysicalCelInk = 2,
-    /// 16-bit blue-noise ordered dither + dark-fantasy quantized palette (*Daggerfall* / *Signalis* aesthetic).
-    RetroBlueNoiseDither = 3,
-}
-
-impl AaaaArtStyleMode {
-    pub const ALL: [Self; 4] = [
-        Self::Physical,
-        Self::PainterlyKuwahara,
-        Self::PhysicalCelInk,
-        Self::RetroBlueNoiseDither,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Physical => "PHYSICAL AAAA",
-            Self::PainterlyKuwahara => "PAINTERLY OIL",
-            Self::PhysicalCelInk => "CEL + RT INK",
-            Self::RetroBlueNoiseDither => "16BIT DITHER",
-        }
-    }
-
-    #[must_use]
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Physical => Self::PainterlyKuwahara,
-            Self::PainterlyKuwahara => Self::PhysicalCelInk,
-            Self::PhysicalCelInk => Self::RetroBlueNoiseDither,
-            Self::RetroBlueNoiseDither => Self::Physical,
-        }
-    }
 }
 
 /// Packs per-material highlight (`bit 0`), Belcour-Barla thin-film iridescence intensity (`bits 8..=15`),

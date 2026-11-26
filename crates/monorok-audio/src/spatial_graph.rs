@@ -833,7 +833,7 @@ impl SpatialAudioGraph {
     }
 
     /// Renders an interleaved `[L, R, ...]` block of arbitrary length with **zero heap allocations**.
-    pub fn render_stereo_block(&mut self, clips: &[&[f32]], stereo_out: &mut [f32]) {
+    pub fn render_stereo_block<C: AsRef<[f32]>>(&mut self, clips: &[C], stereo_out: &mut [f32]) {
         stereo_out.fill(0.0);
         let total_frames = stereo_out.len() / 2;
         let mut frame_offset = 0usize;
@@ -845,7 +845,7 @@ impl SpatialAudioGraph {
         }
     }
 
-    fn render_chunk(&mut self, clips: &[&[f32]], out: &mut [f32], frames: usize) {
+    fn render_chunk<C: AsRef<[f32]>>(&mut self, clips: &[C], out: &mut [f32], frames: usize) {
         for b in 0..5 {
             self.bus_scratch_l[b][..frames].fill(0.0);
             self.bus_scratch_r[b][..frames].fill(0.0);
@@ -857,10 +857,11 @@ impl SpatialAudioGraph {
             if !voice.active {
                 continue;
             }
-            let Some(&pcm) = clips.get(voice.desc.clip_id as usize) else {
+            let Some(pcm_ref) = clips.get(voice.desc.clip_id as usize) else {
                 voice.active = false;
                 continue;
             };
+            let pcm = pcm_ref.as_ref();
             if pcm.is_empty() {
                 voice.active = false;
                 continue;

@@ -4,6 +4,8 @@
 
 #[cfg(target_os = "windows")]
 mod vk_aaaa;
+#[cfg(target_os = "windows")]
+mod vk_common;
 mod vk_hal;
 #[cfg(target_os = "windows")]
 mod vk_persistent_rt;
@@ -11,17 +13,18 @@ mod vk_persistent_rt;
 mod vk_rt;
 
 pub use monorok_rhi::{
-    pack_material_optical_flags, AaaaArtStyleMode, GpuAaaaFrameUniforms, GpuAaaaMaterial,
-    GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, WeatherMode,
+    pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
+    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp,
+    WeatherMode,
 };
 #[cfg(target_os = "windows")]
 pub use vk_aaaa::{
     AaaaFrameDesc, AaaaOverlayDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline, FRAMES_IN_FLIGHT,
 };
 #[cfg(target_os = "windows")]
-pub use vk_persistent_rt::{
-    build_default_pbr_atlas_rgba8, GpuRtTexturedMaterial, PbrAtlasPacker, VulkanPersistentRtScene,
-};
+pub use vk_common::{build_default_pbr_atlas_rgba8, PbrAtlasPacker};
+#[cfg(target_os = "windows")]
+pub use vk_persistent_rt::{GpuRtTexturedMaterial, VulkanPersistentRtScene};
 
 use std::sync::{Arc, Mutex};
 

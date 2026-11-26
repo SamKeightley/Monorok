@@ -19,26 +19,29 @@ cargo run -p monorok-cli -- migrate-bevy path/to/bevy_game/src path/to/monorok_p
 | `OnEnter(S)` / `OnExit(S)` / `in_state(S)` | `StateMachine::add_on_enter` / `add_on_exit` / `app.add_system_in_state(...)` |
 | `Query<(&Transform, &Velocity)>` | `query_join_2(&world.transforms, &world.velocities)` or `world.query_custom_2::<A, B>()` |
 | `Query<Entity, (With<Transform>, Without<Audio>)>` | `world.query_filtered(ArchetypeFilter::new().with(...).without(...))` |
+| `ButtonInput<KeyCode>` / `ButtonInput<MouseButton>` | `RawInputState` (`key_just_pressed`, `wasd_or_arrows_2d`, `mouse_just_pressed`) |
+| `Window` + `AppExit` + `AudioSink` | `world.resource_mut::<WindowHostControl>()` + `world.resource_mut::<AudioHostQueue>()` |
+| `Gizmos` / `2d` shapes & `Sprite` / `Camera2d` | `app.canvas_2d` (`Canvas2D::with_camera(&Camera2D, ...)` + `tilemap_layer`, Pure-2D GPU fast-path) |
 | `SceneRoot(asset_server.load("level.glb#Scene0"))` | `ctx.spawn_glb_scene_hierarchy(&glb_bytes, root_tr, base_id, Some(&mut scene))` |
 
 ## 2. Avian 3D Physics -> `monorok-physics` (`PHY-004`..`PHY-007`)
 
 | Avian 3D | Monorok (`monorok-physics`) |
 |---|---|
-| `PhysicsPlugins::default()` | `app.add_system(ScheduleStage::FixedUpdate, PhysicsSyncBridge::default())` |
+| `PhysicsPlugins::default()` | `ctx.physics_mut()` / `ctx.spawn_pbr_rigid_body(...)` or `PhysicsSyncBridge::default()` |
 | `RigidBody::{Dynamic, Static, Kinematic}` | `RigidBodyMode::{Dynamic, Static, Kinematic}` |
-| `Collider::{cuboid, sphere, capsule, trimesh}` | `ColliderShape::{Box, Sphere, Capsule, TriangleMesh}` |
+| `Collider::{cuboid, sphere, capsule, trimesh}` | `ColliderShape::{Box, Sphere, Capsule, Cylinder, ConvexHull, TriangleMesh, HeightField, Compound}` |
 | `LinearVelocity` + `AngularVelocity` + `ComputedAngularInertia` | `Velocity`, `AngularVelocity3D`, `RigidBody6Dof` (`Mat3` principal inertia tensor) |
 | `CollisionLayers::new(memberships, filters)` | `CollisionLayers { memberships, filters }` |
 | `Sensor` + `CollisionStarted` / `CollisionEnded` | `Sensor` + `world.read_events::<CollisionEvent>()` (`Started`, `Persisting`, `Ended`) |
-| `SpatialQuery` (`cast_ray`, `cast_shape`, `aabb_intersections`) | `jolt.cast_ray_filtered`, `cast_shape_filtered`, `point_intersections`, `aabb_intersections` |
-| `FixedJoint` / `SphericalJoint` / `RevoluteJoint` / `PrismaticJoint` | `JointConstraint::{Fixed, Spherical, Revolute, Prismatic}` |
+| `SpatialQuery` (`cast_ray`, `cast_shape`, `aabb_intersections`) | `physics.cast_ray_filtered`, `cast_shape_filtered`, `point_intersections`, `aabb_intersections` |
+| `FixedJoint` / `SphericalJoint` / `RevoluteJoint` / `PrismaticJoint` | `JointConstraint::{Fixed, Spherical, Revolute, Prismatic, SwingTwist}` |
 
-## 3. Bevy Solari -> `monorok-render` + Hardware RT (`REN-H02`..`REN-H06`)
+## 3. Bevy Solari -> `monorok-render` + Zero-Alloc AAAA Hardware RT (`REN-H02`..`REN-H06`)
 
-| Bevy Solari | Monorok (`monorok-render` + `monorok-rhi-vk` / `monorok-rhi-dx12`) |
+| Bevy Solari | Monorok (`monorok-rhi-vk::VulkanAaaaPipeline` + `monorok-render`) |
 |---|---|
-| `SolariPlugin` + `RaytracingMesh3d` | `RenderTier::HighEnd` + `GpuRtMeshAsset` per-mesh `BLAS` / multi-instance `TLAS` |
-| ReSTIR DI + ReSTIR GI | `RestirReservoir` + `WorldRadianceCache` + `shaders/restir_di_gi.slang` |
-| Spatiotemporal denoiser | `SvgfDenoiser` (`accumulate_temporal` + 5x5 edge-stopping `atrous_wavelet_pass`) |
-| `Camera3d` + `Bloom` + `DepthOfField` + `Tonemapping::AgX` | `PostProcessStack` (Dual-Kawase HDR Bloom, thin-lens CoC Bokeh DoF, AgX, `16x16x16` 3D LUT) |
+| `SolariPlugin` + `RaytracingMesh3d` | `Engine::run_windowed` / `run_app_windowed` (`VulkanAaaaPipeline`, `0` per-frame CPU/GPU allocations) |
+| ReSTIR DI + ReSTIR GI | `aaaa_pbr_gi_post.slang` (`ReSTIR DI` + Spatiotemporal `ReSTIR GI` + 5-cascade `SHARC` + Caustic Photons) |
+| Spatiotemporal denoiser | `ReBLUR` virtual-point specular reprojection + `5×5` SVGF + `prevViewProj` motion-vector history |
+| `Camera3d` + `Bloom` + `DepthOfField` + `Tonemapping::AgX` | `SceneEnvironment` + `CameraRig3D` (256-bin GPU histogram auto-exposure, DoF, Motion Blur, `DisplayTonemap::AgxPunchy`, `ArtStyleMode`) |

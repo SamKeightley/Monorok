@@ -21,10 +21,10 @@ cargo run -p monorok-examples --example collision_arena_2d -- --frames 5
 
 | Category | 2D Example (`examples/2d/`) | 3D Counterpart (`examples/3d/`) | Core APIs Showcased |
 | :--- | :--- | :--- | :--- |
-| **1. Core Input, Easing & Picking** | `core_input_and_picking_2d` | `core_input_and_picking_3d` | `Rect::contains`, `Ease`, `EngineContext::screen_ray`, `world_to_screen` |
-| **2. Camera Systems** | `camera_platformer_2d` | `camera_modes_3d` | `Camera2D::smooth_follow`, `Canvas2D::with_camera`, Orbital / Free / FPS / TPS rigs |
-| **3. Shapes, Splines & MeshGen** | `shapes_and_splines_2d` | `models_mesh_generation_3d` | GPU SDF circles/rings/rounded rects/splines vs. `RuntimeMeshAsset` parametric 3D primitives |
-| **4. Collisions & Physics** | `collision_arena_2d` | `collision_physics_3d` | `Rect::intersection`, `Circle::overlaps_rect`, `segment_intersection_2d` vs. 6-DOF `JoltWorld` |
+| **1. Core Input, Easing & Picking** | `core_input_and_picking_2d` | `core_input_and_picking_3d` | `Rect::contains`, `Ease`, `key_just_pressed`, `EngineContext::screen_ray`, `world_to_screen` |
+| **2. Camera Systems** | `camera_platformer_2d` | `camera_modes_3d` | `Camera2D::smooth_follow`, `Canvas2D::with_camera`, `CameraRig3D` (`Orbit`/`FreeFly`/`FPS`/`TPS`/`RTS`) |
+| **3. Shapes, Splines & MeshGen** | `shapes_and_splines_2d` | `models_mesh_generation_3d` | Pure-2D GPU SDF fast-path (`Canvas2D`) vs. `RuntimeMeshAsset` parametric 3D primitives |
+| **4. Collisions & Physics** | `collision_arena_2d` | `collision_physics_3d` | `Rect::intersection`, `Circle::overlaps_rect`, `segment_intersection_2d` vs. 6-DOF `PhysicsWorld` (`spawn_pbr_rigid_body`) |
 | **5. Procedural Textures & Terrain** | `textures_and_particles_2d` | `textures_and_terrain_3d` | `ProceduralImage` (`checkerboard`, `voronoi_cellular`, `radial_gradient`, `box_blurred`) + `heightmap` |
 | **6. Palettes, PBR Optics & Post** | `palettes_and_postfx_2d` | `shaders_pbr_and_optics_3d` | `Color::from_hsv`, Cauchy dispersive glass, Airy thin-film iridescence, `ArtStyleMode` |
 | **7. Synth & Spatial Audio** | `audio_synth_and_panning_2d` | `audio_spatial_doppler_3d` | 4-mode resonant modal synthesis, 3D Doppler, `AcousticPortalGraph`, GPU sonar wavefronts |

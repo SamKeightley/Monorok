@@ -17,6 +17,11 @@ use monorok_rhi::{
     GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, RhiError,
 };
 
+use crate::vk_common::{
+    build_persistent_blas_ex, compile_cached_pso, update_mipmapped_rgba8_atlas_tile,
+    upload_mipmapped_rgba8_sampled_atlas, upload_rgba8_sampled_atlas, CachedComputePso,
+    PersistentBlasEntry,
+};
 use crate::vk_hal::imp::{
     VkBuffer, VkBufferCopy, VkCommandBuffer, VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo,
     VkCommandPool, VkCommandPoolCreateInfo, VkDescriptorBufferInfo, VkDescriptorImageInfo,
@@ -40,11 +45,6 @@ use crate::vk_hal::imp::{
     VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHADER_STAGE_COMPUTE_BIT, VK_SUCCESS,
-};
-use crate::vk_persistent_rt::{
-    build_persistent_blas_ex, compile_cached_pso, update_mipmapped_rgba8_atlas_tile,
-    upload_mipmapped_rgba8_sampled_atlas, upload_rgba8_sampled_atlas, CachedComputePso,
-    PersistentBlasEntry,
 };
 use crate::vk_rt::{
     inverse_transpose_3x3_rows, GpuRtInstanceMeta, GpuRtPackedVertex, VkAccelerationStructureKHR,
