@@ -87,8 +87,33 @@ pub enum KeyCode {
     Equal,
     BracketLeft,
     BracketRight,
+    Backslash,
+    Semicolon,
+    Quote,
+    Comma,
+    Period,
     Slash,
     Backquote,
+    CapsLock,
+    NumLock,
+    ScrollLock,
+    Pause,
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    NumpadMultiply,
+    NumpadAdd,
+    NumpadSubtract,
+    NumpadDecimal,
+    NumpadDivide,
+    NumpadEnter,
     Escape,
 }
 
@@ -97,6 +122,8 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
+    Back,
+    Forward,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -222,6 +249,19 @@ impl RawInputState {
         if self.mouse_buttons_down.remove(&button) {
             self.mouse_just_released.insert(button);
             self.events.push(InputEvent::MouseButtonReleased(button));
+        }
+    }
+
+    /// Releases all currently held keyboard and mouse buttons (e.g. on OS `WM_KILLFOCUS`) so
+    /// Alt-Tabbing never leaves gameplay movement or fire stuck.
+    pub fn release_all_held(&mut self) {
+        let keys: Vec<KeyCode> = self.keys_down.iter().copied().collect();
+        for k in keys {
+            self.release_key(k);
+        }
+        let buttons: Vec<MouseButton> = self.mouse_buttons_down.iter().copied().collect();
+        for b in buttons {
+            self.release_mouse_button(b);
         }
     }
 

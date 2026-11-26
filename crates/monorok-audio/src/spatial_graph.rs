@@ -685,6 +685,17 @@ impl SpatialAudioGraph {
         }
     }
 
+    /// Smoothly updates both target `gain_db` and 3D `falloff_scale` on a live voice (`OnePoleSmoother`, click-free).
+    pub fn set_voice_gain_and_falloff(&mut self, slot: usize, gain_db: f32, falloff_scale: f32) {
+        if let Some(v) = self.voices.get_mut(slot) {
+            if v.active {
+                v.desc.gain_db = gain_db;
+                v.desc.falloff_scale = falloff_scale.max(0.01);
+                self.refresh_voice_spatial_params(slot);
+            }
+        }
+    }
+
     /// Immediately deactivates `slot` so it stops mixing and becomes reusable.
     pub fn stop_voice(&mut self, slot: usize) {
         if let Some(v) = self.voices.get_mut(slot) {
@@ -812,7 +823,7 @@ impl SpatialAudioGraph {
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, v)| v.desc.priority)?;
-            if desc.priority < victim.desc.priority {
+            if desc.priority <= victim.desc.priority {
                 return None;
             }
             self.stolen_voices += 1;

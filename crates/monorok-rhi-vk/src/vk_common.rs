@@ -19,8 +19,8 @@ use crate::vk_hal::imp::{
     STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, STYPE_SAMPLER_CREATE_INFO,
     STYPE_SHADER_MODULE_CREATE_INFO, STYPE_SUBMIT_INFO, VK_ACCESS_SHADER_READ_BIT,
     VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_FORMAT_R8G8B8A8_UNORM,
-    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_USAGE_SAMPLED_BIT,
     VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -905,12 +905,10 @@ pub(crate) fn upload_mipmapped_rgba8_sampled_atlas(
     Ok((img, img_mem, view, sampler, mip_levels))
 }
 
-/// Updates a single `tile_index` inside an existing multi-mip `atlas_img` in place without
-/// rebuilding `BLAS`es or resetting temporal GI history.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) fn update_mipmapped_rgba8_atlas_tile(
-    hw: &VulkanHardwareRuntime,
-    atlas_img: VkImage,
+/// Resamples `rgba8` into a `tile_px × tile_px` tile and generates its box-filtered mip chain
+/// together with `VkBufferImageCopy` sub-regions starting at `base_buffer_offset`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_mipmapped_atlas_tile_stage(
     atlas_w: u32,
     atlas_h: u32,
     tile_px: u32,
@@ -919,12 +917,13 @@ pub(crate) fn update_mipmapped_rgba8_atlas_tile(
     src_w: u32,
     src_h: u32,
     rgba8: &[u8],
-) -> Result<(), RhiError> {
+    base_buffer_offset: u64,
+) -> Result<(Vec<u8>, Vec<VkBufferImageCopy>), RhiError> {
     let safe_tile = tile_px.max(16);
     let grid_dim = (atlas_w / safe_tile).max(1);
     let tx = tile_index % grid_dim;
     let ty = tile_index / grid_dim;
-    if atlas_img == 0 || ty >= (atlas_h / safe_tile).max(1) {
+    if ty >= (atlas_h / safe_tile).max(1) {
         return Err(RhiError::InvalidDescriptorSlot);
     }
 
@@ -960,7 +959,7 @@ pub(crate) fn update_mipmapped_rgba8_atlas_tile(
     let mut packed_stage = Vec::with_capacity(total_bytes);
     let mut copy_regions = Vec::with_capacity(mip_tiles.len());
     for (mip_idx, &(dim, ref bytes)) in mip_tiles.iter().enumerate() {
-        let offset = packed_stage.len() as u64;
+        let offset = base_buffer_offset + packed_stage.len() as u64;
         packed_stage.extend_from_slice(bytes);
         copy_regions.push(VkBufferImageCopy {
             buffer_offset: offset,
@@ -984,6 +983,30 @@ pub(crate) fn update_mipmapped_rgba8_atlas_tile(
             },
         });
     }
+    Ok((packed_stage, copy_regions))
+}
+
+/// Updates a single `tile_index` inside an existing multi-mip `atlas_img` in place without
+/// rebuilding `BLAS`es or resetting temporal GI history.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn update_mipmapped_rgba8_atlas_tile(
+    hw: &VulkanHardwareRuntime,
+    atlas_img: VkImage,
+    atlas_w: u32,
+    atlas_h: u32,
+    tile_px: u32,
+    mip_levels: u32,
+    tile_index: u32,
+    src_w: u32,
+    src_h: u32,
+    rgba8: &[u8],
+) -> Result<(), RhiError> {
+    if atlas_img == 0 {
+        return Err(RhiError::InvalidDescriptorSlot);
+    }
+    let (packed_stage, copy_regions) = pack_mipmapped_atlas_tile_stage(
+        atlas_w, atlas_h, tile_px, mip_levels, tile_index, src_w, src_h, rgba8, 0,
+    )?;
 
     let (stage_buf, stage_mem) = hw.create_host_buffer(
         packed_stage.len() as u64,
@@ -1122,12 +1145,13 @@ pub(crate) fn build_persistent_blas_ex(
             ),
         )
     };
-    let (vtx_buf, vtx_mem, vtx_addr) = hw.create_bda_buffer(
-        rt,
-        vtx_bytes.len() as u64,
-        VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
-        Some(vtx_bytes),
-    )?;
+    let vtx_usage = if deformable {
+        VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+    } else {
+        VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR
+    };
+    let (vtx_buf, vtx_mem, vtx_addr) =
+        hw.create_bda_buffer(rt, vtx_bytes.len() as u64, vtx_usage, Some(vtx_bytes))?;
     let (idx_buf, idx_mem, idx_addr) = hw.create_bda_buffer(
         rt,
         idx_bytes.len() as u64,

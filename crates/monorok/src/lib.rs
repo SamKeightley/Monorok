@@ -1401,8 +1401,12 @@ impl Engine {
         build_session: impl FnOnce((u32, u32)) -> S,
     ) -> Result<EngineRunSummary, String> {
         let mut window = Win32Window::create(&self.window, visible)?;
-        let audio_ring =
-            std::sync::Arc::new(monorok_platform::SpscSampleRing::with_power_of_two_capacity(8192));
+        let audio_ring = std::sync::Arc::new(
+            monorok_platform::SpscSampleRing::with_power_of_two_capacity(16_384),
+        );
+        // Pre-fill a 40 ms (`3,840`-sample stereo) cushion before starting WASAPI so startup or
+        // frame-time spikes never underrun the hardware audio consumer.
+        let _ = audio_ring.push_samples(&[0.0_f32; 3_840]);
         let _wasapi = monorok_platform::WasapiAudioStream::start(
             AudioStreamConfig::default(),
             std::sync::Arc::clone(&audio_ring),
