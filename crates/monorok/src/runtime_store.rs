@@ -1754,7 +1754,7 @@ impl WindowedPersistentGpuCache {
                 env.fog_end_m.max(0.0),
                 env.contrast.clamp(0.25, 3.0),
                 env.saturation.clamp(0.0, 3.0),
-                0.0,
+                env.ambient_gi_boost.clamp(0.0, 4.0),
             ],
             counts_and_flags: [width, height, 0, flags],
         };
