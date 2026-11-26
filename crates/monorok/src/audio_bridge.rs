@@ -775,7 +775,17 @@ impl LiveAudioBridge {
                 (pos, obs, fc, 1.0 - obs * 0.55, 0.30, 0.0)
             };
 
-            if let Some(&slot) = self.emitter_slots.get(&entity) {
+            let active_slot = self
+                .emitter_slots
+                .get(&entity)
+                .copied()
+                .filter(|&slot| self.graph.is_voice_active(slot));
+            if let Some(slot) = active_slot {
+                self.graph.set_voice_gain_and_falloff(
+                    slot,
+                    emitter.gain_db,
+                    emitter.attenuation.max(0.02),
+                );
                 self.graph.update_voice_propagation_ex(
                     slot,
                     apparent_pos,
@@ -787,6 +797,7 @@ impl LiveAudioBridge {
                     spread,
                 );
             } else {
+                self.emitter_slots.remove(&entity);
                 let bus = bus_from_id(emitter.bus_id);
                 let default_clip = match bus {
                     AudioBus::Music | AudioBus::Ambient => 2,

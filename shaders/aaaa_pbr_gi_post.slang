@@ -62,6 +62,8 @@ struct GpuAaaaMaterial
     float4 roughUvCutoffCoat;       // x = roughness, y = uvScale, z = alphaCutoff, w = clearcoat
     float4 coatRoughSheenSubsurf;   // x = clearcoatRoughness, y = sheenRoughness, z = sheenIntensity, w = subsurface (or IOR when glass)
     uint4 tiles;                    // x = albedoTile, y = normalTile, z = mrTile, w = highlight0 | (iridescence8 << 8) | (filmThick8 << 16) | (dispersion8 << 24)
+    uint4 splatDetailTiles;         // x..w = detail R/G/B/A atlas tiles
+    float4 splatParams;             // x = maskTile + 1 (0 = disabled), y = detailScale, z = uvPerMetre (>0 = triplanar cliff), w = pad
 };
 
 struct GpuAaaaPunctualLight
@@ -447,6 +449,99 @@ float3 interpolateWorldNormal(uint instIdx, uint primIdx, float2 bary)
     ));
 }
 
+float3 linearToGammaApprox(float3 c)
+{
+    return pow(max(c, float3(0.0, 0.0, 0.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+}
+
+// 4-channel `R/G/B/A`-masked terrain detail splatting with steep-cliff triplanar projection
+// and gamma-space `2 * base * detail` modulation (`Blender_BmmD` parity).
+float3 evalTerrainSplatAlbedo(
+    GpuAaaaMaterial mat,
+    float3 baseLinearAlbedo,
+    float2 uvBase,
+    float3 hitPos,
+    float3 nGeom,
+    uint texW,
+    uint tilePx,
+    float coneWidth
+)
+{
+    uint maskTilePlus1 = uint(round(max(0.0, mat.splatParams.x)));
+    if (maskTilePlus1 == 0u)
+    {
+        return baseLinearAlbedo;
+    }
+    uint maskTile = maskTilePlus1 - 1u;
+    float4 rawMask = gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(maskTile, uvBase, texW, tilePx, 0.0), 0.0);
+    float maskSum = rawMask.x + rawMask.y + rawMask.z + rawMask.w;
+    float4 mask = (maskSum > 1e-4) ? (rawMask / maskSum) : float4(1.0, 0.0, 0.0, 0.0);
+
+    float detailScale = max(0.5, mat.splatParams.y);
+    float uvPerMetre = mat.splatParams.z;
+    float effRepeatsPerM = (uvPerMetre > 0.0) ? uvPerMetre : 0.45;
+    float detailLod = clamp(log2(max(1.0, coneWidth * effRepeatsPerM * float(tilePx) * 0.35)), 0.0, 4.0);
+
+    float2 uvTop = uvBase * detailScale;
+    bool useTriplanar = false;
+    float3 triW = float3(0.0, 1.0, 0.0);
+    float2 uvSideX = uvTop;
+    float2 uvSideZ = uvTop;
+    if (uvPerMetre > 0.0)
+    {
+        float3 p6 = pow(abs(nGeom), float3(6.0, 6.0, 6.0));
+        float pSum = max(p6.x + p6.y + p6.z, 1e-4);
+        triW = p6 / pSum;
+        if ((triW.x + triW.z) > 0.02)
+        {
+            useTriplanar = true;
+            uvSideX = hitPos.zy * uvPerMetre;
+            uvSideZ = hitPos.xy * uvPerMetre;
+        }
+    }
+
+    uint detailTiles[4] = {
+        mat.splatDetailTiles.x,
+        mat.splatDetailTiles.y,
+        mat.splatDetailTiles.z,
+        mat.splatDetailTiles.w
+    };
+    float maskWeights[4] = { mask.x, mask.y, mask.z, mask.w };
+
+    float3 detailGamma = float3(0.0, 0.0, 0.0);
+    float activeSum = 0.0;
+    [unroll]
+    for (int ch = 0; ch < 4; ++ch)
+    {
+        float w = maskWeights[ch];
+        if (w > 0.002)
+        {
+            uint dt = detailTiles[ch];
+            float3 dSample = linearToGammaApprox(
+                gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(dt, uvTop, texW, tilePx, detailLod), detailLod).xyz
+            );
+            if (useTriplanar)
+            {
+                float3 dx = linearToGammaApprox(
+                    gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(dt, uvSideX, texW, tilePx, detailLod), detailLod).xyz
+                );
+                float3 dz = linearToGammaApprox(
+                    gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(dt, uvSideZ, texW, tilePx, detailLod), detailLod).xyz
+                );
+                dSample = dx * triW.x + dSample * triW.y + dz * triW.z;
+            }
+            detailGamma += dSample * w;
+            activeSum += w;
+        }
+    }
+    if (activeSum > 1e-4)
+    {
+        detailGamma /= activeSum;
+    }
+    float3 combinedGamma = clamp(2.0 * linearToGammaApprox(baseLinearAlbedo) * detailGamma, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    return pow(combinedGamma, float3(2.2, 2.2, 2.2));
+}
+
 // Coupled `monorok-physics` surface evaluation: expanding 3D water ripples (rain only, flat ground only!)
 // & snow compression tracks (snow blizzard only, flat ground only!).
 void evalPhysicsSurfaceCoupling(
@@ -602,7 +697,7 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
     pRay.TMin = 0.05;
     pRay.TMax = largeWorld ? 64.0 : 40.0;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> rq0;
-    rq0.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, pRay);
+    rq0.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x02u, pRay);
     while (rq0.Proceed()) {}
     if (rq0.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
     {
@@ -646,7 +741,7 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
         inRay.TMin = 0.015;
         inRay.TMax = 12.0;
         RayQuery<RAY_FLAG_FORCE_OPAQUE> rqIn;
-        rqIn.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, inRay);
+        rqIn.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x02u, inRay);
         while (rqIn.Proceed()) {}
         if (rqIn.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
@@ -686,7 +781,7 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
     recvRay.TMin = 0.02;
     recvRay.TMax = 24.0;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> rqRecv;
-    rqRecv.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, recvRay);
+    rqRecv.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x02u, recvRay);
     while (rqRecv.Proceed()) {}
     if (rqRecv.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
     {
@@ -755,7 +850,7 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
     ray.TMin = 0.015;
     ray.TMax = max(0.02, tMax);
     RayQuery<RAY_FLAG_NONE> rq;
-    rq.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0xFFu, ray);
+    rq.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, ray);
     while (rq.Proceed())
     {
         if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
@@ -855,6 +950,7 @@ float3 shadeSecondaryHit(
     {
         nWorld = -nWorld;
     }
+    albedo = evalTerrainSplatAlbedo(mat, albedo, uv, hitPos, nWorld, texW, tilePx, 0.08 * exp2(mipLod));
     float rough = clamp(mat.roughUvCutoffCoat.x, 0.04, 1.0);
     float metal = clamp(mat.emissiveMetallic.w, 0.0, 1.0);
     float irid;
@@ -1167,7 +1263,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     primaryRay.TMax = 300.0;
 
     RayQuery<RAY_FLAG_NONE> rqPrimary;
-    rqPrimary.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0xFFu, primaryRay);
+    rqPrimary.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x01u, primaryRay);
     while (rqPrimary.Proceed())
     {
         if (rqPrimary.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
@@ -1230,7 +1326,16 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         float4 normalTex = gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(mat.tiles.y, uv, texW, tilePx, rayMipLod), rayMipLod);
         float4 mrTex = gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(mat.tiles.z, uv, texW, tilePx, rayMipLod), rayMipLod);
 
-        float3 albedo = mat.baseColor.xyz * albedoTex.xyz;
+        float3 albedo = evalTerrainSplatAlbedo(
+            mat,
+            mat.baseColor.xyz * albedoTex.xyz,
+            uv,
+            hitPos,
+            nGeom,
+            texW,
+            tilePx,
+            coneWidth
+        );
         float roughness = clamp(mat.roughUvCutoffCoat.x * (0.5 + mrTex.y), 0.03, 1.0);
         float metallic = clamp(mat.emissiveMetallic.w * (0.5 + mrTex.z), 0.0, 1.0);
         float clearcoat = clamp(mat.roughUvCutoffCoat.w, 0.0, 1.0);
@@ -1247,8 +1352,36 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         float3 refUp = (abs(nGeom.y) < 0.98) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
         float3 tangent = normalize(cross(refUp, nGeom));
         float3 bitangent = cross(nGeom, tangent);
+        float3 dp1 = v1.position - v0.position;
+        float3 dp2 = v2.position - v0.position;
+        float2 duv1 = float2(v1.u - v0.u, v1.v - v0.v);
+        float2 duv2 = float2(v2.u - v0.u, v2.v - v0.v);
+        float uvDet = duv1.x * duv2.y - duv1.y * duv2.x;
+        if (abs(uvDet) > 1e-8)
+        {
+            float invSign = (uvDet >= 0.0) ? 1.0 : -1.0;
+            float3 tLocal = (dp1 * duv2.y - dp2 * duv1.y) * invSign;
+            float3 bLocal = (dp2 * duv1.x - dp1 * duv2.x) * invSign;
+            float3 tWorld = float3(
+                dot(meta.normalRow0.xyz, tLocal),
+                dot(meta.normalRow1.xyz, tLocal),
+                dot(meta.normalRow2.xyz, tLocal)
+            );
+            float3 bWorld = float3(
+                dot(meta.normalRow0.xyz, bLocal),
+                dot(meta.normalRow1.xyz, bLocal),
+                dot(meta.normalRow2.xyz, bLocal)
+            );
+            float3 tOrtho = tWorld - nGeom * dot(nGeom, tWorld);
+            if (dot(tOrtho, tOrtho) > 1e-8)
+            {
+                tangent = normalize(tOrtho);
+                float handedness = (dot(cross(nGeom, tangent), bWorld) < 0.0) ? -1.0 : 1.0;
+                bitangent = cross(nGeom, tangent) * handedness;
+            }
+        }
         float3 tsNormal = normalize(normalTex.xyz * 2.0 - float3(1.0, 1.0, 1.0));
-        float3 nWorld = normalize(tangent * (tsNormal.x * 0.45) + bitangent * (tsNormal.y * 0.45) + nGeom * max(0.25, tsNormal.z));
+        float3 nWorld = normalize(tangent * (tsNormal.x * 0.68) + bitangent * (tsNormal.y * 0.68) + nGeom * max(0.30, tsNormal.z));
 
         float triNormalSpread = length(v1.normal - v0.normal) + length(v2.normal - v0.normal);
 
@@ -1290,7 +1423,9 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             subsurf = max(subsurf, 0.35 * snowMask);
         }
 
-        outNormal = nWorld;
+        // Keep geometric normal in G-buffer for opaque surfaces so SVGF's `pow(dot(n0, n1), 28)`
+        // spatial denoiser stays 100% smooth across normal-mapped bricks, terrain, and weapons!
+        outNormal = isDielectricGlass(mat) ? nWorld : nGeom;
         outRough = roughness;
         float3 rayOriginBias = hitPos + nGeom * 0.025;
 
@@ -1556,7 +1691,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             giRay.TMin = 0.02;
             giRay.TMax = 28.0;
             RayQuery<RAY_FLAG_NONE> rqGi;
-            rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0xFFu, giRay);
+            rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, giRay);
             while (rqGi.Proceed())
             {
                 if (rqGi.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
@@ -1579,12 +1714,21 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             {
                 float3 bouncePos = rayOriginBias + giDir * rqGi.CommittedRayT();
                 uint bInst = rqGi.CommittedInstanceID();
+                uint bPrim = rqGi.CommittedPrimitiveIndex();
+                float2 bBary = rqGi.CommittedTriangleBarycentrics();
                 GpuRtInstanceMeta bMeta = gInstances[bInst];
                 GpuAaaaMaterial bMat = gMaterials[bMeta.materialIndex];
-                float3 bnWorld = interpolateWorldNormal(bInst, rqGi.CommittedPrimitiveIndex(), rqGi.CommittedTriangleBarycentrics());
+                uint4 bTri = gTriangles[bMeta.firstTriangle + bPrim];
+                float bb0 = 1.0 - bBary.x - bBary.y;
+                float2 bUv = (float2(gVertices[bTri.x].u, gVertices[bTri.x].v) * bb0
+                    + float2(gVertices[bTri.y].u, gVertices[bTri.y].v) * bBary.x
+                    + float2(gVertices[bTri.z].u, gVertices[bTri.z].v) * bBary.y) * max(0.05, bMat.roughUvCutoffCoat.y);
+                float3 bAlbedo = bMat.baseColor.xyz
+                    * gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(bMat.tiles.x, bUv, texW, tilePx, 3.0), 3.0).xyz;
+                float3 bnWorld = interpolateWorldNormal(bInst, bPrim, bBary);
                 uint bCell = hashCascadedSharcCell(bouncePos, bnWorld, camEye, rand01(rngSeed) - 0.5);
                 float4 cachedBounce = gRadianceCache[bCell];
-                float3 bounceDirect = bMat.emissiveMetallic.xyz + bMat.baseColor.xyz * max(0.0, dot(bnWorld, toSun)) * sunColor * (sunScale * 0.25);
+                float3 bounceDirect = bMat.emissiveMetallic.xyz + bAlbedo * max(0.0, dot(bnWorld, toSun)) * sunColor * (sunScale * 0.25);
                 giSampleIrr = (cachedBounce.w > 0.5) ? lerp(bounceDirect, cachedBounce.xyz, 0.80) : bounceDirect;
             }
             else
@@ -1595,7 +1739,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             // Binder et al. tangent-plane jittered + cascade-dithered SHARC lookup (eliminates discrete cell & cascade boundaries!)
             float2 sharcJit = float2(rand01(rngSeed) - 0.5, rand01(rngSeed) - 0.5) * max(0.08, hitDist * 0.025);
             float3 jitteredWorldPos = hitPos + tangent * sharcJit.x + bitangent * sharcJit.y;
-            uint primaryCell = hashCascadedSharcCell(jitteredWorldPos, nWorld, camEye, rand01(rngSeed) - 0.5);
+            uint primaryCell = hashCascadedSharcCell(jitteredWorldPos, nGeom, camEye, rand01(rngSeed) - 0.5);
             float4 prevCache = gRadianceCache[primaryCell];
             float3 sharcIrr = (prevCache.w > 0.5) ? lerp(giSampleIrr, prevCache.xyz, 0.42) : giSampleIrr;
 
@@ -1652,7 +1796,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                     reflRay.TMin = 0.02;
                     reflRay.TMax = 120.0;
                     RayQuery<RAY_FLAG_NONE> rqRefl;
-                    rqRefl.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0xFFu, reflRay);
+                    rqRefl.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, reflRay);
                     while (rqRefl.Proceed())
                     {
                         if (rqRefl.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)

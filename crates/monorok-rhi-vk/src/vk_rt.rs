@@ -67,6 +67,8 @@ pub(crate) const VK_BUILD_AS_MODE_BUILD_KHR: u32 = 0;
 pub(crate) const VK_BUILD_AS_MODE_UPDATE_KHR: u32 = 1;
 pub(crate) const VK_AS_BUILD_TYPE_DEVICE_KHR: u32 = 0;
 pub(crate) const VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR: u32 = 0x0000_0001;
+pub(crate) const VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR: u32 = 0x0000_0004;
+pub(crate) const VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR: u32 = 0x0000_0008;
 
 #[repr(C)]
 pub(crate) struct VkMemoryAllocateFlagsInfo {
@@ -802,6 +804,8 @@ impl VulkanHardwareRuntime {
             mesh_index: 0,
             material_index: 0,
             custom_id: 0,
+            cast_shadows: true,
+            force_opaque: true,
             transform_3x4: [
                 [80.0, 0.0, 0.0, 0.0],
                 [0.0, 0.2, 0.0, -0.1],
@@ -813,6 +817,8 @@ impl VulkanHardwareRuntime {
                 mesh_index: 0,
                 material_index: 1,
                 custom_id,
+                cast_shadows: true,
+                force_opaque: true,
                 transform_3x4: tr3x4,
             });
         }

@@ -69,8 +69,8 @@ pub struct GpuPhysicsSurfaceStamp {
 
 const _: () = assert!(size_of::<GpuPhysicsSurfaceStamp>() == 32);
 
-/// 80-byte `#[repr(C, align(16))]` multi-lobe Disney/glTF 2.0 material matching `GpuAaaaMaterial`
-/// in `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`, `REN-M03`).
+/// 112-byte `#[repr(C, align(16))]` multi-lobe Disney/glTF 2.0 + 4-channel terrain splat material
+/// matching `GpuAaaaMaterial` in `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`, `REN-M03`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuAaaaMaterial {
@@ -79,9 +79,11 @@ pub struct GpuAaaaMaterial {
     pub rough_uv_cutoff_coat: [f32; 4],
     pub coat_rough_sheen_subsurf: [f32; 4],
     pub tiles: [u32; 4],
+    pub splat_detail_tiles: [u32; 4],
+    pub splat_params: [f32; 4],
 }
 
-const _: () = assert!(size_of::<GpuAaaaMaterial>() == 80);
+const _: () = assert!(size_of::<GpuAaaaMaterial>() == 112);
 
 /// 64-byte `#[repr(C, align(16))]` GPU punctual/spot light matching `GpuAaaaPunctualLight` in
 /// `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`, `REN-M04`, `REN-H04`).

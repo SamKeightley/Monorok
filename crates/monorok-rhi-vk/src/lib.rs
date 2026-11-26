@@ -94,6 +94,8 @@ pub struct GpuRtMeshInstance {
     pub mesh_index: u32,
     pub material_index: u32,
     pub custom_id: u32,
+    pub cast_shadows: bool,
+    pub force_opaque: bool,
     pub transform_3x4: [[f32; 4]; 3],
 }
 
@@ -1242,6 +1244,8 @@ mod tests {
                         mesh_index: 0,
                         material_index: 0,
                         custom_id: 1,
+                        cast_shadows: true,
+                        force_opaque: true,
                         transform_3x4: [
                             [1.0, 0.0, 0.0, 0.0],
                             [0.0, 1.0, 0.0, 0.0],
@@ -1358,6 +1362,8 @@ mod tests {
                     mesh_index: 0,
                     material_index: 0,
                     custom_id: 1,
+                    cast_shadows: true,
+                    force_opaque: true,
                     transform_3x4: [
                         [1.0, 0.0, 0.0, 0.0],
                         [0.0, 1.0, 0.0, 0.0],
@@ -1368,6 +1374,8 @@ mod tests {
                     mesh_index: 1,
                     material_index: 1,
                     custom_id: 2,
+                    cast_shadows: true,
+                    force_opaque: false,
                     transform_3x4: [
                         [1.0, 0.0, 0.0, 0.0],
                         [0.0, 1.0, 0.0, 0.0],
@@ -1635,6 +1643,8 @@ mod tests {
                         2,
                         pack_material_optical_flags(false, 0.65, 440.0, 0.0),
                     ],
+                    splat_detail_tiles: [0; 4],
+                    splat_params: [0.0; 4],
                 };
                 let msdf_dummy = vec![220u8; 16 * 16 * 4];
                 let mut aaaa_pipe = gpu
@@ -1746,6 +1756,8 @@ mod tests {
                     mesh_index: 0,
                     material_index: 0,
                     custom_id: 1,
+                    cast_shadows: true,
+                    force_opaque: true,
                     transform_3x4: [
                         [1.0, 0.0, 0.0, 0.0],
                         [0.0, 1.0, 0.0, 0.0],
@@ -1810,6 +1822,8 @@ mod tests {
                         2,
                         pack_material_optical_flags(false, 0.35, 480.0, 0.85),
                     ],
+                    splat_detail_tiles: [0; 4],
+                    splat_params: [0.0; 4],
                 };
                 aaaa_pipe.update_materials(&[crystal_glass]).unwrap();
                 let mut weather_uni = aaaa_uni;
@@ -1821,7 +1835,7 @@ mod tests {
                     px.copy_from_slice(&[240, 32, 220, 255]);
                 }
                 aaaa_pipe
-                    .update_pbr_atlas_tile(sprite_tile, 8, 8, &ov_pixels)
+                    .queue_pbr_atlas_tile_update(sprite_tile, 8, 8, &ov_pixels)
                     .unwrap();
                 let weather_rgba = aaaa_pipe
                     .render_frame(&AaaaFrameDesc {

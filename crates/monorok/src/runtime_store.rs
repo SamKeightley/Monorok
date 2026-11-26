@@ -519,6 +519,14 @@ pub struct RuntimeMaterialDesc {
     pub albedo_texture: Option<u32>,
     pub normal_texture: Option<u32>,
     pub metallic_roughness_texture: Option<u32>,
+    /// Optional linear `RGBA8` channel-weight mask (`R, G, B, A`) for 4-layer terrain detail splatting.
+    pub splat_mask_texture: Option<u32>,
+    /// Optional 4 `RGBA8` detail albedo textures (`[R, G, B, A]`) blended across terrain via `splat_mask_texture`.
+    pub splat_detail_textures: [Option<u32>; 4],
+    /// UV repeat scale applied to terrain detail textures (default `60.0`).
+    pub splat_detail_scale: f32,
+    /// World-space metres-to-UV scale (`> 0.0` enables triplanar X/Y/Z detail projection on steep cliffs).
+    pub splat_uv_per_metre: f32,
 }
 
 impl Default for RuntimeMaterialDesc {
@@ -542,6 +550,10 @@ impl Default for RuntimeMaterialDesc {
             albedo_texture: None,
             normal_texture: None,
             metallic_roughness_texture: None,
+            splat_mask_texture: None,
+            splat_detail_textures: [None; 4],
+            splat_detail_scale: 60.0,
+            splat_uv_per_metre: 0.0,
         }
     }
 }
@@ -897,13 +909,8 @@ impl EngineAssetStore {
         let Some(dst) = self.materials.get_mut(slot as usize) else {
             return false;
         };
-        let cutout_changed = (dst.alpha_cutoff > 0.0) != (mat.alpha_cutoff > 0.0);
         *dst = mat;
-        if cutout_changed {
-            self.topology_generation = self.topology_generation.wrapping_add(1);
-        } else {
-            self.materials_dirty = true;
-        }
+        self.materials_dirty = true;
         true
     }
 
@@ -1136,6 +1143,14 @@ fn encode_store_gpu_materials(
             } else {
                 mat.subsurface
             };
+            let resolve_detail = |opt: Option<u32>| -> u32 {
+                opt.and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                    .unwrap_or(monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO)
+            };
+            let mask_tile_plus_1 = mat
+                .splat_mask_texture
+                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                .map_or(0.0, |t| (t + 1) as f32);
             monorok_rhi_vk::GpuAaaaMaterial {
                 base_color: mat.base_color,
                 emissive_metallic: [
@@ -1166,6 +1181,18 @@ fn encode_store_gpu_materials(
                         mat.thin_film_thickness_nm,
                         mat.spectral_dispersion,
                     ),
+                ],
+                splat_detail_tiles: [
+                    resolve_detail(mat.splat_detail_textures[0]),
+                    resolve_detail(mat.splat_detail_textures[1]),
+                    resolve_detail(mat.splat_detail_textures[2]),
+                    resolve_detail(mat.splat_detail_textures[3]),
+                ],
+                splat_params: [
+                    mask_tile_plus_1,
+                    mat.splat_detail_scale.max(0.05),
+                    mat.splat_uv_per_metre.max(0.0),
+                    0.0,
                 ],
             }
         })
@@ -1347,15 +1374,27 @@ impl WindowedPersistentGpuCache {
             || self.built_generation != store.topology_generation()
             || camera_cut
         {
+            // Release previous pipeline VRAM & acceleration structures before allocating replacement.
+            self.pipeline = None;
+
             let max_tex_dim = store
                 .textures()
                 .iter()
                 .map(|t| t.width.max(t.height))
                 .max()
                 .unwrap_or(256);
-            // Auto-scale PBR atlas tiles up to 1024×1024 when high-res terrain/sprite textures are registered!
+            let total_est_tiles = (store.textures().len() as u32).saturating_add(8);
+            let mut est_grid = 2u32;
+            while est_grid.saturating_mul(est_grid) < total_est_tiles {
+                est_grid = est_grid.saturating_mul(2);
+            }
+            let max_safe_tile_px = (8192 / est_grid).clamp(64, 1024);
+            // Auto-scale PBR atlas tiles up to 1024×1024 while keeping `grid_dim * tile_px <= 8192`!
             let tile_px = if present_to_swapchain || width >= 640 {
-                max_tex_dim.next_power_of_two().clamp(256, 1024)
+                max_tex_dim
+                    .next_power_of_two()
+                    .clamp(256, 1024)
+                    .min(max_safe_tile_px)
             } else {
                 64
             };
@@ -1366,7 +1405,15 @@ impl WindowedPersistentGpuCache {
             }
             let (pbr_w, pbr_h, pbr_rgba8) = packer.build_atlas_rgba8();
 
-            let all_opaque = store.materials().iter().all(|m| m.alpha_cutoff <= 0.0);
+            let mats = store.materials();
+            let max_mat_idx = mats.len().saturating_sub(1);
+            let mut cutout_meshes = std::collections::BTreeSet::new();
+            for (_, r) in world.renderables.iter() {
+                let m_idx = (r.material_slot as usize).min(max_mat_idx);
+                if mats.get(m_idx).is_some_and(|m| m.alpha_cutoff > 0.0) {
+                    cutout_meshes.insert(r.meshlet_asset_id);
+                }
+            }
             let mut gpu_meshes = Vec::with_capacity(store.meshes().len());
             let mut deform_flags = Vec::with_capacity(store.meshes().len());
             let mut opaque_flags = Vec::with_capacity(store.meshes().len());
@@ -1381,7 +1428,7 @@ impl WindowedPersistentGpuCache {
                     indices: m.indices.clone(),
                 });
                 deform_flags.push(m.deformable);
-                opaque_flags.push(all_opaque);
+                opaque_flags.push(!cutout_meshes.contains(&mesh_id));
             }
 
             let gpu_mats = encode_store_gpu_materials(store, &tex_slot_to_tile);
@@ -1438,7 +1485,8 @@ impl WindowedPersistentGpuCache {
                 self.tex_slot_to_tile.get(dirty_tex as usize),
                 store.textures().get(dirty_tex as usize),
             ) {
-                let _ = pipeline.update_pbr_atlas_tile(tile_idx, tex.width, tex.height, &tex.rgba8);
+                let _ = pipeline
+                    .queue_pbr_atlas_tile_update(tile_idx, tex.width, tex.height, &tex.rgba8);
             }
         }
 
@@ -1452,11 +1500,13 @@ impl WindowedPersistentGpuCache {
                 self.mesh_id_to_slot.get(&dirty_id),
                 store.meshes().get(&dirty_id),
             ) {
-                let _ = pipeline.refit_deformable_blas(slot as usize, &m.positions, &m.normals);
+                let _ =
+                    pipeline.queue_deformable_blas_refit(slot as usize, &m.positions, &m.normals);
             }
         }
 
-        let max_mat = (store.material_count().saturating_sub(1)) as u32;
+        let mats_slice = store.materials();
+        let max_mat = (mats_slice.len().saturating_sub(1)) as u32;
         self.instances_scratch.clear();
         for (e, r) in world.renderables.iter() {
             if r.visible && !r.culled {
@@ -1467,11 +1517,17 @@ impl WindowedPersistentGpuCache {
                         .get(&r.meshlet_asset_id)
                         .copied()
                         .unwrap_or(0);
+                    let mat_idx = r.material_slot.min(max_mat);
+                    let force_opaque = mats_slice
+                        .get(mat_idx as usize)
+                        .is_none_or(|mat| mat.alpha_cutoff <= 0.0);
                     self.instances_scratch
                         .push(monorok_rhi_vk::GpuRtMeshInstance {
                             mesh_index: mesh_slot,
-                            material_index: r.material_slot.min(max_mat),
+                            material_index: mat_idx,
                             custom_id: e.index.saturating_add(1),
+                            cast_shadows: r.cast_shadows,
+                            force_opaque,
                             transform_3x4: [
                                 [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
                                 [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],

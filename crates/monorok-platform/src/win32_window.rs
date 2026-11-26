@@ -49,6 +49,7 @@ mod imp {
 
     const WM_DESTROY: Uint = 0x0002;
     const WM_SIZE: Uint = 0x0005;
+    const WM_KILLFOCUS: Uint = 0x0008;
     const WM_CLOSE: Uint = 0x0010;
     const WM_QUIT: Uint = 0x0012;
     const WM_SETCURSOR: Uint = 0x0020;
@@ -66,6 +67,8 @@ mod imp {
     const WM_MBUTTONDOWN: Uint = 0x0207;
     const WM_MBUTTONUP: Uint = 0x0208;
     const WM_MOUSEWHEEL: Uint = 0x020A;
+    const WM_XBUTTONDOWN: Uint = 0x020B;
+    const WM_XBUTTONUP: Uint = 0x020C;
     const WM_MOUSELEAVE: Uint = 0x02A3;
     const WM_DPICHANGED: Uint = 0x02E0;
 
@@ -279,6 +282,7 @@ mod imp {
         MouseUp(MouseButton),
         MouseDelta(f32, f32),
         MouseWheel(f32),
+        ReleaseAll,
     }
 
     fn decode_mouse_lparam(l_param: Lparam) -> (f32, f32) {
@@ -302,7 +306,9 @@ mod imp {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn map_vk_to_keycode(vk: usize) -> Option<KeyCode> {
+    fn map_vk_to_keycode(vk: usize, l_param: Lparam) -> Option<KeyCode> {
+        let scancode = ((l_param as usize) >> 16) & 0xFF;
+        let extended = ((l_param as usize) & (1 << 24)) != 0;
         match vk {
             0x41 => Some(KeyCode::KeyA),
             0x42 => Some(KeyCode::KeyB),
@@ -330,16 +336,31 @@ mod imp {
             0x58 => Some(KeyCode::KeyX),
             0x59 => Some(KeyCode::KeyY),
             0x5A => Some(KeyCode::KeyZ),
-            0x30 | 0x60 => Some(KeyCode::Digit0),
-            0x31 | 0x61 => Some(KeyCode::Digit1),
-            0x32 | 0x62 => Some(KeyCode::Digit2),
-            0x33 | 0x63 => Some(KeyCode::Digit3),
-            0x34 | 0x64 => Some(KeyCode::Digit4),
-            0x35 | 0x65 => Some(KeyCode::Digit5),
-            0x36 | 0x66 => Some(KeyCode::Digit6),
-            0x37 | 0x67 => Some(KeyCode::Digit7),
-            0x38 | 0x68 => Some(KeyCode::Digit8),
-            0x39 | 0x69 => Some(KeyCode::Digit9),
+            0x30 => Some(KeyCode::Digit0),
+            0x31 => Some(KeyCode::Digit1),
+            0x32 => Some(KeyCode::Digit2),
+            0x33 => Some(KeyCode::Digit3),
+            0x34 => Some(KeyCode::Digit4),
+            0x35 => Some(KeyCode::Digit5),
+            0x36 => Some(KeyCode::Digit6),
+            0x37 => Some(KeyCode::Digit7),
+            0x38 => Some(KeyCode::Digit8),
+            0x39 => Some(KeyCode::Digit9),
+            0x60 => Some(KeyCode::Numpad0),
+            0x61 => Some(KeyCode::Numpad1),
+            0x62 => Some(KeyCode::Numpad2),
+            0x63 => Some(KeyCode::Numpad3),
+            0x64 => Some(KeyCode::Numpad4),
+            0x65 => Some(KeyCode::Numpad5),
+            0x66 => Some(KeyCode::Numpad6),
+            0x67 => Some(KeyCode::Numpad7),
+            0x68 => Some(KeyCode::Numpad8),
+            0x69 => Some(KeyCode::Numpad9),
+            0x6A => Some(KeyCode::NumpadMultiply),
+            0x6B => Some(KeyCode::NumpadAdd),
+            0x6D => Some(KeyCode::NumpadSubtract),
+            0x6E => Some(KeyCode::NumpadDecimal),
+            0x6F => Some(KeyCode::NumpadDivide),
             0x70 => Some(KeyCode::F1),
             0x71 => Some(KeyCode::F2),
             0x72 => Some(KeyCode::F3),
@@ -364,20 +385,48 @@ mod imp {
             0x2E => Some(KeyCode::Delete),
             0x08 => Some(KeyCode::Backspace),
             0x09 => Some(KeyCode::Tab),
-            0x0D => Some(KeyCode::Enter),
+            0x0D => Some(if extended {
+                KeyCode::NumpadEnter
+            } else {
+                KeyCode::Enter
+            }),
             0x20 => Some(KeyCode::Space),
-            0x10 | 0xA0 => Some(KeyCode::ShiftLeft),
+            0x10 => Some(if scancode == 0x36 {
+                KeyCode::ShiftRight
+            } else {
+                KeyCode::ShiftLeft
+            }),
+            0xA0 => Some(KeyCode::ShiftLeft),
             0xA1 => Some(KeyCode::ShiftRight),
-            0x11 | 0xA2 => Some(KeyCode::ControlLeft),
+            0x11 => Some(if extended {
+                KeyCode::ControlRight
+            } else {
+                KeyCode::ControlLeft
+            }),
+            0xA2 => Some(KeyCode::ControlLeft),
             0xA3 => Some(KeyCode::ControlRight),
-            0x12 | 0xA4 => Some(KeyCode::AltLeft),
+            0x12 => Some(if extended {
+                KeyCode::AltRight
+            } else {
+                KeyCode::AltLeft
+            }),
+            0xA4 => Some(KeyCode::AltLeft),
             0xA5 => Some(KeyCode::AltRight),
-            0xBD | 0x6D => Some(KeyCode::Minus),
-            0xBB | 0x6B => Some(KeyCode::Equal),
-            0xDB => Some(KeyCode::BracketLeft),
-            0xDD => Some(KeyCode::BracketRight),
-            0xBF | 0x6F => Some(KeyCode::Slash),
+            0x13 => Some(KeyCode::Pause),
+            0x14 => Some(KeyCode::CapsLock),
+            0x90 => Some(KeyCode::NumLock),
+            0x91 => Some(KeyCode::ScrollLock),
+            0xBA => Some(KeyCode::Semicolon),
+            0xBB => Some(KeyCode::Equal),
+            0xBC => Some(KeyCode::Comma),
+            0xBD => Some(KeyCode::Minus),
+            0xBE => Some(KeyCode::Period),
+            0xBF => Some(KeyCode::Slash),
             0xC0 => Some(KeyCode::Backquote),
+            0xDB => Some(KeyCode::BracketLeft),
+            0xDC => Some(KeyCode::Backslash),
+            0xDD => Some(KeyCode::BracketRight),
+            0xDE => Some(KeyCode::Quote),
             0x1B => Some(KeyCode::Escape),
             _ => None,
         }
@@ -493,14 +542,18 @@ mod imp {
                         return 1;
                     }
                 }
+                WM_KILLFOCUS => {
+                    state.events.push(QueuedEvent::ReleaseAll);
+                    return 0;
+                }
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    if let Some(kc) = map_vk_to_keycode(w_param) {
+                    if let Some(kc) = map_vk_to_keycode(w_param, l_param) {
                         state.events.push(QueuedEvent::KeyDown(kc));
                     }
                     return 0;
                 }
                 WM_KEYUP | WM_SYSKEYUP => {
-                    if let Some(kc) = map_vk_to_keycode(w_param) {
+                    if let Some(kc) = map_vk_to_keycode(w_param, l_param) {
                         state.events.push(QueuedEvent::KeyUp(kc));
                     }
                     return 0;
@@ -571,6 +624,26 @@ mod imp {
                 WM_MBUTTONUP => {
                     state.events.push(QueuedEvent::MouseUp(MouseButton::Middle));
                     return 0;
+                }
+                WM_XBUTTONDOWN => {
+                    let xbtn = (w_param >> 16) & 0xFFFF;
+                    let mb = if xbtn == 2 {
+                        MouseButton::Forward
+                    } else {
+                        MouseButton::Back
+                    };
+                    state.events.push(QueuedEvent::MouseDown(mb));
+                    return 1;
+                }
+                WM_XBUTTONUP => {
+                    let xbtn = (w_param >> 16) & 0xFFFF;
+                    let mb = if xbtn == 2 {
+                        MouseButton::Forward
+                    } else {
+                        MouseButton::Back
+                    };
+                    state.events.push(QueuedEvent::MouseUp(mb));
+                    return 1;
                 }
                 WM_MOUSEWHEEL => {
                     let wheel_delta = ((w_param >> 16) & 0xFFFF) as i16;
@@ -1047,6 +1120,7 @@ mod imp {
                     QueuedEvent::MouseUp(b) => out_input.release_mouse_button(b),
                     QueuedEvent::MouseDelta(dx, dy) => out_input.add_mouse_delta(dx, dy),
                     QueuedEvent::MouseWheel(w) => out_input.add_mouse_wheel(w),
+                    QueuedEvent::ReleaseAll => out_input.release_all_held(),
                 }
             }
             self.xinput.poll_first_connected(out_input);
