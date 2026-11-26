@@ -130,10 +130,13 @@ impl GpuUiQuadCmd {
     }
 }
 
-/// Encodes `GpuUiQuadCmd` slices into packed little-endian bytes without `unsafe` (`SHD-004`).
-#[must_use]
-pub fn encode_ui_quads_bytes(quads: &[GpuUiQuadCmd]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(quads.len() * 64);
+/// Encodes `GpuUiQuadCmd` slices into caller-owned reusable `out` bytes without reallocating (`SHD-004`).
+pub fn encode_ui_quads_bytes_into(quads: &[GpuUiQuadCmd], out: &mut Vec<u8>) {
+    out.clear();
+    let needed = quads.len() * 64;
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
     for q in quads {
         for arr in [q.rect_px, q.fill_rgba, q.border_rgba, q.corner_border_pad] {
             for f in arr {
@@ -141,13 +144,23 @@ pub fn encode_ui_quads_bytes(quads: &[GpuUiQuadCmd]) -> Vec<u8> {
             }
         }
     }
+}
+
+/// Encodes `GpuUiQuadCmd` slices into packed little-endian bytes without `unsafe` (`SHD-004`).
+#[must_use]
+pub fn encode_ui_quads_bytes(quads: &[GpuUiQuadCmd]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(quads.len() * 64);
+    encode_ui_quads_bytes_into(quads, &mut out);
     out
 }
 
-/// Encodes `GpuMsdfGlyphCmd` slices into packed little-endian bytes without `unsafe` (`SHD-004`).
-#[must_use]
-pub fn encode_msdf_glyphs_bytes(glyphs: &[GpuMsdfGlyphCmd]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(glyphs.len() * 48);
+/// Encodes `GpuMsdfGlyphCmd` slices into caller-owned reusable `out` bytes without reallocating (`SHD-004`).
+pub fn encode_msdf_glyphs_bytes_into(glyphs: &[GpuMsdfGlyphCmd], out: &mut Vec<u8>) {
+    out.clear();
+    let needed = glyphs.len() * 48;
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
     for g in glyphs {
         for arr in [g.rect_px, g.uv_rect, g.color_rgba] {
             for f in arr {
@@ -155,6 +168,13 @@ pub fn encode_msdf_glyphs_bytes(glyphs: &[GpuMsdfGlyphCmd]) -> Vec<u8> {
             }
         }
     }
+}
+
+/// Encodes `GpuMsdfGlyphCmd` slices into packed little-endian bytes without `unsafe` (`SHD-004`).
+#[must_use]
+pub fn encode_msdf_glyphs_bytes(glyphs: &[GpuMsdfGlyphCmd]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(glyphs.len() * 48);
+    encode_msdf_glyphs_bytes_into(glyphs, &mut out);
     out
 }
 
@@ -171,27 +191,26 @@ impl MsdfGlyphAtlas {
     }
 }
 
-/// Compiles a laid-out [`UiTree`] and [`MsdfGlyphAtlas`] into GPU quad and MSDF glyph batches.
-#[must_use]
-pub fn build_ui_gpu_batches(
+/// Appends GPU quad and MSDF glyph batches for a laid-out [`UiTree`] directly into reusable buffers
+/// without cloning `AccessSemanticNode` strings or allocating temporary `Vec`s.
+pub fn append_ui_gpu_batches_into(
     ui: &UiTree,
     atlas: &MsdfGlyphAtlas,
     hovered_node: Option<UiNodeId>,
-) -> (Vec<GpuUiQuadCmd>, Vec<GpuMsdfGlyphCmd>) {
-    let mut quads = Vec::new();
-    let mut glyphs = Vec::new();
-
-    for node in ui.export_accessibility_tree() {
-        if node.id.0 == 0
-            || node.label.starts_with("Viewport3D")
-            || node.label.starts_with("StudioMainWorkspace")
-            || node.bounds.width < 1.0
-            || node.bounds.height < 1.0
+    quads: &mut Vec<GpuUiQuadCmd>,
+    glyphs: &mut Vec<GpuMsdfGlyphCmd>,
+) {
+    for (id, role, label, bounds, _focusable) in ui.iter_semantic_nodes() {
+        if id.0 == 0
+            || label.starts_with("Viewport3D")
+            || label.starts_with("StudioMainWorkspace")
+            || bounds.width < 1.0
+            || bounds.height < 1.0
         {
             continue;
         }
-        let is_hovered = hovered_node == Some(node.id);
-        let fill_rgba = match (node.role, is_hovered) {
+        let is_hovered = hovered_node == Some(id);
+        let fill_rgba = match (role, is_hovered) {
             (AccessRole::Button, true) => [0.22, 0.36, 0.56, 0.94],
             (AccessRole::Button, false) => [0.13, 0.20, 0.31, 0.88],
             (AccessRole::Slider, true) => [0.14, 0.22, 0.34, 0.92],
@@ -201,33 +220,28 @@ pub fn build_ui_gpu_batches(
         };
         let border_rgba = if is_hovered {
             [0.95, 0.45, 0.16, 1.0]
-        } else if node.role == AccessRole::Heading {
+        } else if role == AccessRole::Heading {
             [0.38, 0.64, 0.92, 0.98]
         } else {
             [0.24, 0.42, 0.64, 0.92]
         };
         quads.push(GpuUiQuadCmd {
-            rect_px: [
-                node.bounds.x,
-                node.bounds.y,
-                node.bounds.width,
-                node.bounds.height,
-            ],
+            rect_px: [bounds.x, bounds.y, bounds.width, bounds.height],
             fill_rgba,
             border_rgba,
             corner_border_pad: [4.0, 1.25, 0.0, 0.0],
         });
 
-        if node.label.is_empty() {
+        if label.is_empty() {
             continue;
         }
 
-        let glyph_h = (node.bounds.height - 8.0).clamp(10.0, 18.0);
-        let mut cursor_x = node.bounds.x + 8.0;
-        let glyph_y = node.bounds.y + (node.bounds.height - glyph_h) * 0.5;
-        let max_x = node.bounds.x + node.bounds.width - 6.0;
+        let glyph_h = (bounds.height - 8.0).clamp(10.0, 18.0);
+        let mut cursor_x = bounds.x + 8.0;
+        let glyph_y = bounds.y + (bounds.height - glyph_h) * 0.5;
+        let max_x = bounds.x + bounds.width - 6.0;
 
-        for ch in node.label.chars() {
+        for ch in label.chars() {
             if cursor_x + glyph_h * 0.6 > max_x {
                 break;
             }
@@ -254,6 +268,17 @@ pub fn build_ui_gpu_batches(
             }
         }
     }
+}
 
+/// Compiles a laid-out [`UiTree`] and [`MsdfGlyphAtlas`] into GPU quad and MSDF glyph batches.
+#[must_use]
+pub fn build_ui_gpu_batches(
+    ui: &UiTree,
+    atlas: &MsdfGlyphAtlas,
+    hovered_node: Option<UiNodeId>,
+) -> (Vec<GpuUiQuadCmd>, Vec<GpuMsdfGlyphCmd>) {
+    let mut quads = Vec::new();
+    let mut glyphs = Vec::new();
+    append_ui_gpu_batches_into(ui, atlas, hovered_node, &mut quads, &mut glyphs);
     (quads, glyphs)
 }

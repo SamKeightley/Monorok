@@ -179,8 +179,9 @@ fn default_app_actions() -> ActionMap {
     actions
 }
 
-/// Singleton `World` resource allowing Bevy-style [`Plugin`] systems to control OS cursor lock/visibility,
-/// borderless fullscreen, window title, clean shutdown, and PNG screenshot capture.
+/// Singleton `World` resource shared by [`crate::EngineContext`] and Bevy-style [`Plugin`] systems
+/// to control OS cursor lock/visibility, borderless fullscreen, window title, clean shutdown,
+/// and PNG screenshot capture.
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct WindowHostControl {
@@ -205,8 +206,38 @@ impl Default for WindowHostControl {
     }
 }
 
+impl WindowHostControl {
+    pub fn set_window_title(&mut self, title: impl Into<String>) {
+        self.pending_window_title = Some(title.into());
+    }
+
+    pub fn request_quit(&mut self) {
+        self.quit_requested = true;
+    }
+
+    pub fn request_screenshot(&mut self, path: impl Into<std::path::PathBuf>) {
+        self.pending_screenshot = Some(path.into());
+    }
+
+    pub(crate) fn sync_to_window(
+        &mut self,
+        window: &mut monorok_platform::Win32Window,
+        alt_enter_toggled: bool,
+    ) {
+        if alt_enter_toggled {
+            self.borderless_fullscreen = !self.borderless_fullscreen;
+        }
+        window.set_cursor_locked(self.cursor_locked);
+        window.set_cursor_visible(self.cursor_visible);
+        window.set_borderless_fullscreen(self.borderless_fullscreen);
+        if let Some(new_title) = self.pending_window_title.take() {
+            window.set_title(&new_title);
+        }
+    }
+}
+
 /// Composable application builder assembling [`Plugin`]s, resources, states, assets, UI, and systems
-/// with full `Engine::run_app_windowed` AAAA rendering parity (`ENT-009`, `D-014`).
+/// with full `Engine::run_app_windowed` AAAA rendering and audio parity (`ENT-009`, `D-014`).
 #[derive(Debug)]
 pub struct AppBuilder {
     pub world: World,
@@ -234,6 +265,8 @@ impl AppBuilder {
     pub fn new() -> Self {
         let mut world = World::new();
         world.insert_resource(WindowHostControl::default());
+        #[cfg(feature = "audio")]
+        world.insert_resource(crate::audio_bridge::AudioHostQueue::default());
         Self {
             world,
             schedule: FrameSchedule::new(),

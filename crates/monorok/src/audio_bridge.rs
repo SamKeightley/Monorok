@@ -2,8 +2,8 @@
 //!
 //! Synchronizes `World::audio_emitters` (3D `Transform`, `Velocity` Doppler, custom [`AudioClipBinding`],
 //! Top-K multi-path `AcousticPortalGraph` diffraction + `stereo_spread`, and 3D Pinna HRTF),
-//! casts 6 local listener geometry rays into `JoltWorld` for dynamic early reflections & Sabine `RT60`,
-//! automatically synthesizes 3D modal collision audio from `JoltWorld::collision_events()`,
+//! casts 6 local listener geometry rays into `PhysicsWorld` for dynamic early reflections & Sabine `RT60`,
+//! automatically synthesizes 3D modal collision audio from `PhysicsWorld::collision_events()`,
 //! manages crossfaded looping `Music`/`Ambient` streams, and pushes lock-free stereo blocks into
 //! [`monorok_platform::SpscSampleRing`].
 
@@ -83,6 +83,195 @@ pub enum LoopStreamCmd {
     },
 }
 
+/// Shared host audio command queue embedded in [`crate::EngineContext`] (`Game` loop) and inserted
+/// as a `World` resource in [`crate::AppBuilder`] (`Plugin` systems), providing identical 2D/3D SFX,
+/// WAV/OGG asset loading, crossfaded Music/Ambient loops, bus gains, `ReverbZone3D`s, and
+/// `AcousticPortal` control across both API styles (`AUD-002`..`AUD-010`).
+#[derive(Clone, Debug)]
+pub struct AudioHostQueue {
+    pending_clips: Vec<Vec<f32>>,
+    next_clip_id: u16,
+    pending_one_shots: Vec<OneShotAudioCmd>,
+    pending_loop_cmds: Vec<LoopStreamCmd>,
+    pending_bus_gains: Vec<(AudioBus, f32)>,
+    pending_reverb_zones: Vec<ReverbZone3D>,
+    pending_clear_reverb_zones: bool,
+    pending_portals: Option<Vec<monorok_audio::AcousticPortal>>,
+    pending_portal_toggles: Vec<(u16, bool)>,
+}
+
+impl Default for AudioHostQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioHostQueue {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending_clips: Vec::new(),
+            next_clip_id: BUILTIN_AUDIO_CLIP_COUNT,
+            pending_one_shots: Vec::new(),
+            pending_loop_cmds: Vec::new(),
+            pending_bus_gains: Vec::new(),
+            pending_reverb_zones: Vec::new(),
+            pending_clear_reverb_zones: false,
+            pending_portals: None,
+            pending_portal_toggles: Vec::new(),
+        }
+    }
+
+    /// Registers a mono 48 kHz PCM clip for playback via [`Self::play_sfx_2d`] / [`Self::play_sfx_3d`].
+    pub fn register_pcm_48k(&mut self, mono_pcm: Vec<f32>) -> AudioClipId {
+        let id = AudioClipId(self.next_clip_id);
+        self.next_clip_id = self.next_clip_id.saturating_add(1);
+        self.pending_clips.push(mono_pcm);
+        id
+    }
+
+    /// Decodes any `8/16/24/32-bit PCM` or `IEEE float` `.wav` file, resamples to 48 kHz mono,
+    /// and queues it for registration in [`LiveAudioBridge`] (`AST-001`, `AUD-004`).
+    ///
+    /// # Errors
+    /// Returns [`monorok_assets::AssetError`] if `.wav` parsing fails.
+    #[cfg(feature = "assets")]
+    pub fn load_wav_bytes(
+        &mut self,
+        wav_bytes: &[u8],
+    ) -> Result<AudioClipId, monorok_assets::AssetError> {
+        let wav = monorok_assets::decode_wav_any(wav_bytes)?;
+        Ok(self.register_pcm_48k(monorok_assets::downmix_and_resample_mono(&wav, 48_000)))
+    }
+
+    /// Decodes an `OggS` audio stream, resamples to 48 kHz mono, and queues it (`AUD-004`).
+    ///
+    /// # Errors
+    /// Returns [`monorok_assets::AssetError`] if `.ogg` decoding or CRC-32 validation fails.
+    #[cfg(feature = "assets")]
+    pub fn load_ogg_bytes(
+        &mut self,
+        ogg_bytes: &[u8],
+    ) -> Result<AudioClipId, monorok_assets::AssetError> {
+        let wav = monorok_assets::decode_ogg_audio(ogg_bytes)?;
+        Ok(self.register_pcm_48k(monorok_assets::downmix_and_resample_mono(&wav, 48_000)))
+    }
+
+    pub fn play_sfx_2d(&mut self, clip: AudioClipId, gain_db: f32) {
+        self.pending_one_shots.push(OneShotAudioCmd {
+            clip,
+            bus: AudioBus::Sfx,
+            gain_db,
+            pitch: 1.0,
+            spatial_3d: None,
+        });
+    }
+
+    pub fn play_sfx_3d(&mut self, clip: AudioClipId, position: Vec3, velocity: Vec3, gain_db: f32) {
+        self.play_sfx_3d_pitched(clip, position, velocity, gain_db, 1.0);
+    }
+
+    pub fn play_sfx_3d_pitched(
+        &mut self,
+        clip: AudioClipId,
+        position: Vec3,
+        velocity: Vec3,
+        gain_db: f32,
+        pitch: f32,
+    ) {
+        self.pending_one_shots.push(OneShotAudioCmd {
+            clip,
+            bus: AudioBus::Sfx,
+            gain_db,
+            pitch,
+            spatial_3d: Some((position, velocity)),
+        });
+    }
+
+    pub fn play_music_loop(&mut self, clip: AudioClipId, gain_db: f32, crossfade_sec: f32) {
+        self.pending_loop_cmds.push(LoopStreamCmd::Play {
+            bus: AudioBus::Music,
+            clip,
+            target_gain_db: gain_db,
+            crossfade_sec,
+        });
+    }
+
+    pub fn stop_music(&mut self, fade_out_sec: f32) {
+        self.pending_loop_cmds.push(LoopStreamCmd::Stop {
+            bus: AudioBus::Music,
+            fade_out_sec,
+        });
+    }
+
+    pub fn play_ambient_loop(&mut self, clip: AudioClipId, gain_db: f32, crossfade_sec: f32) {
+        self.pending_loop_cmds.push(LoopStreamCmd::Play {
+            bus: AudioBus::Ambient,
+            clip,
+            target_gain_db: gain_db,
+            crossfade_sec,
+        });
+    }
+
+    pub fn stop_ambient(&mut self, fade_out_sec: f32) {
+        self.pending_loop_cmds.push(LoopStreamCmd::Stop {
+            bus: AudioBus::Ambient,
+            fade_out_sec,
+        });
+    }
+
+    pub fn set_bus_gain_db(&mut self, bus: AudioBus, gain_db: f32) {
+        self.pending_bus_gains.push((bus, gain_db));
+    }
+
+    pub fn add_reverb_zone(&mut self, zone: ReverbZone3D) {
+        self.pending_reverb_zones.push(zone);
+    }
+
+    pub fn clear_reverb_zones(&mut self) {
+        self.pending_reverb_zones.clear();
+        self.pending_clear_reverb_zones = true;
+    }
+
+    pub fn set_acoustic_portals(&mut self, portals: Vec<monorok_audio::AcousticPortal>) {
+        self.pending_portal_toggles.clear();
+        self.pending_portals = Some(portals);
+    }
+
+    pub fn set_acoustic_portal_open(&mut self, portal_id: u16, open: bool) {
+        self.pending_portal_toggles.push((portal_id, open));
+    }
+
+    /// Drains all queued clips, bus gains, reverb zones, portals, loops, and one-shot commands into `live_audio`.
+    pub fn flush_into(&mut self, live_audio: &mut LiveAudioBridge) {
+        for pcm in self.pending_clips.drain(..) {
+            let _ = live_audio.register_mono_clip(pcm);
+        }
+        for (bus, db) in self.pending_bus_gains.drain(..) {
+            live_audio.graph.set_bus_gain_db(bus, db);
+        }
+        if self.pending_clear_reverb_zones {
+            live_audio.reverb_zones.clear();
+            self.pending_clear_reverb_zones = false;
+        }
+        for zone in self.pending_reverb_zones.drain(..) {
+            live_audio.reverb_zones.push(zone);
+        }
+        if let Some(portals) = self.pending_portals.take() {
+            live_audio.portal_graph = AcousticPortalGraph::from_portals(portals);
+        }
+        for (pid, open) in self.pending_portal_toggles.drain(..) {
+            let _ = live_audio.portal_graph.set_portal_open(pid, open);
+        }
+        for lcmd in self.pending_loop_cmds.drain(..) {
+            live_audio.queue_loop_cmd(lcmd);
+        }
+        for cmd in self.pending_one_shots.drain(..) {
+            live_audio.queue_one_shot(cmd);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FadingLoopVoice {
     slot: usize,
@@ -134,6 +323,7 @@ pub struct LiveAudioBridge {
     loop_cmd_queue: Vec<LoopStreamCmd>,
     active_loops: Vec<FadingLoopVoice>,
     emitter_slots: BTreeMap<Entity, usize>,
+    stale_entities_scratch: Vec<Entity>,
     stereo_scratch: Vec<f32>,
     sample_rate: f32,
     samples_pushed_total: u64,
@@ -198,6 +388,7 @@ impl LiveAudioBridge {
             loop_cmd_queue: Vec::new(),
             active_loops: Vec::new(),
             emitter_slots: BTreeMap::new(),
+            stale_entities_scratch: Vec::new(),
             stereo_scratch: vec![0.0; 4800 * 2],
             sample_rate: sr,
             samples_pushed_total: 0,
@@ -425,7 +616,7 @@ impl LiveAudioBridge {
     }
 
     /// Synchronizes ECS 3D emitters, crossfaded `Music`/`Ambient` loops, 6-ray geometry reverb,
-    /// `ReverbZone3D`s, coupled `JoltWorld` modal impacts, one-shot SFX, and `ScriptSfxEvent`s,
+    /// `ReverbZone3D`s, coupled `PhysicsWorld` modal impacts, one-shot SFX, and `ScriptSfxEvent`s,
     /// mixes one frame's stereo block, and pushes into `ring` (`AUD-005`, `AUD-010`).
     #[allow(clippy::too_many_lines)]
     pub fn step_and_push_to_ring(
@@ -470,8 +661,8 @@ impl LiveAudioBridge {
 
         #[cfg(feature = "physics")]
         let has_physics_probe =
-            if let Some(jolt) = world.resource::<monorok_physics::PhysicsWorld>() {
-                self.probe_room_and_coupled_impacts(jolt, camera_eye, right, fwd, up);
+            if let Some(physics) = world.resource::<monorok_physics::PhysicsWorld>() {
+                self.probe_room_and_coupled_impacts(physics, camera_eye, right, fwd, up);
                 true
             } else {
                 false
@@ -520,15 +711,15 @@ impl LiveAudioBridge {
         // 0. Advance crossfaded `Music` and `Ambient` looping channels.
         self.process_loop_fades(dt_sec);
 
-        // Retire voices whose ECS `AudioEmitter` entity was despawned.
-        let mut stale_entities = Vec::new();
+        // Retire voices whose ECS `AudioEmitter` entity was despawned without allocating.
+        self.stale_entities_scratch.clear();
         for (&ent, &slot) in &self.emitter_slots {
             if world.audio_emitters.get(ent).is_none() {
                 self.graph.stop_voice(slot);
-                stale_entities.push(ent);
+                self.stale_entities_scratch.push(ent);
             }
         }
-        for ent in stale_entities {
+        for ent in self.stale_entities_scratch.drain(..) {
             self.emitter_slots.remove(&ent);
         }
 
@@ -545,13 +736,14 @@ impl LiveAudioBridge {
 
             #[cfg(feature = "physics")]
             let (apparent_pos, obstruction, cutoff_hz, dry_gain, rev_send, spread) =
-                if let Some(jolt) = world.resource::<monorok_physics::PhysicsWorld>() {
+                if let Some(physics) = world.resource::<monorok_physics::PhysicsWorld>() {
                     let prop =
                         self.portal_graph
                             .solve_propagation(camera_eye, right, pos, |o, d| {
                                 let delta = d - o;
                                 let dist = delta.length();
-                                dist > 0.06 && jolt.cast_ray(o, delta / dist, dist - 0.03).is_some()
+                                dist > 0.06
+                                    && physics.cast_ray(o, delta / dist, dist - 0.03).is_some()
                             });
                     let obs = if emitter.occluded {
                         prop.direct_obstruction.max(0.85)
@@ -641,7 +833,7 @@ impl LiveAudioBridge {
             match cmd.spatial_3d {
                 Some((p, v)) => {
                     #[cfg(feature = "physics")]
-                    let (app_pos, obs, fc, dg, rsend, spread, delay_ms) = if let Some(jolt) =
+                    let (app_pos, obs, fc, dg, rsend, spread, delay_ms) = if let Some(physics) =
                         world.resource::<monorok_physics::PhysicsWorld>()
                     {
                         let prop =
@@ -650,7 +842,7 @@ impl LiveAudioBridge {
                                     let delta = d - o;
                                     let dist = delta.length();
                                     dist > 0.06
-                                        && jolt.cast_ray(o, delta / dist, dist - 0.03).is_some()
+                                        && physics.cast_ray(o, delta / dist, dist - 0.03).is_some()
                                 });
                         (
                             prop.apparent_position,
@@ -726,9 +918,7 @@ impl LiveAudioBridge {
         // 3. Drain one-shot `ScriptSfxEvent`s emitted by Luau / C# scripts (`SCR-002`, `AUD-002`).
         #[cfg(feature = "scripting")]
         if let Some(sfx_events) = world.events.channel_mut::<monorok_script::ScriptSfxEvent>() {
-            let pending: Vec<monorok_script::ScriptSfxEvent> = sfx_events.iter().copied().collect();
-            sfx_events.clear();
-            for ev in pending {
+            for &ev in sfx_events.iter() {
                 let bus = bus_from_id(ev.bus_id);
                 let clip_id = u16::from(bus == AudioBus::Voice);
                 let _ = self.graph.spawn_voice(SpatialVoiceDesc {
@@ -741,15 +931,15 @@ impl LiveAudioBridge {
                     ..SpatialVoiceDesc::default()
                 });
             }
+            sfx_events.clear();
         }
 
-        // 4. Mix stereo render block over all registered clips and push lock-free into `ring`.
+        // 4. Mix stereo render block over all registered clips without allocating `Vec<&[f32]>`.
         let frames = ((self.sample_rate * dt_sec.clamp(0.002, 0.050)).round() as usize)
             .clamp(64, self.stereo_scratch.len() / 2);
         let sample_len = frames * 2;
-        let clip_refs: Vec<&[f32]> = self.sfx_bank.iter().map(Vec::as_slice).collect();
         self.graph
-            .render_stereo_block(&clip_refs, &mut self.stereo_scratch[..sample_len]);
+            .render_stereo_block(&self.sfx_bank, &mut self.stereo_scratch[..sample_len]);
         let pushed = ring.push_samples(&self.stereo_scratch[..sample_len]);
         self.samples_pushed_total += pushed as u64;
         pushed
@@ -766,8 +956,8 @@ mod tests {
         let mut world = World::new();
         #[cfg(feature = "physics")]
         {
-            let mut jolt = monorok_physics::PhysicsWorld::new();
-            let _wall = jolt.add_body(monorok_physics::RigidBodyDesc {
+            let mut physics = monorok_physics::PhysicsWorld::new();
+            let _wall = physics.add_body(monorok_physics::RigidBodyDesc {
                 position: Vec3::new(0.0, 1.5, -3.0),
                 velocity: Vec3::ZERO,
                 half_extents: Vec3::new(4.0, 4.0, 0.3),
@@ -775,7 +965,7 @@ mod tests {
                 restitution: 0.1,
                 friction: 0.8,
             });
-            world.insert_resource(jolt);
+            world.insert_resource(physics);
         }
 
         let mut bridge = LiveAudioBridge::default();

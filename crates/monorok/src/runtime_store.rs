@@ -1190,6 +1190,15 @@ pub struct WindowedPersistentGpuCache {
     pipeline: Option<monorok_rhi_vk::VulkanAaaaPipeline>,
     mesh_id_to_slot: BTreeMap<u32, u32>,
     tex_slot_to_tile: Vec<u32>,
+    instances_scratch: Vec<monorok_rhi_vk::GpuRtMeshInstance>,
+    lights_scratch: Vec<monorok_rhi_vk::GpuAaaaPunctualLight>,
+    stamps_scratch: Vec<monorok_rhi_vk::GpuPhysicsSurfaceStamp>,
+    #[cfg(feature = "ui")]
+    ui_quads_scratch: Vec<monorok_ui::GpuUiQuadCmd>,
+    #[cfg(feature = "ui")]
+    ui_glyphs_scratch: Vec<monorok_ui::GpuMsdfGlyphCmd>,
+    ui_quads_bytes_scratch: Vec<u8>,
+    ui_glyphs_bytes_scratch: Vec<u8>,
     prev_view_proj: Option<monorok_core::Mat4>,
     built_generation: u64,
     built_extent: (u32, u32),
@@ -1281,6 +1290,15 @@ impl WindowedPersistentGpuCache {
             pipeline: None,
             mesh_id_to_slot: BTreeMap::new(),
             tex_slot_to_tile: Vec::new(),
+            instances_scratch: Vec::with_capacity(256),
+            lights_scratch: Vec::with_capacity(32),
+            stamps_scratch: Vec::with_capacity(32),
+            #[cfg(feature = "ui")]
+            ui_quads_scratch: Vec::with_capacity(256),
+            #[cfg(feature = "ui")]
+            ui_glyphs_scratch: Vec::with_capacity(1024),
+            ui_quads_bytes_scratch: Vec::with_capacity(256 * 64),
+            ui_glyphs_bytes_scratch: Vec::with_capacity(1024 * 48),
             prev_view_proj: None,
             built_generation: 0,
             built_extent: (0, 0),
@@ -1439,7 +1457,7 @@ impl WindowedPersistentGpuCache {
         }
 
         let max_mat = (store.material_count().saturating_sub(1)) as u32;
-        let mut instances = Vec::new();
+        self.instances_scratch.clear();
         for (e, r) in world.renderables.iter() {
             if r.visible && !r.culled {
                 if let Some(tr) = world.transforms.get(e) {
@@ -1449,23 +1467,24 @@ impl WindowedPersistentGpuCache {
                         .get(&r.meshlet_asset_id)
                         .copied()
                         .unwrap_or(0);
-                    instances.push(monorok_rhi_vk::GpuRtMeshInstance {
-                        mesh_index: mesh_slot,
-                        material_index: r.material_slot.min(max_mat),
-                        custom_id: e.index.saturating_add(1),
-                        transform_3x4: [
-                            [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
-                            [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
-                            [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
-                        ],
-                    });
+                    self.instances_scratch
+                        .push(monorok_rhi_vk::GpuRtMeshInstance {
+                            mesh_index: mesh_slot,
+                            material_index: r.material_slot.min(max_mat),
+                            custom_id: e.index.saturating_add(1),
+                            transform_3x4: [
+                                [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
+                                [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
+                                [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
+                            ],
+                        });
                 }
             }
         }
         #[cfg(feature = "ui")]
-        let (ui_quad_count, ui_quads_bytes, ui_glyph_count, ui_glyphs_bytes) = {
-            let mut quads = Vec::new();
-            let mut glyphs = Vec::new();
+        let (ui_quad_count, ui_glyph_count) = {
+            self.ui_quads_scratch.clear();
+            self.ui_glyphs_scratch.clear();
             let tex_map = &self.tex_slot_to_tile;
             let resolve_tile = |tex_id: u32| -> f32 {
                 if tex_id == u32::MAX {
@@ -1486,43 +1505,53 @@ impl WindowedPersistentGpuCache {
                     height,
                     &self.msdf_atlas,
                     resolve_tile,
-                    &mut quads,
-                    &mut glyphs,
+                    &mut self.ui_quads_scratch,
+                    &mut self.ui_glyphs_scratch,
                 );
             }
             if let Some(sb) = sprite_batcher {
                 let _ = sb.build_batches();
                 for s in sb.sorted_sprites() {
-                    quads.push(monorok_ui::GpuUiQuadCmd::textured_sprite(
-                        [s.position.x, s.position.y, s.size.x, s.size.y],
-                        [s.uv_min.x, s.uv_min.y, s.uv_max.x, s.uv_max.y],
-                        [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
-                        resolve_tile(s.atlas_texture_id),
-                    ));
+                    self.ui_quads_scratch
+                        .push(monorok_ui::GpuUiQuadCmd::textured_sprite(
+                            [s.position.x, s.position.y, s.size.x, s.size.y],
+                            [s.uv_min.x, s.uv_min.y, s.uv_max.x, s.uv_max.y],
+                            [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
+                            resolve_tile(s.atlas_texture_id),
+                        ));
                 }
                 sb.clear();
             }
             if let Some(ui) = ui_tree {
                 ui.compute_layout(width as f32, height as f32);
-                let (uq, ug) =
-                    monorok_ui::build_ui_gpu_batches(ui, &self.msdf_atlas, ui.focused_node());
-                quads.extend(uq);
-                glyphs.extend(ug);
+                monorok_ui::append_ui_gpu_batches_into(
+                    ui,
+                    &self.msdf_atlas,
+                    ui.focused_node(),
+                    &mut self.ui_quads_scratch,
+                    &mut self.ui_glyphs_scratch,
+                );
             }
-            let qc = quads.len() as u32;
-            let gc = glyphs.len() as u32;
-            (
-                qc,
-                monorok_ui::encode_ui_quads_bytes(&quads),
-                gc,
-                monorok_ui::encode_msdf_glyphs_bytes(&glyphs),
-            )
+            let qc = self.ui_quads_scratch.len() as u32;
+            let gc = self.ui_glyphs_scratch.len() as u32;
+            monorok_ui::encode_ui_quads_bytes_into(
+                &self.ui_quads_scratch,
+                &mut self.ui_quads_bytes_scratch,
+            );
+            monorok_ui::encode_msdf_glyphs_bytes_into(
+                &self.ui_glyphs_scratch,
+                &mut self.ui_glyphs_bytes_scratch,
+            );
+            (qc, gc)
         };
         #[cfg(not(feature = "ui"))]
-        let (ui_quad_count, ui_quads_bytes, ui_glyph_count, ui_glyphs_bytes) =
-            (0u32, Vec::new(), 0u32, Vec::new());
+        let (ui_quad_count, ui_glyph_count) = {
+            self.ui_quads_bytes_scratch.clear();
+            self.ui_glyphs_bytes_scratch.clear();
+            (0u32, 0u32)
+        };
 
-        if instances.is_empty()
+        if self.instances_scratch.is_empty()
             && ui_quad_count == 0
             && ui_glyph_count == 0
             && store.overlay_rgba8().is_none()
@@ -1530,33 +1559,35 @@ impl WindowedPersistentGpuCache {
             return AaaaFrameOutcome::Unavailable;
         }
 
-        // Gather dynamic ECS `PointLight` and `SpotLight` emitters for GPU ReSTIR DI & volumetrics!
-        let mut gpu_lights = Vec::with_capacity(world.point_lights.len() + world.spot_lights.len());
+        // Gather dynamic ECS `PointLight` and `SpotLight` emitters into reusable scratch for GPU ReSTIR DI & volumetrics!
+        self.lights_scratch.clear();
         for (e, pl) in world.point_lights.iter() {
             if let Some(tr) = world.transforms.get(e) {
-                gpu_lights.push(monorok_rhi_vk::GpuAaaaPunctualLight::point(
-                    tr.position,
-                    pl.color,
-                    pl.intensity_lumens,
-                    pl.range_m,
-                    pl.source_radius_m,
-                    pl.cast_shadows,
-                ));
+                self.lights_scratch
+                    .push(monorok_rhi_vk::GpuAaaaPunctualLight::point(
+                        tr.position,
+                        pl.color,
+                        pl.intensity_lumens,
+                        pl.range_m,
+                        pl.source_radius_m,
+                        pl.cast_shadows,
+                    ));
             }
         }
         for (e, sl) in world.spot_lights.iter() {
             if let Some(tr) = world.transforms.get(e) {
-                gpu_lights.push(monorok_rhi_vk::GpuAaaaPunctualLight::spot(
-                    tr.position,
-                    tr.forward(),
-                    sl.color,
-                    sl.intensity_lumens,
-                    sl.range_m,
-                    sl.inner_cone_rad,
-                    sl.outer_cone_rad,
-                    sl.source_radius_m,
-                    sl.cast_shadows,
-                ));
+                self.lights_scratch
+                    .push(monorok_rhi_vk::GpuAaaaPunctualLight::spot(
+                        tr.position,
+                        tr.forward(),
+                        sl.color,
+                        sl.intensity_lumens,
+                        sl.range_m,
+                        sl.inner_cone_rad,
+                        sl.outer_cone_rad,
+                        sl.source_radius_m,
+                        sl.cast_shadows,
+                    ));
             }
         }
 
@@ -1657,25 +1688,25 @@ impl WindowedPersistentGpuCache {
             counts_and_flags: [width, height, 0, flags],
         };
 
-        let gpu_stamps: Vec<monorok_rhi_vk::GpuPhysicsSurfaceStamp> = store
-            .surface_stamps()
-            .iter()
-            .map(|s| monorok_rhi_vk::GpuPhysicsSurfaceStamp {
-                pos_radius: [s.position.x, s.position.y, s.position.z, s.radius_m],
-                age_strength_kind: [
-                    s.age_sec,
-                    s.strength,
-                    if s.is_sonar_wavefront {
-                        2.0
-                    } else if s.is_snow_track {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    0.0,
-                ],
-            })
-            .collect();
+        self.stamps_scratch.clear();
+        for s in store.surface_stamps() {
+            self.stamps_scratch
+                .push(monorok_rhi_vk::GpuPhysicsSurfaceStamp {
+                    pos_radius: [s.position.x, s.position.y, s.position.z, s.radius_m],
+                    age_strength_kind: [
+                        s.age_sec,
+                        s.strength,
+                        if s.is_sonar_wavefront {
+                            2.0
+                        } else if s.is_snow_track {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        0.0,
+                    ],
+                });
+        }
 
         let overlay_rgba = store
             .overlay_rgba8()
@@ -1687,15 +1718,18 @@ impl WindowedPersistentGpuCache {
                 rgba8: &ov.rgba8,
             });
 
+        let Some(pipeline) = self.pipeline.as_mut() else {
+            return AaaaFrameOutcome::Unavailable;
+        };
         match pipeline.render_frame(&monorok_rhi_vk::AaaaFrameDesc {
             uniforms: &uniforms,
-            instances: &instances,
-            lights: &gpu_lights,
-            surface_stamps: &gpu_stamps,
+            instances: &self.instances_scratch,
+            lights: &self.lights_scratch,
+            surface_stamps: &self.stamps_scratch,
             ui_quad_count,
-            ui_quads_bytes: &ui_quads_bytes,
+            ui_quads_bytes: &self.ui_quads_bytes_scratch,
             ui_glyph_count,
-            ui_glyphs_bytes: &ui_glyphs_bytes,
+            ui_glyphs_bytes: &self.ui_glyphs_bytes_scratch,
             overlay_rgba,
             present_to_swapchain,
             readback_rgba,

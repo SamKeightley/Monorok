@@ -476,10 +476,10 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
     );
     let _ = adapt_exposure_ev100_temporal(6.0, 12.0, 3.5, 1.1, 1.0 / 60.0);
 
-    // Exercise v4.0 Direct Jolt Physics Port (`Dual BroadPhase`, `IslandBuilder`, `Compound`/`Cylinder`,
+    // Exercise v4.0+ `PhysicsWorld` (`Dual BroadPhase`, `IslandBuilder`, `Compound`/`Cylinder`,
     // `CharacterVirtual`, `VehicleConstraint` tracked tank, & `Ragdoll`)!
-    let mut jolt_v4 = PhysicsWorld::new();
-    let _ = jolt_v4.add_body(RigidBodyDesc {
+    let mut phys_v4 = PhysicsWorld::new();
+    let _ = phys_v4.add_body(RigidBodyDesc {
         position: Vec3::new(0.0, -1.0, 0.0),
         velocity: Vec3::ZERO,
         half_extents: Vec3::new(30.0, 1.0, 30.0),
@@ -487,7 +487,7 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
         restitution: 0.05,
         friction: 0.8,
     });
-    let hull_comp = jolt_v4.register_compound(vec![CompoundSubShape {
+    let hull_comp = phys_v4.register_compound(vec![CompoundSubShape {
         local_position: Vec3::ZERO,
         local_rotation: Quat::IDENTITY,
         shape: ColliderShape::Cylinder {
@@ -495,7 +495,7 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
             radius: 0.4,
         },
     }]);
-    let tank_ch = jolt_v4.add_shaped_body(
+    let tank_ch = phys_v4.add_shaped_body(
         RigidBodyDesc {
             position: Vec3::new(0.0, 1.0, 0.0),
             velocity: Vec3::ZERO,
@@ -519,7 +519,7 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
         ],
     );
     tank_v4.step(
-        &mut jolt_v4,
+        &mut phys_v4,
         &VehicleControlInput {
             forward_input: 1.0,
             right_input: 0.2,
@@ -528,15 +528,15 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
         1.0 / 60.0,
     );
     let _rag = Ragdoll::spawn(
-        &mut jolt_v4,
+        &mut phys_v4,
         &Ragdoll::humanoid_preset(),
         Vec3::new(6.0, 0.5, 0.0),
         Quat::IDENTITY,
         Vec3::ZERO,
     );
-    let _ = jolt_v4.step_deterministic_parallel(&monorok_core::JobPool::new(2), 1.0 / 60.0);
+    let _ = phys_v4.step_deterministic_parallel(&monorok_core::JobPool::new(2), 1.0 / 60.0);
     let _ = CharacterVirtual::default().extended_update(
-        &mut jolt_v4,
+        &mut phys_v4,
         Vec3::new(-4.0, 1.3, 0.0),
         Vec3::new(0.1, 0.0, 0.0),
         true,
@@ -676,8 +676,8 @@ fn seed_bastion_world_and_studio_pie() -> (World, Entity, DeterministicSchedule)
 }
 
 fn seed_bastion_physics() -> (PhysicsWorld, BodyHandle) {
-    let mut jolt = PhysicsWorld::new();
-    jolt.add_body(RigidBodyDesc {
+    let mut physics = PhysicsWorld::new();
+    physics.add_body(RigidBodyDesc {
         position: Vec3::new(0.0, -1.0, 0.0),
         velocity: Vec3::ZERO,
         half_extents: Vec3::new(50.0, 1.0, 50.0),
@@ -686,7 +686,7 @@ fn seed_bastion_physics() -> (PhysicsWorld, BodyHandle) {
         friction: 0.8,
     });
     // v2.0 BVH-accelerated TriMesh ramp + GJK/EPA ConvexHull relic + CCD projectile!
-    let ramp_mesh = jolt.register_trimesh(
+    let ramp_mesh = physics.register_trimesh(
         vec![
             Vec3::new(-4.0, 0.0, -10.0),
             Vec3::new(4.0, 0.0, -10.0),
@@ -695,7 +695,7 @@ fn seed_bastion_physics() -> (PhysicsWorld, BodyHandle) {
         ],
         &[0, 1, 2, 0, 2, 3],
     );
-    let _ramp = jolt.add_shaped_body(
+    let _ramp = physics.add_shaped_body(
         RigidBodyDesc {
             position: Vec3::ZERO,
             velocity: Vec3::ZERO,
@@ -706,13 +706,13 @@ fn seed_bastion_physics() -> (PhysicsWorld, BodyHandle) {
         },
         ramp_mesh,
     );
-    let relic_hull = jolt.register_convex_hull(vec![
+    let relic_hull = physics.register_convex_hull(vec![
         Vec3::new(-0.4, -0.4, -0.4),
         Vec3::new(0.4, -0.4, -0.4),
         Vec3::new(0.0, -0.4, 0.4),
         Vec3::new(0.0, 0.5, 0.0),
     ]);
-    let _relic = jolt.add_shaped_body(
+    let _relic = physics.add_shaped_body(
         RigidBodyDesc {
             position: Vec3::new(-3.0, 2.5, -4.0),
             velocity: Vec3::ZERO,
@@ -723,7 +723,7 @@ fn seed_bastion_physics() -> (PhysicsWorld, BodyHandle) {
         },
         relic_hull,
     );
-    let crate_body = jolt.add_body(RigidBodyDesc {
+    let crate_body = physics.add_body(RigidBodyDesc {
         position: Vec3::new(0.0, 5.0, -4.0),
         velocity: Vec3::new(1.5, 0.0, 0.0),
         half_extents: Vec3::new(0.6, 0.6, 0.6),
@@ -731,8 +731,8 @@ fn seed_bastion_physics() -> (PhysicsWorld, BodyHandle) {
         restitution: 0.25,
         friction: 0.65,
     });
-    jolt.set_body_ccd(crate_body, true);
-    (jolt, crate_body)
+    physics.set_body_ccd(crate_body, true);
+    (physics, crate_body)
 }
 
 fn build_bastion_anim_state_machine() -> (Skeleton, AnimStateMachine) {
@@ -784,17 +784,17 @@ fn build_bastion_anim_state_machine() -> (Skeleton, AnimStateMachine) {
 }
 
 fn update_bastion_spatial_audio(
-    jolt: &PhysicsWorld,
+    physics: &PhysicsWorld,
     crate_body: BodyHandle,
     player_pos: Vec3,
     audio_mixer: &mut SpatialAudioMixer,
 ) {
-    if let Some(crate_state) = jolt.body(crate_body) {
+    if let Some(crate_state) = physics.body(crate_body) {
         let (azimuth_deg, _atten) =
             spatialize_emitter_3d(player_pos, Vec3::X, crate_state.position, 0.08);
         audio_mixer.panner.set_azimuth(azimuth_deg);
         let ray_dir = crate_state.position - player_pos;
-        let occluded = jolt
+        let occluded = physics
             .cast_ray(player_pos, ray_dir, ray_dir.length())
             .is_some_and(|hit| hit.body != crate_body);
         audio_mixer
@@ -881,7 +881,7 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
     let (cooked_meshlets, dag_lod_nodes) = cook_bastion_pak_materials_and_high_end_dag();
     let a11y_ui_nodes = build_bastion_accessible_hud(cooked_meshlets);
     let (mut world, player_entity, mut schedule) = seed_bastion_world_and_studio_pie();
-    let (mut jolt, crate_body) = seed_bastion_physics();
+    let (mut physics, crate_body) = seed_bastion_physics();
     let controller = CharacterController::default();
 
     let mut luau_vm = init_director_vm(&mut world, &action_map.sample_frame(&raw_input, 0));
@@ -940,7 +940,7 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
             .entity(player_entity)
             .map_or(Vec3::ZERO, monorok_ecs::EntityView::position);
         let probe_pre =
-            controller.move_and_slide(&jolt, player_pos_pre, Vec3::new(0.0, -0.05, 0.0));
+            controller.move_and_slide(&physics, player_pos_pre, Vec3::new(0.0, -0.05, 0.0));
         coyote.update(probe_pre.grounded);
 
         if let Some(vel) = world.velocities.get_mut_tracked(player_entity, tick) {
@@ -962,12 +962,13 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
             .expect("director fixed_update succeeds");
 
         schedule.step(&mut world, dt);
-        let jolt_step = jolt.step_deterministic(dt);
+        let physics_step = physics.step_deterministic(dt);
 
         let player_pos = world
             .entity(player_entity)
             .map_or(Vec3::ZERO, monorok_ecs::EntityView::position);
-        let move_probe = controller.move_and_slide(&jolt, player_pos, Vec3::new(0.0, -0.05, 0.0));
+        let move_probe =
+            controller.move_and_slide(&physics, player_pos, Vec3::new(0.0, -0.05, 0.0));
         let (_knee, foot_ik) = solve_two_bone_ik_positions(
             move_probe.new_position,
             0.45,
@@ -1019,7 +1020,7 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
                 compute_multi_ray_obstruction(player_pos, Vec3::X, banner_chain[2], |o, d| {
                     let delta = d - o;
                     let len = delta.length();
-                    len > 0.05 && jolt.cast_ray(o, delta / len, len).is_some()
+                    len > 0.05 && physics.cast_ray(o, delta / len, len).is_some()
                 });
             let _ = spatial_graph.spawn_voice(SpatialVoiceDesc {
                 clip_id: 0,
@@ -1033,7 +1034,7 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
         }
         let sfx_refs: [&[f32]; 4] = [&sfx_bank[0], &sfx_bank[1], &sfx_bank[2], &sfx_bank[3]];
         spatial_graph.render_stereo_block(&sfx_refs, &mut stereo_block);
-        update_bastion_spatial_audio(&jolt, crate_body, player_pos, &mut audio_mixer);
+        update_bastion_spatial_audio(&physics, crate_body, player_pos, &mut audio_mixer);
         audio_mixer.process_mono_to_stereo(&mono_block, &mut stereo_block);
         extract_packet.extract_from_world(&world, clock.alpha());
         last_fence = frame_graph
@@ -1042,7 +1043,7 @@ pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary {
         clock.advance_single_tick();
 
         let mut digest = Fnv64Hasher::new();
-        for h in [world.state_hash(), jolt_step.state_hash] {
+        for h in [world.state_hash(), physics_step.state_hash] {
             digest.write_u64(h);
         }
         digest.write_vec3(foot_ik);
@@ -1136,7 +1137,7 @@ impl Game for InteractiveBastionWindow {
         let _ = ctx.ui_tree.add_child(
             UiNodeId(0),
             AccessRole::Heading,
-            "MONOROK V5 AAAA RT + RESTIR + GI + VOLUMETRICS",
+            "MONOROK V6.5 AAAA RT + RESTIR + GI + VOLUMETRICS",
             UiStyle {
                 fixed_width: Some(420.0),
                 fixed_height: Some(28.0),
@@ -1198,7 +1199,7 @@ fn main() {
         );
         let engine = Engine {
             window: WindowConfig {
-                title: "Monorok v6.0 — Interactive AAAA Renderer Showcase".to_string(),
+                title: "Monorok v6.5 — Interactive AAAA Renderer Showcase".to_string(),
                 width: 1600,
                 height: 900,
                 borderless_fullscreen: false,
@@ -1264,7 +1265,7 @@ fn main() {
     );
     println!("  Timeline semaphore    : {}", run_a.gpu_fence_value);
     println!(
-        "  World + Jolt FNV-1a   : 0x{:016X}",
+        "  World + Physics FNV-1a: 0x{:016X}",
         run_a.final_combined_digest
     );
     println!(

@@ -35,6 +35,165 @@ use std::marker::PhantomData;
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 
 // ============================================================================
+// Canonical Render & Atmospheric Mode Enums (`REN-004`, `REN-M08`, `REN-M09`)
+// ============================================================================
+
+/// Signature Monorok art-direction resolve mode applied atop hardware ray-traced lighting (`REN-M09`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ArtStyleMode {
+    /// Crisp zero-smear photorealistic ray-traced resolve.
+    #[default]
+    Physical = 0,
+    /// Anisotropic 4-sector Kuwahara painterly brushstroke resolve (*Kyprianidis et al. 2009*).
+    PainterlyKuwahara = 1,
+    /// Stylized cel-banded luminance + depth/normal ink outlines preserving real RT bounce & caustics.
+    PhysicalCelInk = 2,
+    /// 16-bit blue-noise ordered dither + dark-fantasy quantized palette.
+    RetroBlueNoiseDither = 3,
+}
+
+impl ArtStyleMode {
+    pub const ALL: [Self; 4] = [
+        Self::Physical,
+        Self::PainterlyKuwahara,
+        Self::PhysicalCelInk,
+        Self::RetroBlueNoiseDither,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Physical => "PHYSICAL RT",
+            Self::PainterlyKuwahara => "PAINTERLY OIL",
+            Self::PhysicalCelInk => "PHYSICAL CEL+INK",
+            Self::RetroBlueNoiseDither => "16-BIT DITHER",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Physical => Self::PainterlyKuwahara,
+            Self::PainterlyKuwahara => Self::PhysicalCelInk,
+            Self::PhysicalCelInk => Self::RetroBlueNoiseDither,
+            Self::RetroBlueNoiseDither => Self::Physical,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Physical => Self::RetroBlueNoiseDither,
+            Self::PainterlyKuwahara => Self::Physical,
+            Self::PhysicalCelInk => Self::PainterlyKuwahara,
+            Self::RetroBlueNoiseDither => Self::PhysicalCelInk,
+        }
+    }
+}
+
+/// Display tonemapping curve selected in post-processing and [`SceneEnvironment`](ArtStyleMode) (`REN-004`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DisplayTonemap {
+    /// Troy Sobotka `AgX` neutral filmic curve (preserves highlight hue without clipping).
+    AgxNeutral = 0,
+    /// `AgX` Punchy look transform (`1.22` contrast power + `1.25×` chroma saturation).
+    #[default]
+    AgxPunchy = 1,
+    /// Stephen Hill ACES-Fitted RRT + ODT curve.
+    AcesFitted = 2,
+}
+
+impl DisplayTonemap {
+    pub const ALL: [Self; 3] = [Self::AgxNeutral, Self::AgxPunchy, Self::AcesFitted];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AgxNeutral => "AGX NEUTRAL",
+            Self::AgxPunchy => "AGX PUNCHY",
+            Self::AcesFitted => "ACES FITTED",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::AgxNeutral => Self::AgxPunchy,
+            Self::AgxPunchy => Self::AcesFitted,
+            Self::AcesFitted => Self::AgxNeutral,
+        }
+    }
+}
+
+/// Dynamic procedural GPU weather & atmospheric preset packed into bits `6..=15` of
+/// `GpuAaaaFrameUniforms::counts_and_flags[3]` (`REN-M08`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WeatherMode {
+    #[default]
+    Clear = 0,
+    GoldenHour = 1,
+    OvercastFog = 2,
+    HeavyRain = 3,
+    Thunderstorm = 4,
+    SnowBlizzard = 5,
+}
+
+impl WeatherMode {
+    pub const ALL: [Self; 6] = [
+        Self::Clear,
+        Self::GoldenHour,
+        Self::OvercastFog,
+        Self::HeavyRain,
+        Self::Thunderstorm,
+        Self::SnowBlizzard,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "CLEAR SKY",
+            Self::GoldenHour => "GOLDEN HOUR",
+            Self::OvercastFog => "OVERCAST FOG",
+            Self::HeavyRain => "HEAVY RAIN",
+            Self::Thunderstorm => "THUNDERSTORM",
+            Self::SnowBlizzard => "SNOW BLIZZARD",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Clear => Self::GoldenHour,
+            Self::GoldenHour => Self::OvercastFog,
+            Self::OvercastFog => Self::HeavyRain,
+            Self::HeavyRain => Self::Thunderstorm,
+            Self::Thunderstorm => Self::SnowBlizzard,
+            Self::SnowBlizzard => Self::Clear,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Clear => Self::SnowBlizzard,
+            Self::GoldenHour => Self::Clear,
+            Self::OvercastFog => Self::GoldenHour,
+            Self::HeavyRain => Self::OvercastFog,
+            Self::Thunderstorm => Self::HeavyRain,
+            Self::SnowBlizzard => Self::Thunderstorm,
+        }
+    }
+
+    /// Packs `weatherMode` (`bits 6..=8`) and quantized `intensity` in `[0.0, 1.0]` (`bits 9..=15`).
+    #[must_use]
+    pub fn pack_flags(self, intensity: f32) -> u32 {
+        let mode_bits = (self as u32) & 0x7;
+        let int_7bit = ((intensity.clamp(0.0, 1.0) * 127.0).round() as u32) & 0x7F;
+        (mode_bits << 6) | (int_7bit << 9)
+    }
+}
+
+// ============================================================================
 // Fixed-Timestep Clock (`PLAT-005`, `PHY-003`)
 // ============================================================================
 

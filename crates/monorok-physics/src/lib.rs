@@ -1713,8 +1713,8 @@ impl PhysicsBackend for PhysicsWorld {
 mod tests {
     use super::*;
 
-    fn create_stack_world() -> JoltWorld {
-        let mut world = JoltWorld::new();
+    fn create_stack_world() -> PhysicsWorld {
+        let mut world = PhysicsWorld::new();
         world.add_body(RigidBodyDesc {
             position: Vec3::new(0.0, -1.0, 0.0),
             velocity: Vec3::ZERO,
@@ -1735,7 +1735,7 @@ mod tests {
     }
 
     #[test]
-    fn jolt_solver_is_bit_exact_and_coulomb_friction_decelerates_sliding_body() {
+    fn physics_solver_is_bit_exact_and_coulomb_friction_decelerates_sliding_body() {
         let mut a = create_stack_world();
         let mut b = create_stack_world();
 
@@ -1810,7 +1810,7 @@ mod tests {
             Vec3::new(2.0, 0.0, -2.0),
             Vec3::new(0.0, 0.0, 2.0),
         ];
-        let tri_hit = JoltWorld::cast_ray_trimesh(
+        let tri_hit = PhysicsWorld::cast_ray_trimesh(
             Vec3::new(0.0, 3.0, 0.0),
             -Vec3::Y,
             10.0,
@@ -1824,7 +1824,7 @@ mod tests {
 
     #[test]
     fn avian_6dof_torque_sensors_collision_events_spatial_filters_and_joints_work() {
-        let mut world = JoltWorld::new();
+        let mut world = PhysicsWorld::new();
         world.substeps = 4;
 
         let crate_body = world.add_body(RigidBodyDesc {
@@ -1970,7 +1970,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn bvh_broadphase_obb_sat_gjk_epa_trimesh_heightfield_ccd_and_stair_step_work() {
-        let mut world = JoltWorld::new();
+        let mut world = PhysicsWorld::new();
         // 1. Static ground + 5 rotated 45-degree OBB crates stacked with 4-point SAT + warm-starting!
         let _floor = world.add_body(RigidBodyDesc {
             position: Vec3::new(0.0, -1.0, 0.0),
@@ -2145,9 +2145,11 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn jolt_dual_bvh_parallel_islands_compound_cylinder_vehicle_ragdoll_and_character_virtual_work()
-    {
-        let mut world = JoltWorld::new();
+    fn dual_bvh_parallel_islands_compound_cylinder_vehicle_ragdoll_and_character_virtual_work() {
+        let mut world = PhysicsWorld::new();
+        // Verify `JoltWorld` compatibility alias remains an identical zero-cost alias for `PhysicsWorld`.
+        let compat_ref: &JoltWorld = &world;
+        assert_eq!(compat_ref.collision_events(), []);
         // 1. Static ground in `NonMoving` BVH is built ONCE across 40 simulation steps!
         let _floor = world.add_body(RigidBodyDesc {
             position: Vec3::new(0.0, -1.0, 0.0),

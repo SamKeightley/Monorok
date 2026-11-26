@@ -9,8 +9,9 @@ pub mod aaaa_types;
 pub mod heap;
 
 pub use aaaa_types::{
-    pack_material_optical_flags, AaaaArtStyleMode, GpuAaaaFrameUniforms, GpuAaaaMaterial,
-    GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, WeatherMode,
+    pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
+    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp,
+    WeatherMode,
 };
 pub use heap::{GpuHeapSubAllocator, GpuSubAllocation};
 

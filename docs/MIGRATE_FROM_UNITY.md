@@ -11,9 +11,11 @@ Monorok preserves Unity's approachable `GameObject` / `Prefab` / Inspector menta
 | C# Gameplay Scripts | `api/monorok_bindings.cs` (`MonorokWorld`, `MonorokInput`, `MonorokPhysics`, `MonorokAudio`) + `CSharpHostBridge` / `extern "C"` ABI, or typed Luau / Safe Rust |
 | `.prefab` + Property Overrides | `monorok_scene::Prefab` + `PrefabPropertyOverride` keyed by persistent 128-bit `StableId` |
 | `.unity` YAML Scene | Deterministic sorted-key `.mrks` text scene (cooked to zero-parse `.mrk` `SceneBinary`) |
-| Input System (`InputActionAsset`) | `ActionMap` + `ActionContextId` layers + `InputBuffer` + `CoyoteTimer` |
-| `Rigidbody` + `BoxCollider` + `Physics.Raycast` | `monorok-physics` 6-DOF `JoltWorld` + `PhysicsSyncBridge` + `physics.cast_ray` |
-| URP / HDRP | Unified `RenderTier::{Lite, Modern, HighEnd}` resolved automatically from `DeviceCapabilities` |
+| Input System (`InputActionAsset` / `Keyboard.current`) | `ActionMap` + `ctx.key_just_pressed(...)` / `ctx.wasd_or_arrows_2d()` + `InputBuffer` + `CoyoteTimer` |
+| `Rigidbody` + `BoxCollider` + `Physics.Raycast` | `monorok-physics` 6-DOF `PhysicsWorld` (`ctx.spawn_pbr_rigid_body`, `ctx.physics()`) + `physics.cast_ray` |
+| `CinemachineVirtualCamera` | `CameraRig3D` (`Orbit`, `FreeFly`, `FirstPerson`, `ThirdPerson`, `RtsPanZoom`) + `Camera2D::smooth_follow` |
+| `SpriteRenderer` / `Tilemap` / `Handles` | `Canvas2D` (`sprite`, `tilemap_layer`, SDF shapes/splines, MSDF `text`) + Pure-2D GPU fast-path |
+| URP / HDRP | Unified `RenderTier::{Lite, Modern, HighEnd}` + `VulkanAaaaPipeline` resolved from `DeviceCapabilities` |
 | AssetBundles / Addressables | Content-addressed `.mrk` containers + LZ4 `.mrkpak` archives + `AsyncStreamingQueue` |
 
 ## Calling Monorok from C# (`.NET 8+` / `NativeAOT`)

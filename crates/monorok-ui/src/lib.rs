@@ -11,8 +11,9 @@ pub mod tilemap;
 
 pub use canvas2d::{CameraCanvas2D, Canvas2D};
 pub use gpu_batch::{
-    build_ui_gpu_batches, encode_msdf_glyphs_bytes, encode_ui_quads_bytes, GpuMsdfGlyphCmd,
-    GpuUiPassUniforms, GpuUiQuadCmd,
+    append_ui_gpu_batches_into, build_ui_gpu_batches, encode_msdf_glyphs_bytes,
+    encode_msdf_glyphs_bytes_into, encode_ui_quads_bytes, encode_ui_quads_bytes_into,
+    GpuMsdfGlyphCmd, GpuUiPassUniforms, GpuUiQuadCmd,
 };
 pub use msdf::{
     build_default_msdf_atlas, color_contour_edges, sample_msdf_median, MsdfContour, MsdfGlyphAtlas,
@@ -412,8 +413,8 @@ impl UiTree {
         let idx = node_id.0 as usize;
         self.nodes[idx].computed = rect;
         let style = self.nodes[idx].style;
-        let children = self.nodes[idx].children.clone();
-        if children.is_empty() {
+        let child_len = self.nodes[idx].children.len();
+        if child_len == 0 {
             return;
         }
 
@@ -422,11 +423,12 @@ impl UiTree {
         let gap = style.gap * scale;
         let inner_w = (rect.width - 2.0 * pad).max(0.0);
         let inner_h = (rect.height - 2.0 * pad).max(0.0);
-        let total_gaps = gap * ((children.len() - 1) as f32);
+        let total_gaps = gap * ((child_len - 1) as f32);
 
         let mut fixed_sum = 0.0_f32;
         let mut grow_sum = 0.0_f32;
-        for &cid in &children {
+        for ci in 0..child_len {
+            let cid = self.nodes[idx].children[ci];
             let cs = self.nodes[cid.0 as usize].style;
             let fixed_main = match style.direction {
                 FlexDirection::Row => cs.fixed_width,
@@ -450,7 +452,8 @@ impl UiTree {
             FlexDirection::Column => rect.y + pad,
         };
 
-        for cid in children {
+        for ci in 0..child_len {
+            let cid = self.nodes[idx].children[ci];
             let cs = self.nodes[cid.0 as usize].style;
             let child_rect = match style.direction {
                 FlexDirection::Row => {
@@ -528,6 +531,15 @@ impl UiTree {
         };
         self.focused = Some(next);
         Some(next)
+    }
+
+    /// Iterates laid-out semantic widgets in place without cloning strings or allocating a `Vec`.
+    pub fn iter_semantic_nodes(
+        &self,
+    ) -> impl Iterator<Item = (UiNodeId, AccessRole, &str, ComputedRect, bool)> {
+        self.nodes
+            .iter()
+            .map(|n| (n.id, n.role, n.label.as_str(), n.computed, n.focusable))
     }
 
     /// Exports the `AccessKit`-compatible semantic widget list (`A11Y-002`).

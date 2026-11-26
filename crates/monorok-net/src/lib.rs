@@ -166,7 +166,7 @@ mod tests {
         }
 
         assert!(sess_a.total_rollbacks > 0 && sess_b.total_rollbacks > 0);
-        // Both peers MUST converge to the exact same 64-bit FNV-1a World + Jolt digest!
+        // Both peers MUST converge to the exact same 64-bit FNV-1a World + PhysicsWorld digest!
         let hash_a = combined_world_physics_digest(&w_a, &j_a);
         let hash_b = combined_world_physics_digest(&w_b, &j_b);
         assert_eq!(hash_a, hash_b);

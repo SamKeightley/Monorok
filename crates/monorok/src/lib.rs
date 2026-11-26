@@ -28,10 +28,11 @@ pub mod runtime_store;
 
 #[cfg(feature = "audio")]
 pub use audio_bridge::{
-    AudioClipBinding, AudioClipId, LiveAudioBridge, LoopStreamCmd, OneShotAudioCmd,
+    AudioClipBinding, AudioClipId, AudioHostQueue, LiveAudioBridge, LoopStreamCmd, OneShotAudioCmd,
     BUILTIN_AUDIO_CLIP_COUNT,
 };
 pub use monorok_core as core;
+pub use monorok_core::{ArtStyleMode, DisplayTonemap, WeatherMode};
 pub use monorok_ecs as ecs;
 pub use monorok_input as input;
 pub use monorok_platform as platform;
@@ -142,6 +143,8 @@ pub mod prelude {
         SceneEnvironment, State, StateMachine, SurfaceInteractionStamp, WeatherMode,
         WindowHostControl,
     };
+    #[cfg(feature = "audio")]
+    pub use crate::{AudioClipBinding, AudioClipId, AudioHostQueue};
     #[cfg(feature = "ai")]
     pub use monorok_ai::{
         AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, NavMesh,
@@ -173,128 +176,6 @@ pub mod prelude {
     pub use monorok_scene::{Prefab, Scene, SceneId, SceneManager};
     #[cfg(feature = "ui")]
     pub use monorok_ui::{CameraCanvas2D, Canvas2D};
-}
-
-/// Signature Monorok v6.0 Art-Direction Resolve Mode on [`SceneEnvironment`] (`REN-M09`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ArtStyleMode {
-    #[default]
-    Physical = 0,
-    PainterlyKuwahara = 1,
-    PhysicalCelInk = 2,
-    RetroBlueNoiseDither = 3,
-}
-
-impl ArtStyleMode {
-    pub const ALL: [Self; 4] = [
-        Self::Physical,
-        Self::PainterlyKuwahara,
-        Self::PhysicalCelInk,
-        Self::RetroBlueNoiseDither,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Physical => "PHYSICAL RT",
-            Self::PainterlyKuwahara => "PAINTERLY OIL",
-            Self::PhysicalCelInk => "PHYSICAL CEL+INK",
-            Self::RetroBlueNoiseDither => "16-BIT DITHER",
-        }
-    }
-
-    #[must_use]
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Physical => Self::PainterlyKuwahara,
-            Self::PainterlyKuwahara => Self::PhysicalCelInk,
-            Self::PhysicalCelInk => Self::RetroBlueNoiseDither,
-            Self::RetroBlueNoiseDither => Self::Physical,
-        }
-    }
-}
-
-/// Display tonemapping curve selected on [`SceneEnvironment`] (`REN-004`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DisplayTonemap {
-    AgxNeutral = 0,
-    #[default]
-    AgxPunchy = 1,
-    AcesFitted = 2,
-}
-
-impl DisplayTonemap {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AgxNeutral => "AGX NEUTRAL",
-            Self::AgxPunchy => "AGX PUNCHY",
-            Self::AcesFitted => "ACES FITTED",
-        }
-    }
-
-    #[must_use]
-    pub const fn next(self) -> Self {
-        match self {
-            Self::AgxNeutral => Self::AgxPunchy,
-            Self::AgxPunchy => Self::AcesFitted,
-            Self::AcesFitted => Self::AgxNeutral,
-        }
-    }
-}
-
-/// Dynamic procedural GPU weather & atmospheric preset on [`SceneEnvironment`] (`REN-M08`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WeatherMode {
-    #[default]
-    Clear = 0,
-    GoldenHour = 1,
-    OvercastFog = 2,
-    HeavyRain = 3,
-    Thunderstorm = 4,
-    SnowBlizzard = 5,
-}
-
-impl WeatherMode {
-    pub const ALL: [Self; 6] = [
-        Self::Clear,
-        Self::GoldenHour,
-        Self::OvercastFog,
-        Self::HeavyRain,
-        Self::Thunderstorm,
-        Self::SnowBlizzard,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Clear => "CLEAR SKY",
-            Self::GoldenHour => "GOLDEN HOUR",
-            Self::OvercastFog => "OVERCAST FOG",
-            Self::HeavyRain => "HEAVY RAIN",
-            Self::Thunderstorm => "THUNDERSTORM",
-            Self::SnowBlizzard => "SNOW BLIZZARD",
-        }
-    }
-
-    #[must_use]
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Clear => Self::GoldenHour,
-            Self::GoldenHour => Self::OvercastFog,
-            Self::OvercastFog => Self::HeavyRain,
-            Self::HeavyRain => Self::Thunderstorm,
-            Self::Thunderstorm => Self::SnowBlizzard,
-            Self::SnowBlizzard => Self::Clear,
-        }
-    }
-
-    #[must_use]
-    pub fn pack_flags(self, intensity: f32) -> u32 {
-        let mode_bits = (self as u32) & 0x7;
-        let int_7bit = ((intensity.clamp(0.0, 1.0) * 127.0).round() as u32) & 0x7F;
-        (mode_bits << 6) | (int_7bit << 9)
-    }
 }
 
 /// Complete AAAA camera, sunlight, physical volumetric atmosphere, live GPU weather, and cinematic
@@ -369,7 +250,6 @@ impl Default for SceneEnvironment {
 /// and optional [`monorok_ui::UiTree`] / [`monorok_ui::SpriteBatcher`], all of which remain
 /// directly accessible when dropping down a layer.
 #[derive(Debug)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct EngineContext {
     pub world: World,
     pub actions: ActionMap,
@@ -381,35 +261,14 @@ pub struct EngineContext {
     pub sprite_batcher: monorok_ui::SpriteBatcher,
     #[cfg(feature = "ui")]
     pub canvas_2d: monorok_ui::Canvas2D,
+    #[cfg(feature = "audio")]
+    pub audio: audio_bridge::AudioHostQueue,
+    pub window_control: WindowHostControl,
     current_input: DeterministicInputFrame,
     raw_input: RawInputState,
     window_extent: (u32, u32),
-    cursor_locked: bool,
-    cursor_visible: bool,
-    borderless_fullscreen: bool,
     #[cfg(feature = "physics")]
     auto_step_physics: bool,
-    pending_window_title: Option<String>,
-    quit_requested: bool,
-    pending_screenshot: Option<std::path::PathBuf>,
-    #[cfg(feature = "audio")]
-    pending_audio_clips: Vec<Vec<f32>>,
-    #[cfg(feature = "audio")]
-    next_audio_clip_id: u16,
-    #[cfg(feature = "audio")]
-    pending_one_shots: Vec<audio_bridge::OneShotAudioCmd>,
-    #[cfg(feature = "audio")]
-    pending_loop_cmds: Vec<audio_bridge::LoopStreamCmd>,
-    #[cfg(feature = "audio")]
-    pending_bus_gains: Vec<(monorok_audio::AudioBus, f32)>,
-    #[cfg(feature = "audio")]
-    pending_reverb_zones: Vec<monorok_audio::ReverbZone3D>,
-    #[cfg(feature = "audio")]
-    pending_clear_reverb_zones: bool,
-    #[cfg(feature = "audio")]
-    pending_portals: Option<Vec<monorok_audio::AcousticPortal>>,
-    #[cfg(feature = "audio")]
-    pending_portal_toggles: Vec<(u16, bool)>,
 }
 
 impl Default for EngineContext {
@@ -438,35 +297,14 @@ impl Default for EngineContext {
             sprite_batcher: monorok_ui::SpriteBatcher::default(),
             #[cfg(feature = "ui")]
             canvas_2d: monorok_ui::Canvas2D::new(),
+            #[cfg(feature = "audio")]
+            audio: audio_bridge::AudioHostQueue::default(),
+            window_control: WindowHostControl::default(),
             current_input,
             raw_input: raw,
             window_extent: (1280, 720),
-            cursor_locked: false,
-            cursor_visible: true,
-            borderless_fullscreen: false,
             #[cfg(feature = "physics")]
             auto_step_physics: false,
-            pending_window_title: None,
-            quit_requested: false,
-            pending_screenshot: None,
-            #[cfg(feature = "audio")]
-            pending_audio_clips: Vec::new(),
-            #[cfg(feature = "audio")]
-            next_audio_clip_id: audio_bridge::BUILTIN_AUDIO_CLIP_COUNT,
-            #[cfg(feature = "audio")]
-            pending_one_shots: Vec::new(),
-            #[cfg(feature = "audio")]
-            pending_loop_cmds: Vec::new(),
-            #[cfg(feature = "audio")]
-            pending_bus_gains: Vec::new(),
-            #[cfg(feature = "audio")]
-            pending_reverb_zones: Vec::new(),
-            #[cfg(feature = "audio")]
-            pending_clear_reverb_zones: false,
-            #[cfg(feature = "audio")]
-            pending_portals: None,
-            #[cfg(feature = "audio")]
-            pending_portal_toggles: Vec::new(),
         }
     }
 }
@@ -1186,47 +1024,47 @@ impl EngineContext {
 
     /// Confines and hides the OS cursor inside the active window (`FPS` / `6-DOF` spaceflight).
     pub fn set_cursor_locked(&mut self, locked: bool) {
-        self.cursor_locked = locked;
+        self.window_control.cursor_locked = locked;
     }
 
     #[must_use]
     pub const fn is_cursor_locked(&self) -> bool {
-        self.cursor_locked
+        self.window_control.cursor_locked
     }
 
     /// Shows or hides the OS cursor inside the client area without locking mouse movement (RTS/custom cursors).
     pub fn set_cursor_visible(&mut self, visible: bool) {
-        self.cursor_visible = visible;
+        self.window_control.cursor_visible = visible;
     }
 
     #[must_use]
     pub const fn is_cursor_visible(&self) -> bool {
-        self.cursor_visible
+        self.window_control.cursor_visible
     }
 
     /// Toggles borderless fullscreen mode at runtime (`Alt+Enter` is also handled automatically).
     pub fn set_borderless_fullscreen(&mut self, fullscreen: bool) {
-        self.borderless_fullscreen = fullscreen;
+        self.window_control.borderless_fullscreen = fullscreen;
     }
 
     #[must_use]
     pub const fn is_borderless_fullscreen(&self) -> bool {
-        self.borderless_fullscreen
+        self.window_control.borderless_fullscreen
     }
 
     /// Updates the OS window title bar on the next frame pump.
     pub fn set_window_title(&mut self, title: impl Into<String>) {
-        self.pending_window_title = Some(title.into());
+        self.window_control.set_window_title(title);
     }
 
     /// Cleanly terminates the active `run_windowed` loop at the end of the current frame.
     pub fn request_quit(&mut self) {
-        self.quit_requested = true;
+        self.window_control.request_quit();
     }
 
     /// Captures and saves the next rendered RGBA8 frame as a PNG image at `path`.
     pub fn request_screenshot(&mut self, path: impl Into<std::path::PathBuf>) {
-        self.pending_screenshot = Some(path.into());
+        self.window_control.request_screenshot(path);
     }
 
     /// Emits a coupled physics -> GPU surface interaction stamp (3D expanding water wave packet
@@ -1269,10 +1107,7 @@ impl EngineContext {
     /// Registers a mono 48 kHz PCM clip for playback via [`Self::play_sfx_2d`] / [`Self::play_sfx_3d`].
     #[cfg(feature = "audio")]
     pub fn register_audio_pcm_48k(&mut self, mono_pcm: Vec<f32>) -> audio_bridge::AudioClipId {
-        let id = audio_bridge::AudioClipId(self.next_audio_clip_id);
-        self.next_audio_clip_id = self.next_audio_clip_id.saturating_add(1);
-        self.pending_audio_clips.push(mono_pcm);
-        id
+        self.audio.register_pcm_48k(mono_pcm)
     }
 
     /// Decodes any `8/16/24/32-bit PCM` or `IEEE float` `.wav` file, resamples to 48 kHz mono,
@@ -1285,9 +1120,7 @@ impl EngineContext {
         &mut self,
         wav_bytes: &[u8],
     ) -> Result<audio_bridge::AudioClipId, monorok_assets::AssetError> {
-        let wav = monorok_assets::decode_wav_any(wav_bytes)?;
-        let mono_48k = monorok_assets::downmix_and_resample_mono(&wav, 48_000);
-        Ok(self.register_audio_pcm_48k(mono_48k))
+        self.audio.load_wav_bytes(wav_bytes)
     }
 
     /// Decodes an `OggS` audio stream, resamples to 48 kHz mono, and registers it (`AUD-004`).
@@ -1299,21 +1132,13 @@ impl EngineContext {
         &mut self,
         ogg_bytes: &[u8],
     ) -> Result<audio_bridge::AudioClipId, monorok_assets::AssetError> {
-        let wav = monorok_assets::decode_ogg_audio(ogg_bytes)?;
-        let mono_48k = monorok_assets::downmix_and_resample_mono(&wav, 48_000);
-        Ok(self.register_audio_pcm_48k(mono_48k))
+        self.audio.load_ogg_bytes(ogg_bytes)
     }
 
     /// Triggers a non-spatial 2D sound effect on `AudioBus::Sfx` (`UI`, `HUD`, `RTS` alerts).
     #[cfg(feature = "audio")]
     pub fn play_sfx_2d(&mut self, clip: audio_bridge::AudioClipId, gain_db: f32) {
-        self.pending_one_shots.push(audio_bridge::OneShotAudioCmd {
-            clip,
-            bus: monorok_audio::AudioBus::Sfx,
-            gain_db,
-            pitch: 1.0,
-            spatial_3d: None,
-        });
+        self.audio.play_sfx_2d(clip, gain_db);
     }
 
     /// Triggers a 3D spatialized sound effect with Woodworth ITD binaural panning & Doppler shift.
@@ -1325,7 +1150,7 @@ impl EngineContext {
         velocity: Vec3,
         gain_db: f32,
     ) {
-        self.play_sfx_3d_pitched(clip, position, velocity, gain_db, 1.0);
+        self.audio.play_sfx_3d(clip, position, velocity, gain_db);
     }
 
     /// Triggers a pitch-varied 3D spatialized sound effect with portal diffraction & speed-of-sound delay.
@@ -1338,13 +1163,8 @@ impl EngineContext {
         gain_db: f32,
         pitch: f32,
     ) {
-        self.pending_one_shots.push(audio_bridge::OneShotAudioCmd {
-            clip,
-            bus: monorok_audio::AudioBus::Sfx,
-            gain_db,
-            pitch,
-            spatial_3d: Some((position, velocity)),
-        });
+        self.audio
+            .play_sfx_3d_pitched(clip, position, velocity, gain_db, pitch);
     }
 
     /// Starts or crossfades a looping background soundtrack on `AudioBus::Music` (`AUD-002`).
@@ -1355,23 +1175,13 @@ impl EngineContext {
         gain_db: f32,
         crossfade_sec: f32,
     ) {
-        self.pending_loop_cmds
-            .push(audio_bridge::LoopStreamCmd::Play {
-                bus: monorok_audio::AudioBus::Music,
-                clip,
-                target_gain_db: gain_db,
-                crossfade_sec,
-            });
+        self.audio.play_music_loop(clip, gain_db, crossfade_sec);
     }
 
     /// Fades out and stops any active looping `AudioBus::Music` soundtrack (`AUD-002`).
     #[cfg(feature = "audio")]
     pub fn stop_music(&mut self, fade_out_sec: f32) {
-        self.pending_loop_cmds
-            .push(audio_bridge::LoopStreamCmd::Stop {
-                bus: monorok_audio::AudioBus::Music,
-                fade_out_sec,
-            });
+        self.audio.stop_music(fade_out_sec);
     }
 
     /// Starts or crossfades a looping environmental bed on `AudioBus::Ambient` (`AUD-002`).
@@ -1382,55 +1192,43 @@ impl EngineContext {
         gain_db: f32,
         crossfade_sec: f32,
     ) {
-        self.pending_loop_cmds
-            .push(audio_bridge::LoopStreamCmd::Play {
-                bus: monorok_audio::AudioBus::Ambient,
-                clip,
-                target_gain_db: gain_db,
-                crossfade_sec,
-            });
+        self.audio.play_ambient_loop(clip, gain_db, crossfade_sec);
     }
 
     /// Fades out and stops any active looping `AudioBus::Ambient` bed (`AUD-002`).
     #[cfg(feature = "audio")]
     pub fn stop_ambient(&mut self, fade_out_sec: f32) {
-        self.pending_loop_cmds
-            .push(audio_bridge::LoopStreamCmd::Stop {
-                bus: monorok_audio::AudioBus::Ambient,
-                fade_out_sec,
-            });
+        self.audio.stop_ambient(fade_out_sec);
     }
 
     /// Adjusts submix bus gain (`Master`, `Music`, `Sfx`, `Voice`, `Ambient`) in decibels (`AUD-002`).
     #[cfg(feature = "audio")]
     pub fn set_bus_gain_db(&mut self, bus: monorok_audio::AudioBus, gain_db: f32) {
-        self.pending_bus_gains.push((bus, gain_db));
+        self.audio.set_bus_gain_db(bus, gain_db);
     }
 
     /// Registers a 3D acoustic [`monorok_audio::ReverbZone3D`] volume (`Daggerfall` dungeons, `Noolith` rooms).
     #[cfg(feature = "audio")]
     pub fn add_reverb_zone(&mut self, zone: monorok_audio::ReverbZone3D) {
-        self.pending_reverb_zones.push(zone);
+        self.audio.add_reverb_zone(zone);
     }
 
     /// Clears all active [`monorok_audio::ReverbZone3D`] volumes when unloading/switching scenes.
     #[cfg(feature = "audio")]
     pub fn clear_reverb_zones(&mut self) {
-        self.pending_reverb_zones.clear();
-        self.pending_clear_reverb_zones = true;
+        self.audio.clear_reverb_zones();
     }
 
     /// Replaces the active level's 3D tunnel/doorway [`monorok_audio::AcousticPortal`] graph (`AUD-009`).
     #[cfg(feature = "audio")]
     pub fn set_acoustic_portals(&mut self, portals: Vec<monorok_audio::AcousticPortal>) {
-        self.pending_portal_toggles.clear();
-        self.pending_portals = Some(portals);
+        self.audio.set_acoustic_portals(portals);
     }
 
     /// Opens or closes an [`monorok_audio::AcousticPortal`] live (e.g. a sliding bulkhead/blast door!).
     #[cfg(feature = "audio")]
     pub fn set_acoustic_portal_open(&mut self, portal_id: u16, open: bool) {
-        self.pending_portal_toggles.push((portal_id, open));
+        self.audio.set_acoustic_portal_open(portal_id, open);
     }
 }
 
@@ -1551,7 +1349,10 @@ impl Engine {
             .add_system(PhysicsIntegrationSystem)
             .add_system(RenderCullAndSortSystem::default());
         let mut ctx = EngineContext {
-            borderless_fullscreen: self.window.borderless_fullscreen,
+            window_control: WindowHostControl {
+                borderless_fullscreen: self.window.borderless_fullscreen,
+                ..WindowHostControl::default()
+            },
             window_extent: (self.window.width, self.window.height),
             ..EngineContext::default()
         };
@@ -1584,6 +1385,8 @@ impl Engine {
         max_frames: Option<u64>,
     ) -> Result<EngineRunSummary, String> {
         app.world.init_resource::<WindowHostControl>();
+        #[cfg(feature = "audio")]
+        app.world.init_resource::<audio_bridge::AudioHostQueue>();
         if let Some(ctrl) = app.world.resource_mut::<WindowHostControl>() {
             ctrl.borderless_fullscreen = self.window.borderless_fullscreen;
         }
@@ -1814,7 +1617,7 @@ struct GameHostSession<G: Game> {
 
 impl<G: Game> WindowedHostSession for GameHostSession<G> {
     fn quit_requested(&self) -> bool {
-        self.ctx.quit_requested
+        self.ctx.window_control.quit_requested
     }
 
     fn step_frame(
@@ -1881,15 +1684,9 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
     }
 
     fn sync_window(&mut self, window: &mut Win32Window, alt_enter_toggled: bool) {
-        if alt_enter_toggled {
-            self.ctx.borderless_fullscreen = !self.ctx.borderless_fullscreen;
-        }
-        window.set_cursor_locked(self.ctx.cursor_locked);
-        window.set_cursor_visible(self.ctx.cursor_visible);
-        window.set_borderless_fullscreen(self.ctx.borderless_fullscreen);
-        if let Some(new_title) = self.ctx.pending_window_title.take() {
-            window.set_title(&new_title);
-        }
+        self.ctx
+            .window_control
+            .sync_to_window(window, alt_enter_toggled);
     }
 
     #[cfg(feature = "audio")]
@@ -1899,31 +1696,7 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
         frame_dt: f32,
         audio_ring: &monorok_platform::SpscSampleRing,
     ) {
-        for pcm in self.ctx.pending_audio_clips.drain(..) {
-            let _ = live_audio.register_mono_clip(pcm);
-        }
-        for (bus, db) in self.ctx.pending_bus_gains.drain(..) {
-            live_audio.graph.set_bus_gain_db(bus, db);
-        }
-        if self.ctx.pending_clear_reverb_zones {
-            live_audio.reverb_zones.clear();
-            self.ctx.pending_clear_reverb_zones = false;
-        }
-        for zone in self.ctx.pending_reverb_zones.drain(..) {
-            live_audio.reverb_zones.push(zone);
-        }
-        if let Some(portals) = self.ctx.pending_portals.take() {
-            live_audio.portal_graph = monorok_audio::AcousticPortalGraph::from_portals(portals);
-        }
-        for (pid, open) in self.ctx.pending_portal_toggles.drain(..) {
-            let _ = live_audio.portal_graph.set_portal_open(pid, open);
-        }
-        for lcmd in self.ctx.pending_loop_cmds.drain(..) {
-            live_audio.queue_loop_cmd(lcmd);
-        }
-        for cmd in self.ctx.pending_one_shots.drain(..) {
-            live_audio.queue_one_shot(cmd);
-        }
+        self.ctx.audio.flush_into(live_audio);
         let _ = live_audio.step_and_push_to_ring(
             &mut self.ctx.world,
             self.ctx.environment.camera_eye,
@@ -1934,7 +1707,7 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
     }
 
     fn take_screenshot_request(&mut self) -> Option<std::path::PathBuf> {
-        self.ctx.pending_screenshot.take()
+        self.ctx.window_control.pending_screenshot.take()
     }
 
     #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
@@ -2039,15 +1812,7 @@ impl WindowedHostSession for AppHostSession<'_> {
 
     fn sync_window(&mut self, window: &mut Win32Window, alt_enter_toggled: bool) {
         if let Some(ctrl) = self.app.world.resource_mut::<WindowHostControl>() {
-            if alt_enter_toggled {
-                ctrl.borderless_fullscreen = !ctrl.borderless_fullscreen;
-            }
-            window.set_cursor_locked(ctrl.cursor_locked);
-            window.set_cursor_visible(ctrl.cursor_visible);
-            window.set_borderless_fullscreen(ctrl.borderless_fullscreen);
-            if let Some(new_title) = ctrl.pending_window_title.take() {
-                window.set_title(&new_title);
-            }
+            ctrl.sync_to_window(window, alt_enter_toggled);
         }
     }
 
@@ -2058,6 +1823,13 @@ impl WindowedHostSession for AppHostSession<'_> {
         frame_dt: f32,
         audio_ring: &monorok_platform::SpscSampleRing,
     ) {
+        if let Some(queue) = self
+            .app
+            .world
+            .resource_mut::<audio_bridge::AudioHostQueue>()
+        {
+            queue.flush_into(live_audio);
+        }
         let _ = live_audio.step_and_push_to_ring(
             &mut self.app.world,
             self.app.environment.camera_eye,
@@ -2478,16 +2250,48 @@ mod tests {
                     2,
                 );
                 assert_eq!(drawn, 1);
+
+                // Verify `Canvas2D::with_camera` + `CameraCanvas2D::tilemap_layer` integration!
+                let cam2d = Camera2D::new(Vec2::ZERO, Vec2::new(640.0, 360.0), 1.0);
+                let mut drawn_on_canvas = 0;
+                ctx.canvas_2d.with_camera(&cam2d, |view| {
+                    drawn_on_canvas = view.tilemap_layer(
+                        &tmap,
+                        monorok_ui::TilemapProjection::IsometricDiamond,
+                        Vec2::new(32.0, 16.0),
+                        Vec2::new(1280.0, 720.0),
+                        0.0,
+                        2,
+                        2,
+                    );
+                });
+                assert_eq!(drawn_on_canvas, 1);
+                assert!(!ctx.canvas_2d.is_empty());
+            }
+
+            #[cfg(feature = "audio")]
+            if let Some(aq) = app.world.resource_mut::<AudioHostQueue>() {
+                aq.play_sfx_2d(AudioClipId::CHIME_PING, -6.0);
+                aq.play_music_loop(AudioClipId::WARM_PAD_LOOP, -12.0, 0.25);
             }
 
             let win_summary = Engine::default()
                 .run_app_windowed(&mut app, false, Some(2))
                 .unwrap();
             assert_eq!(win_summary.frames_rendered, 2);
-            // Verify `run_app_windowed` injected live `RawInputState` & `DeterministicInputFrame` resources!
+            // Verify `run_app_windowed` injected live `RawInputState`, `DeterministicInputFrame`,
+            // `WindowHostControl`, and `AudioHostQueue` resources!
             assert!(app.world.resource::<RawInputState>().is_some());
             assert!(app.world.resource::<DeterministicInputFrame>().is_some());
+            assert!(app.world.resource::<WindowHostControl>().is_some());
+            #[cfg(feature = "audio")]
+            assert!(app.world.resource::<AudioHostQueue>().is_some());
         }
+        // Verify canonical render enums share identical types across `monorok` and `monorok_core`.
+        let style: monorok_core::ArtStyleMode = ArtStyleMode::PhysicalCelInk;
+        assert_eq!(style.next().prev(), style);
+        let weather: monorok_core::WeatherMode = WeatherMode::SnowBlizzard;
+        assert_eq!(weather.next().prev(), weather);
         assert!(engine_shaders_dir()
             .join("aaaa_pbr_gi_post.slang")
             .is_file());

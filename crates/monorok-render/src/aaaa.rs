@@ -2,23 +2,15 @@
 //! atmosphere & god-ray configuration, and 16-byte-aligned `#[repr(C, align(16))]` GPU structs
 //! matching `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`, `REN-M03`, `REN-M07`, `REN-M08`, `REN-H02`..`REN-H06`).
 
+pub use monorok_core::{
+    ArtStyleMode, ArtStyleMode as AaaaArtStyleMode, DisplayTonemap,
+    DisplayTonemap as AaaaTonemapMode, WeatherMode,
+};
 use monorok_core::{Mat4, Vec3};
 pub use monorok_rhi::{
-    pack_material_optical_flags, AaaaArtStyleMode, GpuAaaaFrameUniforms, GpuAaaaMaterial,
-    GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, WeatherMode,
+    pack_material_optical_flags, GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight,
+    GpuPhysicsSurfaceStamp,
 };
-
-/// Display tonemapping curve selected in [`AaaaPostProcessConfig`] (`REN-004`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AaaaTonemapMode {
-    /// Troy Sobotka `AgX` neutral filmic curve (preserves highlight hue without clipping).
-    #[default]
-    AgxNeutral = 0,
-    /// `AgX` Punchy look transform (`1.22` contrast power + `1.25×` chroma saturation).
-    AgxPunchy = 1,
-    /// Stephen Hill ACES-Fitted RRT + ODT curve.
-    AcesFitted = 2,
-}
 
 /// Physical Rayleigh/Mie atmosphere, procedural GPU weather, & ray-marched volumetric fog configuration (`REN-M08`).
 #[derive(Clone, Copy, Debug, PartialEq)]
