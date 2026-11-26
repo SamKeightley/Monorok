@@ -34,7 +34,7 @@ struct GpuAaaaFrameUniforms
     float4 postParams0;           // x = bloomIntensity, y = chromaticAberration, z = vignetteIntensity, w = filmGrain
     float4 postParams1;           // x = focusDistanceM, y = apertureCocScale, z = motionBlurStrength, w = tonemapMode + artStyle*4
     float4 fogColorStart;         // xyz = linearFogColor (< 0 on x = auto sky horizon), w = fogStartM
-    float4 colorGradeParams;      // x = fogEndM (0 = disabled), y = contrast, z = saturation, w = pad
+    float4 colorGradeParams;      // x = fogEndM (0 = disabled), y = contrast, z = saturation, w = ambientGiBoost
     uint4 countsAndFlags;         // x = width, y = height, z = lightCount10 | (stampCount6 << 10) | (frameIdx << 16), w = flags16 | (atlasTilePx << 16)
 };
 
@@ -216,8 +216,8 @@ float3 evalPhysicalSky(
         sunsetFactor = max(sunsetFactor, 0.75 * weatherInt);
     }
 
-    float3 zenithBase = lerp(float3(0.055, 0.185, 0.56), float3(0.09, 0.10, 0.26), sunsetFactor);
-    float3 horizonBase = lerp(float3(0.35, 0.52, 0.80), float3(0.95, 0.44, 0.16), sunsetFactor);
+    float3 zenithBase = lerp(float3(0.055, 0.185, 0.56), float3(0.14, 0.17, 0.36), sunsetFactor);
+    float3 horizonBase = lerp(float3(0.35, 0.52, 0.80), float3(0.92, 0.46, 0.20), sunsetFactor);
     float3 groundBounce = float3(0.06, 0.055, 0.05) * max(0.0, -cosTheta);
     float3 sky = lerp(zenithBase, horizonBase, rayleighT) + groundBounce;
 
@@ -1734,10 +1734,11 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             }
 
             float3 giSampleIrr = float3(0.0, 0.0, 0.0);
+            float giAo = 1.0;
             if (rqGi.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
                 float giHitT = rqGi.CommittedRayT();
-                float contactAo = clamp(0.28 + 0.72 * smoothstep(0.0, 3.2, giHitT), 0.28, 1.0);
+                giAo = clamp(0.28 + 0.72 * smoothstep(0.0, 3.2, giHitT), 0.28, 1.0);
                 float3 bouncePos = rayOriginBias + giDir * giHitT;
                 uint bInst = rqGi.CommittedInstanceID();
                 uint bPrim = rqGi.CommittedPrimitiveIndex();
@@ -1755,11 +1756,22 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 uint bCell = hashCascadedSharcCell(bouncePos, bnWorld, camEye, rand01(rngSeed) - 0.5);
                 float4 cachedBounce = gRadianceCache[bCell];
                 float3 bounceDirect = bMat.emissiveMetallic.xyz + bAlbedo * max(0.0, dot(bnWorld, toSun)) * sunColor * (sunScale * 0.25);
-                giSampleIrr = ((cachedBounce.w > 0.5) ? lerp(bounceDirect, cachedBounce.xyz, 0.80) : bounceDirect) * contactAo;
+                giSampleIrr = ((cachedBounce.w > 0.5) ? lerp(bounceDirect, cachedBounce.xyz, 0.80) : bounceDirect) * giAo;
             }
             else
             {
-                giSampleIrr = evalPhysicalSky(giDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec) * 0.55;
+                giSampleIrr = evalPhysicalSky(giDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec) * 0.90;
+            }
+            float hemiBoost = u.colorGradeParams.w;
+            if (hemiBoost > 0.001)
+            {
+                float hemiUp = 0.42 + 0.58 * clamp(nWorld.y * 0.5 + 0.5, 0.0, 1.0);
+                float3 skyZenith = evalPhysicalSky(
+                    normalize(float3(toSun.x * 0.15, 0.85, toSun.z * 0.15)),
+                    toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec
+                );
+                float3 ambTint = lerp(float3(0.26, 0.29, 0.35) * skyIntensity, skyZenith, 0.50);
+                giSampleIrr += ambTint * (hemiBoost * hemiUp * giAo);
             }
 
             // Binder et al. tangent-plane jittered + cascade-dithered SHARC lookup (eliminates discrete cell & cascade boundaries!)
@@ -2489,7 +2501,10 @@ void csAaaaSvgfTemporalAndCinematicPost(
     float gradeSaturation = (u.colorGradeParams.y > 0.01) ? u.colorGradeParams.z : 1.0;
     if (abs(gradeContrast - 1.0) > 1e-3)
     {
-        srgb = clamp(float3(0.5, 0.5, 0.5) + (srgb - float3(0.5, 0.5, 0.5)) * gradeContrast, 0.0, 1.0);
+        float3 cPow = float3(gradeContrast, gradeContrast, gradeContrast);
+        float3 lo = 0.5 * pow(max(srgb * 2.0, float3(1e-5, 1e-5, 1e-5)), cPow);
+        float3 hi = float3(1.0, 1.0, 1.0) - 0.5 * pow(max((float3(1.0, 1.0, 1.0) - srgb) * 2.0, float3(1e-5, 1e-5, 1e-5)), cPow);
+        srgb = clamp(lerp(lo, hi, step(float3(0.5, 0.5, 0.5), srgb)), 0.0, 1.0);
     }
     if (abs(gradeSaturation - 1.0) > 1e-3)
     {
