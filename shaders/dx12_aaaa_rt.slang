@@ -1,6 +1,7 @@
-// Monorok Engine v8.0 — DirectX 12 Ultimate SM 6.6 DXIL + DXR 1.1 AAAA Ray-Tracing Pipeline
-// (`SPEC.md GPU-002, REN-H02..REN-H06`): Primary Visibility + Disney PBR + Airy Thin-Film
-// Iridescence + DXR Shadow Rays + Cosine-Hemisphere GI Bounce + Physical Sky + AgX Tonemap!
+// Monorok Engine v10.0 — DirectX 12 Ultimate SM 6.6 DXIL + DXR 1.1 AAAA Ray-Tracing Pipeline
+// (`SPEC.md GPU-002, REN-H02..REN-H06`): Primary Visibility + Cook-Torrance GGX PBR +
+// DXR Shadow Rays (Sun & Punctual/Spot Lights) + Cosine-Hemisphere GI Bounce +
+// Exponential/Linear Fog + Stylized Art Modes + Color Grading + AgX Tonemap!
 
 struct GpuAaaaFrameUniforms
 {
@@ -97,13 +98,12 @@ float3 evalSky(float3 dir, float3 toSun, float3 sunColor, float skyIntensity)
     return sky * max(skyIntensity, 0.1);
 }
 
-float3 agxFilmic(float3 hdr, float ev100)
+float3 agxFilmicLinear(float3 hdr, float ev100)
 {
     float exposure = exp2(-ev100) * 1.15;
     float3 x = max(hdr * exposure, float3(1e-6, 1e-6, 1e-6));
     float3 logVal = clamp((log2(x) + 12.47393) / 16.5, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
-    float3 s = logVal * logVal * (float3(3.0, 3.0, 3.0) - 2.0 * logVal);
-    return pow(clamp(s, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    return logVal * logVal * (float3(3.0, 3.0, 3.0) - 2.0 * logVal);
 }
 
 bool traceShadowVisibility(float3 origin, float3 dir, float maxDist)
@@ -119,6 +119,31 @@ bool traceShadowVisibility(float3 origin, float3 dir, float maxDist)
     {
     }
     return sq.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
+}
+
+float3 evalCookTorrance(float3 N, float3 V, float3 L, float3 albedo, float metallic, float roughness, float3 radiance)
+{
+    float nDotL = max(0.0, dot(N, L));
+    if (nDotL <= 1e-5)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float nDotV = max(1e-4, dot(N, V));
+    float3 H = normalize(V + L);
+    float nDotH = max(0.0, dot(N, H));
+    float vDotH = max(0.0, dot(V, H));
+    float a = max(roughness * roughness, 0.002);
+    float a2 = a * a;
+    float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
+    float D = a2 / max(PI * denom * denom, 1e-5);
+    float k = (roughness + 1.0);
+    k = (k * k) * 0.125;
+    float G = (nDotV / (nDotV * (1.0 - k) + k)) * (nDotL / (nDotL * (1.0 - k) + k));
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+    float3 F = f0 + (float3(1.0, 1.0, 1.0) - f0) * pow(1.0 - vDotH, 5.0);
+    float3 spec = (D * G * F) / max(4.0 * nDotV * nDotL, 1e-4);
+    float3 diff = (float3(1.0, 1.0, 1.0) - F) * albedo * ((1.0 - metallic) / PI);
+    return (diff + spec) * radiance * nDotL;
 }
 
 [shader("compute")]
@@ -196,27 +221,17 @@ void csDx12AaaaPrimaryPbrGiPost(uint3 px : SV_DispatchThreadID)
         float3 albedo = mat.baseColor.xyz;
         float metallic = clamp(mat.emissiveMetallic.w, 0.0, 1.0);
         float roughness = clamp(mat.roughUvCutoffCoat.x, 0.045, 1.0);
-        float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
 
-        // 1. Direct sun + DXR shadow ray
-        float nDotL = max(0.0, dot(N, toSun));
-        if (nDotL > 0.0 && sunScale > 0.001)
+        if (dot(N, toSun) > 0.0 && sunScale > 0.001)
         {
             if (traceShadowVisibility(hitPos + N * 0.01, toSun, 1500.0))
             {
-                float3 H = normalize(V + toSun);
-                float nDotH = max(0.0, dot(N, H));
-                float a2 = roughness * roughness * roughness * roughness;
-                float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
-                float D = a2 / max(PI * denom * denom, 1e-4);
-                float3 F = f0 + (float3(1.0, 1.0, 1.0) - f0) * pow(1.0 - max(0.0, dot(H, V)), 5.0);
-                float3 diff = albedo * (1.0 - metallic) / PI;
-                hdr += (diff + D * F * 0.25) * sunColor * sunScale * nDotL;
+                hdr += evalCookTorrance(N, V, toSun, albedo, metallic, roughness, sunColor * sunScale);
             }
         }
 
-        // 2. Punctual lights with DXR shadow rays
-        for (uint li = 0u; li < min(lightCount, 16u); ++li)
+        [loop]
+        for (uint li = 0u; li < min(lightCount, 32u); ++li)
         {
             GpuAaaaPunctualLight pl = gLights[li];
             float3 toL = pl.posRange.xyz - hitPos;
@@ -224,16 +239,21 @@ void csDx12AaaaPrimaryPbrGiPost(uint3 px : SV_DispatchThreadID)
             if (dist > 1e-3 && dist < pl.posRange.w)
             {
                 float3 L = toL / dist;
-                float nl = max(0.0, dot(N, L));
-                if (nl > 0.0 && traceShadowVisibility(hitPos + N * 0.01, L, dist - 0.02))
+                float spotMask = 1.0;
+                if (pl.dirInnerCos.w > -1.5)
+                {
+                    float cosTheta = dot(-L, normalize(pl.dirInnerCos.xyz));
+                    spotMask = smoothstep(pl.outerRadiusShadowVol.x, pl.dirInnerCos.w, cosTheta);
+                }
+                if (spotMask > 1e-3 && dot(N, L) > 0.0 && traceShadowVisibility(hitPos + N * 0.01, L, dist - 0.02))
                 {
                     float atten = pow(clamp(1.0 - dist / pl.posRange.w, 0.0, 1.0), 2.0) / max(dist * dist, 0.25);
-                    hdr += (albedo * (1.0 - metallic) / PI) * pl.colorIntensity.xyz * pl.colorIntensity.w * atten * nl;
+                    float3 lRad = pl.colorIntensity.xyz * (pl.colorIntensity.w * atten * spotMask);
+                    hdr += evalCookTorrance(N, V, L, albedo, metallic, roughness, lRad);
                 }
             }
         }
 
-        // 3. 1-bounce DXR indirect GI / sky occlusion ray
         float u1 = rand01(seed);
         float u2 = rand01(seed);
         float phi = 2.0 * PI * u1;
@@ -243,22 +263,60 @@ void csDx12AaaaPrimaryPbrGiPost(uint3 px : SV_DispatchThreadID)
         float3 T = normalize(cross(upRef, N));
         float3 B = cross(N, T);
         float3 giDir = normalize(T * (cos(phi) * sinT) + B * (sin(phi) * sinT) + N * cosT);
+        float giBoost = max(gUni.colorGradeParams.w, 1.0);
         if (traceShadowVisibility(hitPos + N * 0.015, giDir, 80.0))
         {
-            hdr += albedo * (1.0 - metallic * 0.7) * evalSky(giDir, toSun, sunColor, skyIntensity) * 0.45;
+            hdr += albedo * (1.0 - metallic * 0.7) * evalSky(giDir, toSun, sunColor, skyIntensity) * (0.45 * giBoost);
         }
         else
         {
-            hdr += albedo * 0.04;
+            hdr += albedo * (0.04 * giBoost);
         }
         hdr += mat.emissiveMetallic.xyz;
+
+        float fogAmt = 0.0;
+        if (gUni.colorGradeParams.x > gUni.fogColorStart.w && gUni.colorGradeParams.x > 0.0)
+        {
+            fogAmt = clamp((hitT - gUni.fogColorStart.w) / max(gUni.colorGradeParams.x - gUni.fogColorStart.w, 0.1), 0.0, 1.0);
+        }
+        else if (gUni.sunColorFogDensity.w > 0.0)
+        {
+            fogAmt = clamp(1.0 - exp(-gUni.sunColorFogDensity.w * max(hitT - gUni.fogColorStart.w, 0.0)), 0.0, 0.92);
+        }
+        if (fogAmt > 0.0)
+        {
+            float3 fogCol = (gUni.fogColorStart.x >= 0.0)
+                ? gUni.fogColorStart.xyz
+                : evalSky(float3(rayDir.x, max(rayDir.y, 0.02), rayDir.z), toSun, sunColor, skyIntensity);
+            hdr = lerp(hdr, fogCol, fogAmt);
+        }
     }
     else
     {
         hdr = evalSky(rayDir, toSun, sunColor, skyIntensity);
     }
 
-    float3 srgb = agxFilmic(hdr, gUni.cameraRightExposure.w);
+    float3 ldr = agxFilmicLinear(hdr, gUni.cameraRightExposure.w);
+    uint styleCombo = uint(max(0.0, gUni.postParams1.w + 0.5));
+    uint artStyle = styleCombo / 4u;
+    if (artStyle == 2u)
+    {
+        ldr = floor(ldr * 5.0 + 0.5) / 5.0;
+    }
+    else if (artStyle == 3u)
+    {
+        float bayer = float(((px.x & 1u) * 2u + (px.y & 1u))) * 0.25 - 0.375;
+        ldr = clamp(floor(ldr * 15.0 + bayer + 0.5) / 15.0, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    }
+    float contrast = (gUni.colorGradeParams.y > 0.05) ? clamp(gUni.colorGradeParams.y, 0.25, 3.0) : 1.0;
+    float saturation = (gUni.colorGradeParams.y > 0.05) ? clamp(gUni.colorGradeParams.z, 0.0, 3.0) : 1.0;
+    ldr = clamp((ldr - 0.5) * contrast + 0.5, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    float luma = dot(ldr, float3(0.2126, 0.7152, 0.0722));
+    ldr = clamp(lerp(float3(luma, luma, luma), ldr, saturation), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    float2 vigD = uv - float2(0.5, 0.5);
+    ldr *= clamp(1.0 - dot(vigD, vigD) * gUni.postParams0.z * 1.4, 0.15, 1.0);
+
+    float3 srgb = pow(clamp(ldr, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
     uint r8 = uint(clamp(srgb.x * 255.0 + 0.5, 0.0, 255.0));
     uint g8 = uint(clamp(srgb.y * 255.0 + 0.5, 0.0, 255.0));
     uint b8 = uint(clamp(srgb.z * 255.0 + 0.5, 0.0, 255.0));

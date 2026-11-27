@@ -24,7 +24,7 @@ pub(crate) mod imp {
     const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
     pub(crate) const DXGI_FORMAT_UNKNOWN: u32 = 0;
     const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
-    const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+    pub(crate) const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
     const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x0000_0020;
     const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
     const DXGI_ALPHA_MODE_IGNORE: u32 = 3;
@@ -32,20 +32,20 @@ pub(crate) mod imp {
     const DXGI_FEATURE_PRESENT_ALLOW_TEARING: u32 = 0;
     const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12;
 
-    const D3D12_COMMAND_LIST_TYPE_DIRECT: u32 = 0;
+    pub(crate) const D3D12_COMMAND_LIST_TYPE_DIRECT: u32 = 0;
     pub(crate) const D3D12_HEAP_TYPE_UPLOAD: u32 = 2;
     pub(crate) const D3D12_RESOURCE_DIMENSION_BUFFER: u32 = 1;
     pub(crate) const D3D12_TEXTURE_LAYOUT_ROW_MAJOR: u32 = 1;
-    const D3D12_RESOURCE_STATE_PRESENT: u32 = 0;
-    const D3D12_RESOURCE_STATE_COPY_DEST: u32 = 0x0400;
+    pub(crate) const D3D12_RESOURCE_STATE_PRESENT: u32 = 0;
+    pub(crate) const D3D12_RESOURCE_STATE_COPY_DEST: u32 = 0x0400;
     pub(crate) const D3D12_RESOURCE_STATE_GENERIC_READ: u32 = 0x0AC3;
     pub(crate) const D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = 0xFFFF_FFFF;
     const D3D12_FEATURE_OPTIONS5: u32 = 27;
     const D3D12_FEATURE_OPTIONS6: u32 = 30;
     const D3D12_FEATURE_OPTIONS7: u32 = 32;
 
-    const DXGI_ERROR_DEVICE_REMOVED: Hresult = 0x887A_0005_u32 as i32;
-    const DXGI_ERROR_DEVICE_RESET: Hresult = 0x887A_0007_u32 as i32;
+    pub(crate) const DXGI_ERROR_DEVICE_REMOVED: Hresult = 0x887A_0005_u32 as i32;
+    pub(crate) const DXGI_ERROR_DEVICE_RESET: Hresult = 0x887A_0007_u32 as i32;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -80,7 +80,7 @@ pub(crate) mod imp {
         data3: 0x4C22,
         data4: [0x8C, 0xFC, 0x5B, 0xAA, 0xE0, 0x76, 0x16, 0xED],
     };
-    static IID_ID3D12COMMAND_ALLOCATOR: Guid = Guid {
+    pub(crate) static IID_ID3D12COMMAND_ALLOCATOR: Guid = Guid {
         data1: 0x6102_DEE4,
         data2: 0xAF59,
         data3: 0x4B09,
@@ -104,7 +104,7 @@ pub(crate) mod imp {
         data3: 0x4059,
         data4: [0xBC, 0x79, 0x5B, 0x5C, 0x98, 0x04, 0x0F, 0xAD],
     };
-    static IID_IDXGISWAPCHAIN3: Guid = Guid {
+    pub(crate) static IID_IDXGISWAPCHAIN3: Guid = Guid {
         data1: 0x94D9_9BDB,
         data2: 0xF1F8,
         data3: 0x4AB0,
@@ -209,28 +209,28 @@ pub(crate) mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct D3d12PlacedSubresourceFootprint {
-        offset: u64,
-        format: u32,
-        width: u32,
-        height: u32,
-        depth: u32,
-        row_pitch: u32,
+    pub(crate) struct D3d12PlacedSubresourceFootprint {
+        pub(crate) offset: u64,
+        pub(crate) format: u32,
+        pub(crate) width: u32,
+        pub(crate) height: u32,
+        pub(crate) depth: u32,
+        pub(crate) row_pitch: u32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    union D3d12CopyLocationUnion {
-        placed_footprint: D3d12PlacedSubresourceFootprint,
-        subresource_index: u32,
+    pub(crate) union D3d12CopyLocationUnion {
+        pub(crate) placed_footprint: D3d12PlacedSubresourceFootprint,
+        pub(crate) subresource_index: u32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct D3d12TextureCopyLocation {
-        p_resource: *mut ComObj,
-        ty: u32,
-        u: D3d12CopyLocationUnion,
+    pub(crate) struct D3d12TextureCopyLocation {
+        pub(crate) p_resource: *mut ComObj,
+        pub(crate) ty: u32,
+        pub(crate) u: D3d12CopyLocationUnion,
     }
 
     #[repr(C)]
@@ -328,10 +328,11 @@ pub(crate) mod imp {
         pub(crate) command_list: usize,
         fence: usize,
         fence_event: Handle,
-        swapchain: usize,
-        swapchain_width: u32,
-        swapchain_height: u32,
-        swapchain_vsync: bool,
+        pub(crate) swapchain: usize,
+        pub(crate) swapchain_width: u32,
+        pub(crate) swapchain_height: u32,
+        pub(crate) swapchain_format: u32,
+        pub(crate) swapchain_vsync: bool,
         pub(crate) tearing_supported: bool,
         pub(crate) adapter_name: String,
         pub(crate) vendor_id: u32,
@@ -661,6 +662,7 @@ pub(crate) mod imp {
                 swapchain: 0,
                 swapchain_width: 0,
                 swapchain_height: 0,
+                swapchain_format: DXGI_FORMAT_R8G8B8A8_UNORM,
                 swapchain_vsync: true,
                 tearing_supported: allow_tearing != 0,
                 adapter_name: wide_to_string(&chosen_desc.description),
@@ -671,28 +673,47 @@ pub(crate) mod imp {
             })
         }
 
-        pub(crate) fn wait_for_gpu_idle(&self, fence_val: u64) -> Result<(), RhiError> {
+        pub(crate) fn signal_fence(&self, fence_val: u64) -> Result<(), RhiError> {
             type SignalFn = unsafe extern "system" fn(*mut ComObj, *mut ComObj, u64) -> Hresult;
-            type GetCompletedFn = unsafe extern "system" fn(*mut ComObj) -> u64;
-            type SetEventFn = unsafe extern "system" fn(*mut ComObj, u64, Handle) -> Hresult;
-
             let queue = self.command_queue as *mut ComObj;
             let fence = self.fence as *mut ComObj;
-            // SAFETY: Signals `fence` on `command_queue` (slot 14) and waits via `SetEventOnCompletion` (slot 9).
+            // SAFETY: Signals `fence` on `command_queue` (slot 14) without stalling CPU execution.
             unsafe {
                 let sig: SignalFn = vtbl_fn(queue, 14);
                 let hr = sig(queue, fence, fence_val);
                 if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
                     return Err(RhiError::DeviceLost);
                 }
+            }
+            Ok(())
+        }
+
+        pub(crate) fn wait_fence_value(&self, fence_val: u64) -> Result<(), RhiError> {
+            type GetCompletedFn = unsafe extern "system" fn(*mut ComObj) -> u64;
+            type SetEventFn = unsafe extern "system" fn(*mut ComObj, u64, Handle) -> Hresult;
+            if fence_val == 0 {
+                return Ok(());
+            }
+            let fence = self.fence as *mut ComObj;
+            // SAFETY: Polls `GetCompletedValue` (slot 8) and sleeps on `fence_event` only if still in flight.
+            unsafe {
                 let get_done: GetCompletedFn = vtbl_fn(fence, 8);
-                if get_done(fence) < fence_val {
+                let done = get_done(fence);
+                if done == u64::MAX {
+                    return Err(RhiError::DeviceLost);
+                }
+                if done < fence_val {
                     let set_ev: SetEventFn = vtbl_fn(fence, 9);
                     let _ = set_ev(fence, fence_val, self.fence_event);
                     let _ = WaitForSingleObject(self.fence_event, 2_000);
                 }
             }
             Ok(())
+        }
+
+        pub(crate) fn wait_for_gpu_idle(&self, fence_val: u64) -> Result<(), RhiError> {
+            self.signal_fence(fence_val)?;
+            self.wait_fence_value(fence_val)
         }
 
         pub(crate) fn device_removed_reason(&self) -> i32 {
@@ -794,6 +815,7 @@ pub(crate) mod imp {
             self.swapchain = sc as usize;
             self.swapchain_width = w;
             self.swapchain_height = h;
+            self.swapchain_format = sc_desc.format;
             self.swapchain_vsync = desc.vsync;
             Ok(())
         }
