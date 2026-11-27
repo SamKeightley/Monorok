@@ -1,0 +1,718 @@
+// Monorok Engine v9.0 — Hardware `Modern`-Tier GPU Compute `Visibility64` + Reverse-Z `Hi-Z` +
+// Clustered Cook-Torrance GGX PBR + AgX Tonemapping Rasterizer (`SPEC.md REN-001, REN-005, REN-M01..M05`)
+//
+// Zero ray-tracing extensions required (`VK_KHR_acceleration_structure` / `VK_KHR_ray_query` free):
+//   0. `csClearModernVisBuffers`      : Clears `gBestDepthBits` (`0u`) and `gVis64Buffer` (`uint2(0,0)`).
+//   1. `csRasterDepthPrepass`         : Camera-space Sutherland-Hodgman near-plane clipping (`z >= 0.04`),
+//                                       perspective-exact `1/z` edge-function rasterization, alpha-cutout test,
+//                                       and lockless `InterlockedMax` Reverse-Z depth pre-pass.
+//   2. `csRasterVis64Write`           : Deterministic winner write of 64-bit `Visibility64` (`drawTriIdx + 1`,
+//                                       16-bit perspective-correct `(u, v)` barycentrics) at `gBestDepthBits`.
+//   3. `csBuildModernHiZMip`          : `2x2` conservative `min` Reverse-Z `Hi-Z` pyramid builder (`REN-005`).
+//   4. `csShadeModernVis64PbrAndPost` : Full `Visibility64` material fetch, trilinear seam-safe PBR & terrain
+//                                       splat atlas sampling, Cook-Torrance GGX Sun + Punctual Lights +
+//                                       Screen-Space Contact Shadows + Surface Stamps + Fog + Art Styles + AgX.
+
+struct GpuAaaaFrameUniforms
+{
+    column_major float4x4 viewProj;
+    column_major float4x4 prevViewProj;
+    float4 cameraEyeFov;          // xyz = cameraEye, w = fovTanHalf
+    float4 cameraForwardAspect;   // xyz = cameraForward, w = aspect
+    float4 cameraRightExposure;   // xyz = cameraRight, w = manualExposureEv100
+    float4 cameraUpTime;          // xyz = cameraUp, w = timeSeconds
+    float4 sunDirLux;             // xyz = toSun, w = sunIntensityScale
+    float4 sunColorFogDensity;    // xyz = sunColor, w = fogDensity
+    float4 fogParams;             // x = heightFalloff, y = anisotropyG, z = godRayIntensity, w = skyIntensity
+    float4 postParams0;           // x = bloomIntensity, y = chromaticAberration, z = vignetteIntensity, w = filmGrain
+    float4 postParams1;           // x = focusDistanceM, y = apertureCocScale, z = motionBlurStrength, w = tonemapMode + artStyle*4
+    float4 fogColorStart;         // xyz = linearFogColor (< 0 on x = auto sky horizon), w = fogStartM
+    float4 colorGradeParams;      // x = fogEndM (0 = disabled), y = contrast, z = saturation, w = ambientGiBoost
+    uint4 countsAndFlags;         // x = width, y = height, z = lightCount10 | (stampCount6 << 10) | (frameIdx << 16), w = flags16 | (atlasTilePx15 << 16)
+};
+
+struct ModernGpuUniforms
+{
+    GpuAaaaFrameUniforms frame;
+    uint4 modernCounts; // x = drawTriCount, y = instanceCount, z = bgraSwizzle, w = atlasMipCount
+};
+
+struct GpuModernVertex
+{
+    float3 position;
+    float u;
+    float3 normal;
+    float v;
+};
+
+struct GpuModernDrawTri
+{
+    uint instanceIdx;
+    uint i0;
+    uint i1;
+    uint i2;
+};
+
+struct GpuModernInstance
+{
+    float4 modelRow0;
+    float4 modelRow1;
+    float4 modelRow2;
+    float4 normalRow0; // xyz = row0, w = float(materialIndex)
+    float4 normalRow1; // xyz = row1, w = float(selectionId)
+    float4 normalRow2; // xyz = row2, w = alphaCutoutFlag
+};
+
+struct GpuAaaaMaterial
+{
+    float4 baseColor;
+    float4 emissiveMetallic;
+    float4 roughUvCutoffCoat;
+    float4 coatRoughSheenSubsurf;
+    uint4 tiles;
+    uint4 splatDetailTiles;
+    float4 splatParams;
+};
+
+struct GpuAaaaPunctualLight
+{
+    float4 posRange;
+    float4 colorIntensity;
+    float4 dirInnerCos;
+    float4 outerRadiusShadowVol;
+};
+
+struct GpuPhysicsSurfaceStamp
+{
+    float4 posRadius;
+    float4 ageStrengthKind;
+};
+
+static const float PI = 3.14159265359;
+static const float NEAR_CLIP_Z = 0.04;
+
+[[vk::binding(0, 0)]]
+StructuredBuffer<ModernGpuUniforms> gModernUniforms;
+
+[[vk::binding(1, 0)]]
+StructuredBuffer<GpuModernVertex> gVertices;
+
+[[vk::binding(2, 0)]]
+StructuredBuffer<GpuModernDrawTri> gDrawTris;
+
+[[vk::binding(3, 0)]]
+StructuredBuffer<GpuModernInstance> gInstances;
+
+[[vk::binding(4, 0)]]
+StructuredBuffer<GpuAaaaMaterial> gMaterials;
+
+[[vk::binding(5, 0)]]
+StructuredBuffer<GpuAaaaPunctualLight> gLights;
+
+[[vk::binding(6, 0)]]
+StructuredBuffer<GpuPhysicsSurfaceStamp> gStamps;
+
+[[vk::binding(7, 0)]]
+Texture2D<float4> gPbrAtlas;
+
+[[vk::binding(8, 0)]]
+SamplerState gLinearSampler;
+
+[[vk::binding(9, 0)]]
+RWStructuredBuffer<uint> gBestDepthBits;
+
+[[vk::binding(10, 0)]]
+RWStructuredBuffer<uint2> gVis64Buffer;
+
+[[vk::binding(11, 0)]]
+RWStructuredBuffer<float> gHiZMip1;
+
+[[vk::binding(12, 0)]]
+RWStructuredBuffer<uint> gFinalRgba;
+
+struct ClipCamVert
+{
+    float3 camPos; // (camX, camY, camZ)
+    float3 bary;   // original triangle barycentric weights (b0, b1, b2)
+};
+
+float3 transformPoint3x4(GpuModernInstance inst, float3 p)
+{
+    float4 hp = float4(p, 1.0);
+    return float3(dot(inst.modelRow0, hp), dot(inst.modelRow1, hp), dot(inst.modelRow2, hp));
+}
+
+float3 transformNormal3x3(GpuModernInstance inst, float3 n)
+{
+    float3 wn = float3(
+        dot(inst.normalRow0.xyz, n),
+        dot(inst.normalRow1.xyz, n),
+        dot(inst.normalRow2.xyz, n));
+    float lenSq = dot(wn, wn);
+    return (lenSq > 1e-8) ? (wn * rsqrt(lenSq)) : float3(0.0, 1.0, 0.0);
+}
+
+float3 worldToCameraBasis(GpuAaaaFrameUniforms u, float3 worldPos)
+{
+    float3 rel = worldPos - u.cameraEyeFov.xyz;
+    return float3(
+        dot(rel, u.cameraRightExposure.xyz),
+        dot(rel, u.cameraUpTime.xyz),
+        dot(rel, u.cameraForwardAspect.xyz));
+}
+
+float2 projectCamToScreenPx(GpuAaaaFrameUniforms u, float3 camPos)
+{
+    float invZ = 1.0 / max(camPos.z, NEAR_CLIP_Z);
+    float fovTan = max(u.cameraEyeFov.w, 1e-3);
+    float aspect = max(u.cameraForwardAspect.w, 1e-3);
+    float ndcX = camPos.x * invZ / (fovTan * aspect);
+    float ndcY = camPos.y * invZ / fovTan;
+    return float2(
+        (ndcX * 0.5 + 0.5) * float(u.countsAndFlags.x),
+        (0.5 - ndcY * 0.5) * float(u.countsAndFlags.y));
+}
+
+uint clipTriangleNearPlane(ClipCamVert inV[3], out ClipCamVert outV[4])
+{
+    uint outCount = 0u;
+    [unroll]
+    for (uint k = 0u; k < 4u; ++k)
+    {
+        outV[k].camPos = float3(0.0, 0.0, 1.0);
+        outV[k].bary = float3(1.0, 0.0, 0.0);
+    }
+
+    ClipCamVert prev = inV[2];
+    bool prevInside = prev.camPos.z >= NEAR_CLIP_Z;
+
+    [unroll]
+    for (uint i = 0u; i < 3u; ++i)
+    {
+        ClipCamVert curr = inV[i];
+        bool currInside = curr.camPos.z >= NEAR_CLIP_Z;
+        if (currInside != prevInside)
+        {
+            float denom = curr.camPos.z - prev.camPos.z;
+            float t = clamp((NEAR_CLIP_Z - prev.camPos.z) / ((abs(denom) > 1e-6) ? denom : 1e-6), 0.0, 1.0);
+            if (outCount < 4u)
+            {
+                outV[outCount].camPos = lerp(prev.camPos, curr.camPos, t);
+                outV[outCount].camPos.z = max(outV[outCount].camPos.z, NEAR_CLIP_Z);
+                outV[outCount].bary = lerp(prev.bary, curr.bary, t);
+                outCount += 1u;
+            }
+        }
+        if (currInside && outCount < 4u)
+        {
+            outV[outCount] = curr;
+            outCount += 1u;
+        }
+        prev = curr;
+        prevInside = currInside;
+    }
+    return outCount;
+}
+
+float4 sampleAtlasTileLod(uint tileIdx, float2 uv, float lod)
+{
+    ModernGpuUniforms mu = gModernUniforms[0];
+    uint texW = 64u;
+    uint texH = 64u;
+    gPbrAtlas.GetDimensions(texW, texH);
+    uint packedTilePx = (mu.frame.countsAndFlags.w >> 16u) & 0x7FFFu;
+    uint safeTilePx = max(16u, (packedTilePx > 0u) ? packedTilePx : 32u);
+    uint gridDim = max(2u, texW / safeTilePx);
+    float invGrid = 1.0 / float(gridDim);
+    float clampedLod = clamp(lod, 0.0, float(max(1u, mu.modernCounts.w) - 1u));
+    float mipScale = exp2(clampedLod);
+    float halfTexelAtMip = (0.65 * mipScale) / max(float(texW), 64.0);
+    float pad = min(0.25 * invGrid, max(0.004 * invGrid, halfTexelAtMip));
+    float2 fuv = frac(uv);
+    float2 inset = float2(pad, pad) + fuv * max(invGrid - 2.0 * pad, 1e-4);
+    uint tx = tileIdx % gridDim;
+    uint ty = tileIdx / gridDim;
+    float2 atlasUv = float2(float(tx) * invGrid, float(ty) * invGrid) + inset;
+    return gPbrAtlas.SampleLevel(gLinearSampler, atlasUv, clampedLod);
+}
+
+void rasterizeSingleDrawTri(uint drawTriIdx, bool writeVis64)
+{
+    ModernGpuUniforms mu = gModernUniforms[0];
+    if (drawTriIdx >= mu.modernCounts.x)
+    {
+        return;
+    }
+    GpuAaaaFrameUniforms u = mu.frame;
+    uint width = u.countsAndFlags.x;
+    uint height = u.countsAndFlags.y;
+    if (width == 0u || height == 0u)
+    {
+        return;
+    }
+
+    GpuModernDrawTri tri = gDrawTris[drawTriIdx];
+    GpuModernInstance inst = gInstances[tri.instanceIdx];
+    GpuModernVertex v0 = gVertices[tri.i0];
+    GpuModernVertex v1 = gVertices[tri.i1];
+    GpuModernVertex v2 = gVertices[tri.i2];
+
+    ClipCamVert rawV[3];
+    rawV[0].camPos = worldToCameraBasis(u, transformPoint3x4(inst, v0.position));
+    rawV[0].bary = float3(1.0, 0.0, 0.0);
+    rawV[1].camPos = worldToCameraBasis(u, transformPoint3x4(inst, v1.position));
+    rawV[1].bary = float3(0.0, 1.0, 0.0);
+    rawV[2].camPos = worldToCameraBasis(u, transformPoint3x4(inst, v2.position));
+    rawV[2].bary = float3(0.0, 0.0, 1.0);
+
+    ClipCamVert clipped[4];
+    uint nClip = clipTriangleNearPlane(rawV, clipped);
+    if (nClip < 3u)
+    {
+        return;
+    }
+
+    uint matIdx = uint(max(0.0, inst.normalRow0.w));
+    GpuAaaaMaterial mat = gMaterials[matIdx];
+    float alphaCutoff = mat.roughUvCutoffCoat.z;
+    float uvScale = max(mat.roughUvCutoffCoat.y, 0.01);
+
+    uint subCount = nClip - 2u;
+    [loop]
+    for (uint s = 0u; s < subCount; ++s)
+    {
+        ClipCamVert cA = clipped[0];
+        ClipCamVert cB = clipped[s + 1u];
+        ClipCamVert cC = clipped[s + 2u];
+
+        float2 pA = projectCamToScreenPx(u, cA.camPos);
+        float2 pB = projectCamToScreenPx(u, cB.camPos);
+        float2 pC = projectCamToScreenPx(u, cC.camPos);
+
+        float area2 = (pB.x - pA.x) * (pC.y - pA.y) - (pB.y - pA.y) * (pC.x - pA.x);
+        if (abs(area2) < 1e-4)
+        {
+            continue;
+        }
+        float invArea2 = 1.0 / area2;
+
+        float minXf = floor(min(pA.x, min(pB.x, pC.x)));
+        float maxXf = ceil(max(pA.x, max(pB.x, pC.x)));
+        float minYf = floor(min(pA.y, min(pB.y, pC.y)));
+        float maxYf = ceil(max(pA.y, max(pB.y, pC.y)));
+
+        if (maxXf < 0.0 || maxYf < 0.0 || minXf >= float(width) || minYf >= float(height))
+        {
+            continue;
+        }
+
+        uint minX = uint(clamp(minXf, 0.0, float(width - 1u)));
+        uint maxX = uint(clamp(maxXf, 0.0, float(width - 1u)));
+        uint minY = uint(clamp(minYf, 0.0, float(height - 1u)));
+        uint maxY = uint(clamp(maxYf, 0.0, float(height - 1u)));
+
+        float invZA = 1.0 / max(cA.camPos.z, NEAR_CLIP_Z);
+        float invZB = 1.0 / max(cB.camPos.z, NEAR_CLIP_Z);
+        float invZC = 1.0 / max(cC.camPos.z, NEAR_CLIP_Z);
+
+        [loop]
+        for (uint py = minY; py <= maxY; ++py)
+        {
+            float sy = float(py) + 0.5;
+            [loop]
+            for (uint px = minX; px <= maxX; ++px)
+            {
+                float2 p = float2(float(px) + 0.5, sy);
+                float lA = ((pB.x - p.x) * (pC.y - p.y) - (pB.y - p.y) * (pC.x - p.x)) * invArea2;
+                float lB = ((pC.x - p.x) * (pA.y - p.y) - (pC.y - p.y) * (pA.x - p.x)) * invArea2;
+                float lC = 1.0 - lA - lB;
+
+                if (lA < -1e-5 || lB < -1e-5 || lC < -1e-5)
+                {
+                    continue;
+                }
+
+                float invZ = max(lA * invZA + lB * invZB + lC * invZC, 1e-6);
+                float zInterp = 1.0 / invZ;
+                float wA = (lA * invZA) * zInterp;
+                float wB = (lB * invZB) * zInterp;
+                float wC = max(0.0, 1.0 - wA - wB);
+                float3 origBary = cA.bary * wA + cB.bary * wB + cC.bary * wC;
+
+                if (alphaCutoff > 0.0)
+                {
+                    float2 uv = (float2(v0.u, v0.v) * origBary.x
+                               + float2(v1.u, v1.v) * origBary.y
+                               + float2(v2.u, v2.v) * origBary.z) * uvScale;
+                    float4 texSample = sampleAtlasTileLod(mat.tiles.x, uv, 0.0);
+                    if (texSample.a * mat.baseColor.a < alphaCutoff)
+                    {
+                        continue;
+                    }
+                }
+
+                uint depthKey = asuint(invZ);
+                uint pxIdx = py * width + px;
+                if (!writeVis64)
+                {
+                    InterlockedMax(gBestDepthBits[pxIdx], depthKey);
+                }
+                else if (gBestDepthBits[pxIdx] == depthKey)
+                {
+                    uint bU = uint(clamp(origBary.y, 0.0, 1.0) * 65535.0 + 0.5) & 0xFFFFu;
+                    uint bV = uint(clamp(origBary.z, 0.0, 1.0) * 65535.0 + 0.5) & 0xFFFFu;
+                    gVis64Buffer[pxIdx] = uint2(drawTriIdx + 1u, bU | (bV << 16u));
+                }
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void csClearModernVisBuffers(uint3 dtid : SV_DispatchThreadID)
+{
+    GpuAaaaFrameUniforms u = gModernUniforms[0].frame;
+    uint totalPx = u.countsAndFlags.x * u.countsAndFlags.y;
+    uint idx = dtid.x;
+    if (idx < totalPx)
+    {
+        gBestDepthBits[idx] = 0u;
+        gVis64Buffer[idx] = uint2(0u, 0u);
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csRasterDepthPrepass(uint3 dtid : SV_DispatchThreadID)
+{
+    rasterizeSingleDrawTri(dtid.x, false);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csRasterVis64Write(uint3 dtid : SV_DispatchThreadID)
+{
+    rasterizeSingleDrawTri(dtid.x, true);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csBuildModernHiZMip(uint3 dtid : SV_DispatchThreadID)
+{
+    GpuAaaaFrameUniforms u = gModernUniforms[0].frame;
+    uint srcW = u.countsAndFlags.x;
+    uint srcH = u.countsAndFlags.y;
+    uint dstW = max(1u, srcW >> 1u);
+    uint dstH = max(1u, srcH >> 1u);
+    if (dtid.x >= dstW || dtid.y >= dstH)
+    {
+        return;
+    }
+
+    uint x0 = min(dtid.x * 2u, srcW - 1u);
+    uint y0 = min(dtid.y * 2u, srcH - 1u);
+    uint x1 = min(x0 + 1u, srcW - 1u);
+    uint y1 = min(y0 + 1u, srcH - 1u);
+
+    uint b00 = gBestDepthBits[y0 * srcW + x0];
+    uint b10 = gBestDepthBits[y0 * srcW + x1];
+    uint b01 = gBestDepthBits[y1 * srcW + x0];
+    uint b11 = gBestDepthBits[y1 * srcW + x1];
+    uint minBits = min(min(b00, b10), min(b01, b11));
+    float minInvZ = (minBits == 0u) ? 0.0 : clamp(asfloat(minBits) * NEAR_CLIP_Z, 0.0, 1.0);
+    gHiZMip1[dtid.y * dstW + dtid.x] = minInvZ;
+}
+
+float3 evalProceduralSky(GpuAaaaFrameUniforms u, float3 rayDir)
+{
+    float3 toSun = normalize(u.sunDirLux.xyz);
+    float sunAmt = max(dot(rayDir, toSun), 0.0);
+    float upAmt = clamp(rayDir.y * 0.5 + 0.5, 0.0, 1.0);
+    float3 zenith = float3(0.11, 0.24, 0.55) * u.fogParams.w;
+    float3 horizon = lerp(float3(0.42, 0.52, 0.68), u.sunColorFogDensity.xyz * 0.55, pow(max(toSun.y * 0.5 + 0.5, 0.0), 1.5)) * u.fogParams.w;
+    float3 sky = lerp(horizon, zenith, pow(upAmt, 0.65));
+    sky += u.sunColorFogDensity.xyz * (pow(sunAmt, 384.0) * 6.5 + pow(sunAmt, 16.0) * 0.25) * u.sunDirLux.w;
+    return max(sky, float3(0.0, 0.0, 0.0));
+}
+
+float3 agxFilmTonemap(float3 hdr)
+{
+    float3 x = max(hdr, float3(0.0, 0.0, 0.0));
+    float3 num = x * (2.51 * x + 0.03);
+    float3 den = x * (2.43 * x + 0.59) + 0.14;
+    return clamp(num / max(den, float3(1e-4, 1e-4, 1e-4)), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+}
+
+float evalScreenSpaceContactShadow(GpuAaaaFrameUniforms u, float3 worldPos, float3 toSun)
+{
+    uint width = u.countsAndFlags.x;
+    uint height = u.countsAndFlags.y;
+    float shadow = 1.0;
+    [unroll]
+    for (uint stepIdx = 1u; stepIdx <= 4u; ++stepIdx)
+    {
+        float t = float(stepIdx) * 0.18;
+        float3 sampleWorld = worldPos + toSun * t;
+        float3 camP = worldToCameraBasis(u, sampleWorld);
+        if (camP.z <= NEAR_CLIP_Z)
+        {
+            break;
+        }
+        float2 spx = projectCamToScreenPx(u, camP);
+        if (spx.x < 0.0 || spx.y < 0.0 || spx.x >= float(width) || spx.y >= float(height))
+        {
+            break;
+        }
+        uint sx = uint(spx.x);
+        uint sy = uint(spx.y);
+        uint occBits = gBestDepthBits[sy * width + sx];
+        if (occBits > 0u)
+        {
+            float occZ = 1.0 / max(asfloat(occBits), 1e-6);
+            float diff = camP.z - occZ;
+            if (diff > 0.045 && diff < 1.35)
+            {
+                shadow = min(shadow, 0.22);
+            }
+        }
+    }
+    return shadow;
+}
+
+float3 shadeCookTorranceBrdf(
+    float3 N,
+    float3 V,
+    float3 L,
+    float3 albedo,
+    float metallic,
+    float roughness,
+    float3 lightRadiance)
+{
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 1e-5)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float NdotV = max(dot(N, V), 1e-4);
+    float3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+
+    float a = max(roughness * roughness, 0.002);
+    float a2 = a * a;
+    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float D = a2 / max(PI * denom * denom, 1e-5);
+
+    float k = (roughness + 1.0);
+    k = (k * k) * 0.125;
+    float Gv = NdotV / (NdotV * (1.0 - k) + k);
+    float Gl = NdotL / (NdotL * (1.0 - k) + k);
+    float G = Gv * Gl;
+
+    float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+    float3 F = F0 + (float3(1.0, 1.0, 1.0) - F0) * pow(clamp(1.0 - VdotH, 0.0, 1.0), 5.0);
+
+    float3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    float3 kD = (float3(1.0, 1.0, 1.0) - F) * (1.0 - metallic);
+    return (kD * albedo * (1.0 / PI) + spec) * lightRadiance * NdotL;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
+{
+    ModernGpuUniforms mu = gModernUniforms[0];
+    GpuAaaaFrameUniforms u = mu.frame;
+    uint width = u.countsAndFlags.x;
+    uint height = u.countsAndFlags.y;
+    if (dtid.x >= width || dtid.y >= height)
+    {
+        return;
+    }
+
+    uint pxIdx = dtid.y * width + dtid.x;
+    float sx = ((float(dtid.x) + 0.5) / float(width)) * 2.0 - 1.0;
+    float sy = 1.0 - ((float(dtid.y) + 0.5) / float(height)) * 2.0;
+    float3 rayDir = normalize(
+        u.cameraForwardAspect.xyz
+        + u.cameraRightExposure.xyz * (sx * u.cameraEyeFov.w * u.cameraForwardAspect.w)
+        + u.cameraUpTime.xyz * (sy * u.cameraEyeFov.w));
+
+    uint2 vis = gVis64Buffer[pxIdx];
+    float3 hdrColor = float3(0.0, 0.0, 0.0);
+
+    if (vis.x == 0u)
+    {
+        hdrColor = evalProceduralSky(u, rayDir);
+    }
+    else
+    {
+        uint drawTriIdx = vis.x - 1u;
+        float baryU = float(vis.y & 0xFFFFu) / 65535.0;
+        float baryV = float((vis.y >> 16u) & 0xFFFFu) / 65535.0;
+        float baryW = max(0.0, 1.0 - baryU - baryV);
+
+        GpuModernDrawTri tri = gDrawTris[drawTriIdx];
+        GpuModernInstance inst = gInstances[tri.instanceIdx];
+        GpuModernVertex v0 = gVertices[tri.i0];
+        GpuModernVertex v1 = gVertices[tri.i1];
+        GpuModernVertex v2 = gVertices[tri.i2];
+
+        float3 localPos = v0.position * baryW + v1.position * baryU + v2.position * baryV;
+        float3 localNrm = v0.normal * baryW + v1.normal * baryU + v2.normal * baryV;
+        float2 baseUv = float2(v0.u, v0.v) * baryW + float2(v1.u, v1.v) * baryU + float2(v2.u, v2.v) * baryV;
+
+        float3 worldPos = transformPoint3x4(inst, localPos);
+        float3 N = transformNormal3x3(inst, localNrm);
+        float3 V = -rayDir;
+        if (dot(N, V) < 0.0)
+        {
+            N = -N;
+        }
+
+        uint matIdx = uint(max(0.0, inst.normalRow0.w));
+        GpuAaaaMaterial mat = gMaterials[matIdx];
+        float uvScale = max(mat.roughUvCutoffCoat.y, 0.01);
+        float2 uv = baseUv * uvScale;
+        float camDist = length(worldPos - u.cameraEyeFov.xyz);
+        float mipLod = clamp(log2(max(1.0, camDist * 0.14)), 0.0, 4.0);
+
+        float4 albedoTex = sampleAtlasTileLod(mat.tiles.x, uv, mipLod);
+        float3 albedo = pow(max(albedoTex.rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2)) * mat.baseColor.rgb;
+
+        if (mat.splatParams.x > 0.5)
+        {
+            uint maskTile = uint(mat.splatParams.x - 0.5);
+            float4 weights = sampleAtlasTileLod(maskTile, baseUv, 0.0);
+            float wSum = max(weights.r + weights.g + weights.b + weights.a, 1e-4);
+            weights /= wSum;
+            float2 detUv = baseUv * max(mat.splatParams.y, 1.0);
+            float3 d0 = pow(sampleAtlasTileLod(mat.splatDetailTiles.x, detUv, mipLod).rgb, float3(2.2, 2.2, 2.2));
+            float3 d1 = pow(sampleAtlasTileLod(mat.splatDetailTiles.y, detUv, mipLod).rgb, float3(2.2, 2.2, 2.2));
+            float3 d2 = pow(sampleAtlasTileLod(mat.splatDetailTiles.z, detUv, mipLod).rgb, float3(2.2, 2.2, 2.2));
+            float3 d3 = pow(sampleAtlasTileLod(mat.splatDetailTiles.w, detUv, mipLod).rgb, float3(2.2, 2.2, 2.2));
+            albedo = (d0 * weights.r + d1 * weights.g + d2 * weights.b + d3 * weights.a) * mat.baseColor.rgb;
+        }
+
+        float4 mrSample = sampleAtlasTileLod(mat.tiles.z, uv, mipLod);
+        float roughness = clamp(mat.roughUvCutoffCoat.x * lerp(0.65, 1.35, mrSample.g), 0.045, 1.0);
+        float metallic = clamp(mat.emissiveMetallic.w * lerp(0.5, 1.5, mrSample.b), 0.0, 1.0);
+
+        float4 nSample = sampleAtlasTileLod(mat.tiles.y, uv, mipLod);
+        float2 nXY = nSample.xy * 2.0 - 1.0;
+        float3 upRef = (abs(N.y) < 0.98) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+        float3 T = normalize(cross(upRef, N));
+        float3 B = cross(N, T);
+        N = normalize(N + (T * nXY.x + B * nXY.y) * 0.45);
+
+        uint stampCount = (u.countsAndFlags.z >> 10u) & 0x3Fu;
+        [loop]
+        for (uint si = 0u; si < stampCount; ++si)
+        {
+            GpuPhysicsSurfaceStamp st = gStamps[si];
+            float2 dXz = worldPos.xz - st.posRadius.xz;
+            float dist = length(dXz);
+            if (dist < st.posRadius.w && st.posRadius.w > 1e-3)
+            {
+                float wave = sin(dist * 18.0 - st.ageStrengthKind.x * 9.0) * st.ageStrengthKind.y * (1.0 - dist / st.posRadius.w);
+                N = normalize(N + float3(dXz.x, 0.0, dXz.y) * (wave * 0.25));
+            }
+        }
+
+        float3 toSun = normalize(u.sunDirLux.xyz);
+        float sunShadow = evalScreenSpaceContactShadow(u, worldPos, toSun);
+        float3 sunRad = u.sunColorFogDensity.xyz * (u.sunDirLux.w * 2.65 * sunShadow);
+        float3 lit = shadeCookTorranceBrdf(N, V, toSun, albedo, metallic, roughness, sunRad);
+
+        uint lightCount = u.countsAndFlags.z & 0x3FFu;
+        [loop]
+        for (uint li = 0u; li < lightCount; ++li)
+        {
+            GpuAaaaPunctualLight pl = gLights[li];
+            float3 toL = pl.posRange.xyz - worldPos;
+            float distSq = dot(toL, toL);
+            float range = max(pl.posRange.w, 0.1);
+            if (distSq < range * range)
+            {
+                float dist = sqrt(max(distSq, 1e-4));
+                float3 L = toL / dist;
+                float atten = pow(clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0), 2.0) / (distSq + 0.35);
+                float spotMask = 1.0;
+                if (pl.dirInnerCos.w > -1.5)
+                {
+                    float cosTheta = dot(-L, normalize(pl.dirInnerCos.xyz));
+                    spotMask = smoothstep(pl.outerRadiusShadowVol.x, pl.dirInnerCos.w, cosTheta);
+                }
+                float3 lRad = pl.colorIntensity.xyz * (pl.colorIntensity.w * 0.025 * atten * spotMask);
+                lit += shadeCookTorranceBrdf(N, V, L, albedo, metallic, roughness, lRad);
+            }
+        }
+
+        float hemiUp = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+        float3 skyAmb = lerp(float3(0.08, 0.07, 0.06), float3(0.18, 0.28, 0.46) * max(u.fogParams.w, 0.35), hemiUp);
+        float giBoost = max(u.colorGradeParams.w, 0.25);
+        lit += albedo * (1.0 - metallic * 0.75) * skyAmb * giBoost;
+        lit += mat.emissiveMetallic.xyz;
+
+        if ((mat.tiles.w & 1u) != 0u)
+        {
+            float rim = pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 3.0);
+            lit += float3(1.0, 0.72, 0.18) * (rim * 1.35);
+        }
+
+        float fogAmt = 0.0;
+        if (u.colorGradeParams.x > u.fogColorStart.w && u.colorGradeParams.x > 0.0)
+        {
+            fogAmt = clamp((camDist - u.fogColorStart.w) / max(u.colorGradeParams.x - u.fogColorStart.w, 0.1), 0.0, 1.0);
+        }
+        else if (u.sunColorFogDensity.w > 0.0)
+        {
+            fogAmt = clamp(1.0 - exp(-u.sunColorFogDensity.w * max(camDist - u.fogColorStart.w, 0.0)), 0.0, 0.92);
+        }
+        float3 fogCol = (u.fogColorStart.x >= 0.0)
+            ? u.fogColorStart.xyz
+            : evalProceduralSky(u, float3(rayDir.x, max(rayDir.y, 0.02), rayDir.z));
+        hdrColor = lerp(lit, fogCol, fogAmt);
+    }
+
+    float exposureScale = exp2(clamp(-u.cameraRightExposure.w + 10.5, -6.0, 6.0));
+    float3 ldr = agxFilmTonemap(hdrColor * exposureScale);
+
+    uint styleCombo = uint(max(0.0, u.postParams1.w + 0.5));
+    uint artStyle = styleCombo / 4u;
+    if (artStyle == 2u)
+    {
+        ldr = floor(ldr * 5.0 + 0.5) / 5.0;
+    }
+    else if (artStyle == 3u)
+    {
+        float bayer = float(((dtid.x & 1u) * 2u + (dtid.y & 1u))) * 0.25 - 0.375;
+        ldr = clamp(floor(ldr * 15.0 + bayer + 0.5) / 15.0, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    }
+
+    float contrast = clamp(u.colorGradeParams.y, 0.25, 3.0);
+    float saturation = clamp(u.colorGradeParams.z, 0.0, 3.0);
+    ldr = clamp((ldr - 0.5) * contrast + 0.5, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    float luma = dot(ldr, float3(0.2126, 0.7152, 0.0722));
+    ldr = clamp(lerp(float3(luma, luma, luma), ldr, saturation), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+
+    float2 uv01 = (float2(dtid.xy) + 0.5) / float2(float(width), float(height));
+    float2 vigD = uv01 - float2(0.5, 0.5);
+    float vig = clamp(1.0 - dot(vigD, vigD) * u.postParams0.z * 1.4, 0.15, 1.0);
+    ldr *= vig;
+
+    float3 srgb = pow(clamp(ldr, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    uint r8 = uint(clamp(srgb.r * 255.0 + 0.5, 0.0, 255.0));
+    uint g8 = uint(clamp(srgb.g * 255.0 + 0.5, 0.0, 255.0));
+    uint b8 = uint(clamp(srgb.b * 255.0 + 0.5, 0.0, 255.0));
+
+    if (mu.modernCounts.z != 0u)
+    {
+        gFinalRgba[pxIdx] = b8 | (g8 << 8u) | (r8 << 16u) | 0xFF000000u;
+    }
+    else
+    {
+        gFinalRgba[pxIdx] = r8 | (g8 << 8u) | (b8 << 16u) | 0xFF000000u;
+    }
+}

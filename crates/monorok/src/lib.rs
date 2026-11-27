@@ -2513,6 +2513,17 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(dx12_summary.frames_rendered, 2);
+            // Also verify GPU-driven `Modern` rasterizer fallback tier (`force_modern_raster_tier`)!
+            if let Some(store) = app.world.resource_mut::<EngineAssetStore>() {
+                store.set_force_modern_raster_tier(true);
+            }
+            let modern_summary = Engine::default()
+                .run_app_windowed(&mut app, false, Some(2))
+                .unwrap();
+            assert_eq!(modern_summary.frames_rendered, 2);
+            if let Some(store) = app.world.resource_mut::<EngineAssetStore>() {
+                store.set_force_modern_raster_tier(false);
+            }
             // Verify `run_app_windowed` injected live `RawInputState`, `DeterministicInputFrame`,
             // `WindowHostControl`, and `AudioHostQueue` resources!
             assert!(app.world.resource::<RawInputState>().is_some());

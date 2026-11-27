@@ -10,6 +10,8 @@ mod vk_common;
 mod vk_gpu_skin_bc7;
 mod vk_hal;
 #[cfg(target_os = "windows")]
+mod vk_modern_raster;
+#[cfg(target_os = "windows")]
 mod vk_rt;
 
 pub use monorok_rhi::{
@@ -23,6 +25,8 @@ pub use vk_aaaa::{
 };
 #[cfg(target_os = "windows")]
 pub use vk_common::{build_default_pbr_atlas_rgba8, PbrAtlasPacker};
+#[cfg(target_os = "windows")]
+pub use vk_modern_raster::{ModernRasterInitDesc, VulkanModernRasterPipeline};
 
 use std::sync::{Arc, Mutex};
 
@@ -398,6 +402,28 @@ impl Vulkan13Device {
             HardwareQueue::Graphics,
         );
         VulkanAaaaPipeline::create(Arc::clone(hw), desc)
+    }
+
+    /// Creates a pure Vulkan 1.3 GPU Compute `Visibility64` + Reverse-Z `Hi-Z` + Clustered GGX PBR
+    /// + Tiled UI/MSDF rasterizer pipeline requiring **zero** ray-tracing extensions (`REN-M01`..`REN-M05`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if no hardware GPU is connected or pipeline creation fails.
+    #[cfg(target_os = "windows")]
+    pub fn create_modern_raster_pipeline(
+        &mut self,
+        desc: &ModernRasterInitDesc<'_>,
+    ) -> Result<VulkanModernRasterPipeline, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "CreateVulkanModernRasterPipeline",
+            HardwareQueue::Graphics,
+        );
+        VulkanModernRasterPipeline::create(hw, desc, self.timeline_semaphore)
     }
 
     /// Executes a compiled Slang SPIR-V meshlet culling compute shader (`visbuffer_cull.slang`)
@@ -1521,7 +1547,7 @@ mod tests {
                         ui_entry: "csCompositeUiSpritesAndMsdf",
                         width: sc_w,
                         height: sc_h,
-                        meshes: &[floor_mesh, deform_prism],
+                        meshes: &[floor_mesh.clone(), deform_prism.clone()],
                         deformable_flags: &[false, true],
                         opaque_flags: &[true, true],
                         materials: &[clearcoat_gold],
@@ -1849,6 +1875,110 @@ mod tests {
                 assert_eq!(hiz_mip.len(), 4);
                 assert!((hiz_mip[0] - 0.25).abs() < 1e-5);
                 assert!((hiz_mip[3] - 0.12).abs() < 1e-5);
+
+                // Frame 5: Validate zero-RT-extension GPU `Modern` Visibility64 + Hi-Z + PBR rasterizer!
+                let mod_slang = shaders_dir.join("modern_vis64_pbr_raster.slang");
+                let mc = compiler
+                    .compile_file(
+                        &mod_slang,
+                        Some(&shaders_dir),
+                        "csClearModernVisBuffers",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let md = compiler
+                    .compile_file(
+                        &mod_slang,
+                        Some(&shaders_dir),
+                        "csRasterDepthPrepass",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let mv = compiler
+                    .compile_file(
+                        &mod_slang,
+                        Some(&shaders_dir),
+                        "csRasterVis64Write",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let mh = compiler
+                    .compile_file(
+                        &mod_slang,
+                        Some(&shaders_dir),
+                        "csBuildModernHiZMip",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let ms = compiler
+                    .compile_file(
+                        &mod_slang,
+                        Some(&shaders_dir),
+                        "csShadeModernVis64PbrAndPost",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let mut modern_pipe = gpu
+                    .create_modern_raster_pipeline(&ModernRasterInitDesc {
+                        clear_spirv: &mc.bytecode,
+                        clear_entry: "csClearModernVisBuffers",
+                        depth_spirv: &md.bytecode,
+                        depth_entry: "csRasterDepthPrepass",
+                        vis64_spirv: &mv.bytecode,
+                        vis64_entry: "csRasterVis64Write",
+                        hiz_spirv: &mh.bytecode,
+                        hiz_entry: "csBuildModernHiZMip",
+                        shade_spirv: &ms.bytecode,
+                        shade_entry: "csShadeModernVis64PbrAndPost",
+                        ui_bin_spirv: &aaaa_ui_bin.bytecode,
+                        ui_bin_entry: "csBinUiTiles",
+                        ui_spirv: &aaaa_ui.bytecode,
+                        ui_entry: "csCompositeUiSpritesAndMsdf",
+                        width: 96,
+                        height: 54,
+                        meshes: &[floor_mesh, deform_prism],
+                        deformable_flags: &[false, false],
+                        materials: &[clearcoat_gold],
+                        pbr_atlas_w: pbr_w,
+                        pbr_atlas_h: pbr_h,
+                        pbr_atlas_tile_px: hi_packer.tile_px(),
+                        pbr_atlas_rgba8: &pbr_rgba,
+                        msdf_atlas_w: 16,
+                        msdf_atlas_h: 16,
+                        msdf_atlas_rgba8: &msdf_dummy,
+                    })
+                    .unwrap();
+                let mod_rgba = modern_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &resized_uni,
+                        instances: &aaaa_inst,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: true,
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(mod_rgba.len(), 96 * 54 * 4);
+                let (vis_hits, mod_hiz) = modern_pipe.readback_vis64_and_hiz().unwrap();
+                assert!(vis_hits > 100);
+                assert_eq!(mod_hiz.len(), 48 * 27);
+                assert!(mod_rgba
+                    .chunks_exact(4)
+                    .any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20));
+                modern_pipe.resize_attachments(64, 36).unwrap();
+                assert_eq!(modern_pipe.extent(), (64, 36));
+                assert_eq!(modern_pipe.resizes_executed(), 1);
             }
         }
     }
