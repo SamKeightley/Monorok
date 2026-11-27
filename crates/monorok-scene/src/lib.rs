@@ -574,4 +574,50 @@ mod tests {
             Some("100")
         );
     }
+
+    #[test]
+    fn hires_textures_sky_cubemaps_and_gpu_skin_streams_track_dirty_state() {
+        let mut store = EngineAssetStore::default();
+        let gen0 = store.topology_generation();
+        let tex_id = store.register_hires_3d_rgba8_texture(4, 4, vec![255; 64]);
+        assert_eq!(
+            tex_id & EngineAssetStore::HIRES_3D_TEXTURE_ID_FLAG,
+            EngineAssetStore::HIRES_3D_TEXTURE_ID_FLAG
+        );
+        assert_eq!(store.topology_generation(), gen0);
+        assert!(store.update_hires_3d_rgba8_texture(tex_id, 4, 4, vec![128; 64]));
+        let mut dirty_hi = Vec::new();
+        store.drain_dirty_hires_3d_textures_into(&mut dirty_hi);
+        assert_eq!(dirty_hi, vec![0]);
+
+        assert!(store.set_sky_cubemap_strip(0, 24, 4, vec![200; 24 * 4 * 4]));
+        assert!(store.take_sky_cubemap_dirty(0));
+        assert!(!store.take_sky_cubemap_dirty(0));
+        assert!(store.set_sky_clouds_rgba8(8, 8, vec![180; 8 * 8 * 4]));
+        assert!(store.take_sky_clouds_dirty());
+
+        let mesh_id = store.register_mesh(RuntimeMeshAsset {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            deformable: true,
+        });
+        assert!(store.register_gpu_skin_stream(
+            mesh_id,
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec![[0.0, 0.0]; 3],
+            vec![[0, 0, 0, 0]; 3],
+            vec![[1.0, 0.0, 0.0, 0.0]; 3],
+        ));
+        let ident = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        assert!(store.update_gpu_skin_bones(mesh_id, &[ident], &[ident]));
+        assert_eq!(store.take_dirty_deformable_meshes(), vec![mesh_id]);
+    }
 }

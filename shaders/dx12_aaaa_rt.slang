@@ -18,6 +18,14 @@ struct GpuAaaaFrameUniforms
     float4 postParams1;
     float4 fogColorStart;
     float4 colorGradeParams;
+    float4 skyParams0;
+    float4 skyTintCloudsRot;
+    float4 cloudsColorAlpha;
+    float4 cloudsOffsetPad;
+    float4 ppeColorBaseGray;
+    float4 ppeColorGrayDualityH;
+    float4 ppeColorAddDualityV;
+    float4 ppeNoiseBlur;
     uint4 countsAndFlags;
 };
 

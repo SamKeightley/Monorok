@@ -86,6 +86,85 @@ void csSkinVertices(uint3 tid : SV_DispatchThreadID)
 }
 
 // ============================================================================
+// Zero-Readback Multi-Mesh Inline GPU Linear-Blend Skinning (`csSkinVerticesBatch`)
+// ============================================================================
+
+struct GpuSkinBatchJob
+{
+    uint firstBindVert;
+    uint vertexCount;
+    uint firstBone;
+    uint boneCount;
+    uint firstPackedVert;
+    uint firstDeformVert;
+    uint jobCount;
+    uint pad0;
+};
+
+[[vk::binding(0, 0)]] StructuredBuffer<GpuSkinBatchJob> gBatchSkinJobs;
+[[vk::binding(1, 0)]] StructuredBuffer<GpuBindSkinVertex> gBatchBindVerts;
+[[vk::binding(2, 0)]] StructuredBuffer<column_major float4x4> gBatchCurrBones;
+[[vk::binding(3, 0)]] StructuredBuffer<column_major float4x4> gBatchPrevBones;
+[[vk::binding(4, 0)]] RWStructuredBuffer<GpuSkinnedPackedVertex> gBatchOutPackedVerts;
+[[vk::binding(5, 0)]] RWStructuredBuffer<float> gBatchOutBlasPositionsF32;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csSkinVerticesBatch(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID)
+{
+    uint jobIdx = gid.y;
+    GpuSkinBatchJob job0 = gBatchSkinJobs[0];
+    if (jobIdx >= job0.jobCount)
+    {
+        return;
+    }
+    GpuSkinBatchJob job = gBatchSkinJobs[jobIdx];
+    uint vi = tid.x;
+    if (vi >= job.vertexCount)
+    {
+        return;
+    }
+
+    GpuBindSkinVertex bv = gBatchBindVerts[job.firstBindVert + vi];
+    float3 currPos = float3(0.0, 0.0, 0.0);
+    float3 prevPos = float3(0.0, 0.0, 0.0);
+    float3 currNrm = float3(0.0, 0.0, 0.0);
+    uint maxBone = max(1u, job.boneCount) - 1u;
+
+    [unroll]
+    for (int lane = 0; lane < 4; ++lane)
+    {
+        float w = bv.boneWeights[lane];
+        if (w > 1e-6)
+        {
+            uint bi = job.firstBone + min(bv.boneIndices[lane], maxBone);
+            float4x4 mCurr = gBatchCurrBones[bi];
+            float4x4 mPrev = gBatchPrevBones[bi];
+            currPos += mul(mCurr, float4(bv.position, 1.0)).xyz * w;
+            prevPos += mul(mPrev, float4(bv.position, 1.0)).xyz * w;
+            currNrm += mul((float3x3)mCurr, bv.normal) * w;
+        }
+    }
+
+    float nLen = length(currNrm);
+    float3 safeNrm = (nLen > 1e-6) ? (currNrm / nLen) : float3(0.0, 1.0, 0.0);
+
+    GpuSkinnedPackedVertex outV;
+    outV.position = currPos;
+    outV.u = bv.u;
+    outV.normal = safeNrm;
+    outV.v = bv.v;
+    outV.prevPosition = prevPos;
+    outV.pad0 = 0.0;
+    gBatchOutPackedVerts[job.firstPackedVert + vi] = outV;
+
+    uint baseF = (job.firstDeformVert + vi) * 3u;
+    gBatchOutBlasPositionsF32[baseF + 0u] = currPos.x;
+    gBatchOutBlasPositionsF32[baseF + 1u] = currPos.y;
+    gBatchOutBlasPositionsF32[baseF + 2u] = currPos.z;
+}
+
+// ============================================================================
 // Reverse-Z (`1.0` near -> `0.0` far) Conservative `2x2` Hi-Z Mip Downsampler
 // ============================================================================
 

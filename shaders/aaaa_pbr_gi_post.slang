@@ -39,6 +39,14 @@ struct GpuAaaaFrameUniforms
     float4 postParams1;           // x = focusDistanceM, y = apertureCocScale, z = motionBlurStrength, w = tonemapMode + artStyle*4
     float4 fogColorStart;         // xyz = linearFogColor (< 0 on x = auto sky horizon), w = fogStartM
     float4 colorGradeParams;      // x = fogEndM (0 = disabled), y = contrast, z = saturation, w = ambientGiBoost
+    float4 skyParams0;            // x = skyBlend01, y = skyRotARad, z = skyRotBRad, w = skyFlags (bit0 = cubemaps, bit1 = clouds)
+    float4 skyTintCloudsRot;      // xyz = linearSkyTint, w = cloudsRotRad
+    float4 cloudsColorAlpha;      // xyz = linearCloudsColor, w = cloudsAlpha
+    float4 cloudsOffsetPad;       // xy = cloudsScrollOffset, zw = pad
+    float4 ppeColorBaseGray;      // xyz = colorBase (0.5 = neutral), w = grayAmount01
+    float4 ppeColorGrayDualityH;  // xyz = colorGrayWeights, w = dualityH
+    float4 ppeColorAddDualityV;   // xyz = colorAdd, w = dualityV
+    float4 ppeNoiseBlur;          // x = noiseIntensity, y = noiseGrainPx, z = noiseFps, w = blur01
     uint4 countsAndFlags;         // x = width, y = height, z = lightCount10 | (stampCount6 << 10) | (frameIdx << 16), w = flags16 | (atlasTilePx15 << 16) | (atrousActive1 << 31)
 };
 
@@ -219,7 +227,7 @@ float lightningFlashEnvelope(float timeSec, uint weatherMode, float weatherInt)
     return (strikeA + strikeB) * weatherInt * 5.5;
 }
 
-float3 evalPhysicalSky(
+float3 evalProceduralSkyBase(
     float3 dir,
     float3 toSun,
     float3 sunColor,
@@ -410,6 +418,155 @@ RWStructuredBuffer<float4> gReservoirOut;
 [[vk::binding(14, 0)]]
 StructuredBuffer<GpuPhysicsSurfaceStamp> gSurfaceStamps;
 
+[[vk::binding(15, 0)]]
+Texture2DArray<float4> gHiResPbrArray;
+
+[[vk::binding(16, 0)]]
+Texture2D<float4> gSkyCubemapStripA;
+
+[[vk::binding(17, 0)]]
+Texture2D<float4> gSkyCubemapStripB;
+
+[[vk::binding(18, 0)]]
+Texture2D<float4> gSkyCloudsTex;
+
+static const uint HIRES_3D_TILE_OFFSET = 32768u;
+
+float4 sampleMaterialTex(uint tileIndex, float2 rawUv, uint texW, uint tilePx, float mipLod)
+{
+    if (tileIndex >= HIRES_3D_TILE_OFFSET)
+    {
+        float layerIdx = float(tileIndex - HIRES_3D_TILE_OFFSET);
+        return gHiResPbrArray.SampleLevel(gLinearSampler, float3(rawUv, layerIdx), clamp(mipLod, 0.0, 4.0));
+    }
+    return gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(tileIndex, rawUv, texW, tilePx, mipLod), mipLod);
+}
+
+float3 rotateAroundY(float3 v, float angleRad)
+{
+    float ca = cos(angleRad);
+    float sa = sin(angleRad);
+    return float3(v.x * ca + v.z * sa, v.y, -v.x * sa + v.z * ca);
+}
+
+// Samples a `6 * facePx × facePx` horizontal cubemap strip `[+X, -X, +Y, -Y, +Z, -Z]` in right-handed space.
+float3 sampleCubemapStrip(Texture2D<float4> stripTex, float3 d)
+{
+    float3 ad = abs(d);
+    uint faceIdx = 0u;
+    float ma = 1e-5;
+    float sc = 0.0;
+    float tc = 0.0;
+    if (ad.x >= ad.y && ad.x >= ad.z)
+    {
+        ma = ad.x;
+        if (d.x >= 0.0)
+        {
+            faceIdx = 0u;
+            sc = -d.z;
+            tc = -d.y;
+        }
+        else
+        {
+            faceIdx = 1u;
+            sc = d.z;
+            tc = -d.y;
+        }
+    }
+    else if (ad.y >= ad.x && ad.y >= ad.z)
+    {
+        ma = ad.y;
+        if (d.y >= 0.0)
+        {
+            faceIdx = 2u;
+            sc = d.x;
+            tc = d.z;
+        }
+        else
+        {
+            faceIdx = 3u;
+            sc = d.x;
+            tc = -d.z;
+        }
+    }
+    else
+    {
+        ma = max(ad.z, 1e-5);
+        if (d.z >= 0.0)
+        {
+            faceIdx = 4u;
+            sc = d.x;
+            tc = -d.y;
+        }
+        else
+        {
+            faceIdx = 5u;
+            sc = -d.x;
+            tc = -d.y;
+        }
+    }
+    uint stripW = 6u;
+    uint stripH = 1u;
+    stripTex.GetDimensions(stripW, stripH);
+    float pad = 0.65 / max(float(stripH), 16.0);
+    float fu = clamp(0.5 * (sc / ma + 1.0), pad, 1.0 - pad);
+    float fv = clamp(0.5 * (tc / ma + 1.0), pad, 1.0 - pad);
+    return stripTex.SampleLevel(gLinearSampler, float2((float(faceIdx) + fu) / 6.0, fv), 0.0).xyz;
+}
+
+float3 evalPhysicalSky(
+    float3 dir,
+    float3 toSun,
+    float3 sunColor,
+    float skyIntensity,
+    uint weatherMode,
+    float weatherInt,
+    float timeSec
+)
+{
+    GpuAaaaFrameUniforms su = gUniforms[0];
+    uint skyFlags = uint(round(max(0.0, su.skyParams0.w)));
+    if ((skyFlags & 1u) == 0u)
+    {
+        return evalProceduralSkyBase(dir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+    }
+
+    // X-Ray `sky2` vertical sky-box flattening (`v.y *= 1.7` dome stretch above horizon) + dual-hour blend!
+    float3 boxDir = normalize(float3(dir.x, dir.y * 1.45, dir.z));
+    float3 colA = sampleCubemapStrip(gSkyCubemapStripA, rotateAroundY(boxDir, su.skyParams0.y));
+    float3 colB = sampleCubemapStrip(gSkyCubemapStripB, rotateAroundY(boxDir, su.skyParams0.z));
+    float3 sky = lerp(colA, colB, clamp(su.skyParams0.x, 0.0, 1.0)) * su.skyTintCloudsRot.xyz;
+
+    // Scrolling weather cloud dome (`clouds2`) above the horizon!
+    if ((skyFlags & 2u) != 0u && dir.y > -0.02 && su.cloudsColorAlpha.w > 0.005)
+    {
+        float3 cDir = rotateAroundY(dir, su.skyTintCloudsRot.w);
+        float domeDenom = max(cDir.y + 0.32, 0.16);
+        float2 cloudUv = (cDir.xz / domeDenom) * 0.28 + su.cloudsOffsetPad.xy;
+        float4 cloudSample = gSkyCloudsTex.SampleLevel(gLinearSampler, cloudUv, 0.0);
+        float horizonFade = smoothstep(-0.02, 0.16, dir.y);
+        float cAlpha = clamp(cloudSample.w * su.cloudsColorAlpha.w * horizonFade, 0.0, 0.95);
+        sky = lerp(sky, cloudSample.xyz * su.cloudsColorAlpha.xyz, cAlpha);
+    }
+
+    // Add solar disk & forward Mie corona when sun is above horizon!
+    float overcast = (weatherMode >= 2u) ? clamp(weatherInt * 0.85, 0.0, 0.92) : 0.0;
+    float sunVis = (1.0 - overcast * 0.88) * smoothstep(-0.03, 0.08, toSun.y);
+    float mu = max(0.0, dot(dir, toSun));
+    float g = 0.76;
+    float g2 = g * g;
+    float miePhase = (1.0 - g2) / max(1e-4, 4.0 * PI * pow(1.0 + g2 - 2.0 * g * mu, 1.5));
+    sky += sunColor * min(miePhase * 0.10, 2.5) * sunVis;
+    sky += sunColor * pow(mu, 640.0) * 12.0 * sunVis;
+
+    float flash = lightningFlashEnvelope(timeSec, weatherMode, weatherInt);
+    if (flash > 0.01)
+    {
+        sky += float3(0.70, 0.82, 1.0) * flash * max(0.15, dir.y * 0.5 + 0.5);
+    }
+    return max(sky * skyIntensity, float3(0.0, 0.0, 0.0));
+}
+
 bool isDielectricGlass(GpuAaaaMaterial mat)
 {
     return (mat.baseColor.w < 0.98) && (mat.roughUvCutoffCoat.z <= 0.0);
@@ -463,7 +620,7 @@ bool evalAlphaCutoutPasses(uint instIdx, uint primIdx, float2 bary, uint texW, u
     GpuRtPackedVertex v2 = gVertices[tri.z];
     float scale = max(0.05, mat.roughUvCutoffCoat.y);
     float2 uv = (float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * bary.x + float2(v2.u, v2.v) * bary.y) * scale;
-    float alpha = mat.baseColor.w * gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(mat.tiles.x, uv, texW, tilePx, 0.0), 0.0).w;
+    float alpha = mat.baseColor.w * sampleMaterialTex(mat.tiles.x, uv, texW, tilePx, 0.0).w;
     return alpha >= cutoff;
 }
 
@@ -504,14 +661,14 @@ float3 evalTerrainSplatAlbedo(
         return baseLinearAlbedo;
     }
     uint maskTile = maskTilePlus1 - 1u;
-    float4 rawMask = gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(maskTile, uvBase, texW, tilePx, 0.0), 0.0);
+    float4 rawMask = sampleMaterialTex(maskTile, uvBase, texW, tilePx, 0.0);
     float maskSum = rawMask.x + rawMask.y + rawMask.z + rawMask.w;
     float4 mask = (maskSum > 1e-4) ? (rawMask / maskSum) : float4(1.0, 0.0, 0.0, 0.0);
 
     float detailScale = max(0.5, mat.splatParams.y);
     float uvPerMetre = mat.splatParams.z;
     float effRepeatsPerM = (uvPerMetre > 0.0) ? uvPerMetre : 0.45;
-    float detailLod = clamp(log2(max(1.0, coneWidth * effRepeatsPerM * float(tilePx) * 0.35)), 0.0, 2.5);
+    float detailLod = clamp(log2(max(1.0, coneWidth * effRepeatsPerM * float(tilePx) * 0.35)), 0.0, 3.5);
 
     float2 uvTop = uvBase * detailScale;
     bool useTriplanar = false;
@@ -549,15 +706,15 @@ float3 evalTerrainSplatAlbedo(
         {
             uint dt = detailTiles[ch];
             float3 dSample = linearToGammaApprox(
-                gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(dt, uvTop, texW, tilePx, detailLod), detailLod).xyz
+                sampleMaterialTex(dt, uvTop, texW, tilePx, detailLod).xyz
             );
             if (useTriplanar)
             {
                 float3 dx = linearToGammaApprox(
-                    gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(dt, uvSideX, texW, tilePx, detailLod), detailLod).xyz
+                    sampleMaterialTex(dt, uvSideX, texW, tilePx, detailLod).xyz
                 );
                 float3 dz = linearToGammaApprox(
-                    gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(dt, uvSideZ, texW, tilePx, detailLod), detailLod).xyz
+                    sampleMaterialTex(dt, uvSideZ, texW, tilePx, detailLod).xyz
                 );
                 dSample = dx * triW.x + dSample * triW.y + dz * triW.z;
             }
@@ -984,7 +1141,7 @@ float3 shadeSecondaryHit(
     GpuRtPackedVertex v1 = gVertices[tri.y];
     GpuRtPackedVertex v2 = gVertices[tri.z];
     float2 uv = (float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * bary.x + float2(v2.u, v2.v) * bary.y) * max(0.05, mat.roughUvCutoffCoat.y);
-    float3 albedo = mat.baseColor.xyz * gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(mat.tiles.x, uv, texW, tilePx, mipLod), mipLod).xyz;
+    float3 albedo = mat.baseColor.xyz * sampleMaterialTex(mat.tiles.x, uv, texW, tilePx, mipLod).xyz;
 
     float3 nWorld = interpolateWorldNormal(instIdx, primIdx, bary);
     if (dot(nWorld, -inRayDir) < 0.0)
@@ -1377,11 +1534,12 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
 
         // Ray-Cone Mip-LOD Selection (Ray Tracing Gems Ch. 20): eliminates distant checkerboard moiré!
         float coneWidth = (hitDist * fovTan * 2.0) / max(float(height), 64.0);
-        float rayMipLod = clamp(log2(max(1.0, coneWidth * uvScale * float(tilePx) * 0.28)), 0.0, 3.0);
+        float effTexPx = (mat.tiles.x >= HIRES_3D_TILE_OFFSET) ? 512.0 : float(tilePx);
+        float rayMipLod = clamp(log2(max(1.0, coneWidth * uvScale * effTexPx * 0.28)), 0.0, 3.8);
 
-        float4 albedoTex = gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(mat.tiles.x, uv, texW, tilePx, rayMipLod), rayMipLod);
-        float4 normalTex = gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(mat.tiles.y, uv, texW, tilePx, rayMipLod), rayMipLod);
-        float4 mrTex = gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(mat.tiles.z, uv, texW, tilePx, rayMipLod), rayMipLod);
+        float4 albedoTex = sampleMaterialTex(mat.tiles.x, uv, texW, tilePx, rayMipLod);
+        float4 normalTex = sampleMaterialTex(mat.tiles.y, uv, texW, tilePx, rayMipLod);
+        float4 mrTex = sampleMaterialTex(mat.tiles.z, uv, texW, tilePx, rayMipLod);
 
         float3 albedo = evalTerrainSplatAlbedo(
             mat,
@@ -1855,7 +2013,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                     + float2(gVertices[bTri.y].u, gVertices[bTri.y].v) * bBary.x
                     + float2(gVertices[bTri.z].u, gVertices[bTri.z].v) * bBary.y) * max(0.05, bMat.roughUvCutoffCoat.y);
                 float3 bAlbedo = bMat.baseColor.xyz
-                    * gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(bMat.tiles.x, bUv, texW, tilePx, 2.5), 2.5).xyz;
+                    * sampleMaterialTex(bMat.tiles.x, bUv, texW, tilePx, 2.5).xyz;
                 float3 bnWorld = interpolateWorldNormal(bInst, bPrim, bBary);
                 uint bCell = hashCascadedSharcCell(bouncePos, bnWorld, camEye, blueU.x - 0.5);
                 float4 cachedBounce = gRadianceCache[bCell];
@@ -2789,6 +2947,34 @@ void csAaaaSvgfTemporalAndCinematicPost(
         postHdr = lerp(postHdr, mbSum / mbW, 0.55);
     }
 
+    // `.ppe` Double-Vision (`duality_h`, `duality_v`) & Spatial Blur (`ppeBlur`)!
+    float2 ppeDuality = float2(u.ppeColorGrayDualityH.w, u.ppeColorAddDualityV.w);
+    if (abs(ppeDuality.x) > 1e-4 || abs(ppeDuality.y) > 1e-4)
+    {
+        int2 dPx = int2(round(ppeDuality * float2(float(width), float(height))));
+        uint dIdxA = uint(clamp(int(py) + dPx.y, 0, int(height) - 1)) * width + uint(clamp(int(px) + dPx.x, 0, int(width) - 1));
+        uint dIdxB = uint(clamp(int(py) - dPx.y, 0, int(height) - 1)) * width + uint(clamp(int(px) - dPx.x, 0, int(width) - 1));
+        float3 radA = atrousActive ? gAtrousBuffer[dIdxA].xyz : gGbufferIn[dIdxA].radianceAndDepth.xyz;
+        float3 radB = atrousActive ? gAtrousBuffer[dIdxB].xyz : gGbufferIn[dIdxB].radianceAndDepth.xyz;
+        postHdr = 0.45 * postHdr + 0.275 * (radA + radB);
+    }
+    float ppeBlur = clamp(u.ppeNoiseBlur.w, 0.0, 0.92);
+    if (ppeBlur > 0.005)
+    {
+        int blurR = max(1, int(round(ppeBlur * 10.0)));
+        uint bL = uint(py) * width + uint(clamp(int(px) - blurR, 0, int(width) - 1));
+        uint bR = uint(py) * width + uint(clamp(int(px) + blurR, 0, int(width) - 1));
+        uint bU = uint(clamp(int(py) - blurR, 0, int(height) - 1)) * width + uint(px);
+        uint bD = uint(clamp(int(py) + blurR, 0, int(height) - 1)) * width + uint(px);
+        float3 blurAvg = 0.25 * (
+            (atrousActive ? gAtrousBuffer[bL].xyz : gGbufferIn[bL].radianceAndDepth.xyz) +
+            (atrousActive ? gAtrousBuffer[bR].xyz : gGbufferIn[bR].radianceAndDepth.xyz) +
+            (atrousActive ? gAtrousBuffer[bU].xyz : gGbufferIn[bU].radianceAndDepth.xyz) +
+            (atrousActive ? gAtrousBuffer[bD].xyz : gGbufferIn[bD].radianceAndDepth.xyz)
+        );
+        postHdr = lerp(postHdr, blurAvg, ppeBlur * 0.75);
+    }
+
     float caStrength = u.postParams0.y;
     if (caStrength > 0.0005)
     {
@@ -2902,6 +3088,29 @@ void csAaaaSvgfTemporalAndCinematicPost(
         float3 dithered = clamp(srgb + float3(igNoise, igNoise, igNoise) * (1.0 / 14.0), 0.0, 1.0);
         srgb = round(dithered * float3(15.0, 15.0, 12.0)) / float3(15.0, 15.0, 12.0);
     }
+
+    // `.ppe` Color Matrix (`color_gray` + `gray`, `noise_intensity/grain/fps`, `color_base * 2 + color_add`)!
+    float ppeGrayAmt = clamp(u.ppeColorBaseGray.w, 0.0, 1.0);
+    if (ppeGrayAmt > 1e-4)
+    {
+        float ppeLuma = dot(srgb, u.ppeColorGrayDualityH.xyz);
+        srgb = lerp(srgb, float3(ppeLuma, ppeLuma, ppeLuma), ppeGrayAmt);
+    }
+    if (u.ppeNoiseBlur.x > 0.001)
+    {
+        float nFps = max(1.0, u.ppeNoiseBlur.z);
+        float nGrain = max(1.0, u.ppeNoiseBlur.y);
+        uint nStep = uint(max(0.0, floor(u.cameraUpTime.w * nFps)));
+        uint gx = uint(floor(float(px) / nGrain));
+        uint gy = uint(floor(float(py) / nGrain));
+        uint nSeed = pcgHash((gy * 4099u + gx) ^ (nStep * 1597334677u));
+        float nVal = float(nSeed & 0xFFFFu) / 65535.0;
+        srgb = lerp(srgb, float3(nVal, nVal, nVal), clamp(u.ppeNoiseBlur.x * 0.45, 0.0, 0.85));
+    }
+    float3 ppeMul = (dot(u.ppeColorBaseGray.xyz, u.ppeColorBaseGray.xyz) > 1e-5)
+        ? (u.ppeColorBaseGray.xyz * 2.0)
+        : float3(1.0, 1.0, 1.0);
+    srgb = clamp(srgb * ppeMul + u.ppeColorAddDualityV.xyz, 0.0, 1.0);
 
     float grainStrength = u.postParams0.w;
     if (grainStrength > 0.0001)

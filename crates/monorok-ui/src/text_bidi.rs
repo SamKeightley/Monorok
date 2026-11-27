@@ -174,6 +174,9 @@ pub fn expand_nine_slice_sprites(
         layer,
         z_order,
         atlas_texture_id,
+        rotation_rad: 0.0,
+        uv_turn: 0,
+        additive: false,
     }; 9];
 
     for row in 0..3 {
@@ -191,6 +194,9 @@ pub fn expand_nine_slice_sprites(
                 layer,
                 z_order,
                 atlas_texture_id,
+                rotation_rad: 0.0,
+                uv_turn: 0,
+                additive: false,
             };
         }
     }

@@ -201,6 +201,7 @@ impl TilemapLayer {
                     layer: self.layer_sort,
                     z_order,
                     atlas_texture_id: self.atlas_texture_id,
+                    ..Sprite::default()
                 });
                 emitted += 1;
             }

@@ -301,6 +301,7 @@ impl DiagnosticOverlay {
             layer: 10,
             z_order: 100,
             atlas_texture_id: 0,
+            ..Sprite::default()
         });
         // Frame-budget bar indicator (`16.67 ms` = 60 Hz green/amber bar).
         let ratio = (telemetry.avg_frame_ms as f32 / 16.67).clamp(0.05, 1.0);
@@ -313,6 +314,7 @@ impl DiagnosticOverlay {
             layer: 10,
             z_order: 101,
             atlas_texture_id: 0,
+            ..Sprite::default()
         });
         let _draws = batcher.build_batches();
 

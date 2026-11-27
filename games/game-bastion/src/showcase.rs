@@ -2771,6 +2771,7 @@ impl AaaaInteractiveShowcase {
                         layer: 10,
                         z_order: idx as i32,
                         atlas_texture_id: u32::MAX,
+                        ..Sprite::default()
                     });
                 }
             }
@@ -2793,6 +2794,7 @@ impl AaaaInteractiveShowcase {
                 layer: 11,
                 z_order: 0,
                 atlas_texture_id: u32::MAX,
+                ..Sprite::default()
             });
             let alert_tint = match self.sentinel_sensor.alert_state {
                 AiAlertState::Patrol => Vec4::new(0.18, 0.85, 0.98, 0.92),
@@ -2808,6 +2810,7 @@ impl AaaaInteractiveShowcase {
                 layer: 11,
                 z_order: 1,
                 atlas_texture_id: u32::MAX,
+                ..Sprite::default()
             });
 
             // 1. Binaural Azimuth & Multi-Path Stereo-Spread Track (`[-90 deg .. +90 deg]`).
@@ -2823,6 +2826,7 @@ impl AaaaInteractiveShowcase {
                 layer: 11,
                 z_order: 2,
                 atlas_texture_id: u32::MAX,
+                ..Sprite::default()
             });
             let az_norm = ((self.last_primary_az_deg / 90.0) * 0.5 + 0.5).clamp(0.0, 1.0);
             let spread_px = (self.last_stereo_spread * track_w * 0.65).max(6.0);
@@ -2838,6 +2842,7 @@ impl AaaaInteractiveShowcase {
                 layer: 11,
                 z_order: 3,
                 atlas_texture_id: u32::MAX,
+                ..Sprite::default()
             });
             if let Some(sec_az) = self.last_secondary_az_deg {
                 let sec_norm = ((sec_az / 90.0) * 0.5 + 0.5).clamp(0.0, 1.0);
@@ -2850,6 +2855,7 @@ impl AaaaInteractiveShowcase {
                     layer: 11,
                     z_order: 4,
                     atlas_texture_id: u32::MAX,
+                    ..Sprite::default()
                 });
             }
             ctx.sprite_batcher.push(Sprite {
@@ -2864,6 +2870,7 @@ impl AaaaInteractiveShowcase {
                 layer: 11,
                 z_order: 5,
                 atlas_texture_id: u32::MAX,
+                ..Sprite::default()
             });
 
             // 2. Impulse-Response Stem Plot (`Direct`, `6-Ray L/R Early Reflections`, + `Sabine RT60` Tail).
@@ -2879,6 +2886,7 @@ impl AaaaInteractiveShowcase {
                 layer: 11,
                 z_order: 2,
                 atlas_texture_id: u32::MAX,
+                ..Sprite::default()
             });
 
             let direct_ms = self.last_arrival_delay_ms.clamp(2.0, 95.0);
@@ -2909,6 +2917,7 @@ impl AaaaInteractiveShowcase {
                     layer: 11,
                     z_order: 6 + si as i32,
                     atlas_texture_id: u32::MAX,
+                    ..Sprite::default()
                 });
             }
 
@@ -2935,6 +2944,7 @@ impl AaaaInteractiveShowcase {
                     layer: 11,
                     z_order: 5,
                     atlas_texture_id: u32::MAX,
+                    ..Sprite::default()
                 });
             }
         }

@@ -22,6 +22,7 @@ pub use monorok_rhi::{
 #[cfg(target_os = "windows")]
 pub use vk_aaaa::{
     AaaaFrameDesc, AaaaOverlayDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline, FRAMES_IN_FLIGHT,
+    HIRES_3D_TILE_OFFSET,
 };
 #[cfg(target_os = "windows")]
 pub use vk_common::{build_default_pbr_atlas_rgba8, PbrAtlasPacker};
@@ -1592,6 +1593,7 @@ mod tests {
                             | GpuAaaaFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE
                             | GpuAaaaFrameUniforms::FLAG_ENABLE_TAA_JITTER,
                     ],
+                    ..GpuAaaaFrameUniforms::default()
                 };
                 let aaaa_lights = [
                     GpuAaaaPunctualLight::point(

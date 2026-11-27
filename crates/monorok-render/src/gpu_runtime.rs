@@ -38,7 +38,16 @@ pub enum AaaaFrameOutcome {
 fn encode_store_gpu_materials(
     store: &monorok_scene::EngineAssetStore,
     tex_slot_to_tile: &[u32],
+    hires_cap: u32,
 ) -> Vec<monorok_rhi_vk::GpuAaaaMaterial> {
+    let resolve_mat_tex = |ts: u32| -> Option<u32> {
+        if (ts & monorok_scene::EngineAssetStore::HIRES_3D_TEXTURE_ID_FLAG) != 0 {
+            let slot = ts & !monorok_scene::EngineAssetStore::HIRES_3D_TEXTURE_ID_FLAG;
+            (slot < hires_cap).then_some(monorok_rhi_vk::HIRES_3D_TILE_OFFSET + slot)
+        } else {
+            tex_slot_to_tile.get(ts as usize).copied()
+        }
+    };
     store
         .materials()
         .iter()
@@ -46,23 +55,22 @@ fn encode_store_gpu_materials(
         .map(|(idx, mat)| {
             let albedo_tile = mat
                 .albedo_texture
-                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                .and_then(resolve_mat_tex)
                 .unwrap_or(if idx == 0 {
                     0
                 } else {
                     monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO
                 });
-            let normal_tile = mat
-                .normal_texture
-                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
-                .unwrap_or(if mat.albedo_texture.is_none() && idx == 0 {
+            let normal_tile = mat.normal_texture.and_then(resolve_mat_tex).unwrap_or(
+                if mat.albedo_texture.is_none() && idx == 0 {
                     1
                 } else {
                     monorok_rhi_vk::PbrAtlasPacker::TILE_FLAT_NORMAL
-                });
+                },
+            );
             let mr_tile = mat
                 .metallic_roughness_texture
-                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                .and_then(resolve_mat_tex)
                 .unwrap_or(monorok_rhi_vk::PbrAtlasPacker::TILE_NEUTRAL_MR);
             let is_glass = mat.base_color[3] < 0.98 && mat.alpha_cutoff <= 0.0;
             let slot_w = if is_glass {
@@ -71,12 +79,12 @@ fn encode_store_gpu_materials(
                 mat.subsurface
             };
             let resolve_detail = |opt: Option<u32>| -> u32 {
-                opt.and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                opt.and_then(resolve_mat_tex)
                     .unwrap_or(monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO)
             };
             let mask_tile_plus_1 = mat
                 .splat_mask_texture
-                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                .and_then(resolve_mat_tex)
                 .map_or(0.0, |t| (t + 1) as f32);
             monorok_rhi_vk::GpuAaaaMaterial {
                 base_color: mat.base_color,
@@ -143,6 +151,7 @@ pub struct WindowedPersistentGpuCache {
     ui_bin_spirv: Option<Vec<u8>>,
     ui_spirv: Option<Vec<u8>>,
     skin_spirv: Option<Vec<u8>>,
+    skin_batch_spirv: Option<Vec<u8>>,
     hiz_spirv: Option<Vec<u8>>,
     msdf_atlas_w: u32,
     msdf_atlas_h: u32,
@@ -155,6 +164,7 @@ pub struct WindowedPersistentGpuCache {
     tex_slot_to_tile: Vec<u32>,
     skin_bind_cache: BTreeMap<u32, Vec<monorok_rhi::GpuBindSkinVertex>>,
     ui_tex_uploaded_count: usize,
+    hires_tex_uploaded_count: usize,
     instances_scratch: Vec<monorok_rhi_vk::GpuRtMeshInstance>,
     lights_scratch: Vec<monorok_rhi_vk::GpuAaaaPunctualLight>,
     stamps_scratch: Vec<monorok_rhi_vk::GpuPhysicsSurfaceStamp>,
@@ -268,16 +278,17 @@ impl WindowedPersistentGpuCache {
         };
 
         let skin_path = shaders_dir.join("gpu_skinning.slang");
-        let (skin_spirv, hiz_spirv) = if skin_path.is_file() {
+        let (skin_spirv, skin_batch_spirv, hiz_spirv) = if skin_path.is_file() {
             (
                 compile_entry(&mut sc, &skin_path, "csSkinVertices"),
+                compile_entry(&mut sc, &skin_path, "csSkinVerticesBatch"),
                 compile_entry(&mut sc, &skin_path, "csDownsampleHiZMip"),
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
 
-        let expected_hits = if has_rt { 15 } else { 9 };
+        let expected_hits = if has_rt { 16 } else { 10 };
         if ui_bin_spirv.is_some() && sc.cache_hits().saturating_sub(hits_before) < expected_hits {
             let _ = sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
         }
@@ -301,6 +312,7 @@ impl WindowedPersistentGpuCache {
             ui_bin_spirv,
             ui_spirv,
             skin_spirv,
+            skin_batch_spirv,
             hiz_spirv,
             msdf_atlas_w,
             msdf_atlas_h,
@@ -313,6 +325,7 @@ impl WindowedPersistentGpuCache {
             tex_slot_to_tile: Vec::new(),
             skin_bind_cache: BTreeMap::new(),
             ui_tex_uploaded_count: 0,
+            hires_tex_uploaded_count: 0,
             instances_scratch: Vec::with_capacity(256),
             lights_scratch: Vec::with_capacity(32),
             stamps_scratch: Vec::with_capacity(32),
@@ -371,6 +384,7 @@ impl WindowedPersistentGpuCache {
         self.ui_bin_spirv = fresh.ui_bin_spirv;
         self.ui_spirv = fresh.ui_spirv;
         self.skin_spirv = fresh.skin_spirv;
+        self.skin_batch_spirv = fresh.skin_batch_spirv;
         self.hiz_spirv = fresh.hiz_spirv;
         self.pipeline = None;
         self.modern_pipeline = None;
@@ -612,7 +626,9 @@ impl WindowedPersistentGpuCache {
                     }
 
                     if stream_ok {
-                        let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile);
+                        let hires_cap = pipe.hires_3d_layer_capacity();
+                        let gpu_mats =
+                            encode_store_gpu_materials(store, &self.tex_slot_to_tile, hires_cap);
                         if pipe.update_materials(&gpu_mats).is_err() {
                             stream_ok = false;
                         }
@@ -728,7 +744,14 @@ impl WindowedPersistentGpuCache {
                 opaque_flags.push(!cutout_meshes.contains(&mesh_id));
             }
 
-            let gpu_mats = encode_store_gpu_materials(store, &tex_slot_to_tile);
+            let est_hires_cap = if want_modern {
+                0
+            } else if interactive {
+                160
+            } else {
+                2
+            };
+            let gpu_mats = encode_store_gpu_materials(store, &tex_slot_to_tile, est_hires_cap);
 
             if want_modern {
                 if let (Some(mc), Some(md), Some(mv), Some(mh), Some(ms)) = (
@@ -828,6 +851,28 @@ impl WindowedPersistentGpuCache {
                     .ok();
                 if let Some(ref mut pipe) = created {
                     let _ = pipe.upload_pbr_tiles_batch(packer.tiles());
+                    if let Some(ref sb_spv) = self.skin_batch_spirv {
+                        let _ = pipe.enable_gpu_skinning(sb_spv);
+                    }
+                    let hr_cap = pipe.hires_3d_layer_capacity() as usize;
+                    if !store.hires_3d_textures().is_empty() {
+                        let batch: Vec<(u32, u32, &[u8])> = store
+                            .hires_3d_textures()
+                            .iter()
+                            .take(hr_cap)
+                            .map(|t| (t.width, t.height, t.rgba8.as_slice()))
+                            .collect();
+                        let _ = pipe.upload_hires_3d_layers_batch(&batch);
+                    }
+                    for slot_i in 0..2 {
+                        if let Some(st) = store.sky_cubemap_strip(slot_i) {
+                            let _ = pipe
+                                .update_sky_cubemap_strip(slot_i, st.width, st.height, &st.rgba8);
+                        }
+                    }
+                    if let Some(ct) = store.sky_clouds_texture() {
+                        let _ = pipe.update_sky_clouds_image(ct.width, ct.height, &ct.rgba8);
+                    }
                 }
                 self.pipeline = created;
             }
@@ -835,6 +880,11 @@ impl WindowedPersistentGpuCache {
             self.mesh_id_meta = meta_map;
             self.tex_slot_to_tile = tex_slot_to_tile;
             self.ui_tex_uploaded_count = 0;
+            self.hires_tex_uploaded_count = store.hires_3d_texture_count();
+            for s_i in 0..2 {
+                let _ = store.take_sky_cubemap_dirty(s_i);
+            }
+            let _ = store.take_sky_clouds_dirty();
             self.built_generation = store.topology_generation();
             self.built_extent = (width, height);
             self.built_modern_mode = want_modern;
@@ -918,6 +968,69 @@ impl WindowedPersistentGpuCache {
             }
         }
 
+        // Stream newly registered/updated `512×512` `gHiResPbrArray` layers & weather sky cubemaps/clouds!
+        let hires_cap = self.pipeline.as_ref().map_or(
+            0,
+            monorok_rhi_vk::VulkanAaaaPipeline::hires_3d_layer_capacity,
+        );
+        if let Some(ref mut pipe) = self.pipeline {
+            if store.hires_3d_texture_count() < self.hires_tex_uploaded_count {
+                self.hires_tex_uploaded_count = 0;
+            }
+            if store.hires_3d_texture_count() > self.hires_tex_uploaded_count {
+                let end = store.hires_3d_texture_count().min(hires_cap as usize);
+                for (slot, tex) in store
+                    .hires_3d_textures()
+                    .iter()
+                    .enumerate()
+                    .take(end)
+                    .skip(self.hires_tex_uploaded_count)
+                {
+                    let _ = pipe.queue_hires_3d_layer_update(
+                        slot as u32,
+                        tex.width,
+                        tex.height,
+                        &tex.rgba8,
+                    );
+                }
+                self.hires_tex_uploaded_count = store.hires_3d_texture_count();
+            }
+            if store.sky_cubemap_strip(0).is_none() || store.sky_cubemap_strip(1).is_none() {
+                pipe.clear_sky_cubemaps();
+            } else {
+                for slot_i in 0..2 {
+                    if store.take_sky_cubemap_dirty(slot_i) {
+                        if let Some(st) = store.sky_cubemap_strip(slot_i) {
+                            let _ = pipe
+                                .update_sky_cubemap_strip(slot_i, st.width, st.height, &st.rgba8);
+                        }
+                    }
+                }
+            }
+            if store.sky_clouds_texture().is_none() {
+                pipe.clear_sky_clouds();
+            } else if store.take_sky_clouds_dirty() {
+                if let Some(ct) = store.sky_clouds_texture() {
+                    let _ = pipe.update_sky_clouds_image(ct.width, ct.height, &ct.rgba8);
+                }
+            }
+        }
+        store.drain_dirty_hires_3d_textures_into(&mut self.dirty_ids_scratch);
+        if let Some(ref mut pipe) = self.pipeline {
+            for &dirty_hr_slot in &self.dirty_ids_scratch {
+                if dirty_hr_slot < hires_cap {
+                    if let Some(tex) = store.hires_3d_textures().get(dirty_hr_slot as usize) {
+                        let _ = pipe.queue_hires_3d_layer_update(
+                            dirty_hr_slot,
+                            tex.width,
+                            tex.height,
+                            &tex.rgba8,
+                        );
+                    }
+                }
+            }
+        }
+
         store.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
         for &dirty_tex in &self.dirty_ids_scratch {
             if let (Some(&tile_idx), Some(tex)) = (
@@ -936,7 +1049,7 @@ impl WindowedPersistentGpuCache {
         }
 
         if store.take_materials_dirty() {
-            let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile);
+            let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile, hires_cap);
             if let Some(ref mut pipe) = self.pipeline {
                 let _ = pipe.update_materials(&gpu_mats);
             }
@@ -956,11 +1069,7 @@ impl WindowedPersistentGpuCache {
                     .unwrap_or(&m.positions);
                 let mut refitted_on_gpu = false;
                 if store.gpu_compute_skinning_enabled() {
-                    if let (Some(skin_spv), Some(hiz_spv), Some(stream)) = (
-                        self.skin_spirv.as_deref(),
-                        self.hiz_spirv.as_deref(),
-                        store.gpu_skin_stream(dirty_id),
-                    ) {
+                    if let Some(stream) = store.gpu_skin_stream(dirty_id) {
                         if !stream.curr_bones.is_empty()
                             && stream.bind_positions.len() == m.positions.len()
                         {
@@ -977,33 +1086,45 @@ impl WindowedPersistentGpuCache {
                                         })
                                         .collect()
                                 });
-                            if let Ok((gpu_pos, _)) = vk_gpu.execute_gpu_skinning_and_hiz_pass(
-                                skin_spv,
-                                hiz_spv,
-                                bind_verts,
-                                &stream.curr_bones,
-                                &stream.prev_bones,
-                                &[1.0; 4],
-                                2,
-                                2,
-                            ) {
-                                if let Some(ref mut pipe) = self.pipeline {
-                                    let _ = pipe.refit_deformable_blas_with_prev(
-                                        slot as usize,
-                                        &gpu_pos,
-                                        prev_pos,
-                                        &m.normals,
-                                    );
+                            if let Some(ref mut pipe) = self.pipeline {
+                                if pipe.has_gpu_skinning()
+                                    && pipe
+                                        .register_mesh_skin_bind(slot as usize, bind_verts)
+                                        .is_ok()
+                                    && pipe
+                                        .queue_gpu_skin_dispatch(
+                                            slot as usize,
+                                            &stream.curr_bones,
+                                            &stream.prev_bones,
+                                        )
+                                        .is_ok()
+                                {
+                                    self.gpu_skin_dispatches += 1;
+                                    refitted_on_gpu = true;
                                 }
-                                if let Some(ref mut mpipe) = self.modern_pipeline {
-                                    let _ = mpipe.update_deformable_mesh(
-                                        slot as usize,
-                                        &gpu_pos,
-                                        &m.normals,
-                                    );
+                            } else if let (Some(skin_spv), Some(hiz_spv)) =
+                                (self.skin_spirv.as_deref(), self.hiz_spirv.as_deref())
+                            {
+                                if let Ok((gpu_pos, _)) = vk_gpu.execute_gpu_skinning_and_hiz_pass(
+                                    skin_spv,
+                                    hiz_spv,
+                                    bind_verts,
+                                    &stream.curr_bones,
+                                    &stream.prev_bones,
+                                    &[1.0; 4],
+                                    2,
+                                    2,
+                                ) {
+                                    if let Some(ref mut mpipe) = self.modern_pipeline {
+                                        let _ = mpipe.update_deformable_mesh(
+                                            slot as usize,
+                                            &gpu_pos,
+                                            &m.normals,
+                                        );
+                                    }
+                                    self.gpu_skin_dispatches += 1;
+                                    refitted_on_gpu = true;
                                 }
-                                self.gpu_skin_dispatches += 1;
-                                refitted_on_gpu = true;
                             }
                         }
                     }
@@ -1138,11 +1259,14 @@ impl WindowedPersistentGpuCache {
                 let _ = sb.build_batches();
                 for s in sb.sorted_sprites() {
                     self.ui_quads_scratch
-                        .push(monorok_2d::GpuUiQuadCmd::textured_sprite(
+                        .push(monorok_2d::GpuUiQuadCmd::textured_sprite_ex(
                             [s.position.x, s.position.y, s.size.x, s.size.y],
                             [s.uv_min.x, s.uv_min.y, s.uv_max.x, s.uv_max.y],
                             [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
                             resolve_tile(s.atlas_texture_id),
+                            s.rotation_rad,
+                            s.uv_turn,
+                            s.additive,
                         ));
                 }
                 sb.clear();
@@ -1320,6 +1444,49 @@ impl WindowedPersistentGpuCache {
                 env.contrast.clamp(0.25, 3.0),
                 env.saturation.clamp(0.0, 3.0),
                 env.ambient_gi_boost.clamp(0.0, 4.0),
+            ],
+            sky_params0: [
+                env.sky_blend.clamp(0.0, 1.0),
+                env.sky_rotation_rad[0],
+                env.sky_rotation_rad[1],
+                0.0,
+            ],
+            sky_tint_clouds_rot: [
+                env.sky_tint.x.max(0.0),
+                env.sky_tint.y.max(0.0),
+                env.sky_tint.z.max(0.0),
+                env.clouds_rotation_rad,
+            ],
+            clouds_color_alpha: [
+                env.clouds_color.x.max(0.0),
+                env.clouds_color.y.max(0.0),
+                env.clouds_color.z.max(0.0),
+                env.clouds_alpha.clamp(0.0, 1.0),
+            ],
+            clouds_offset_pad: [env.clouds_offset[0], env.clouds_offset[1], 0.0, 0.0],
+            ppe_color_base_gray: [
+                env.ppe_color_base.x.max(0.0),
+                env.ppe_color_base.y.max(0.0),
+                env.ppe_color_base.z.max(0.0),
+                env.ppe_gray.clamp(0.0, 1.0),
+            ],
+            ppe_color_gray_duality_h: [
+                env.ppe_color_gray.x,
+                env.ppe_color_gray.y,
+                env.ppe_color_gray.z,
+                env.ppe_duality[0].clamp(-0.25, 0.25),
+            ],
+            ppe_color_add_duality_v: [
+                env.ppe_color_add.x,
+                env.ppe_color_add.y,
+                env.ppe_color_add.z,
+                env.ppe_duality[1].clamp(-0.25, 0.25),
+            ],
+            ppe_noise_blur: [
+                env.ppe_noise[0].clamp(0.0, 1.0),
+                env.ppe_noise[1].max(1.0),
+                env.ppe_noise[2].max(1.0),
+                env.ppe_blur.clamp(0.0, 1.0),
             ],
             counts_and_flags: [width, height, 0, flags],
         };
@@ -1874,6 +2041,7 @@ impl Dx12PersistentGpuCache {
                 env.ambient_gi_boost.clamp(0.0, 4.0),
             ],
             counts_and_flags: [width, height, packed_counts, 0],
+            ..monorok_rhi_dx12::GpuAaaaFrameUniforms::default()
         };
 
         self.pipeline
