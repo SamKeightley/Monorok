@@ -742,7 +742,133 @@ fn collide_obb_obb(
     }
 }
 
-/// Clean-room GJK + EPA convex collision solver returning `(normal_a_to_b, penetration, contact_pt)`.
+/// Builds up to 4 persistent face-clipped contact points around an EPA separating normal `best_n`
+/// (`A -> B`) by probing tilted support directions in the `(t1, t2)` tangent plane (`PHY-004`).
+#[allow(clippy::too_many_lines)]
+fn build_clipped_epa_manifold<FA, FB>(
+    support_a: &FA,
+    support_b: &FB,
+    best_n: Vec3,
+    best_dist: f32,
+    fallback_pt: Vec3,
+) -> NarrowphaseManifold
+where
+    FA: Fn(Vec3) -> Vec3,
+    FB: Fn(Vec3) -> Vec3,
+{
+    let ref_axis = if best_n.x.abs() < 0.9 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let t1 = best_n.cross(ref_axis).normalize_or_zero();
+    let t2 = best_n.cross(t1).normalize_or_zero();
+    let tilt = 0.035_f32;
+    let offsets = [
+        (t1 + t2) * tilt,
+        (t1 - t2) * tilt,
+        (-t1 - t2) * tilt,
+        (-t1 + t2) * tilt,
+    ];
+
+    let mut ref_pts = [Vec3::ZERO; 4];
+    let mut inc_poly = Vec::with_capacity(4);
+    for (k, &off) in offsets.iter().enumerate() {
+        ref_pts[k] = support_a(best_n + off);
+        let cand_b = support_b(-best_n + off);
+        if inc_poly
+            .iter()
+            .all(|&existing: &Vec3| (existing - cand_b).length_sq() > 1e-5)
+        {
+            inc_poly.push(cand_b);
+        }
+    }
+    if inc_poly.len() < 2 {
+        return NarrowphaseManifold::single(best_n, best_dist.max(1e-4), fallback_pt);
+    }
+
+    // Clip incident support polygon against the tangent-plane bounding slab of `A`'s support face.
+    let mut min_u = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut ref_plane_d = f32::NEG_INFINITY;
+    for &rp in &ref_pts {
+        let u = rp.dot(t1);
+        let v = rp.dot(t2);
+        min_u = min_u.min(u);
+        max_u = max_u.max(u);
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+        ref_plane_d = ref_plane_d.max(rp.dot(best_n));
+    }
+
+    if (max_u - min_u) > 1e-3 && (max_v - min_v) > 1e-3 && inc_poly.len() >= 3 {
+        for &(side_n, plane_d) in &[
+            (t1, max_u + 1e-3),
+            (-t1, -min_u + 1e-3),
+            (t2, max_v + 1e-3),
+            (-t2, -min_v + 1e-3),
+        ] {
+            inc_poly = clip_polygon_against_plane(&inc_poly, side_n, plane_d);
+            if inc_poly.is_empty() {
+                break;
+            }
+        }
+    }
+
+    let mut pts = [Vec3::ZERO; 4];
+    let mut pens = [0.0_f32; 4];
+    let mut count = 0usize;
+    let dirs = [t1 + t2, t1 - t2, -t1 - t2, -t1 + t2];
+    let mut valid: Vec<(Vec3, f32)> = Vec::with_capacity(inc_poly.len());
+    for p in inc_poly {
+        let depth = ref_plane_d - best_n.dot(p);
+        if depth > -0.01 {
+            let pen = depth.clamp(1e-4, best_dist.max(1e-4) * 1.5 + 0.01);
+            let cp = p + best_n * (pen * 0.5);
+            if valid.iter().all(|&(vp, _)| (vp - cp).length_sq() > 2.5e-5) {
+                valid.push((cp, pen));
+            }
+        }
+    }
+
+    if valid.len() <= 4 {
+        for (cp, pen) in valid {
+            pts[count] = cp;
+            pens[count] = pen;
+            count += 1;
+        }
+    } else {
+        let mut chosen = [usize::MAX; 4];
+        for dir in dirs {
+            if let Some((bi, _)) = valid
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !chosen[..count].contains(i))
+                .max_by(|(_, a), (_, b)| a.0.dot(dir).total_cmp(&b.0.dot(dir)))
+            {
+                chosen[count] = bi;
+                pts[count] = valid[bi].0;
+                pens[count] = valid[bi].1;
+                count += 1;
+            }
+        }
+    }
+
+    if count == 0 {
+        NarrowphaseManifold::single(best_n, best_dist.max(1e-4), fallback_pt)
+    } else {
+        NarrowphaseManifold {
+            normal: best_n,
+            points: pts,
+            penetrations: pens,
+            point_count: count,
+        }
+    }
+}
+
+/// Clean-room GJK + EPA convex collision solver returning up to 4 clipped face contacts (`PHY-001`, `PHY-004`).
 #[allow(clippy::too_many_lines)]
 fn collide_gjk_epa<FA, FB>(
     support_a: FA,
@@ -849,7 +975,9 @@ where
             let f = faces[best_f];
             let ca = (verts[f[0]].1 + verts[f[1]].1 + verts[f[2]].1) / 3.0;
             let cb = (verts[f[0]].2 + verts[f[1]].2 + verts[f[2]].2) / 3.0;
-            return Some(NarrowphaseManifold::single(
+            return Some(build_clipped_epa_manifold(
+                &support_a,
+                &support_b,
                 best_n,
                 best_dist.max(1e-4),
                 ca.lerp(cb, 0.5),
@@ -1169,18 +1297,39 @@ pub fn collide_oriented_shapes(
             heightfields,
         )
         .map(NarrowphaseManifold::flipped),
-        // HeightField vs convex/sphere/box/capsule
+        // HeightField vs convex/sphere/box/capsule (up to 4 tilted support corners for stable terrain resting!)
         (ColliderShape::HeightField { field_id }, other) => {
             let hf = heightfields.get(field_id as usize)?;
-            let low_pt = shape_support_world(other, pos_b, rot_b, Vec3::NEG_Y, hulls);
-            let local_p = low_pt - pos_a;
-            let (h, n) = hf.sample_height_and_normal(local_p.x, local_p.z)?;
-            (local_p.y < h).then(|| {
-                NarrowphaseManifold::single(
-                    n,
-                    h - local_p.y,
-                    Vec3::new(low_pt.x, pos_a.y + h, low_pt.z),
-                )
+            let probe_dirs = [
+                Vec3::new(-0.04, -1.0, -0.04),
+                Vec3::new(0.04, -1.0, -0.04),
+                Vec3::new(0.04, -1.0, 0.04),
+                Vec3::new(-0.04, -1.0, 0.04),
+            ];
+            let mut pts = [Vec3::ZERO; 4];
+            let mut pens = [0.0_f32; 4];
+            let mut avg_n = Vec3::ZERO;
+            let mut count = 0usize;
+            for pd in probe_dirs {
+                let low_pt = shape_support_world(other, pos_b, rot_b, pd, hulls);
+                let local_p = low_pt - pos_a;
+                if let Some((h, n)) = hf.sample_height_and_normal(local_p.x, local_p.z) {
+                    if local_p.y < h {
+                        let cp = Vec3::new(low_pt.x, pos_a.y + h, low_pt.z);
+                        if pts[..count].iter().all(|&ep| (ep - cp).length_sq() > 1e-4) {
+                            pts[count] = cp;
+                            pens[count] = h - local_p.y;
+                            avg_n += n;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            (count > 0).then(|| NarrowphaseManifold {
+                normal: avg_n.normalize_or_zero(),
+                points: pts,
+                penetrations: pens,
+                point_count: count,
             })
         }
         (other, ColliderShape::HeightField { field_id }) => collide_oriented_shapes(

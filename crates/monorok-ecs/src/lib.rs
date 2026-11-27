@@ -4,8 +4,13 @@
 //! deferred `CommandBuffer` sync points (`ENT-004`), component reflection (`ENT-005`),
 //! parent-child hierarchy components (`ENT-006`), and canonical frame schedules (`API-006`).
 
+pub mod parallel_schedule;
 pub mod resources_events;
 
+pub use parallel_schedule::{
+    ArchetypeStorage, ArchetypeTable, EcsColumnId, ParallelWaveDelta, ParallelWaveSchedule,
+    ParallelWaveSystem,
+};
 pub use resources_events::{ArchetypeFilter, Event, EventBus, Events, Resource, ResourceStore};
 
 use std::any::{Any, TypeId};
@@ -18,19 +23,21 @@ use monorok_core::{Fnv64Hasher, GenerationId, JobPool, Mat4, Quat, StableId, Vec
 /// Generational entity handle (`HND-001`, `ENT-002`).
 pub type Entity = GenerationId;
 
-/// Blanket trait implemented automatically for all thread-safe debuggable component types.
-pub trait Component: Any + Send + Sync + fmt::Debug {}
-impl<T: Any + Send + Sync + fmt::Debug> Component for T {}
+/// Blanket trait implemented automatically for all thread-safe cloneable debuggable component types.
+pub trait Component: Any + Send + Sync + fmt::Debug + Clone {}
+impl<T: Any + Send + Sync + fmt::Debug + Clone> Component for T {}
 
 // ============================================================================
-// Change-Tracked Deterministic SparseSet (`ENT-001`, `ENT-003`, `ENT-007`)
+// O(1) Swap-Remove + 64-Bit Presence-Bitset SparseSet (`ENT-001`, `ENT-003`, `ENT-007`)
 // ============================================================================
 
-/// Contiguous dense component column keyed by `Entity` index in deterministic ascending order,
-/// with per-slot change-detection tick stamps (`ENT-007`).
+/// Contiguous dense component column with `O(1)` swap-remove insertion/deletion, `64`-entity
+/// hierarchical presence bitmasks (`presence_words`), canonical ascending `Entity` bitset iteration,
+/// and per-slot change-detection tick stamps (`ENT-007`).
 #[derive(Clone, Debug)]
 pub struct SparseSet<T> {
     sparse: Vec<Option<usize>>,
+    presence_words: Vec<u64>,
     dense_entities: Vec<Entity>,
     dense_values: Vec<T>,
     changed_ticks: Vec<u64>,
@@ -47,6 +54,7 @@ impl<T> SparseSet<T> {
     pub const fn new() -> Self {
         Self {
             sparse: Vec::new(),
+            presence_words: Vec::new(),
             dense_entities: Vec::new(),
             dense_values: Vec::new(),
             changed_ticks: Vec::new(),
@@ -61,6 +69,12 @@ impl<T> SparseSet<T> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.dense_values.is_empty()
+    }
+
+    /// 64-entity presence bitset words (`bit (idx & 63)` of word `idx >> 6` is `1` iff slot `idx` is occupied).
+    #[must_use]
+    pub fn presence_words(&self) -> &[u64] {
+        &self.presence_words
     }
 
     #[must_use]
@@ -81,32 +95,33 @@ impl<T> SparseSet<T> {
         self.insert_tracked(entity, value, 0);
     }
 
-    /// Inserts or overwrites `entity`'s component and records `tick` as its last-modified tick (`ENT-007`).
+    /// Inserts or overwrites `entity`'s component in `O(1)` amortized time and records `tick` (`ENT-007`).
     pub fn insert_tracked(&mut self, entity: Entity, value: T, tick: u64) {
         let idx = entity.index as usize;
         if idx >= self.sparse.len() {
             self.sparse.resize(idx + 1, None);
         }
+        let word_idx = idx >> 6;
+        if word_idx >= self.presence_words.len() {
+            self.presence_words.resize(word_idx + 1, 0);
+        }
+        self.presence_words[word_idx] |= 1u64 << (idx & 63);
+
         if let Some(dense_idx) = self.sparse[idx] {
             self.dense_entities[dense_idx] = entity;
             self.dense_values[dense_idx] = value;
             self.changed_ticks[dense_idx] = tick;
             return;
         }
-        // Maintain sorted ascending entity index order in dense arrays for deterministic iteration.
-        let insert_pos = self
-            .dense_entities
-            .binary_search_by_key(&entity.index, |e| e.index)
-            .unwrap_or_else(|pos| pos);
 
-        self.dense_entities.insert(insert_pos, entity);
-        self.dense_values.insert(insert_pos, value);
-        self.changed_ticks.insert(insert_pos, tick);
-        for (d_idx, ent) in self.dense_entities.iter().enumerate().skip(insert_pos) {
-            self.sparse[ent.index as usize] = Some(d_idx);
-        }
+        let dense_idx = self.dense_values.len();
+        self.sparse[idx] = Some(dense_idx);
+        self.dense_entities.push(entity);
+        self.dense_values.push(value);
+        self.changed_ticks.push(tick);
     }
 
+    /// Removes `entity`'s component in `O(1)` time via dense `swap_remove` without shifting trailing elements.
     pub fn remove(&mut self, entity: Entity) -> Option<T> {
         let idx = entity.index as usize;
         let dense_idx = (*self.sparse.get(idx)?)?;
@@ -114,23 +129,43 @@ impl<T> SparseSet<T> {
             return None;
         }
         self.sparse[idx] = None;
-        self.dense_entities.remove(dense_idx);
-        self.changed_ticks.remove(dense_idx);
-        let removed = self.dense_values.remove(dense_idx);
-        for (d_idx, ent) in self.dense_entities.iter().enumerate().skip(dense_idx) {
-            self.sparse[ent.index as usize] = Some(d_idx);
+        if let Some(word) = self.presence_words.get_mut(idx >> 6) {
+            *word &= !(1u64 << (idx & 63));
+        }
+        self.dense_entities.swap_remove(dense_idx);
+        self.changed_ticks.swap_remove(dense_idx);
+        let removed = self.dense_values.swap_remove(dense_idx);
+        if let Some(&moved_ent) = self.dense_entities.get(dense_idx) {
+            self.sparse[moved_ent.index as usize] = Some(dense_idx);
         }
         Some(removed)
     }
 
+    #[inline]
     #[must_use]
     pub fn contains(&self, entity: Entity) -> bool {
-        self.get(entity).is_some()
+        let idx = entity.index as usize;
+        let has_bit = self
+            .presence_words
+            .get(idx >> 6)
+            .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0);
+        has_bit
+            && self
+                .sparse
+                .get(idx)
+                .and_then(|&d| d)
+                .is_some_and(|d| self.dense_entities[d] == entity)
     }
 
+    #[inline]
     #[must_use]
     pub fn get(&self, entity: Entity) -> Option<&T> {
-        let dense_idx = (*self.sparse.get(entity.index as usize)?)?;
+        let idx = entity.index as usize;
+        let word = *self.presence_words.get(idx >> 6)?;
+        if (word & (1u64 << (idx & 63))) == 0 {
+            return None;
+        }
+        let dense_idx = (*self.sparse.get(idx)?)?;
         if self.dense_entities[dense_idx] == entity {
             Some(&self.dense_values[dense_idx])
         } else {
@@ -138,6 +173,7 @@ impl<T> SparseSet<T> {
         }
     }
 
+    #[inline]
     #[must_use]
     pub fn get_mut(&mut self, entity: Entity) -> Option<&mut T> {
         let dense_idx = (*self.sparse.get(entity.index as usize)?)?;
@@ -149,6 +185,7 @@ impl<T> SparseSet<T> {
     }
 
     /// Mutably borrows `entity`'s component while stamping `current_tick` for change detection (`ENT-007`).
+    #[inline]
     #[must_use]
     pub fn get_mut_tracked(&mut self, entity: Entity, current_tick: u64) -> Option<&mut T> {
         let dense_idx = (*self.sparse.get(entity.index as usize)?)?;
@@ -170,11 +207,16 @@ impl<T> SparseSet<T> {
         }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (Entity, &T)> {
-        self.dense_entities
-            .iter()
-            .copied()
-            .zip(self.dense_values.iter())
+    /// Iterates `(Entity, &T)` in canonical ascending `Entity.index` order via `64`-bit presence words (`ENT-003`).
+    #[must_use]
+    #[allow(clippy::iter_without_into_iter)]
+    pub fn iter(&self) -> SparseSetOrderedIter<'_, T> {
+        let first_bits = self.presence_words.first().copied().unwrap_or(0);
+        SparseSetOrderedIter {
+            set: self,
+            word_idx: 0,
+            current_bits: first_bits,
+        }
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (Entity, &mut T)> {
@@ -184,27 +226,75 @@ impl<T> SparseSet<T> {
             .zip(self.dense_values.iter_mut())
     }
 
-    /// Iterates only components inserted or mutably tracked strictly after `since_tick` (`ENT-007`).
+    /// Iterates only components inserted or mutably tracked strictly after `since_tick` in canonical order (`ENT-007`).
     pub fn iter_changed_since(&self, since_tick: u64) -> impl Iterator<Item = (Entity, &T)> {
-        self.dense_entities
-            .iter()
-            .copied()
-            .zip(self.dense_values.iter())
-            .zip(self.changed_ticks.iter().copied())
-            .filter_map(move |((entity, value), tick)| {
-                (tick > since_tick).then_some((entity, value))
-            })
+        self.iter().filter(move |&(entity, _)| {
+            self.changed_tick(entity)
+                .is_some_and(|tick| tick > since_tick)
+        })
     }
 }
 
-/// Zero-allocation 2-column join yielding `(Entity, &A, &B)` in canonical ascending `Entity` order (`ENT-003`).
+/// Zero-allocation bitset-driven iterator yielding `(Entity, &T)` in ascending `Entity.index` order.
+#[derive(Debug)]
+pub struct SparseSetOrderedIter<'a, T> {
+    set: &'a SparseSet<T>,
+    word_idx: usize,
+    current_bits: u64,
+}
+
+impl<'a, T> Iterator for SparseSetOrderedIter<'a, T> {
+    type Item = (Entity, &'a T);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            while self.current_bits == 0 {
+                self.word_idx += 1;
+                if self.word_idx >= self.set.presence_words.len() {
+                    return None;
+                }
+                self.current_bits = self.set.presence_words[self.word_idx];
+            }
+            let bit = self.current_bits.trailing_zeros() as usize;
+            self.current_bits &= self.current_bits - 1;
+            let ent_idx = (self.word_idx << 6) | bit;
+            if let Some(Some(dense_idx)) = self.set.sparse.get(ent_idx) {
+                return Some((
+                    self.set.dense_entities[*dense_idx],
+                    &self.set.dense_values[*dense_idx],
+                ));
+            }
+        }
+    }
+}
+
+/// Zero-allocation 64-way bitset-accelerated 2-column join yielding `(Entity, &A, &B)` in canonical ascending `Entity` order (`ENT-003`).
 pub fn query_join_2<'a, A, B>(
     col_a: &'a SparseSet<A>,
     col_b: &'a SparseSet<B>,
 ) -> impl Iterator<Item = (Entity, &'a A, &'a B)> + 'a {
-    col_a
-        .iter()
-        .filter_map(move |(e, a)| col_b.get(e).map(|b| (e, a, b)))
+    let word_count = col_a.presence_words.len().min(col_b.presence_words.len());
+    (0..word_count).flat_map(move |w| {
+        let mut bits = col_a.presence_words[w] & col_b.presence_words[w];
+        std::iter::from_fn(move || {
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (w << 6) | bit;
+                let (Some(Some(da)), Some(Some(db))) =
+                    (col_a.sparse.get(idx), col_b.sparse.get(idx))
+                else {
+                    continue;
+                };
+                let ea = col_a.dense_entities[*da];
+                if ea == col_b.dense_entities[*db] {
+                    return Some((ea, &col_a.dense_values[*da], &col_b.dense_values[*db]));
+                }
+            }
+            None
+        })
+    })
 }
 
 /// Zero-allocation mutable 2-column join yielding `(Entity, &mut A, &B)` (`ENT-003`).
@@ -217,16 +307,43 @@ pub fn query_join_2_mut<'a, A, B>(
         .filter_map(move |(e, a)| col_b.get(e).map(|b| (e, a, b)))
 }
 
-/// Zero-allocation 3-column join yielding `(Entity, &A, &B, &C)` in canonical ascending `Entity` order (`ENT-003`).
+/// Zero-allocation 64-way bitset-accelerated 3-column join yielding `(Entity, &A, &B, &C)` in canonical ascending `Entity` order (`ENT-003`).
 pub fn query_join_3<'a, A, B, C>(
     col_a: &'a SparseSet<A>,
     col_b: &'a SparseSet<B>,
     col_c: &'a SparseSet<C>,
 ) -> impl Iterator<Item = (Entity, &'a A, &'a B, &'a C)> + 'a {
-    col_a.iter().filter_map(move |(e, a)| {
-        let b = col_b.get(e)?;
-        let c = col_c.get(e)?;
-        Some((e, a, b, c))
+    let word_count = col_a
+        .presence_words
+        .len()
+        .min(col_b.presence_words.len())
+        .min(col_c.presence_words.len());
+    (0..word_count).flat_map(move |w| {
+        let mut bits = col_a.presence_words[w] & col_b.presence_words[w] & col_c.presence_words[w];
+        std::iter::from_fn(move || {
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (w << 6) | bit;
+                let (Some(Some(da)), Some(Some(db)), Some(Some(dc))) = (
+                    col_a.sparse.get(idx),
+                    col_b.sparse.get(idx),
+                    col_c.sparse.get(idx),
+                ) else {
+                    continue;
+                };
+                let ea = col_a.dense_entities[*da];
+                if ea == col_b.dense_entities[*db] && ea == col_c.dense_entities[*dc] {
+                    return Some((
+                        ea,
+                        &col_a.dense_values[*da],
+                        &col_b.dense_values[*db],
+                        &col_c.dense_values[*dc],
+                    ));
+                }
+            }
+            None
+        })
     })
 }
 
@@ -235,6 +352,13 @@ trait ErasedColumn: fmt::Debug + Send + Sync {
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn remove_entity(&mut self, entity: Entity);
     fn contains_entity(&self, entity: Entity) -> bool;
+    fn clone_box(&self) -> Box<dyn ErasedColumn>;
+}
+
+impl Clone for Box<dyn ErasedColumn> {
+    fn clone(&self) -> Self {
+        self.clone_box()
+    }
 }
 
 impl<T: Component> ErasedColumn for SparseSet<T> {
@@ -252,6 +376,10 @@ impl<T: Component> ErasedColumn for SparseSet<T> {
 
     fn contains_entity(&self, entity: Entity) -> bool {
         self.contains(entity)
+    }
+
+    fn clone_box(&self) -> Box<dyn ErasedColumn> {
+        Box::new(self.clone())
     }
 }
 
@@ -639,7 +767,7 @@ impl ReflectionRegistry {
 // ============================================================================
 
 /// Bitmask summary of built-in component membership grouping entities by shape (`ENT-001`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ArchetypeMask(pub u16);
 
 impl ArchetypeMask {
@@ -1195,11 +1323,12 @@ impl World {
             spot_lights: self.spot_lights.clone(),
             parents: self.parents.clone(),
             children: self.children.clone(),
+            custom_columns: self.custom_columns.clone(),
             reflection: self.reflection.clone(),
         }
     }
 
-    /// Restores a previously captured [`WorldSnapshot`] in place (`TOOL-004`).
+    /// Restores a previously captured [`WorldSnapshot`] in place, including all custom gameplay components (`TOOL-004`).
     pub fn restore_snapshot(&mut self, snap: WorldSnapshot) {
         self.tick = snap.tick;
         self.generations = snap.generations;
@@ -1219,8 +1348,8 @@ impl World {
         self.spot_lights = snap.spot_lights;
         self.parents = snap.parents;
         self.children = snap.children;
+        self.custom_columns = snap.custom_columns;
         self.reflection = snap.reflection;
-        self.custom_columns.clear();
         self.events.clear_all();
     }
 }
@@ -1246,15 +1375,26 @@ pub struct WorldSnapshot {
     pub spot_lights: SparseSet<SpotLight>,
     pub parents: SparseSet<Parent>,
     pub children: SparseSet<Children>,
+    custom_columns: BTreeMap<TypeId, Box<dyn ErasedColumn>>,
     pub reflection: ReflectionRegistry,
 }
 
 type BoxedWorldCommand = Box<dyn FnOnce(&mut World) + Send>;
 
-/// Deferred structural mutation queue applied at schedule sync points (`ENT-004`).
+enum QueuedWorldCommand {
+    Despawn(Entity),
+    InsertTransform(Entity, Transform, u64),
+    InsertVelocity(Entity, Velocity, u64),
+    InsertRenderable(Entity, Renderable, u64),
+    SetParent { child: Entity, parent: Entity },
+    Custom(BoxedWorldCommand),
+}
+
+/// Deferred structural mutation queue applied at schedule sync points (`ENT-004`), storing
+/// built-in despawn/component/hierarchy commands inline with zero per-command heap boxing.
 #[derive(Default)]
 pub struct CommandBuffer {
-    commands: Vec<BoxedWorldCommand>,
+    commands: Vec<QueuedWorldCommand>,
 }
 
 impl fmt::Debug for CommandBuffer {
@@ -1288,30 +1428,78 @@ impl CommandBuffer {
     where
         F: FnOnce(&mut World, Entity) + Send + 'static,
     {
-        self.commands.push(Box::new(move |world| {
-            let entity = world.spawn();
-            init(world, entity);
-        }));
+        self.commands
+            .push(QueuedWorldCommand::Custom(Box::new(move |world| {
+                let entity = world.spawn();
+                init(world, entity);
+            })));
     }
 
-    /// Queues despawning `entity` at the next sync point.
+    /// Queues despawning `entity` at the next sync point without heap allocation.
     pub fn despawn(&mut self, entity: Entity) {
-        self.commands.push(Box::new(move |world| {
-            world.despawn(entity);
-        }));
+        self.commands.push(QueuedWorldCommand::Despawn(entity));
+    }
+
+    /// Queues inserting or updating `Transform` on `entity` without heap allocation.
+    pub fn insert_transform(&mut self, entity: Entity, transform: Transform, tick: u64) {
+        self.commands
+            .push(QueuedWorldCommand::InsertTransform(entity, transform, tick));
+    }
+
+    /// Queues inserting or updating `Velocity` on `entity` without heap allocation.
+    pub fn insert_velocity(&mut self, entity: Entity, velocity: Velocity, tick: u64) {
+        self.commands
+            .push(QueuedWorldCommand::InsertVelocity(entity, velocity, tick));
+    }
+
+    /// Queues inserting or updating `Renderable` on `entity` without heap allocation.
+    pub fn insert_renderable(&mut self, entity: Entity, renderable: Renderable, tick: u64) {
+        self.commands.push(QueuedWorldCommand::InsertRenderable(
+            entity, renderable, tick,
+        ));
+    }
+
+    /// Queues reparenting `child` under `parent` without heap allocation.
+    pub fn set_parent(&mut self, child: Entity, parent: Entity) {
+        self.commands
+            .push(QueuedWorldCommand::SetParent { child, parent });
     }
 
     /// Queues inserting a custom component `T` onto `entity`.
     pub fn insert_custom<T: Component>(&mut self, entity: Entity, value: T) {
-        self.commands.push(Box::new(move |world| {
-            world.insert_custom(entity, value);
-        }));
+        self.commands
+            .push(QueuedWorldCommand::Custom(Box::new(move |world| {
+                world.insert_custom(entity, value);
+            })));
     }
 
     /// Applies all queued structural mutations in deterministic FIFO order, retaining capacity.
     pub fn apply(&mut self, world: &mut World) {
         for cmd in self.commands.drain(..) {
-            cmd(world);
+            match cmd {
+                QueuedWorldCommand::Despawn(e) => {
+                    world.despawn(e);
+                }
+                QueuedWorldCommand::InsertTransform(e, tr, tick) => {
+                    if world.is_alive(e) {
+                        world.transforms.insert_tracked(e, tr, tick);
+                    }
+                }
+                QueuedWorldCommand::InsertVelocity(e, vel, tick) => {
+                    if world.is_alive(e) {
+                        world.velocities.insert_tracked(e, vel, tick);
+                    }
+                }
+                QueuedWorldCommand::InsertRenderable(e, rend, tick) => {
+                    if world.is_alive(e) {
+                        world.renderables.insert_tracked(e, rend, tick);
+                    }
+                }
+                QueuedWorldCommand::SetParent { child, parent } => {
+                    let _ = world.set_parent(child, parent);
+                }
+                QueuedWorldCommand::Custom(f) => f(world),
+            }
         }
     }
 }
@@ -1702,5 +1890,82 @@ mod tests {
             41
         );
         assert_eq!(w_single.state_hash(), w_multi.state_hash());
+    }
+
+    #[test]
+    fn o1_bitset_sparse_set_pie_custom_snapshot_archetypes_and_parallel_waves_work() {
+        // 1. Out-of-order O(1) insert + O(1) swap-remove still yields canonical ascending order via 64-bit presence words!
+        let mut set = SparseSet::<i32>::new();
+        for idx in [130u32, 5, 64, 0, 63, 199, 12] {
+            set.insert(
+                Entity {
+                    index: idx,
+                    generation: 1,
+                },
+                idx as i32 * 10,
+            );
+        }
+        assert_eq!(
+            set.remove(Entity {
+                index: 64,
+                generation: 1
+            }),
+            Some(640)
+        );
+        assert_eq!(
+            set.remove(Entity {
+                index: 0,
+                generation: 1
+            }),
+            Some(0)
+        );
+        let ordered_indices: Vec<u32> = set.iter().map(|(e, _)| e.index).collect();
+        assert_eq!(ordered_indices, vec![5, 12, 63, 130, 199]);
+
+        // 2. PIE `WorldSnapshot` preserves custom gameplay components (`Health`) across simulation mutations!
+        let (mut w_pie, _) = build_seeded_world();
+        let hero = w_pie.entities().next().unwrap();
+        w_pie.insert_custom(hero, Health { hp: 250 });
+        let snap = w_pie.capture_snapshot();
+        w_pie.get_custom_mut::<Health>(hero).unwrap().hp = 10;
+        w_pie.restore_snapshot(snap);
+        assert_eq!(w_pie.get_custom::<Health>(hero), Some(&Health { hp: 250 }));
+
+        // 3. `ParallelWaveSchedule` groups non-conflicting readers (`CapturePrev`, `Audio`, `RenderCull`) into Wave 0
+        //    and places `PhysicsIntegration` into Wave 1, matching sequential `DeterministicSchedule` bit-for-bit!
+        let (mut w_seq, mut seq_sched) = build_seeded_world();
+        let (mut w_par, _) = build_seeded_world();
+        let mut par_sched = ParallelWaveSchedule::new();
+        par_sched
+            .add_system(CapturePreviousTransformSystem)
+            .add_system(AcousticOcclusionSystem::default())
+            .add_system(RenderCullAndSortSystem::default())
+            .add_system(PhysicsIntegrationSystem);
+        assert_eq!(par_sched.wave_count(), 2);
+        let pool = JobPool::new(4);
+        for _ in 0..60 {
+            seq_sched.step(&mut w_seq, 1.0 / 60.0);
+            par_sched.step_parallel(&mut w_par, &pool, 1.0 / 60.0);
+        }
+        assert_eq!(w_seq.state_hash(), w_par.state_hash());
+
+        // 4. `ArchetypeStorage` O(1) swap-remove & 4-wide `Vec3x4` SIMD velocity integration!
+        let mut arch = ArchetypeStorage::new();
+        for i in 0..10u32 {
+            arch.upsert_kinematic_renderable(
+                Entity {
+                    index: i,
+                    generation: 1,
+                },
+                Transform::from_xyz(i as f32, 0.0, 0.0),
+                Some(Velocity::from_linear(Vec3::new(2.0, 1.0, 0.0))),
+                None,
+            );
+        }
+        assert!(arch.remove(Entity {
+            index: 3,
+            generation: 1
+        }));
+        assert_eq!(arch.step_all_kinematic_simd4(0.5), 9);
     }
 }

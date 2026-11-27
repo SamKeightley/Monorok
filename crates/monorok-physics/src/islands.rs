@@ -1,21 +1,17 @@
 //! Jolt Physics `IslandBuilder` connected-component solver partitioning (`PHY-002`, `PHY-004`, `DET-004`):
-//! - Deterministic Union-Find (`DisjointSet`) grouping dynamic rigid bodies linked by active
-//!   contact manifolds or bilateral/articulated joints into independent `SimulationIsland`s.
-//! - Atomic per-island sleeping & waking (preventing partial-stack collapse where a bottom body
-//!   sleeps out-of-sync with bodies resting atop it or attached via joints).
+//! - Deterministic zero-steady-state-allocation Union-Find (`DisjointSet`) grouping dynamic rigid
+//!   bodies linked by active contact manifolds or bilateral/articulated joints into independent
+//!   `SimulationIsland`s using `O(1)` slot-indexed lookup tables instead of heap `BTreeMap`s.
+//! - Atomic per-island sleeping & waking.
 
-use std::collections::BTreeMap;
+use crate::{BodyHandle, ContactManifold, JointConstraint, RigidBodyState};
 
-use crate::{BodyHandle, ContactManifold, DistanceJoint, JointConstraint, RigidBodyState};
-
-/// Independent connected component of dynamic rigid bodies, contact manifolds, and joints
-/// matching Jolt Physics's `IslandBuilder` output.
+/// Independent connected component of dynamic rigid bodies, contact manifolds, and joints.
 #[derive(Clone, Debug, Default)]
 pub struct SimulationIsland {
     pub dynamic_bodies: Vec<BodyHandle>,
     pub manifold_indices: Vec<usize>,
     pub constraint_indices: Vec<usize>,
-    pub distance_joint_indices: Vec<usize>,
 }
 
 /// Atomic sleep/wake action computed across an entire [`SimulationIsland`].
@@ -30,13 +26,16 @@ pub enum IslandSleepAction {
 }
 
 /// Reusable deterministic Union-Find builder partitioning active contacts and joints into
-/// independent [`SimulationIsland`]s with zero steady-state heap growth.
+/// independent [`SimulationIsland`]s with zero steady-state heap allocations (`GEN-008`).
 #[derive(Clone, Debug, Default)]
 pub struct IslandBuilder {
     parent: Vec<u32>,
     rank: Vec<u32>,
-    handle_to_dense: BTreeMap<(u32, u32), u32>,
+    slot_to_dense: Vec<u32>,
+    slot_generation: Vec<u32>,
+    root_to_island: Vec<u32>,
     dense_handles: Vec<BodyHandle>,
+    islands_pool: Vec<SimulationIsland>,
 }
 
 impl IslandBuilder {
@@ -45,11 +44,26 @@ impl IslandBuilder {
         Self {
             parent: Vec::new(),
             rank: Vec::new(),
-            handle_to_dense: BTreeMap::new(),
+            slot_to_dense: Vec::new(),
+            slot_generation: Vec::new(),
+            root_to_island: Vec::new(),
             dense_handles: Vec::new(),
+            islands_pool: Vec::new(),
         }
     }
 
+    #[inline]
+    fn dense_of(&self, h: BodyHandle) -> Option<u32> {
+        let slot = h.index as usize;
+        if slot < self.slot_to_dense.len() && self.slot_generation[slot] == h.generation {
+            let d = self.slot_to_dense[slot];
+            (d != u32::MAX).then_some(d)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn find(&mut self, mut x: u32) -> u32 {
         while self.parent[x as usize] != x {
             let gp = self.parent[self.parent[x as usize] as usize];
@@ -59,6 +73,7 @@ impl IslandBuilder {
         x
     }
 
+    #[inline]
     fn union(&mut self, a: u32, b: u32) {
         let ra = self.find(a);
         let rb = self.find(b);
@@ -77,107 +92,136 @@ impl IslandBuilder {
         }
     }
 
-    /// Builds connected [`SimulationIsland`]s over `dynamic_handles`, linking any pair of dynamic
-    /// bodies that share a contact manifold or joint (static/kinematic bodies act as ground anchors
-    /// and never merge unrelated islands, matching Jolt's `IslandBuilder`).
+    /// Builds connected [`SimulationIsland`]s in place into `self.islands_pool` and returns a slice,
+    /// reusing inner `Vec` capacities across frames for zero steady-state allocations (`GEN-008`).
     #[allow(clippy::too_many_lines)]
-    pub fn build_islands<F>(
+    pub fn build_islands_in_place<F>(
         &mut self,
         dynamic_handles: &[BodyHandle],
         is_dynamic: F,
         manifolds: &[ContactManifold],
         constraints: &[JointConstraint],
-        distance_joints: &[DistanceJoint],
-    ) -> Vec<SimulationIsland>
+    ) -> &[SimulationIsland]
     where
         F: Fn(BodyHandle) -> bool,
     {
         self.parent.clear();
         self.rank.clear();
-        self.handle_to_dense.clear();
         self.dense_handles.clear();
 
         if dynamic_handles.is_empty() {
-            return Vec::new();
+            for isl in &mut self.islands_pool {
+                isl.dynamic_bodies.clear();
+                isl.manifold_indices.clear();
+                isl.constraint_indices.clear();
+            }
+            return &[];
+        }
+
+        let max_slot = dynamic_handles
+            .iter()
+            .map(|h| h.index as usize)
+            .max()
+            .unwrap_or(0);
+        if self.slot_to_dense.len() <= max_slot {
+            self.slot_to_dense.resize(max_slot + 1, u32::MAX);
+            self.slot_generation.resize(max_slot + 1, 0);
         }
 
         for (i, &h) in dynamic_handles.iter().enumerate() {
             let idx = i as u32;
             self.parent.push(idx);
             self.rank.push(0);
-            self.handle_to_dense.insert((h.index, h.generation), idx);
+            let slot = h.index as usize;
+            self.slot_to_dense[slot] = idx;
+            self.slot_generation[slot] = h.generation;
             self.dense_handles.push(h);
         }
 
-        let link_pair = |ha: BodyHandle, hb: BodyHandle, uf: &mut Self| {
-            if is_dynamic(ha) && is_dynamic(hb) {
-                if let (Some(&da), Some(&db)) = (
-                    uf.handle_to_dense.get(&(ha.index, ha.generation)),
-                    uf.handle_to_dense.get(&(hb.index, hb.generation)),
-                ) {
-                    uf.union(da, db);
+        for m in manifolds {
+            if is_dynamic(m.body_a) && is_dynamic(m.body_b) {
+                if let (Some(da), Some(db)) = (self.dense_of(m.body_a), self.dense_of(m.body_b)) {
+                    self.union(da, db);
                 }
             }
-        };
-
-        for m in manifolds {
-            link_pair(m.body_a, m.body_b, self);
         }
         for c in constraints {
             let (ha, hb) = c.bodies();
-            link_pair(ha, hb, self);
-        }
-        for dj in distance_joints {
-            link_pair(dj.body_a, dj.body_b, self);
+            if is_dynamic(ha) && is_dynamic(hb) {
+                if let (Some(da), Some(db)) = (self.dense_of(ha), self.dense_of(hb)) {
+                    self.union(da, db);
+                }
+            }
         }
 
-        let mut root_to_island: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut islands: Vec<SimulationIsland> = Vec::new();
+        let dense_len = self.dense_handles.len();
+        self.root_to_island.clear();
+        self.root_to_island.resize(dense_len, u32::MAX);
 
-        for dense_idx in 0..(self.dense_handles.len() as u32) {
+        let mut active_islands = 0usize;
+        for dense_idx in 0..(dense_len as u32) {
             let root = self.find(dense_idx);
-            let island_idx = *root_to_island.entry(root).or_insert_with(|| {
-                let id = islands.len();
-                islands.push(SimulationIsland::default());
-                id
-            });
-            islands[island_idx]
+            let mut isl_id = self.root_to_island[root as usize];
+            if isl_id == u32::MAX {
+                isl_id = active_islands as u32;
+                self.root_to_island[root as usize] = isl_id;
+                if active_islands == self.islands_pool.len() {
+                    self.islands_pool.push(SimulationIsland::default());
+                } else {
+                    let reused = &mut self.islands_pool[active_islands];
+                    reused.dynamic_bodies.clear();
+                    reused.manifold_indices.clear();
+                    reused.constraint_indices.clear();
+                }
+                active_islands += 1;
+            }
+            self.islands_pool[isl_id as usize]
                 .dynamic_bodies
                 .push(self.dense_handles[dense_idx as usize]);
         }
 
-        let owner_island =
-            |ha: BodyHandle, hb: BodyHandle, uf: &mut Self, map: &BTreeMap<u32, usize>| {
-                let key = if is_dynamic(ha) {
-                    Some((ha.index, ha.generation))
-                } else if is_dynamic(hb) {
-                    Some((hb.index, hb.generation))
-                } else {
-                    None
-                }?;
-                let dense = *uf.handle_to_dense.get(&key)?;
-                let root = uf.find(dense);
-                map.get(&root).copied()
-            };
-
         for (m_idx, m) in manifolds.iter().enumerate() {
-            if let Some(isl) = owner_island(m.body_a, m.body_b, self, &root_to_island) {
-                islands[isl].manifold_indices.push(m_idx);
+            let dyn_h = if is_dynamic(m.body_a) {
+                Some(m.body_a)
+            } else if is_dynamic(m.body_b) {
+                Some(m.body_b)
+            } else {
+                None
+            };
+            if let Some(dh) = dyn_h.and_then(|h| self.dense_of(h)) {
+                let root = self.find(dh);
+                let isl = self.root_to_island[root as usize];
+                if isl != u32::MAX {
+                    self.islands_pool[isl as usize].manifold_indices.push(m_idx);
+                }
             }
         }
+
         for (c_idx, c) in constraints.iter().enumerate() {
             let (ha, hb) = c.bodies();
-            if let Some(isl) = owner_island(ha, hb, self, &root_to_island) {
-                islands[isl].constraint_indices.push(c_idx);
-            }
-        }
-        for (j_idx, dj) in distance_joints.iter().enumerate() {
-            if let Some(isl) = owner_island(dj.body_a, dj.body_b, self, &root_to_island) {
-                islands[isl].distance_joint_indices.push(j_idx);
+            let dyn_h = if is_dynamic(ha) {
+                Some(ha)
+            } else if is_dynamic(hb) {
+                Some(hb)
+            } else {
+                None
+            };
+            if let Some(dh) = dyn_h.and_then(|h| self.dense_of(h)) {
+                let root = self.find(dh);
+                let isl = self.root_to_island[root as usize];
+                if isl != u32::MAX {
+                    self.islands_pool[isl as usize]
+                        .constraint_indices
+                        .push(c_idx);
+                }
             }
         }
 
-        islands
+        for &h in &self.dense_handles {
+            self.slot_to_dense[h.index as usize] = u32::MAX;
+        }
+
+        &self.islands_pool[..active_islands]
     }
 }
 
