@@ -178,6 +178,11 @@ impl PbrAtlasPacker {
         self.tiles.len() as u32
     }
 
+    #[must_use]
+    pub fn tiles(&self) -> &[Vec<u8>] {
+        &self.tiles
+    }
+
     /// Bilinearly resamples an arbitrary `src_w × src_h` `RGBA8` image into a `tile_px × tile_px`
     /// atlas tile and returns its `tile_index`.
     pub fn add_rgba8_texture(&mut self, src_w: u32, src_h: u32, rgba8: &[u8]) -> u32 {
@@ -864,6 +869,338 @@ pub(crate) fn upload_mipmapped_rgba8_sampled_atlas(
 
         (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
         (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
+
+        let view_ci = VkImageViewCreateInfo {
+            s_type: STYPE_IMAGE_VIEW_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            image: img,
+            view_type: 1,
+            format: VK_FORMAT_R8G8B8A8_UNORM,
+            components: [0, 0, 0, 0],
+            subresource_range: range,
+        };
+        let _ = (hw.dev_fns.create_image_view)(
+            hw.device,
+            addr_of!(view_ci),
+            null(),
+            addr_of_mut!(view),
+        );
+        let samp_ci = VkSamplerCreateInfo {
+            s_type: STYPE_SAMPLER_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            mag_filter: 1,
+            min_filter: 1,
+            mipmap_mode: 1,
+            address_mode_u: 0,
+            address_mode_v: 0,
+            address_mode_w: 0,
+            mip_lod_bias: 0.0,
+            anisotropy_enable: 0,
+            max_anisotropy: 1.0,
+            compare_enable: 0,
+            compare_op: 0,
+            min_lod: 0.0,
+            max_lod: (mip_levels.saturating_sub(1)) as f32,
+            border_color: 0,
+            unnormalized_coordinates: 0,
+        };
+        let _ = (hw.dev_fns.create_sampler)(
+            hw.device,
+            addr_of!(samp_ci),
+            null(),
+            addr_of_mut!(sampler),
+        );
+    }
+
+    Ok((img, img_mem, view, sampler, mip_levels))
+}
+
+/// Allocates a sparse `atlas_w × atlas_h` (`mip_levels`) `DEVICE_LOCAL` 2D `VkImage` and uploads
+/// ONLY `initial_tiles` (`0..initial_tiles.len()`) in bounded `<= 32 MiB` staging batches without
+/// ever allocating a full `268 MiB` `8192×8192` CPU `RGBA8` sheet!
+#[allow(clippy::too_many_lines)]
+pub(crate) fn upload_sparse_tiled_rgba8_atlas(
+    hw: &VulkanHardwareRuntime,
+    atlas_w: u32,
+    atlas_h: u32,
+    tile_px: u32,
+    requested_mips: u32,
+    initial_tiles: &[Vec<u8>],
+) -> Result<(VkImage, VkDeviceMemory, VkImageView, VkSampler, u32), RhiError> {
+    const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+    if atlas_w == 0 || atlas_h == 0 {
+        return Err(RhiError::InvalidDescriptorSlot);
+    }
+    let safe_tile = tile_px.max(16);
+    let mut max_mips = 1u32;
+    let mut cur_tile = safe_tile;
+    let mut mw = atlas_w;
+    let mut mh = atlas_h;
+    while max_mips < requested_mips.clamp(1, 5)
+        && cur_tile >= 32
+        && mw >= 2
+        && mh >= 2
+        && mw % 2 == 0
+        && mh % 2 == 0
+    {
+        max_mips += 1;
+        cur_tile /= 2;
+        mw /= 2;
+        mh /= 2;
+    }
+    let mip_levels = max_mips;
+
+    let img_ci = VkImageCreateInfo {
+        s_type: STYPE_IMAGE_CREATE_INFO,
+        p_next: null(),
+        flags: 0,
+        image_type: 1,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        extent: VkExtent3D {
+            width: atlas_w,
+            height: atlas_h,
+            depth: 1,
+        },
+        mip_levels,
+        array_layers: 1,
+        samples: 1,
+        tiling: 0,
+        usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        sharing_mode: 0,
+        queue_family_index_count: 0,
+        p_queue_family_indices: null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+
+    let mut img: VkImage = 0;
+    let mut img_mem: VkDeviceMemory = 0;
+    let mut view: VkImageView = 0;
+    let mut sampler: VkSampler = 0;
+
+    // SAFETY: Allocates `DEVICE_LOCAL` 2D `VkImage`, transitions all mip levels to `TRANSFER_DST_OPTIMAL`,
+    // uploads populated tiles in bounded staging chunks, transitions to `SHADER_READ_ONLY_OPTIMAL`,
+    // and creates `VkImageView` + `VkSampler`.
+    unsafe {
+        if (hw.dev_fns.create_image)(hw.device, addr_of!(img_ci), null(), addr_of_mut!(img))
+            != VK_SUCCESS
+        {
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+        let mut reqs = VkMemoryRequirements::default();
+        (hw.dev_fns.get_image_memory_requirements)(hw.device, img, addr_of_mut!(reqs));
+        let Some(mem_ty) = hw.find_device_or_host_mem_type(reqs.memory_type_bits) else {
+            (hw.dev_fns.destroy_image)(hw.device, img, null());
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        let alloc_ci = VkMemoryAllocateInfo {
+            s_type: STYPE_MEMORY_ALLOCATE_INFO,
+            p_next: null(),
+            allocation_size: reqs.size,
+            memory_type_index: mem_ty,
+        };
+        if (hw.dev_fns.allocate_memory)(
+            hw.device,
+            addr_of!(alloc_ci),
+            null(),
+            addr_of_mut!(img_mem),
+        ) != VK_SUCCESS
+        {
+            (hw.dev_fns.destroy_image)(hw.device, img, null());
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+        let _ = (hw.dev_fns.bind_image_memory)(hw.device, img, img_mem, 0);
+
+        let range = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: mip_levels,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let to_dst = VkImageMemoryBarrier {
+            s_type: STYPE_IMAGE_MEMORY_BARRIER,
+            p_next: null(),
+            src_access_mask: 0,
+            dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            src_queue_family_index: u32::MAX,
+            dst_queue_family_index: u32::MAX,
+            image: img,
+            subresource_range: range,
+        };
+        let to_shader = VkImageMemoryBarrier {
+            s_type: STYPE_IMAGE_MEMORY_BARRIER,
+            p_next: null(),
+            src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+            old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            src_queue_family_index: u32::MAX,
+            dst_queue_family_index: u32::MAX,
+            image: img,
+            subresource_range: range,
+        };
+
+        let max_tiles = ((atlas_w / safe_tile) * (atlas_h / safe_tile)) as usize;
+        let capped_tiles = &initial_tiles[..initial_tiles.len().min(max_tiles)];
+
+        if capped_tiles.is_empty() {
+            let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
+            let begin = VkCommandBufferBeginInfo {
+                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
+            (hw.dev_fns.cmd_pipeline_barrier)(
+                hw.command_buffer,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0,
+                null(),
+                0,
+                null(),
+                1,
+                addr_of!(to_dst),
+            );
+            (hw.dev_fns.cmd_pipeline_barrier)(
+                hw.command_buffer,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                0,
+                null(),
+                0,
+                null(),
+                1,
+                addr_of!(to_shader),
+            );
+            let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
+            let submit = VkSubmitInfo {
+                s_type: STYPE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: addr_of!(hw.command_buffer),
+                signal_semaphore_count: 0,
+                p_signal_semaphores: null(),
+            };
+            let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
+            let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
+        } else {
+            let mut tile_cursor = 0usize;
+            let mut first_batch = true;
+            while tile_cursor < capped_tiles.len() {
+                let mut batch_stage: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
+                let mut batch_regions: Vec<VkBufferImageCopy> = Vec::with_capacity(128);
+                while tile_cursor < capped_tiles.len() {
+                    let aligned_off = (batch_stage.len() + 15) & !15;
+                    let tile_bytes = &capped_tiles[tile_cursor];
+                    let Ok((packed, regions)) = pack_mipmapped_atlas_tile_stage(
+                        atlas_w,
+                        atlas_h,
+                        safe_tile,
+                        mip_levels,
+                        tile_cursor as u32,
+                        safe_tile,
+                        safe_tile,
+                        tile_bytes,
+                        aligned_off as u64,
+                    ) else {
+                        tile_cursor += 1;
+                        continue;
+                    };
+                    if !batch_regions.is_empty() && aligned_off + packed.len() > MAX_BATCH_BYTES {
+                        break;
+                    }
+                    batch_stage.resize(aligned_off, 0);
+                    batch_stage.extend_from_slice(&packed);
+                    batch_regions.extend(regions);
+                    tile_cursor += 1;
+                }
+                let is_last = tile_cursor >= capped_tiles.len();
+                let Ok((stage_buf, stage_mem)) = hw.create_host_buffer(
+                    batch_stage.len().max(16) as u64,
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    Some(&batch_stage),
+                ) else {
+                    (hw.dev_fns.destroy_image)(hw.device, img, null());
+                    (hw.dev_fns.free_memory)(hw.device, img_mem, null());
+                    return Err(RhiError::OutOfDeviceMemory);
+                };
+
+                let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
+                let begin = VkCommandBufferBeginInfo {
+                    s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    p_inheritance_info: null(),
+                };
+                let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
+                if first_batch {
+                    (hw.dev_fns.cmd_pipeline_barrier)(
+                        hw.command_buffer,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0,
+                        0,
+                        null(),
+                        0,
+                        null(),
+                        1,
+                        addr_of!(to_dst),
+                    );
+                    first_batch = false;
+                }
+                if !batch_regions.is_empty() {
+                    (hw.dev_fns.cmd_copy_buffer_to_image)(
+                        hw.command_buffer,
+                        stage_buf,
+                        img,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        batch_regions.len() as u32,
+                        batch_regions.as_ptr(),
+                    );
+                }
+                if is_last {
+                    (hw.dev_fns.cmd_pipeline_barrier)(
+                        hw.command_buffer,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        0,
+                        null(),
+                        0,
+                        null(),
+                        1,
+                        addr_of!(to_shader),
+                    );
+                }
+                let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
+                let submit = VkSubmitInfo {
+                    s_type: STYPE_SUBMIT_INFO,
+                    p_next: null(),
+                    wait_semaphore_count: 0,
+                    p_wait_semaphores: null(),
+                    p_wait_dst_stage_mask: null(),
+                    command_buffer_count: 1,
+                    p_command_buffers: addr_of!(hw.command_buffer),
+                    signal_semaphore_count: 0,
+                    p_signal_semaphores: null(),
+                };
+                let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
+                let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
+                (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
+                (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
+            }
+        }
 
         let view_ci = VkImageViewCreateInfo {
             s_type: STYPE_IMAGE_VIEW_CREATE_INFO,

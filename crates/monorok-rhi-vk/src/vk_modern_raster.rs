@@ -476,6 +476,13 @@ impl VulkanModernRasterPipeline {
             },
             sbo_binding(7),
             sbo_binding(8),
+            VkDescriptorSetLayoutBinding {
+                binding: 9,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
         ];
 
         let clear_pso =
@@ -509,7 +516,7 @@ impl VulkanModernRasterPipeline {
                 },
                 VkDescriptorPoolSize {
                     ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                    descriptor_count: 4,
+                    descriptor_count: 6,
                 },
                 VkDescriptorPoolSize {
                     ty: VK_DESCRIPTOR_TYPE_SAMPLER,
@@ -919,6 +926,18 @@ impl VulkanModernRasterPipeline {
                 p_next: null(),
                 dst_set: slot.ui_set,
                 dst_binding: 6,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                p_image_info: addr_of!(pbr_img_info).cast::<c_void>(),
+                p_buffer_info: null(),
+                p_texel_buffer_view: null(),
+            });
+            writes.push(VkWriteDescriptorSet {
+                s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                p_next: null(),
+                dst_set: slot.ui_set,
+                dst_binding: 9,
                 dst_array_element: 0,
                 descriptor_count: 1,
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,

@@ -607,10 +607,11 @@ impl TriMeshCollider {
     }
 
     fn compute_active_edge_masks(vertices: &[Vec3], triangles: &[[u32; 3]]) -> Vec<u8> {
-        let mut edge_map: std::collections::BTreeMap<(u32, u32), (usize, u8, Vec3)> =
-            std::collections::BTreeMap::new();
         let mut masks = vec![0b111u8; triangles.len()];
-
+        if triangles.len() < 2 {
+            return masks;
+        }
+        let mut edges: Vec<(u64, u32, u8, Vec3)> = Vec::with_capacity(triangles.len() * 3);
         for (ti, &[i0, i1, i2]) in triangles.iter().enumerate() {
             let (a, b, c) = (
                 vertices[i0 as usize],
@@ -618,16 +619,29 @@ impl TriMeshCollider {
                 vertices[i2 as usize],
             );
             let n = (b - a).cross(c - a).normalize_or_zero();
+            let ti_u32 = ti as u32;
             for (bit, (u, v)) in [(0u8, (i0, i1)), (1u8, (i1, i2)), (2u8, (i2, i0))] {
-                let key = if u < v { (u, v) } else { (v, u) };
-                if let Some(&(other_ti, other_bit, other_n)) = edge_map.get(&key) {
-                    if n.dot(other_n) > 0.995 {
-                        masks[ti] &= !(1 << bit);
-                        masks[other_ti] &= !(1 << other_bit);
-                    }
-                } else {
-                    edge_map.insert(key, (ti, bit, n));
+                let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+                let key = (u64::from(lo) << 32) | u64::from(hi);
+                edges.push((key, ti_u32, bit, n));
+            }
+        }
+        edges.sort_unstable_by_key(|e| e.0);
+        let mut idx = 0usize;
+        while idx + 1 < edges.len() {
+            let (k0, ti0, bit0, n0) = edges[idx];
+            let (k1, ti1, bit1, n1) = edges[idx + 1];
+            if k0 == k1 {
+                if n0.dot(n1) > 0.995 {
+                    masks[ti0 as usize] &= !(1 << bit0);
+                    masks[ti1 as usize] &= !(1 << bit1);
                 }
+                idx += 2;
+                while idx < edges.len() && edges[idx].0 == k0 {
+                    idx += 1;
+                }
+            } else {
+                idx += 1;
             }
         }
         masks

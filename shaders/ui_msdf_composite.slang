@@ -65,6 +65,13 @@ RWStructuredBuffer<uint> gUiTileBins;
 [[vk::binding(8, 0)]]
 StructuredBuffer<uint> gOverlayRgba;
 
+// Dedicated high-resolution `1024×1024`-per-tile 2D UI sprite & bitmap font atlas (`tileIdx >= UI_HIRES_TILE_OFFSET`).
+[[vk::binding(9, 0)]]
+Texture2D<float4> gUiHiResAtlas;
+
+static const uint UI_HIRES_TILE_OFFSET = 16384u;
+static const uint UI_HIRES_TILE_PX = 1024u;
+
 float sdRoundedRect(float2 p, float2 rectPos, float2 rectSize, float radius)
 {
     float2 halfSize = max(rectSize * 0.5, float2(0.5, 0.5));
@@ -258,6 +265,7 @@ void shadeOneQuad(
     float2 p,
     uint spriteTexW,
     uint spriteTilePx,
+    uint hiResTexW,
     inout float3 rgb
 )
 {
@@ -284,8 +292,17 @@ void shadeOneQuad(
             float2 localUv = (p - q.rectPx.xy) / max(q.rectPx.zw, float2(1.0, 1.0));
             float2 subUv = lerp(q.borderRgba.xy, q.borderRgba.zw, clamp(localUv, float2(0.0, 0.0), float2(1.0, 1.0)));
             uint tileIdx = uint(max(0.0, round(q.cornerBorderPad.w)));
-            float2 atlasUv = resolveSpriteAtlasUv(tileIdx, subUv, spriteTexW, spriteTilePx);
-            float4 texel = gSpriteAtlas.SampleLevel(gLinearSampler, atlasUv, 0.0) * q.fillRgba;
+            float4 texel;
+            if (tileIdx >= UI_HIRES_TILE_OFFSET && hiResTexW >= UI_HIRES_TILE_PX * 2u)
+            {
+                float2 hiUv = resolveSpriteAtlasUv(tileIdx - UI_HIRES_TILE_OFFSET, subUv, hiResTexW, UI_HIRES_TILE_PX);
+                texel = gUiHiResAtlas.SampleLevel(gLinearSampler, hiUv, 0.0) * q.fillRgba;
+            }
+            else
+            {
+                float2 atlasUv = resolveSpriteAtlasUv(tileIdx, subUv, spriteTexW, spriteTilePx);
+                texel = gSpriteAtlas.SampleLevel(gLinearSampler, atlasUv, 0.0) * q.fillRgba;
+            }
             if (texel.a > 0.005)
             {
                 rgb = blendOver(rgb, texel);
@@ -415,13 +432,16 @@ void csCompositeUiSpritesAndMsdf(
         uint spriteTexW = 64u;
         uint spriteTexH = 64u;
         gSpriteAtlas.GetDimensions(spriteTexW, spriteTexH);
+        uint hiResTexW = 64u;
+        uint hiResTexH = 64u;
+        gUiHiResAtlas.GetDimensions(hiResTexW, hiResTexH);
         float2 p = float2(float(px) + 0.5, float(py) + 0.5);
 
         if ((hdr & UI_FLAG_QUAD_OVERFLOW) != 0u)
         {
             for (uint qi = 0u; qi < totalQuads; ++qi)
             {
-                shadeOneQuad(gQuads[qi], p, spriteTexW, spriteTilePx, rgb);
+                shadeOneQuad(gQuads[qi], p, spriteTexW, spriteTilePx, hiResTexW, rgb);
             }
         }
         else
@@ -430,7 +450,7 @@ void csCompositeUiSpritesAndMsdf(
             for (uint slot = 0u; slot < qCount; ++slot)
             {
                 uint qi = gUiTileBins[baseOff + 1u + slot];
-                shadeOneQuad(gQuads[qi], p, spriteTexW, spriteTilePx, rgb);
+                shadeOneQuad(gQuads[qi], p, spriteTexW, spriteTilePx, hiResTexW, rgb);
             }
         }
 
