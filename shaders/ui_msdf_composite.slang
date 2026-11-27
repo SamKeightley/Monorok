@@ -223,8 +223,20 @@ void csBinUiTiles(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     for (uint qi = 0u; qi < quadCount; ++qi)
     {
-        float4 r = gQuads[qi].rectPx;
-        if (r.x + r.z >= tileMin.x && r.x <= tileMax.x && r.y + r.w >= tileMin.y && r.y <= tileMax.y)
+        GpuUiQuadCmd q = gQuads[qi];
+        float4 r = q.rectPx;
+        float2 qMin = r.xy;
+        float2 qMax = r.xy + r.zw;
+        if (q.cornerBorderPad.z >= 0.5 && q.cornerBorderPad.z < 1.5 && abs(q.cornerBorderPad.x) > 1e-4)
+        {
+            float ca = cos(q.cornerBorderPad.x);
+            float sa = sin(q.cornerBorderPad.x);
+            float2 center = r.xy + r.zw * 0.5;
+            float2 halfExt = 0.5 * float2(abs(ca) * r.z + abs(sa) * r.w, abs(sa) * r.z + abs(ca) * r.w);
+            qMin = center - halfExt;
+            qMax = center + halfExt;
+        }
+        if (qMax.x >= tileMin.x && qMin.x <= tileMax.x && qMax.y >= tileMin.y && qMin.y <= tileMax.y)
         {
             if (qFound < UI_MAX_BIN_QUADS)
             {
@@ -269,14 +281,13 @@ void shadeOneQuad(
     inout float3 rgb
 )
 {
-    if (p.x < q.rectPx.x - 1.0 || p.y < q.rectPx.y - 1.0 ||
-        p.x > q.rectPx.x + q.rectPx.z + 1.0 || p.y > q.rectPx.y + q.rectPx.w + 1.0)
-    {
-        return;
-    }
-
     if (q.cornerBorderPad.z >= 1.5)
     {
+        if (p.x < q.rectPx.x - 1.0 || p.y < q.rectPx.y - 1.0 ||
+            p.x > q.rectPx.x + q.rectPx.z + 1.0 || p.y > q.rectPx.y + q.rectPx.w + 1.0)
+        {
+            return;
+        }
         float sdLine = sdSegment2D(p, q.fillRgba.xy, q.fillRgba.zw) - max(q.cornerBorderPad.x, 0.5);
         float covLine = clamp(0.5 - sdLine, 0.0, 1.0);
         if (covLine > 0.0)
@@ -286,24 +297,73 @@ void shadeOneQuad(
     }
     else if (q.cornerBorderPad.z >= 0.5)
     {
-        if (p.x >= q.rectPx.x && p.y >= q.rectPx.y &&
-            p.x <= q.rectPx.x + q.rectPx.z && p.y <= q.rectPx.y + q.rectPx.w)
+        float rotRad = q.cornerBorderPad.x;
+        float2 size = max(q.rectPx.zw, float2(1.0, 1.0));
+        float2 localPt;
+        float edgeCov = 1.0;
+        if (abs(rotRad) > 1e-4)
         {
-            float2 localUv = (p - q.rectPx.xy) / max(q.rectPx.zw, float2(1.0, 1.0));
-            float2 subUv = lerp(q.borderRgba.xy, q.borderRgba.zw, clamp(localUv, float2(0.0, 0.0), float2(1.0, 1.0)));
-            uint tileIdx = uint(max(0.0, round(q.cornerBorderPad.w)));
-            float4 texel;
-            if (tileIdx >= UI_HIRES_TILE_OFFSET && hiResTexW >= UI_HIRES_TILE_PX * 2u)
+            float2 halfSz = size * 0.5;
+            float2 dp = p - (q.rectPx.xy + halfSz);
+            float ca = cos(rotRad);
+            float sa = sin(rotRad);
+            float2 rotDp = float2(dp.x * ca + dp.y * sa, -dp.x * sa + dp.y * ca);
+            float2 distOut = abs(rotDp) - halfSz;
+            float maxDist = max(distOut.x, distOut.y);
+            if (maxDist > 0.5)
             {
-                float2 hiUv = resolveSpriteAtlasUv(tileIdx - UI_HIRES_TILE_OFFSET, subUv, hiResTexW, UI_HIRES_TILE_PX);
-                texel = gUiHiResAtlas.SampleLevel(gLinearSampler, hiUv, 0.0) * q.fillRgba;
+                return;
+            }
+            edgeCov = clamp(0.5 - maxDist, 0.0, 1.0);
+            localPt = rotDp + halfSz;
+        }
+        else
+        {
+            if (p.x < q.rectPx.x || p.y < q.rectPx.y ||
+                p.x > q.rectPx.x + q.rectPx.z || p.y > q.rectPx.y + q.rectPx.w)
+            {
+                return;
+            }
+            localPt = p - q.rectPx.xy;
+        }
+
+        float2 localUv = clamp(localPt / size, float2(0.0, 0.0), float2(1.0, 1.0));
+        uint spriteFlags = uint(max(0.0, round(q.cornerBorderPad.y)));
+        uint uvTurn = (spriteFlags >> 1u) & 3u;
+        if (uvTurn == 1u)
+        {
+            localUv = float2(localUv.y, 1.0 - localUv.x);
+        }
+        else if (uvTurn == 2u)
+        {
+            localUv = float2(1.0 - localUv.x, 1.0 - localUv.y);
+        }
+        else if (uvTurn == 3u)
+        {
+            localUv = float2(1.0 - localUv.y, localUv.x);
+        }
+
+        float2 subUv = lerp(q.borderRgba.xy, q.borderRgba.zw, localUv);
+        uint tileIdx = uint(max(0.0, round(q.cornerBorderPad.w)));
+        float4 texel;
+        if (tileIdx >= UI_HIRES_TILE_OFFSET && hiResTexW >= UI_HIRES_TILE_PX * 2u)
+        {
+            float2 hiUv = resolveSpriteAtlasUv(tileIdx - UI_HIRES_TILE_OFFSET, subUv, hiResTexW, UI_HIRES_TILE_PX);
+            texel = gUiHiResAtlas.SampleLevel(gLinearSampler, hiUv, 0.0) * q.fillRgba;
+        }
+        else
+        {
+            float2 atlasUv = resolveSpriteAtlasUv(tileIdx, subUv, spriteTexW, spriteTilePx);
+            texel = gSpriteAtlas.SampleLevel(gLinearSampler, atlasUv, 0.0) * q.fillRgba;
+        }
+        texel.a *= edgeCov;
+        if (texel.a > 0.005)
+        {
+            if ((spriteFlags & 1u) != 0u)
+            {
+                rgb = clamp(rgb + texel.rgb * texel.a, 0.0, 1.0);
             }
             else
-            {
-                float2 atlasUv = resolveSpriteAtlasUv(tileIdx, subUv, spriteTexW, spriteTilePx);
-                texel = gSpriteAtlas.SampleLevel(gLinearSampler, atlasUv, 0.0) * q.fillRgba;
-            }
-            if (texel.a > 0.005)
             {
                 rgb = blendOver(rgb, texel);
             }
@@ -311,6 +371,11 @@ void shadeOneQuad(
     }
     else
     {
+        if (p.x < q.rectPx.x - 1.0 || p.y < q.rectPx.y - 1.0 ||
+            p.x > q.rectPx.x + q.rectPx.z + 1.0 || p.y > q.rectPx.y + q.rectPx.w + 1.0)
+        {
+            return;
+        }
         float sd = sdRoundedRect(p, q.rectPx.xy, q.rectPx.zw, q.cornerBorderPad.x);
         float outerCov = clamp(0.5 - sd, 0.0, 1.0);
         if (outerCov > 0.0)

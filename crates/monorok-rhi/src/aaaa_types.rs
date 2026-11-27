@@ -8,7 +8,7 @@ pub use monorok_core::{
     ArtStyleMode, ArtStyleMode as AaaaArtStyleMode, DisplayTonemap, WeatherMode,
 };
 
-/// 320-byte `#[repr(C, align(16))]` frame uniform block matching `GpuAaaaFrameUniforms` in
+/// 448-byte `#[repr(C, align(16))]` frame uniform block matching `GpuAaaaFrameUniforms` in
 /// `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,10 +26,53 @@ pub struct GpuAaaaFrameUniforms {
     pub post_params1: [f32; 4],
     pub fog_color_start: [f32; 4],
     pub color_grade_params: [f32; 4],
+    pub sky_params0: [f32; 4],
+    pub sky_tint_clouds_rot: [f32; 4],
+    pub clouds_color_alpha: [f32; 4],
+    pub clouds_offset_pad: [f32; 4],
+    pub ppe_color_base_gray: [f32; 4],
+    pub ppe_color_gray_duality_h: [f32; 4],
+    pub ppe_color_add_duality_v: [f32; 4],
+    pub ppe_noise_blur: [f32; 4],
     pub counts_and_flags: [u32; 4],
 }
 
-const _: () = assert!(size_of::<GpuAaaaFrameUniforms>() == 320);
+const _: () = assert!(size_of::<GpuAaaaFrameUniforms>() == 448);
+
+impl Default for GpuAaaaFrameUniforms {
+    fn default() -> Self {
+        let id4 = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        Self {
+            view_proj: id4,
+            prev_view_proj: id4,
+            camera_eye_fov: [0.0, 2.0, 5.0, 0.577_35],
+            camera_forward_aspect: [0.0, 0.0, -1.0, 16.0 / 9.0],
+            camera_right_exposure: [1.0, 0.0, 0.0, 0.0],
+            camera_up_time: [0.0, 1.0, 0.0, 0.0],
+            sun_dir_lux: [0.35, 0.80, 0.45, 3.0],
+            sun_color_fog_density: [1.0, 0.95, 0.88, 0.002],
+            fog_params: [0.08, 0.62, 0.80, 1.0],
+            post_params0: [0.20, 0.0, 0.20, 0.0],
+            post_params1: [6.0, 0.0, 0.0, 1.0],
+            fog_color_start: [-1.0, 0.0, 0.0, 0.0],
+            color_grade_params: [0.0, 1.0, 1.0, 0.0],
+            sky_params0: [0.0; 4],
+            sky_tint_clouds_rot: [1.0, 1.0, 1.0, 0.0],
+            clouds_color_alpha: [1.0, 1.0, 1.0, 0.0],
+            clouds_offset_pad: [0.0; 4],
+            ppe_color_base_gray: [0.5, 0.5, 0.5, 0.0],
+            ppe_color_gray_duality_h: [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0],
+            ppe_color_add_duality_v: [0.0; 4],
+            ppe_noise_blur: [0.0, 1.0, 30.0, 0.0],
+            counts_and_flags: [0; 4],
+        }
+    }
+}
 
 impl GpuAaaaFrameUniforms {
     pub const FLAG_CAMERA_CUT_RESET: u32 = 1 << 0;

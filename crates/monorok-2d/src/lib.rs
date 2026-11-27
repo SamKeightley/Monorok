@@ -37,6 +37,27 @@ pub struct Sprite {
     pub layer: i16,
     pub z_order: i32,
     pub atlas_texture_id: u32,
+    pub rotation_rad: f32,
+    pub uv_turn: u8,
+    pub additive: bool,
+}
+
+impl Default for Sprite {
+    fn default() -> Self {
+        Self {
+            position: Vec2::ZERO,
+            size: Vec2::ONE,
+            uv_min: Vec2::ZERO,
+            uv_max: Vec2::ONE,
+            tint: Vec4::new(1.0, 1.0, 1.0, 1.0),
+            layer: 0,
+            z_order: 0,
+            atlas_texture_id: u32::MAX,
+            rotation_rad: 0.0,
+            uv_turn: 0,
+            additive: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,11 +240,26 @@ mod tests {
                 layer: 0,
                 z_order: z,
                 atlas_texture_id: tex,
+                ..Sprite::default()
             });
         }
         let batches = sb.build_batches();
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].instance_count, 2);
+
+        let rot_cmd = GpuUiQuadCmd::textured_sprite_ex(
+            [12.0, 24.0, 32.0, 32.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 0.8, 0.4, 0.9],
+            32_770.0,
+            std::f32::consts::FRAC_PI_4,
+            3,
+            true,
+        );
+        assert!((rot_cmd.corner_border_pad[0] - std::f32::consts::FRAC_PI_4).abs() < 1e-6);
+        assert_eq!(rot_cmd.corner_border_pad[1] as u32, 1 | (3 << 1));
+        assert_eq!(rot_cmd.corner_border_pad[2], 1.0);
+        assert_eq!(rot_cmd.corner_border_pad[3], 32_770.0);
 
         // 3. `2:1` `IsometricDiamond` `TilemapLayer` forward & inverse tile picking + destructible tiles!
         let tile_size = Vec2::new(64.0, 32.0);

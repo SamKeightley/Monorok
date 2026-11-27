@@ -8,31 +8,35 @@
 //! - **Mipmapped (`5`-mip) `256×256` Trilinear PBR/Sprite Atlas** + `VK_GEOMETRY_OPAQUE_BIT_KHR` hardware RT fast-path.
 //! - **Single-Submission 6-Kernel Compute Chain + Zero-Copy `VkSwapchainKHR` Blit** (`GPU-001`..`GPU-011`, `REN-H02`..`REN-H06`).
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, RhiError,
+    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
+    GpuPhysicsSurfaceStamp, RhiError,
 };
 
 use crate::vk_common::{
-    build_persistent_blas_ex, compile_cached_pso, pack_mipmapped_atlas_tile_stage,
-    update_mipmapped_rgba8_atlas_tile, upload_mipmapped_rgba8_sampled_atlas,
-    upload_rgba8_sampled_atlas, upload_sparse_tiled_rgba8_atlas, CachedComputePso,
-    PersistentBlasEntry,
+    build_persistent_blas_ex, compile_cached_pso, create_sparse_rgba8_2d_array,
+    pack_mipmapped_array_layer_stage, pack_mipmapped_atlas_tile_stage,
+    update_mipmapped_rgba8_atlas_tile, update_rgba8_2d_image_in_place,
+    upload_mipmapped_rgba8_sampled_atlas, upload_rgba8_sampled_atlas,
+    upload_sparse_tiled_rgba8_atlas, CachedComputePso, PersistentBlasEntry,
 };
 use crate::vk_hal::imp::{
     VkBuffer, VkBufferCopy, VkCommandBuffer, VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo,
     VkCommandPool, VkCommandPoolCreateInfo, VkDescriptorBufferInfo, VkDescriptorImageInfo,
     VkDescriptorPool, VkDescriptorPoolCreateInfo, VkDescriptorPoolSize, VkDescriptorSet,
-    VkDescriptorSetAllocateInfo, VkDescriptorSetLayoutBinding, VkDeviceMemory, VkExtent3D, VkImage,
-    VkImageMemoryBarrier, VkImageSubresourceRange, VkImageView, VkMemoryBarrier, VkPresentInfoKHR,
-    VkSampler, VkSemaphoreWaitInfo, VkSubmitInfo, VkTimelineSemaphoreSubmitInfo,
-    VkWriteDescriptorSet, VulkanHardwareRuntime, STYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-    STYPE_COMMAND_BUFFER_BEGIN_INFO, STYPE_COMMAND_POOL_CREATE_INFO,
-    STYPE_DESCRIPTOR_POOL_CREATE_INFO, STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+    VkDescriptorSetAllocateInfo, VkDescriptorSetLayout, VkDescriptorSetLayoutBinding,
+    VkDescriptorSetLayoutCreateInfo, VkDeviceMemory, VkExtent3D, VkImage, VkImageMemoryBarrier,
+    VkImageSubresourceRange, VkImageView, VkMemoryBarrier, VkPresentInfoKHR, VkSampler,
+    VkSemaphoreWaitInfo, VkSubmitInfo, VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet,
+    VulkanHardwareRuntime, STYPE_COMMAND_BUFFER_ALLOCATE_INFO, STYPE_COMMAND_BUFFER_BEGIN_INFO,
+    STYPE_COMMAND_POOL_CREATE_INFO, STYPE_DESCRIPTOR_POOL_CREATE_INFO,
+    STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
     STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_BARRIER, STYPE_PRESENT_INFO_KHR,
     STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO, STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
     STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -103,6 +107,7 @@ struct AaaaInstanceMeta {
 const _: () = assert!(size_of::<AaaaInstanceMeta>() == 112);
 
 pub const FRAMES_IN_FLIGHT: usize = 2;
+pub const HIRES_3D_TILE_OFFSET: u32 = 32_768;
 const SHARC_CACHE_CELLS: usize = 65_536;
 const CAUSTIC_GRID_UINT_COUNT: usize = 16_384 * 4;
 const MAX_RING_INSTANCES: usize = 8_192;
@@ -111,6 +116,28 @@ const MAX_RING_STAMPS: usize = 64;
 const MAX_RING_UI_QUADS: usize = 4_096;
 const MAX_RING_UI_GLYPHS: usize = 16_384;
 const MAX_RING_OVERLAY_BYTES: usize = 32 + 1_920 * 1_080 * 4;
+const MAX_SKIN_JOBS_PER_FRAME: usize = 512;
+const MAX_SKIN_BONES_PER_FRAME: usize = 32_768;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct GpuSkinBatchJob {
+    first_bind_vert: u32,
+    vertex_count: u32,
+    first_bone: u32,
+    bone_count: u32,
+    first_packed_vert: u32,
+    first_deform_vert: u32,
+    job_count: u32,
+    pad0: u32,
+}
+const _: () = assert!(size_of::<GpuSkinBatchJob>() == 32);
+
+struct QueuedGpuSkinJob {
+    mesh_index: usize,
+    curr_bones: Vec<[[f32; 4]; 4]>,
+    prev_bones: Vec<[[f32; 4]; 4]>,
+}
 
 /// Creation parameters for [`VulkanAaaaPipeline`].
 #[derive(Clone, Copy, Debug)]
@@ -213,7 +240,7 @@ struct FrameInFlightSlot {
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     desc_pool: VkDescriptorPool,
-    desc_sets: [VkDescriptorSet; 3],
+    desc_sets: [VkDescriptorSet; 4],
     tlas: VkAccelerationStructureKHR,
     tlas_buf: VkBuffer,
     tlas_mem: VkDeviceMemory,
@@ -232,6 +259,9 @@ struct FrameInFlightSlot {
     tile_upload: PersistentUploadBuf,
     deform_pos_upload: Option<PersistentUploadBuf>,
     deform_ssbo_upload: Option<PersistentUploadBuf>,
+    skin_jobs_upload: Option<PersistentUploadBuf>,
+    skin_curr_bones_upload: Option<PersistentUploadBuf>,
+    skin_prev_bones_upload: Option<PersistentUploadBuf>,
     in_flight_timeline: u64,
 }
 
@@ -248,6 +278,22 @@ pub struct VulkanAaaaPipeline {
     ui_atlas_w: u32,
     ui_atlas_h: u32,
     ui_atlas_tile_px: u32,
+    hires_array_side: u32,
+    hires_array_layers: u32,
+    hires_array_mips: u32,
+    hires_array_img: VkImage,
+    hires_array_mem: VkDeviceMemory,
+    hires_array_view: VkImageView,
+    sky_strip_w: u32,
+    sky_strip_h: u32,
+    sky_strips: [(VkImage, VkDeviceMemory, VkImageView, VkSampler); 2],
+    sky_strips_ready: [bool; 2],
+    sky_clouds_side: u32,
+    sky_clouds_img: VkImage,
+    sky_clouds_mem: VkDeviceMemory,
+    sky_clouds_view: VkImageView,
+    sky_clouds_sampler: VkSampler,
+    sky_clouds_ready: bool,
     blas_entries: Vec<PersistentBlasEntry>,
     blas_opaque_flags: Vec<bool>,
     blas_deform_offsets: Vec<(usize, usize)>,
@@ -255,6 +301,15 @@ pub struct VulkanAaaaPipeline {
     deform_scratch_mem: VkDeviceMemory,
     deform_scratch_addr: u64,
     deform_scratch_cap: u64,
+    deform_gpu_pos_buf: VkBuffer,
+    deform_gpu_pos_mem: VkDeviceMemory,
+    deform_gpu_pos_cap: u64,
+    skin_dsl: VkDescriptorSetLayout,
+    skin_pso: Option<CachedComputePso>,
+    skin_bind_upload: Option<PersistentUploadBuf>,
+    skin_bind_cursor: u32,
+    mesh_skin_ranges: BTreeMap<usize, (u32, u32)>,
+    queued_gpu_skin_jobs: Vec<QueuedGpuSkinJob>,
     pending_deform_pos_bytes: Vec<u8>,
     pending_deform_ssbo_bytes: Vec<u8>,
     pending_blas_refits: Vec<usize>,
@@ -321,6 +376,7 @@ pub struct VulkanAaaaPipeline {
     ring_slots: Vec<FrameInFlightSlot>,
     queued_tile_updates: Vec<QueuedTileUpdate>,
     queued_ui_tile_updates: Vec<QueuedTileUpdate>,
+    queued_hires_updates: Vec<QueuedTileUpdate>,
     ring_cursor: usize,
     last_submitted_timeline: u64,
     frames_rendered: u64,
@@ -624,6 +680,28 @@ impl VulkanAaaaPipeline {
                 1,
                 &[],
             )?;
+        let (hires_array_side, hires_array_layers, hires_array_mips) = if interactive_slack {
+            (512, 160, 5)
+        } else {
+            (16, 2, 2)
+        };
+        let (hires_array_img, hires_array_mem, hires_array_view) = create_sparse_rgba8_2d_array(
+            &guard,
+            hires_array_side,
+            hires_array_layers,
+            hires_array_mips,
+        )?;
+        let (sky_strip_w, sky_strip_h, sky_clouds_side) = if interactive_slack {
+            (1_536, 256, 512)
+        } else {
+            (24, 4, 16)
+        };
+        let sky_init = vec![180u8; (sky_strip_w as usize) * (sky_strip_h as usize) * 4];
+        let sky_a = upload_rgba8_sampled_atlas(&guard, sky_strip_w, sky_strip_h, &sky_init)?;
+        let sky_b = upload_rgba8_sampled_atlas(&guard, sky_strip_w, sky_strip_h, &sky_init)?;
+        let clouds_init = vec![255u8; (sky_clouds_side as usize) * (sky_clouds_side as usize) * 4];
+        let (sky_clouds_img, sky_clouds_mem, sky_clouds_view, sky_clouds_sampler) =
+            upload_rgba8_sampled_atlas(&guard, sky_clouds_side, sky_clouds_side, &clouds_init)?;
         let (msdf_atlas_img, msdf_atlas_mem, msdf_atlas_view, msdf_atlas_sampler) =
             upload_rgba8_sampled_atlas(
                 &guard,
@@ -666,6 +744,34 @@ impl VulkanAaaaPipeline {
             sbo_binding(12),
             sbo_binding(13),
             sbo_binding(14),
+            VkDescriptorSetLayoutBinding {
+                binding: 15,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 16,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 17,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 18,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
         ];
         let post_bindings = [
             sbo_binding(0),
@@ -744,6 +850,31 @@ impl VulkanAaaaPipeline {
         let ui_bin_pso =
             compile_cached_pso(&guard, desc.ui_bin_spirv, desc.ui_bin_entry, &ui_bindings)?;
         let ui_pso = compile_cached_pso(&guard, desc.ui_spirv, desc.ui_entry, &ui_bindings)?;
+        let skin_bindings = [
+            sbo_binding(0),
+            sbo_binding(1),
+            sbo_binding(2),
+            sbo_binding(3),
+            sbo_binding(4),
+            sbo_binding(5),
+        ];
+        let mut skin_dsl: VkDescriptorSetLayout = 0;
+        // SAFETY: Creates 6-SBO descriptor set layout for `csSkinVerticesBatch`.
+        unsafe {
+            let dsl_ci = VkDescriptorSetLayoutCreateInfo {
+                s_type: STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                binding_count: skin_bindings.len() as u32,
+                p_bindings: skin_bindings.as_ptr(),
+            };
+            let _ = (guard.dev_fns.create_descriptor_set_layout)(
+                guard.device,
+                addr_of!(dsl_ci),
+                null(),
+                addr_of_mut!(skin_dsl),
+            );
+        }
 
         let single_tile_mip_cap =
             ((desc.pbr_atlas_tile_px.max(16) as usize).pow(2) * 6).max(64 * 1024);
@@ -761,6 +892,31 @@ impl VulkanAaaaPipeline {
             deform_ssbo_total_bytes.max(24 * 1024 * 1024)
         } else {
             deform_ssbo_total_bytes
+        };
+        let deform_gpu_pos_cap = deform_pos_cap as u64;
+        let (deform_gpu_pos_buf, deform_gpu_pos_mem) = if deform_gpu_pos_cap > 0 {
+            guard.create_device_local_buffer(
+                deform_gpu_pos_cap,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                None,
+                false,
+            )?
+        } else {
+            (0, 0)
+        };
+        let skin_bind_upload = if deform_ssbo_cap > 0 {
+            Some(alloc_persistent_upload(
+                &guard,
+                if interactive_slack {
+                    12 * 1024 * 1024
+                } else {
+                    (deform_ssbo_total_bytes * 2).max(64 * 1024)
+                },
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?)
+        } else {
+            None
         };
 
         // Pre-allocate `FRAMES_IN_FLIGHT = 2` ring slots (command pools, descriptor sets, reusable TLAS, & upload arenas)!
@@ -886,7 +1042,7 @@ impl VulkanAaaaPipeline {
             let mut cmd_pool: VkCommandPool = 0;
             let mut cmd_buf: VkCommandBuffer = 0;
             let mut desc_pool: VkDescriptorPool = 0;
-            let mut desc_sets = [0u64; 3];
+            let mut desc_sets = [0u64; 4];
             let mut tlas: VkAccelerationStructureKHR = 0;
 
             // SAFETY: Creates dedicated per-slot command pool, command buffer, `TLAS` handle, and descriptor sets.
@@ -938,11 +1094,11 @@ impl VulkanAaaaPipeline {
                     },
                     VkDescriptorPoolSize {
                         ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        descriptor_count: 32,
+                        descriptor_count: 42,
                     },
                     VkDescriptorPoolSize {
                         ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                        descriptor_count: 6,
+                        descriptor_count: 12,
                     },
                     VkDescriptorPoolSize {
                         ty: VK_DESCRIPTOR_TYPE_SAMPLER,
@@ -953,7 +1109,7 @@ impl VulkanAaaaPipeline {
                     s_type: STYPE_DESCRIPTOR_POOL_CREATE_INFO,
                     p_next: null(),
                     flags: 0,
-                    max_sets: 3,
+                    max_sets: 4,
                     pool_size_count: pool_sizes.len() as u32,
                     p_pool_sizes: pool_sizes.as_ptr(),
                 };
@@ -963,12 +1119,12 @@ impl VulkanAaaaPipeline {
                     null(),
                     addr_of_mut!(desc_pool),
                 );
-                let set_layouts = [rt_pso.dsl, post_pso.dsl, ui_pso.dsl];
+                let set_layouts = [rt_pso.dsl, post_pso.dsl, ui_pso.dsl, skin_dsl];
                 let ds_ai = VkDescriptorSetAllocateInfo {
                     s_type: STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                     p_next: null(),
                     descriptor_pool: desc_pool,
-                    descriptor_set_count: 3,
+                    descriptor_set_count: 4,
                     p_set_layouts: set_layouts.as_ptr(),
                 };
                 let _ = (guard.dev_fns.allocate_descriptor_sets)(
@@ -978,7 +1134,18 @@ impl VulkanAaaaPipeline {
                 );
             }
 
-            let (deform_pos_upload, deform_ssbo_upload) = if deform_ssbo_cap > 0 {
+            let (
+                deform_pos_upload,
+                deform_ssbo_upload,
+                skin_jobs_upload,
+                skin_curr_bones_upload,
+                skin_prev_bones_upload,
+            ) = if deform_ssbo_cap > 0 {
+                let bone_cap = if interactive_slack {
+                    MAX_SKIN_BONES_PER_FRAME * 64
+                } else {
+                    256 * 64
+                };
                 (
                     Some(alloc_persistent_upload(
                         &guard,
@@ -992,9 +1159,27 @@ impl VulkanAaaaPipeline {
                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                         None,
                     )?),
+                    Some(alloc_persistent_upload(
+                        &guard,
+                        MAX_SKIN_JOBS_PER_FRAME * size_of::<GpuSkinBatchJob>(),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        None,
+                    )?),
+                    Some(alloc_persistent_upload(
+                        &guard,
+                        bone_cap,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        None,
+                    )?),
+                    Some(alloc_persistent_upload(
+                        &guard,
+                        bone_cap,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        None,
+                    )?),
                 )
             } else {
-                (None, None)
+                (None, None, None, None, None)
             };
 
             ring_slots.push(FrameInFlightSlot {
@@ -1020,6 +1205,9 @@ impl VulkanAaaaPipeline {
                 tile_upload,
                 deform_pos_upload,
                 deform_ssbo_upload,
+                skin_jobs_upload,
+                skin_curr_bones_upload,
+                skin_prev_bones_upload,
                 in_flight_timeline: 0,
             });
         }
@@ -1036,6 +1224,22 @@ impl VulkanAaaaPipeline {
             ui_atlas_w,
             ui_atlas_h,
             ui_atlas_tile_px,
+            hires_array_side,
+            hires_array_layers,
+            hires_array_mips,
+            hires_array_img,
+            hires_array_mem,
+            hires_array_view,
+            sky_strip_w,
+            sky_strip_h,
+            sky_strips: [sky_a, sky_b],
+            sky_strips_ready: [false, false],
+            sky_clouds_side,
+            sky_clouds_img,
+            sky_clouds_mem,
+            sky_clouds_view,
+            sky_clouds_sampler,
+            sky_clouds_ready: false,
             blas_entries,
             blas_opaque_flags,
             blas_deform_offsets,
@@ -1043,6 +1247,15 @@ impl VulkanAaaaPipeline {
             deform_scratch_mem,
             deform_scratch_addr,
             deform_scratch_cap,
+            deform_gpu_pos_buf,
+            deform_gpu_pos_mem,
+            deform_gpu_pos_cap,
+            skin_dsl,
+            skin_pso: None,
+            skin_bind_upload,
+            skin_bind_cursor: 0,
+            mesh_skin_ranges: BTreeMap::new(),
+            queued_gpu_skin_jobs: Vec::new(),
             pending_deform_pos_bytes: vec![0u8; deform_pos_total_bytes],
             pending_deform_ssbo_bytes: vec![0u8; deform_ssbo_total_bytes],
             pending_blas_refits: Vec::with_capacity(desc.meshes.len()),
@@ -1109,6 +1322,7 @@ impl VulkanAaaaPipeline {
             ring_slots,
             queued_tile_updates: Vec::new(),
             queued_ui_tile_updates: Vec::new(),
+            queued_hires_updates: Vec::new(),
             ring_cursor: 0,
             last_submitted_timeline: 0,
             frames_rendered: 0,
@@ -1309,6 +1523,390 @@ impl VulkanAaaaPipeline {
     #[must_use]
     pub fn mesh_count(&self) -> usize {
         self.blas_entries.len()
+    }
+
+    #[must_use]
+    pub const fn hires_3d_layer_capacity(&self) -> u32 {
+        self.hires_array_layers
+    }
+
+    /// Queues a `512×512` mipmapped `2D_ARRAY` 3D material layer update (`gHiResPbrArray`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError::InvalidDescriptorSlot`] if `layer_index` exceeds capacity.
+    pub fn queue_hires_3d_layer_update(
+        &mut self,
+        layer_index: u32,
+        src_w: u32,
+        src_h: u32,
+        rgba8: &[u8],
+    ) -> Result<(), RhiError> {
+        if self.hires_array_img == 0 || layer_index >= self.hires_array_layers {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        if let Some(existing) = self
+            .queued_hires_updates
+            .iter_mut()
+            .find(|u| u.tile_index == layer_index)
+        {
+            existing.src_w = src_w;
+            existing.src_h = src_h;
+            existing.rgba8.clear();
+            existing.rgba8.extend_from_slice(rgba8);
+        } else {
+            self.queued_hires_updates.push(QueuedTileUpdate {
+                tile_index: layer_index,
+                src_w,
+                src_h,
+                rgba8: rgba8.to_vec(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Uploads a batch of `512×512` mipmapped 3D hero texture layers (`(w, h, rgba8)`) into
+    /// `self.hires_array_img` in bounded `<= 32 MiB` staging chunks during level initialization.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] on staging or transfer failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn upload_hires_3d_layers_batch(
+        &mut self,
+        layers: &[(u32, u32, &[u8])],
+    ) -> Result<(), RhiError> {
+        const MAX_BATCH: usize = 32 * 1024 * 1024;
+        if layers.is_empty() || self.hires_array_img == 0 {
+            return Ok(());
+        }
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let capped = &layers[..layers.len().min(self.hires_array_layers as usize)];
+        let range = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: self.hires_array_mips.max(1),
+            base_array_layer: 0,
+            layer_count: self.hires_array_layers.max(1),
+        };
+        let to_dst = VkImageMemoryBarrier {
+            s_type: STYPE_IMAGE_MEMORY_BARRIER,
+            p_next: null(),
+            src_access_mask: VK_ACCESS_SHADER_READ_BIT,
+            dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            src_queue_family_index: u32::MAX,
+            dst_queue_family_index: u32::MAX,
+            image: self.hires_array_img,
+            subresource_range: range,
+        };
+        let to_shader = VkImageMemoryBarrier {
+            s_type: STYPE_IMAGE_MEMORY_BARRIER,
+            p_next: null(),
+            src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+            old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            src_queue_family_index: u32::MAX,
+            dst_queue_family_index: u32::MAX,
+            image: self.hires_array_img,
+            subresource_range: range,
+        };
+
+        let mut cursor = 0usize;
+        while cursor < capped.len() {
+            let mut stage_bytes: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
+            let mut regions: Vec<VkBufferImageCopy> = Vec::with_capacity(64);
+            while cursor < capped.len() {
+                let aligned = (stage_bytes.len() + 15) & !15;
+                let (sw, sh, sbytes) = capped[cursor];
+                let (packed, regs) = pack_mipmapped_array_layer_stage(
+                    self.hires_array_side,
+                    self.hires_array_mips,
+                    cursor as u32,
+                    sw,
+                    sh,
+                    sbytes,
+                    aligned as u64,
+                );
+                if !regions.is_empty() && aligned + packed.len() > MAX_BATCH {
+                    break;
+                }
+                stage_bytes.resize(aligned, 0);
+                stage_bytes.extend_from_slice(&packed);
+                regions.extend(regs);
+                cursor += 1;
+            }
+            let (stage_buf, stage_mem) = guard.create_host_buffer(
+                stage_bytes.len().max(16) as u64,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                Some(&stage_bytes),
+            )?;
+            // SAFETY: Submits bounded staging copy into `self.hires_array_img`.
+            unsafe {
+                let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+                let begin = VkCommandBufferBeginInfo {
+                    s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    p_inheritance_info: null(),
+                };
+                let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    guard.command_buffer,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_dst),
+                );
+                (guard.dev_fns.cmd_copy_buffer_to_image)(
+                    guard.command_buffer,
+                    stage_buf,
+                    self.hires_array_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    regions.len() as u32,
+                    regions.as_ptr(),
+                );
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    guard.command_buffer,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_shader),
+                );
+                let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+                let submit = VkSubmitInfo {
+                    s_type: STYPE_SUBMIT_INFO,
+                    p_next: null(),
+                    wait_semaphore_count: 0,
+                    p_wait_semaphores: null(),
+                    p_wait_dst_stage_mask: null(),
+                    command_buffer_count: 1,
+                    p_command_buffers: addr_of!(guard.command_buffer),
+                    signal_semaphore_count: 0,
+                    p_signal_semaphores: null(),
+                };
+                let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+                let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+                (guard.dev_fns.destroy_buffer)(guard.device, stage_buf, null());
+                (guard.dev_fns.free_memory)(guard.device, stage_mem, null());
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates one of the two `6×1` sky cubemap strip textures (`slot = 0` or `1`) in place.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] on invalid slot or transfer error.
+    pub fn update_sky_cubemap_strip(
+        &mut self,
+        slot: usize,
+        src_w: u32,
+        src_h: u32,
+        rgba8: &[u8],
+    ) -> Result<(), RhiError> {
+        if slot >= 2 {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        if self.last_submitted_timeline > 0 {
+            let wait = VkSemaphoreWaitInfo {
+                s_type: STYPE_SEMAPHORE_WAIT_INFO,
+                p_next: null(),
+                flags: 0,
+                semaphore_count: 1,
+                p_semaphores: addr_of!(guard.timeline_semaphore),
+                p_values: addr_of!(self.last_submitted_timeline),
+            };
+            // SAFETY: Waits for in-flight frame before modifying `sky_strips[slot]`.
+            unsafe {
+                let _ =
+                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+            }
+        }
+        update_rgba8_2d_image_in_place(
+            &guard,
+            self.sky_strips[slot].0,
+            self.sky_strip_w,
+            self.sky_strip_h,
+            src_w,
+            src_h,
+            rgba8,
+        )?;
+        self.sky_strips_ready[slot] = true;
+        Ok(())
+    }
+
+    pub fn clear_sky_cubemaps(&mut self) {
+        self.sky_strips_ready = [false, false];
+    }
+
+    #[must_use]
+    pub const fn sky_cubemaps_ready(&self) -> bool {
+        self.sky_strips_ready[0] && self.sky_strips_ready[1]
+    }
+
+    /// Updates the scrolling 2D sky cloud dome texture (`gSkyCloudsTex`) in place.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] on transfer error.
+    pub fn update_sky_clouds_image(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        rgba8: &[u8],
+    ) -> Result<(), RhiError> {
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        if self.last_submitted_timeline > 0 {
+            let wait = VkSemaphoreWaitInfo {
+                s_type: STYPE_SEMAPHORE_WAIT_INFO,
+                p_next: null(),
+                flags: 0,
+                semaphore_count: 1,
+                p_semaphores: addr_of!(guard.timeline_semaphore),
+                p_values: addr_of!(self.last_submitted_timeline),
+            };
+            // SAFETY: Waits for in-flight frame before modifying `sky_clouds_img`.
+            unsafe {
+                let _ =
+                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+            }
+        }
+        update_rgba8_2d_image_in_place(
+            &guard,
+            self.sky_clouds_img,
+            self.sky_clouds_side,
+            self.sky_clouds_side,
+            src_w,
+            src_h,
+            rgba8,
+        )?;
+        self.sky_clouds_ready = true;
+        Ok(())
+    }
+
+    pub fn clear_sky_clouds(&mut self) {
+        self.sky_clouds_ready = false;
+    }
+
+    #[must_use]
+    pub const fn sky_clouds_ready(&self) -> bool {
+        self.sky_clouds_ready
+    }
+
+    /// Compiles and attaches `csSkinVerticesBatch` for inline zero-readback GPU skeletal skinning.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if SPIR-V compilation fails.
+    pub fn enable_gpu_skinning(&mut self, skin_batch_spirv: &[u8]) -> Result<(), RhiError> {
+        let skin_bindings = [
+            sbo_binding(0),
+            sbo_binding(1),
+            sbo_binding(2),
+            sbo_binding(3),
+            sbo_binding(4),
+            sbo_binding(5),
+        ];
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let pso = compile_cached_pso(
+            &guard,
+            skin_batch_spirv,
+            "csSkinVerticesBatch",
+            &skin_bindings,
+        )?;
+        drop(guard);
+        self.skin_pso = Some(pso);
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn has_gpu_skinning(&self) -> bool {
+        self.skin_pso.is_some() && self.skin_bind_upload.is_some() && self.deform_gpu_pos_buf != 0
+    }
+
+    /// Uploads static bind-pose vertices + bone weights for deformable `mesh_index` once into
+    /// persistent GPU memory so subsequent frames stream only compact `4×4` bone palettes.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if `mesh_index` is invalid or `skin_bind_upload` is full.
+    pub fn register_mesh_skin_bind(
+        &mut self,
+        mesh_index: usize,
+        bind_verts: &[GpuBindSkinVertex],
+    ) -> Result<(), RhiError> {
+        if self.mesh_skin_ranges.contains_key(&mesh_index) {
+            return Ok(());
+        }
+        let Some(entry) = self.blas_entries.get(mesh_index) else {
+            return Err(RhiError::InvalidDescriptorSlot);
+        };
+        if !entry.deformable || bind_verts.len() != entry.vertex_count as usize {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        let Some(ref bind_up) = self.skin_bind_upload else {
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        let byte_off = (self.skin_bind_cursor as usize) * size_of::<GpuBindSkinVertex>();
+        let byte_len = std::mem::size_of_val(bind_verts);
+        if byte_off + byte_len > bind_up.cap_bytes {
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+        // SAFETY: `GpuBindSkinVertex` is a 64-byte `#[repr(C, align(16))]` POD struct.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(bind_verts.as_ptr().cast::<u8>(), byte_len) };
+        bind_up.write_at(byte_off, bytes);
+        let first_bv = self.skin_bind_cursor;
+        self.skin_bind_cursor += bind_verts.len() as u32;
+        self.mesh_skin_ranges
+            .insert(mesh_index, (first_bv, bind_verts.len() as u32));
+        Ok(())
+    }
+
+    /// Queues an inline GPU compute skinning + `BLAS` refit job for `mesh_index` to execute in
+    /// the next [`Self::render_frame`] command buffer with zero CPU vertex loops or readbacks.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if `mesh_index` has no registered bind buffer or bone palettes are invalid.
+    pub fn queue_gpu_skin_dispatch(
+        &mut self,
+        mesh_index: usize,
+        curr_bones: &[[[f32; 4]; 4]],
+        prev_bones: &[[[f32; 4]; 4]],
+    ) -> Result<(), RhiError> {
+        if !self.has_gpu_skinning()
+            || !self.mesh_skin_ranges.contains_key(&mesh_index)
+            || curr_bones.is_empty()
+            || prev_bones.len() != curr_bones.len()
+        {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        if let Some(existing) = self
+            .queued_gpu_skin_jobs
+            .iter_mut()
+            .find(|j| j.mesh_index == mesh_index)
+        {
+            existing.curr_bones.clear();
+            existing.curr_bones.extend_from_slice(curr_bones);
+            existing.prev_bones.clear();
+            existing.prev_bones.extend_from_slice(prev_bones);
+        } else {
+            self.queued_gpu_skin_jobs.push(QueuedGpuSkinJob {
+                mesh_index,
+                curr_bones: curr_bones.to_vec(),
+                prev_bones: prev_bones.to_vec(),
+            });
+        }
+        Ok(())
     }
 
     /// Uploads a batch of initial `tile_px × tile_px` PBR tiles into `self.pbr_atlas_img` in
@@ -2014,13 +2612,16 @@ impl VulkanAaaaPipeline {
             }
         }
 
-        // Stage queued PBR/UI/video atlas tile updates & deformable BLAS refits into `slot`'s persistent upload arenas!
+        // Stage queued PBR/UI/HiRes3D tile updates & deformable BLAS refits into `slot`'s persistent upload arenas!
         let pending_tiles = std::mem::take(&mut self.queued_tile_updates);
         let pending_ui_tiles = std::mem::take(&mut self.queued_ui_tile_updates);
+        let pending_hires = std::mem::take(&mut self.queued_hires_updates);
         let mut inline_tile_regions: Vec<VkBufferImageCopy> = Vec::new();
         let mut inline_ui_tile_regions: Vec<VkBufferImageCopy> = Vec::new();
+        let mut inline_hires_regions: Vec<VkBufferImageCopy> = Vec::new();
         let mut fallback_tiles: Vec<QueuedTileUpdate> = Vec::new();
         let mut fallback_ui_tiles: Vec<QueuedTileUpdate> = Vec::new();
+        let mut fallback_hires: Vec<QueuedTileUpdate> = Vec::new();
         {
             let mut tile_off = 0usize;
             let tile_cap = self.ring_slots[slot_idx].tile_upload.cap_bytes;
@@ -2072,6 +2673,27 @@ impl VulkanAaaaPipeline {
                     }
                 }
             }
+            for tu in pending_hires {
+                let aligned_off = (tile_off + 15) & !15;
+                let (bytes, regions) = pack_mipmapped_array_layer_stage(
+                    self.hires_array_side,
+                    self.hires_array_mips,
+                    tu.tile_index,
+                    tu.src_w,
+                    tu.src_h,
+                    &tu.rgba8,
+                    aligned_off as u64,
+                );
+                if aligned_off + bytes.len() <= tile_cap {
+                    self.ring_slots[slot_idx]
+                        .tile_upload
+                        .write_at(aligned_off, &bytes);
+                    inline_hires_regions.extend(regions);
+                    tile_off = aligned_off + bytes.len();
+                } else {
+                    fallback_hires.push(tu);
+                }
+            }
         }
         for tu in fallback_tiles {
             let _ = update_mipmapped_rgba8_atlas_tile(
@@ -2100,6 +2722,114 @@ impl VulkanAaaaPipeline {
                 tu.src_h,
                 &tu.rgba8,
             );
+        }
+        for tu in fallback_hires {
+            let (packed_stage, copy_regions) = pack_mipmapped_array_layer_stage(
+                self.hires_array_side,
+                self.hires_array_mips,
+                tu.tile_index,
+                tu.src_w,
+                tu.src_h,
+                &tu.rgba8,
+                0,
+            );
+            if let Ok((stage_buf, stage_mem)) = guard.create_host_buffer(
+                packed_stage.len().max(16) as u64,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                Some(&packed_stage),
+            ) {
+                let range = VkImageSubresourceRange {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    base_mip_level: 0,
+                    level_count: self.hires_array_mips.max(1),
+                    base_array_layer: tu.tile_index,
+                    layer_count: 1,
+                };
+                let to_dst = VkImageMemoryBarrier {
+                    s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                    p_next: null(),
+                    src_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                    dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    src_queue_family_index: u32::MAX,
+                    dst_queue_family_index: u32::MAX,
+                    image: self.hires_array_img,
+                    subresource_range: range,
+                };
+                let to_shader = VkImageMemoryBarrier {
+                    s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                    p_next: null(),
+                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                    old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    src_queue_family_index: u32::MAX,
+                    dst_queue_family_index: u32::MAX,
+                    image: self.hires_array_img,
+                    subresource_range: range,
+                };
+                // SAFETY: Fallback single-layer upload into `self.hires_array_img`.
+                unsafe {
+                    let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+                    let begin = VkCommandBufferBeginInfo {
+                        s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                        p_next: null(),
+                        flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                        p_inheritance_info: null(),
+                    };
+                    let _ =
+                        (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        guard.command_buffer,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0,
+                        0,
+                        null(),
+                        0,
+                        null(),
+                        1,
+                        addr_of!(to_dst),
+                    );
+                    (guard.dev_fns.cmd_copy_buffer_to_image)(
+                        guard.command_buffer,
+                        stage_buf,
+                        self.hires_array_img,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        copy_regions.len() as u32,
+                        copy_regions.as_ptr(),
+                    );
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        guard.command_buffer,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        0,
+                        null(),
+                        0,
+                        null(),
+                        1,
+                        addr_of!(to_shader),
+                    );
+                    let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+                    let submit = VkSubmitInfo {
+                        s_type: STYPE_SUBMIT_INFO,
+                        p_next: null(),
+                        wait_semaphore_count: 0,
+                        p_wait_semaphores: null(),
+                        p_wait_dst_stage_mask: null(),
+                        command_buffer_count: 1,
+                        p_command_buffers: addr_of!(guard.command_buffer),
+                        signal_semaphore_count: 0,
+                        p_signal_semaphores: null(),
+                    };
+                    let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+                    let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+                    (guard.dev_fns.destroy_buffer)(guard.device, stage_buf, null());
+                    (guard.dev_fns.free_memory)(guard.device, stage_mem, null());
+                }
+            }
         }
 
         let can_direct_blit = frame.present_to_swapchain
@@ -2136,6 +2866,14 @@ impl VulkanAaaaPipeline {
             } else {
                 0
             };
+        let mut sky_flags = 0u32;
+        if self.sky_cubemaps_ready() {
+            sky_flags |= 1;
+        }
+        if self.sky_clouds_ready() {
+            sky_flags |= 2;
+        }
+        eff_uni.sky_params0[3] = sky_flags as f32;
 
         let dummy_light = GpuAaaaPunctualLight {
             pos_range: [0.0, 0.0, 0.0, 0.1],
@@ -2373,6 +3111,26 @@ impl VulkanAaaaPipeline {
                 image_view: self.ui_atlas_view,
                 image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             };
+            let hires_arr_ii = VkDescriptorImageInfo {
+                sampler: 0,
+                image_view: self.hires_array_view,
+                image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            let sky_a_ii = VkDescriptorImageInfo {
+                sampler: 0,
+                image_view: self.sky_strips[0].2,
+                image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            let sky_b_ii = VkDescriptorImageInfo {
+                sampler: 0,
+                image_view: self.sky_strips[1].2,
+                image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            let sky_clouds_ii = VkDescriptorImageInfo {
+                sampler: 0,
+                image_view: self.sky_clouds_view,
+                image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
             let msdf_img_ii = VkDescriptorImageInfo {
                 sampler: 0,
                 image_view: self.msdf_atlas_view,
@@ -2473,6 +3231,54 @@ impl VulkanAaaaPipeline {
                 sbo_write(slot.desc_sets[0], 12, addr_of!(res_in_bi)),
                 sbo_write(slot.desc_sets[0], 13, addr_of!(res_out_bi)),
                 sbo_write(slot.desc_sets[0], 14, addr_of!(stamps_bi)),
+                VkWriteDescriptorSet {
+                    s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: null(),
+                    dst_set: slot.desc_sets[0],
+                    dst_binding: 15,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    p_image_info: addr_of!(hires_arr_ii).cast::<c_void>(),
+                    p_buffer_info: null(),
+                    p_texel_buffer_view: null(),
+                },
+                VkWriteDescriptorSet {
+                    s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: null(),
+                    dst_set: slot.desc_sets[0],
+                    dst_binding: 16,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    p_image_info: addr_of!(sky_a_ii).cast::<c_void>(),
+                    p_buffer_info: null(),
+                    p_texel_buffer_view: null(),
+                },
+                VkWriteDescriptorSet {
+                    s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: null(),
+                    dst_set: slot.desc_sets[0],
+                    dst_binding: 17,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    p_image_info: addr_of!(sky_b_ii).cast::<c_void>(),
+                    p_buffer_info: null(),
+                    p_texel_buffer_view: null(),
+                },
+                VkWriteDescriptorSet {
+                    s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: null(),
+                    dst_set: slot.desc_sets[0],
+                    dst_binding: 18,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    p_image_info: addr_of!(sky_clouds_ii).cast::<c_void>(),
+                    p_buffer_info: null(),
+                    p_texel_buffer_view: null(),
+                },
                 // Pass 1.5 Histogram & Pass 2A/2B SVGF + Post (`slot.desc_sets[1]` bindings 0..=7)
                 sbo_write(slot.desc_sets[1], 0, addr_of!(uni_bi)),
                 sbo_write(slot.desc_sets[1], 1, addr_of!(gbuf_bi)),
@@ -2539,7 +3345,7 @@ impl VulkanAaaaPipeline {
                 },
             ];
             let active_writes = if pure_2d_only {
-                &writes[23..]
+                &writes[27..]
             } else {
                 &writes[..]
             };
@@ -2706,6 +3512,71 @@ impl VulkanAaaaPipeline {
                     addr_of!(ui_to_shader),
                 );
             }
+            if !inline_hires_regions.is_empty() {
+                let hr_range = VkImageSubresourceRange {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    base_mip_level: 0,
+                    level_count: self.hires_array_mips.max(1),
+                    base_array_layer: 0,
+                    layer_count: self.hires_array_layers.max(1),
+                };
+                let hr_to_dst = VkImageMemoryBarrier {
+                    s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                    p_next: null(),
+                    src_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                    dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    src_queue_family_index: u32::MAX,
+                    dst_queue_family_index: u32::MAX,
+                    image: self.hires_array_img,
+                    subresource_range: hr_range,
+                };
+                let hr_to_shader = VkImageMemoryBarrier {
+                    s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                    p_next: null(),
+                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                    old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    src_queue_family_index: u32::MAX,
+                    dst_queue_family_index: u32::MAX,
+                    image: self.hires_array_img,
+                    subresource_range: hr_range,
+                };
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(hr_to_dst),
+                );
+                (guard.dev_fns.cmd_copy_buffer_to_image)(
+                    slot.cmd_buf,
+                    slot.tile_upload.buf,
+                    self.hires_array_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    inline_hires_regions.len() as u32,
+                    inline_hires_regions.as_ptr(),
+                );
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(hr_to_shader),
+                );
+            }
 
             if pure_2d_only {
                 // Pure-2D / Overlay Fast-Path: skip TLAS build, caustic photons, primary RT, GI,
@@ -2736,6 +3607,308 @@ impl VulkanAaaaPipeline {
                     null(),
                 );
             } else {
+                // Step A0-GPU: Zero-Readback Single-Dispatch Inline GPU Skeletal Skinning (`csSkinVerticesBatch`)!
+                if !self.queued_gpu_skin_jobs.is_empty() {
+                    let queued_jobs = std::mem::take(&mut self.queued_gpu_skin_jobs);
+                    if let (
+                        Some(ref skin_pso),
+                        Some(ref bind_up),
+                        Some(ref jobs_up),
+                        Some(ref cb_up),
+                        Some(ref pb_up),
+                    ) = (
+                        &self.skin_pso,
+                        &self.skin_bind_upload,
+                        &slot.skin_jobs_upload,
+                        &slot.skin_curr_bones_upload,
+                        &slot.skin_prev_bones_upload,
+                    ) {
+                        let mut gpu_jobs: Vec<GpuSkinBatchJob> =
+                            Vec::with_capacity(queued_jobs.len().min(MAX_SKIN_JOBS_PER_FRAME));
+                        let mut skin_mesh_indices: Vec<usize> =
+                            Vec::with_capacity(queued_jobs.len().min(MAX_SKIN_JOBS_PER_FRAME));
+                        let mut bone_cursor = 0usize;
+                        let max_bones = cb_up.cap_bytes / 64;
+                        let mut max_job_verts = 0u32;
+
+                        for qj in queued_jobs {
+                            if gpu_jobs.len() >= MAX_SKIN_JOBS_PER_FRAME {
+                                break;
+                            }
+                            let Some(&(first_bv, v_cnt)) =
+                                self.mesh_skin_ranges.get(&qj.mesh_index)
+                            else {
+                                continue;
+                            };
+                            let Some(entry) = self.blas_entries.get(qj.mesh_index) else {
+                                continue;
+                            };
+                            let b_cnt = qj.curr_bones.len();
+                            if b_cnt == 0 || bone_cursor + b_cnt > max_bones {
+                                break;
+                            }
+                            let pos_off = self.blas_deform_offsets[qj.mesh_index].0;
+                            if (pos_off as u64) + u64::from(v_cnt) * 12 > self.deform_gpu_pos_cap {
+                                continue;
+                            }
+                            let cb_bytes = std::slice::from_raw_parts(
+                                qj.curr_bones.as_ptr().cast::<u8>(),
+                                b_cnt * 64,
+                            );
+                            let pb_bytes = std::slice::from_raw_parts(
+                                qj.prev_bones.as_ptr().cast::<u8>(),
+                                b_cnt * 64,
+                            );
+                            cb_up.write_at(bone_cursor * 64, cb_bytes);
+                            pb_up.write_at(bone_cursor * 64, pb_bytes);
+                            gpu_jobs.push(GpuSkinBatchJob {
+                                first_bind_vert: first_bv,
+                                vertex_count: v_cnt,
+                                first_bone: bone_cursor as u32,
+                                bone_count: b_cnt as u32,
+                                first_packed_vert: entry.first_vtx,
+                                first_deform_vert: (pos_off / 12) as u32,
+                                job_count: 0,
+                                pad0: 0,
+                            });
+                            skin_mesh_indices.push(qj.mesh_index);
+                            bone_cursor += b_cnt;
+                            max_job_verts = max_job_verts.max(v_cnt);
+                        }
+
+                        if !gpu_jobs.is_empty() && max_job_verts > 0 {
+                            let jc = gpu_jobs.len() as u32;
+                            for gj in &mut gpu_jobs {
+                                gj.job_count = jc;
+                            }
+                            jobs_up.write_bytes(std::slice::from_raw_parts(
+                                gpu_jobs.as_ptr().cast::<u8>(),
+                                gpu_jobs.len() * size_of::<GpuSkinBatchJob>(),
+                            ));
+
+                            let jobs_bi = VkDescriptorBufferInfo {
+                                buffer: jobs_up.buf,
+                                offset: 0,
+                                range: (gpu_jobs.len() * size_of::<GpuSkinBatchJob>()) as u64,
+                            };
+                            let bind_bi = VkDescriptorBufferInfo {
+                                buffer: bind_up.buf,
+                                offset: 0,
+                                range: u64::from(self.skin_bind_cursor.max(1))
+                                    * (size_of::<GpuBindSkinVertex>() as u64),
+                            };
+                            let cb_bi = VkDescriptorBufferInfo {
+                                buffer: cb_up.buf,
+                                offset: 0,
+                                range: (bone_cursor.max(1) * 64) as u64,
+                            };
+                            let pb_bi = VkDescriptorBufferInfo {
+                                buffer: pb_up.buf,
+                                offset: 0,
+                                range: (bone_cursor.max(1) * 64) as u64,
+                            };
+                            let gpu_pos_bi = VkDescriptorBufferInfo {
+                                buffer: self.deform_gpu_pos_buf,
+                                offset: 0,
+                                range: self.deform_gpu_pos_cap,
+                            };
+                            let skin_writes = [
+                                sbo_write(slot.desc_sets[3], 0, addr_of!(jobs_bi)),
+                                sbo_write(slot.desc_sets[3], 1, addr_of!(bind_bi)),
+                                sbo_write(slot.desc_sets[3], 2, addr_of!(cb_bi)),
+                                sbo_write(slot.desc_sets[3], 3, addr_of!(pb_bi)),
+                                sbo_write(slot.desc_sets[3], 4, addr_of!(verts_bi)),
+                                sbo_write(slot.desc_sets[3], 5, addr_of!(gpu_pos_bi)),
+                            ];
+                            (guard.dev_fns.update_descriptor_sets)(
+                                guard.device,
+                                skin_writes.len() as u32,
+                                skin_writes.as_ptr(),
+                                0,
+                                null(),
+                            );
+
+                            let pre_skin_barrier = VkMemoryBarrier {
+                                s_type: STYPE_MEMORY_BARRIER,
+                                p_next: null(),
+                                src_access_mask: VK_ACCESS_SHADER_READ_BIT
+                                    | VK_ACCESS_TRANSFER_READ_BIT,
+                                dst_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                            };
+                            (guard.dev_fns.cmd_pipeline_barrier)(
+                                slot.cmd_buf,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                    | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0,
+                                1,
+                                addr_of!(pre_skin_barrier).cast::<c_void>(),
+                                0,
+                                null(),
+                                0,
+                                null(),
+                            );
+
+                            (guard.dev_fns.cmd_bind_pipeline)(
+                                slot.cmd_buf,
+                                VK_PIPELINE_BIND_POINT_COMPUTE,
+                                skin_pso.pipeline,
+                            );
+                            (guard.dev_fns.cmd_bind_descriptor_sets)(
+                                slot.cmd_buf,
+                                VK_PIPELINE_BIND_POINT_COMPUTE,
+                                skin_pso.pipe_layout,
+                                0,
+                                1,
+                                addr_of!(slot.desc_sets[3]),
+                                0,
+                                null(),
+                            );
+                            (guard.dev_fns.cmd_dispatch)(
+                                slot.cmd_buf,
+                                max_job_verts.div_ceil(64),
+                                jc,
+                                1,
+                            );
+
+                            let post_skin_barrier = VkMemoryBarrier {
+                                s_type: STYPE_MEMORY_BARRIER,
+                                p_next: null(),
+                                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                                dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT
+                                    | VK_ACCESS_SHADER_READ_BIT,
+                            };
+                            (guard.dev_fns.cmd_pipeline_barrier)(
+                                slot.cmd_buf,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT
+                                    | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0,
+                                1,
+                                addr_of!(post_skin_barrier).cast::<c_void>(),
+                                0,
+                                null(),
+                                0,
+                                null(),
+                            );
+
+                            for &mi in &skin_mesh_indices {
+                                let entry = &self.blas_entries[mi];
+                                let pos_off = self.blas_deform_offsets[mi].0;
+                                let pos_copy = VkBufferCopy {
+                                    src_offset: pos_off as u64,
+                                    dst_offset: 0,
+                                    size: u64::from(entry.vertex_count) * 12,
+                                };
+                                (guard.dev_fns.cmd_copy_buffer)(
+                                    slot.cmd_buf,
+                                    self.deform_gpu_pos_buf,
+                                    entry.vtx_buf,
+                                    1,
+                                    addr_of!(pos_copy),
+                                );
+                            }
+
+                            let pos_to_as_barrier = VkMemoryBarrier {
+                                s_type: STYPE_MEMORY_BARRIER,
+                                p_next: null(),
+                                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                                dst_access_mask: VK_ACCESS_SHADER_READ_BIT
+                                    | VK_ACCESS_AS_READ_BIT_KHR,
+                            };
+                            (guard.dev_fns.cmd_pipeline_barrier)(
+                                slot.cmd_buf,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR,
+                                0,
+                                1,
+                                addr_of!(pos_to_as_barrier).cast::<c_void>(),
+                                0,
+                                null(),
+                                0,
+                                null(),
+                            );
+
+                            let as_serial_barrier = VkMemoryBarrier {
+                                s_type: STYPE_MEMORY_BARRIER,
+                                p_next: null(),
+                                src_access_mask: VK_ACCESS_AS_WRITE_BIT_KHR
+                                    | VK_ACCESS_AS_READ_BIT_KHR,
+                                dst_access_mask: VK_ACCESS_AS_READ_BIT_KHR
+                                    | VK_ACCESS_AS_WRITE_BIT_KHR,
+                            };
+                            for &mi in &skin_mesh_indices {
+                                let entry = &self.blas_entries[mi];
+                                let opaque =
+                                    self.blas_opaque_flags.get(mi).copied().unwrap_or(true);
+                                let geom = VkAsGeometryKHR {
+                                    s_type: STYPE_AS_GEOMETRY_KHR,
+                                    p_next: null(),
+                                    geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                                    geometry: VkAsGeometryDataKHR {
+                                        triangles: VkAsGeometryTrianglesDataKHR {
+                                            s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
+                                            p_next: null(),
+                                            vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
+                                            vertex_data: entry.vtx_addr,
+                                            vertex_stride: 12,
+                                            max_vertex: entry.vertex_count - 1,
+                                            index_type: VK_INDEX_TYPE_UINT32,
+                                            index_data: entry.idx_addr,
+                                            transform_data: 0,
+                                        },
+                                    },
+                                    flags: if opaque {
+                                        VK_GEOMETRY_OPAQUE_BIT_KHR
+                                    } else {
+                                        0
+                                    },
+                                };
+                                let bi = VkAsBuildGeometryInfoKHR {
+                                    s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
+                                    p_next: null(),
+                                    ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
+                                    flags: VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR
+                                        | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
+                                    mode: VK_BUILD_AS_MODE_UPDATE_KHR,
+                                    src_as: entry.blas,
+                                    dst_as: entry.blas,
+                                    geometry_count: 1,
+                                    p_geometries: addr_of!(geom),
+                                    pp_geometries: null(),
+                                    scratch_data: self.deform_scratch_addr,
+                                };
+                                let range = VkAsBuildRangeInfoKHR {
+                                    primitive_count: entry.prim_count,
+                                    primitive_offset: 0,
+                                    first_vertex: 0,
+                                    transform_offset: 0,
+                                };
+                                let range_ptr: *const VkAsBuildRangeInfoKHR = addr_of!(range);
+                                (rt.cmd_build_as)(
+                                    slot.cmd_buf,
+                                    1,
+                                    addr_of!(bi),
+                                    addr_of!(range_ptr),
+                                );
+                                (guard.dev_fns.cmd_pipeline_barrier)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR,
+                                    VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR,
+                                    0,
+                                    1,
+                                    addr_of!(as_serial_barrier).cast::<c_void>(),
+                                    0,
+                                    null(),
+                                    0,
+                                    null(),
+                                );
+                            }
+                            self.blas_refits_executed += u64::from(jc);
+                        }
+                    }
+                }
+
                 // Step A0: Zero-Alloc In-Command-Buffer Deformable/Skinned `BLAS` Refits (`0` `vkAllocateMemory`, `0` `vkQueueWaitIdle`!)
                 if !self.pending_blas_refits.is_empty() {
                     if let (Some(ref pos_up), Some(ref ssbo_up)) =
@@ -3534,6 +4707,9 @@ impl Drop for VulkanAaaaPipeline {
                     Some(&slot.tile_upload),
                     slot.deform_pos_upload.as_ref(),
                     slot.deform_ssbo_upload.as_ref(),
+                    slot.skin_jobs_upload.as_ref(),
+                    slot.skin_curr_bones_upload.as_ref(),
+                    slot.skin_prev_bones_upload.as_ref(),
                 ]
                 .into_iter()
                 .flatten()
@@ -3560,6 +4736,16 @@ impl Drop for VulkanAaaaPipeline {
             }
             (guard.dev_fns.destroy_buffer)(guard.device, self.mats_upload.buf, null());
             (guard.dev_fns.free_memory)(guard.device, self.mats_upload.mem, null());
+            if let Some(ref sb_up) = self.skin_bind_upload {
+                if sb_up.mapped_addr != 0 {
+                    (guard.dev_fns.unmap_memory)(guard.device, sb_up.mem);
+                }
+                (guard.dev_fns.destroy_buffer)(guard.device, sb_up.buf, null());
+                (guard.dev_fns.free_memory)(guard.device, sb_up.mem, null());
+            }
+            if self.skin_dsl != 0 {
+                (guard.dev_fns.destroy_descriptor_set_layout)(guard.device, self.skin_dsl, null());
+            }
 
             for pso in [
                 Some(&self.photon_pso),
@@ -3570,6 +4756,7 @@ impl Drop for VulkanAaaaPipeline {
                 Some(&self.post_pso),
                 Some(&self.ui_bin_pso),
                 Some(&self.ui_pso),
+                self.skin_pso.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -3601,6 +4788,30 @@ impl Drop for VulkanAaaaPipeline {
                     self.ui_atlas_mem,
                 ),
                 (
+                    0,
+                    self.hires_array_view,
+                    self.hires_array_img,
+                    self.hires_array_mem,
+                ),
+                (
+                    self.sky_strips[0].3,
+                    self.sky_strips[0].2,
+                    self.sky_strips[0].0,
+                    self.sky_strips[0].1,
+                ),
+                (
+                    self.sky_strips[1].3,
+                    self.sky_strips[1].2,
+                    self.sky_strips[1].0,
+                    self.sky_strips[1].1,
+                ),
+                (
+                    self.sky_clouds_sampler,
+                    self.sky_clouds_view,
+                    self.sky_clouds_img,
+                    self.sky_clouds_mem,
+                ),
+                (
                     self.msdf_atlas_sampler,
                     self.msdf_atlas_view,
                     self.msdf_atlas_img,
@@ -3624,6 +4835,7 @@ impl Drop for VulkanAaaaPipeline {
                 (self.verts_buf, self.verts_mem),
                 (self.tris_buf, self.tris_mem),
                 (self.deform_scratch_buf, self.deform_scratch_mem),
+                (self.deform_gpu_pos_buf, self.deform_gpu_pos_mem),
                 (self.radiance_cache_buf, self.radiance_cache_mem),
                 (self.caustic_photon_buf, self.caustic_photon_mem),
                 self.reservoir_bufs[0],

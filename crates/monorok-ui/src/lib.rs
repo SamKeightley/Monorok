@@ -568,6 +568,7 @@ mod tests {
             layer,
             z_order: z,
             atlas_texture_id: tex,
+            ..Sprite::default()
         };
         batcher.push(make(1, 20, 5));
         batcher.push(make(0, 10, 2));

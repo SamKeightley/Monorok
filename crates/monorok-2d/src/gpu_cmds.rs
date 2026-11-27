@@ -117,11 +117,27 @@ impl GpuUiQuadCmd {
         tint_rgba: [f32; 4],
         atlas_tile_index: f32,
     ) -> Self {
+        Self::textured_sprite_ex(rect_px, uv_rect, tint_rgba, atlas_tile_index, 0.0, 0, false)
+    }
+
+    /// Builds a rotated, quarter-turned, and/or additive textured 2D sprite GPU command
+    /// (`corner_border_pad.z = 1.0`, `x = rotation_rad`, `y = additive | (uv_turn << 1)`).
+    #[must_use]
+    pub const fn textured_sprite_ex(
+        rect_px: [f32; 4],
+        uv_rect: [f32; 4],
+        tint_rgba: [f32; 4],
+        atlas_tile_index: f32,
+        rotation_rad: f32,
+        uv_turn: u8,
+        additive: bool,
+    ) -> Self {
+        let flags = (if additive { 1u32 } else { 0u32 }) | (((uv_turn & 3) as u32) << 1);
         Self {
             rect_px,
             fill_rgba: tint_rgba,
             border_rgba: uv_rect,
-            corner_border_pad: [0.0, 0.0, 1.0, atlas_tile_index],
+            corner_border_pad: [rotation_rad, flags as f32, 1.0, atlas_tile_index],
         }
     }
 }

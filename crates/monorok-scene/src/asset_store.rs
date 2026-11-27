@@ -44,6 +44,20 @@ pub struct SceneEnvironment {
     pub saturation: f32,
     pub tonemap_mode: DisplayTonemap,
     pub art_style: ArtStyleMode,
+    pub sky_blend: f32,
+    pub sky_rotation_rad: [f32; 2],
+    pub sky_tint: Vec3,
+    pub clouds_rotation_rad: f32,
+    pub clouds_color: Vec3,
+    pub clouds_alpha: f32,
+    pub clouds_offset: [f32; 2],
+    pub ppe_color_base: Vec3,
+    pub ppe_gray: f32,
+    pub ppe_color_gray: Vec3,
+    pub ppe_color_add: Vec3,
+    pub ppe_duality: [f32; 2],
+    pub ppe_noise: [f32; 3],
+    pub ppe_blur: f32,
 }
 
 impl Default for SceneEnvironment {
@@ -81,6 +95,20 @@ impl Default for SceneEnvironment {
             saturation: 1.0,
             tonemap_mode: DisplayTonemap::AgxPunchy,
             art_style: ArtStyleMode::Physical,
+            sky_blend: 0.0,
+            sky_rotation_rad: [0.0, 0.0],
+            sky_tint: Vec3::ONE,
+            clouds_rotation_rad: 0.0,
+            clouds_color: Vec3::ONE,
+            clouds_alpha: 0.0,
+            clouds_offset: [0.0, 0.0],
+            ppe_color_base: Vec3::splat(0.5),
+            ppe_gray: 0.0,
+            ppe_color_gray: Vec3::splat(1.0 / 3.0),
+            ppe_color_add: Vec3::ZERO,
+            ppe_duality: [0.0, 0.0],
+            ppe_noise: [0.0, 1.0, 30.0],
+            ppe_blur: 0.0,
         }
     }
 }
@@ -922,6 +950,9 @@ pub struct EngineAssetStore {
     materials: Vec<RuntimeMaterialDesc>,
     textures: Vec<RuntimeTextureAsset>,
     ui_textures: Vec<RuntimeTextureAsset>,
+    hires_3d_textures: Vec<RuntimeTextureAsset>,
+    sky_cubemap_strips: [Option<RuntimeTextureAsset>; 2],
+    sky_clouds_texture: Option<RuntimeTextureAsset>,
     surface_stamps: Vec<SurfaceInteractionStamp>,
     overlay_layer: Option<OverlayLayerDesc>,
     gpu_skin_streams: BTreeMap<u32, GpuSkinStreamData>,
@@ -941,6 +972,9 @@ pub struct EngineAssetStore {
     dirty_deformable_meshes: Vec<u32>,
     dirty_textures: Vec<u32>,
     dirty_ui_textures: Vec<u32>,
+    dirty_hires_3d_textures: Vec<u32>,
+    sky_cubemap_dirty: [bool; 2],
+    sky_clouds_dirty: bool,
     materials_dirty: bool,
     topology_generation: u64,
 }
@@ -969,6 +1003,9 @@ impl Default for EngineAssetStore {
             materials,
             textures: Vec::new(),
             ui_textures: Vec::new(),
+            hires_3d_textures: Vec::new(),
+            sky_cubemap_strips: [None, None],
+            sky_clouds_texture: None,
             surface_stamps: Vec::new(),
             overlay_layer: None,
             gpu_skin_streams: BTreeMap::new(),
@@ -988,6 +1025,9 @@ impl Default for EngineAssetStore {
             dirty_deformable_meshes: Vec::new(),
             dirty_textures: Vec::new(),
             dirty_ui_textures: Vec::new(),
+            dirty_hires_3d_textures: Vec::new(),
+            sky_cubemap_dirty: [false, false],
+            sky_clouds_dirty: false,
             materials_dirty: false,
             topology_generation: 1,
         }
@@ -1002,6 +1042,9 @@ impl EngineAssetStore {
     /// High bit tagging a 2D UI sprite/font sheet stored in the dedicated high-resolution
     /// `1024×1024`-per-tile `gUiHiResAtlas` rather than the 3D `gPbrAtlas`.
     pub const UI_TEXTURE_ID_FLAG: u32 = 0x4000_0000;
+    /// High bit tagging a high-resolution `512×512` mipmapped 3D material texture stored in
+    /// `gHiResPbrArray` (`VK_IMAGE_VIEW_TYPE_2D_ARRAY` with hardware `REPEAT` wrapping).
+    pub const HIRES_3D_TEXTURE_ID_FLAG: u32 = 0x2000_0000;
 
     #[must_use]
     pub const fn topology_generation(&self) -> u64 {
@@ -1192,6 +1235,197 @@ impl EngineAssetStore {
     pub fn drain_dirty_ui_textures_into(&mut self, out: &mut Vec<u32>) {
         out.clear();
         out.append(&mut self.dirty_ui_textures);
+    }
+
+    /// Registers a `512×512` mipmapped high-detail 3D material texture into `gHiResPbrArray`
+    /// without consuming `256×256` `gPbrAtlas` tiles or perturbing `topology_generation`.
+    pub fn register_hires_3d_rgba8_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba8: Vec<u8>,
+    ) -> u32 {
+        let id = self.hires_3d_textures.len() as u32;
+        self.hires_3d_textures.push(RuntimeTextureAsset {
+            width: width.max(1),
+            height: height.max(1),
+            rgba8,
+        });
+        Self::HIRES_3D_TEXTURE_ID_FLAG | id
+    }
+
+    pub fn update_hires_3d_rgba8_texture(
+        &mut self,
+        texture_id: u32,
+        width: u32,
+        height: u32,
+        rgba8: Vec<u8>,
+    ) -> bool {
+        let slot = texture_id & !Self::HIRES_3D_TEXTURE_ID_FLAG;
+        let Some(entry) = self.hires_3d_textures.get_mut(slot as usize) else {
+            return false;
+        };
+        entry.width = width.max(1);
+        entry.height = height.max(1);
+        entry.rgba8 = rgba8;
+        if !self.dirty_hires_3d_textures.contains(&slot) {
+            self.dirty_hires_3d_textures.push(slot);
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn hires_3d_texture_count(&self) -> usize {
+        self.hires_3d_textures.len()
+    }
+
+    #[must_use]
+    pub fn hires_3d_textures(&self) -> &[RuntimeTextureAsset] {
+        &self.hires_3d_textures
+    }
+
+    pub fn drain_dirty_hires_3d_textures_into(&mut self, out: &mut Vec<u32>) {
+        out.clear();
+        out.append(&mut self.dirty_hires_3d_textures);
+    }
+
+    /// Sets one of the dual weather skybox horizontal `6×1` cubemap strips (`slot = 0` or `1`,
+    /// faces ordered `[+X, -X, +Y, -Y, +Z, -Z]` in right-handed world space) without rebuilding BLASes.
+    pub fn set_sky_cubemap_strip(
+        &mut self,
+        slot: usize,
+        width: u32,
+        height: u32,
+        rgba8: Vec<u8>,
+    ) -> bool {
+        if slot >= 2
+            || width < 6
+            || height == 0
+            || rgba8.len() < (width as usize) * (height as usize) * 4
+        {
+            return false;
+        }
+        self.sky_cubemap_strips[slot] = Some(RuntimeTextureAsset {
+            width,
+            height,
+            rgba8,
+        });
+        self.sky_cubemap_dirty[slot] = true;
+        true
+    }
+
+    pub fn clear_sky_cubemaps(&mut self) {
+        self.sky_cubemap_strips = [None, None];
+        self.sky_cubemap_dirty = [false, false];
+    }
+
+    #[must_use]
+    pub fn sky_cubemap_strip(&self, slot: usize) -> Option<&RuntimeTextureAsset> {
+        self.sky_cubemap_strips.get(slot).and_then(Option::as_ref)
+    }
+
+    pub fn take_sky_cubemap_dirty(&mut self, slot: usize) -> bool {
+        if slot >= 2 {
+            return false;
+        }
+        let d = self.sky_cubemap_dirty[slot];
+        self.sky_cubemap_dirty[slot] = false;
+        d
+    }
+
+    /// Sets the 2D scrolling weather cloud layer texture (`gSkyCloudsTex`).
+    pub fn set_sky_clouds_rgba8(&mut self, width: u32, height: u32, rgba8: Vec<u8>) -> bool {
+        if width == 0 || height == 0 || rgba8.len() < (width as usize) * (height as usize) * 4 {
+            return false;
+        }
+        self.sky_clouds_texture = Some(RuntimeTextureAsset {
+            width,
+            height,
+            rgba8,
+        });
+        self.sky_clouds_dirty = true;
+        true
+    }
+
+    pub fn clear_sky_clouds(&mut self) {
+        self.sky_clouds_texture = None;
+        self.sky_clouds_dirty = false;
+    }
+
+    #[must_use]
+    pub fn sky_clouds_texture(&self) -> Option<&RuntimeTextureAsset> {
+        self.sky_clouds_texture.as_ref()
+    }
+
+    pub fn take_sky_clouds_dirty(&mut self) -> bool {
+        let d = self.sky_clouds_dirty;
+        self.sky_clouds_dirty = false;
+        d
+    }
+
+    /// Registers bind-pose vertex attributes and skin weights for inline zero-readback GPU compute
+    /// skinning (`csSkinVerticesBatch`) on `mesh_asset_id`.
+    pub fn register_gpu_skin_stream(
+        &mut self,
+        mesh_asset_id: u32,
+        bind_positions: Vec<[f32; 3]>,
+        bind_normals: Vec<[f32; 3]>,
+        bind_uvs: Vec<[f32; 2]>,
+        bone_indices: Vec<[u32; 4]>,
+        bone_weights: Vec<[f32; 4]>,
+    ) -> bool {
+        let v_len = bind_positions.len();
+        if v_len == 0
+            || bind_normals.len() != v_len
+            || bind_uvs.len() != v_len
+            || bone_indices.len() != v_len
+            || bone_weights.len() != v_len
+        {
+            return false;
+        }
+        let Some(mesh) = self.meshes.get(&mesh_asset_id) else {
+            return false;
+        };
+        if !mesh.deformable || mesh.positions.len() != v_len {
+            return false;
+        }
+        self.gpu_skin_streams.insert(
+            mesh_asset_id,
+            GpuSkinStreamData {
+                bind_positions,
+                bind_normals,
+                bind_uvs,
+                bone_indices,
+                bone_weights,
+                curr_bones: Vec::new(),
+                prev_bones: Vec::new(),
+            },
+        );
+        true
+    }
+
+    /// Streams current and previous-frame column-major `4×4` bone palettes for `mesh_asset_id`
+    /// without running CPU vertex loops; `VulkanAaaaPipeline` skins `gBatchBindVerts` directly on GPU!
+    pub fn update_gpu_skin_bones(
+        &mut self,
+        mesh_asset_id: u32,
+        curr_bones: &[[[f32; 4]; 4]],
+        prev_bones: &[[[f32; 4]; 4]],
+    ) -> bool {
+        if curr_bones.is_empty() || prev_bones.len() != curr_bones.len() {
+            return false;
+        }
+        let Some(stream) = self.gpu_skin_streams.get_mut(&mesh_asset_id) else {
+            return false;
+        };
+        stream.curr_bones.clear();
+        stream.curr_bones.extend_from_slice(curr_bones);
+        stream.prev_bones.clear();
+        stream.prev_bones.extend_from_slice(prev_bones);
+        if !self.dirty_deformable_meshes.contains(&mesh_asset_id) {
+            self.dirty_deformable_meshes.push(mesh_asset_id);
+        }
+        true
     }
 
     pub fn set_overlay_rgba8(

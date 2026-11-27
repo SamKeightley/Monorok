@@ -709,6 +709,7 @@ mod tests {
                         fog_color_start: [-1.0, 0.0, 0.0, 0.0],
                         color_grade_params: [0.0, 1.0, 1.0, 0.0],
                         counts_and_flags: [64, 36, 1 << 16, 0],
+                        ..GpuAaaaFrameUniforms::default()
                     };
                     let inst = GpuRtMeshInstance::stationary(
                         0,

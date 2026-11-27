@@ -31,6 +31,14 @@ struct GpuAaaaFrameUniforms
     float4 postParams1;           // x = focusDistanceM, y = apertureCocScale, z = motionBlurStrength, w = tonemapMode + artStyle*4
     float4 fogColorStart;         // xyz = linearFogColor (< 0 on x = auto sky horizon), w = fogStartM
     float4 colorGradeParams;      // x = fogEndM (0 = disabled), y = contrast, z = saturation, w = ambientGiBoost
+    float4 skyParams0;
+    float4 skyTintCloudsRot;
+    float4 cloudsColorAlpha;
+    float4 cloudsOffsetPad;
+    float4 ppeColorBaseGray;
+    float4 ppeColorGrayDualityH;
+    float4 ppeColorAddDualityV;
+    float4 ppeNoiseBlur;
     uint4 countsAndFlags;         // x = width, y = height, z = lightCount10 | (stampCount6 << 10) | (frameIdx << 16), w = flags16 | (atlasTilePx15 << 16)
 };
 
