@@ -22,7 +22,7 @@ pub use monorok_rhi::{
 #[cfg(target_os = "windows")]
 pub use vk_aaaa::{
     AaaaFrameDesc, AaaaOverlayDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline, FRAMES_IN_FLIGHT,
-    HIRES_3D_TILE_OFFSET,
+    HIRES_3D_INTERACTIVE_LAYERS, HIRES_3D_TILE_OFFSET,
 };
 #[cfg(target_os = "windows")]
 pub use vk_common::{build_default_pbr_atlas_rgba8, PbrAtlasPacker};

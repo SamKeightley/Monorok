@@ -715,6 +715,8 @@ pub(crate) mod imp {
             unsafe extern "system" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult,
         get_physical_device_properties:
             unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceHeader),
+        get_physical_device_features:
+            Option<unsafe extern "system" fn(VkPhysicalDevice, *mut [u32; 55])>,
         get_physical_device_memory_properties:
             unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties),
         get_physical_device_queue_family_properties:
@@ -1051,6 +1053,7 @@ pub(crate) mod imp {
         pub(crate) inst_fns: VkInstanceFns,
         pub(crate) dev_fns: VkDeviceFns,
         pub(crate) hw_rt_enabled: bool,
+        pub(crate) sampler_anisotropy: bool,
         pub(crate) adapter_name: String,
         pub(crate) vendor_id: u32,
         pub(crate) device_id: u32,
@@ -1278,6 +1281,11 @@ pub(crate) mod imp {
                         inst,
                         c"vkGetPhysicalDeviceProperties",
                     )?,
+                    get_physical_device_features: load_inst_fn(
+                        gipa,
+                        inst,
+                        c"vkGetPhysicalDeviceFeatures",
+                    ),
                     get_physical_device_memory_properties: load_inst_fn(
                         gipa,
                         inst,
@@ -1530,6 +1538,20 @@ pub(crate) mod imp {
                 enabled_dev_exts.push(c"VK_EXT_mesh_shader".as_ptr());
             }
 
+            let mut supported_features = [0u32; 55];
+            if let Some(get_feats) = inst_fns.get_physical_device_features {
+                // SAFETY: `VkPhysicalDeviceFeatures` is a standard 55-`VkBool32` (`220`-byte) POD struct.
+                unsafe {
+                    get_feats(chosen_gpu, addr_of_mut!(supported_features));
+                }
+            }
+            // Index `19` in `VkPhysicalDeviceFeatures` is `samplerAnisotropy`.
+            let sampler_anisotropy = supported_features[19] != 0;
+            let mut enabled_features = [0u32; 55];
+            if sampler_anisotropy {
+                enabled_features[19] = 1;
+            }
+
             let dev_ci = VkDeviceCreateInfo {
                 s_type: STYPE_DEVICE_CREATE_INFO,
                 p_next: addr_of!(timeline_features).cast::<c_void>(),
@@ -1544,7 +1566,11 @@ pub(crate) mod imp {
                 } else {
                     enabled_dev_exts.as_ptr()
                 },
-                p_enabled_features: null(),
+                p_enabled_features: if sampler_anisotropy {
+                    addr_of!(enabled_features).cast::<c_void>()
+                } else {
+                    null()
+                },
             };
 
             let mut device: VkDevice = 0;
@@ -1690,6 +1716,7 @@ pub(crate) mod imp {
                 inst_fns,
                 dev_fns,
                 hw_rt_enabled: has_hw_rt,
+                sampler_anisotropy,
                 adapter_name,
                 vendor_id: chosen_props.vendor_id,
                 device_id: chosen_props.device_id,
@@ -1918,6 +1945,17 @@ pub(crate) mod imp {
                 }
             }
             Ok((buf, mem))
+        }
+
+        pub(crate) fn largest_device_local_heap_bytes(&self) -> u64 {
+            let count =
+                (self.mem_props.memory_heap_count as usize).min(self.mem_props.memory_heaps.len());
+            self.mem_props.memory_heaps[..count]
+                .iter()
+                .filter(|h| (h.flags & 1) != 0)
+                .map(|h| h.size)
+                .max()
+                .unwrap_or(0)
         }
 
         /// Allocates a pure `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` VRAM buffer (falling back to

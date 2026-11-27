@@ -108,6 +108,7 @@ const _: () = assert!(size_of::<AaaaInstanceMeta>() == 112);
 
 pub const FRAMES_IN_FLIGHT: usize = 2;
 pub const HIRES_3D_TILE_OFFSET: u32 = 32_768;
+pub const HIRES_3D_INTERACTIVE_LAYERS: u32 = 224;
 const SHARC_CACHE_CELLS: usize = 65_536;
 const CAUSTIC_GRID_UINT_COUNT: usize = 16_384 * 4;
 const MAX_RING_INSTANCES: usize = 8_192;
@@ -681,7 +682,12 @@ impl VulkanAaaaPipeline {
                 &[],
             )?;
         let (hires_array_side, hires_array_layers, hires_array_mips) = if interactive_slack {
-            (512, 160, 5)
+            let vram_bytes = guard.largest_device_local_heap_bytes();
+            if vram_bytes >= 7 * 1024 * 1024 * 1024 {
+                (1_024, HIRES_3D_INTERACTIVE_LAYERS, 7)
+            } else {
+                (512, HIRES_3D_INTERACTIVE_LAYERS, 6)
+            }
         } else {
             (16, 2, 2)
         };
@@ -879,7 +885,7 @@ impl VulkanAaaaPipeline {
         let single_tile_mip_cap =
             ((desc.pbr_atlas_tile_px.max(16) as usize).pow(2) * 6).max(64 * 1024);
         let tile_upload_cap = if interactive_slack {
-            16 * 1024 * 1024
+            24 * 1024 * 1024
         } else {
             (single_tile_mip_cap * 4).clamp(512 * 1024, 8 * 1024 * 1024)
         };
