@@ -1,13 +1,16 @@
-// Monorok Engine v9.0 — Hardware `Modern`-Tier GPU Compute `Visibility64` + Reverse-Z `Hi-Z` +
-// Clustered Cook-Torrance GGX PBR + AgX Tonemapping Rasterizer (`SPEC.md REN-001, REN-005, REN-M01..M05`)
+// Monorok Engine v10.0 — Hardware `Modern`-Tier `16x16` Tile-Binned SIMT `Visibility64` +
+// Reverse-Z `Hi-Z` + Clustered Cook-Torrance GGX PBR + AgX Tonemapping Rasterizer
+// (`SPEC.md REN-001, REN-005, REN-M01..M05`)
 //
 // Zero ray-tracing extensions required (`VK_KHR_acceleration_structure` / `VK_KHR_ray_query` free):
-//   0. `csClearModernVisBuffers`      : Clears `gBestDepthBits` (`0u`) and `gVis64Buffer` (`uint2(0,0)`).
+//   0. `csClearModernVisBuffers`      : Clears per-`16x16`-tile triangle bin counters (`O(tiles)`).
 //   1. `csRasterDepthPrepass`         : Camera-space Sutherland-Hodgman near-plane clipping (`z >= 0.04`),
-//                                       perspective-exact `1/z` edge-function rasterization, alpha-cutout test,
-//                                       and lockless `InterlockedMax` Reverse-Z depth pre-pass.
-//   2. `csRasterVis64Write`           : Deterministic winner write of 64-bit `Visibility64` (`drawTriIdx + 1`,
-//                                       16-bit perspective-correct `(u, v)` barycentrics) at `gBestDepthBits`.
+//                                       sub-pixel `pC`-relative edge gradient setup, and exact conservative
+//                                       `16x16` tile half-plane binning (`0` global depth atomics!).
+//   2. `csRasterVis64Write`           : `[numthreads(16, 16, 1)]` 256-lane SIMT tile rasterizer loading
+//                                       `groupshared` LDS batches of `32` projected sub-triangles, resolving
+//                                       exact Reverse-Z `1/z` + deterministic `Visibility64` in registers,
+//                                       and writing `gBestDepthBits` + `gVis64Buffer` once coalesced!
 //   3. `csBuildModernHiZMip`          : `2x2` conservative `min` Reverse-Z `Hi-Z` pyramid builder (`REN-005`).
 //   4. `csShadeModernVis64PbrAndPost` : Full `Visibility64` material fetch, trilinear seam-safe PBR & terrain
 //                                       splat atlas sampling, Cook-Torrance GGX Sun + Punctual Lights +
@@ -63,6 +66,15 @@ struct GpuModernInstance
     float4 normalRow2; // xyz = row2, w = alphaCutoutFlag
 };
 
+struct GpuModernProjectedTri
+{
+    float4 pC_invZAB;       // xy = pC, z = invZA, w = invZB
+    float4 gradAB;          // xy = gradLA, zw = gradLB (relative to p - pC)
+    float4 invZC_baryA_meta;// x = invZC, yz = cA.bary.yz, w = asfloat(packedMeta)
+    float4 baryBC;          // xy = cB.bary.yz, zw = cC.bary.yz
+    float4 alphaCutParams;  // x = alphaCutoff, y = uvScale, z = baseAlpha, w = asfloat(albedoTileIdx)
+};
+
 struct GpuAaaaMaterial
 {
     float4 baseColor;
@@ -90,6 +102,10 @@ struct GpuPhysicsSurfaceStamp
 
 static const float PI = 3.14159265359;
 static const float NEAR_CLIP_Z = 0.04;
+static const uint MODERN_TILE_PX = 16u;
+static const uint MODERN_MAX_TILE_TRIS = 512u;
+static const uint MODERN_MAX_OVERFLOW_TRIS = 16384u;
+static const uint MODERN_LDS_BATCH = 32u;
 
 [[vk::binding(0, 0)]]
 StructuredBuffer<ModernGpuUniforms> gModernUniforms;
@@ -129,6 +145,12 @@ RWStructuredBuffer<float> gHiZMip1;
 
 [[vk::binding(12, 0)]]
 RWStructuredBuffer<uint> gFinalRgba;
+
+[[vk::binding(13, 0)]]
+RWStructuredBuffer<GpuModernProjectedTri> gProjectedTris;
+
+[[vk::binding(14, 0)]]
+RWStructuredBuffer<uint> gModernTileBins;
 
 struct ClipCamVert
 {
@@ -236,9 +258,26 @@ float4 sampleAtlasTileLod(uint tileIdx, float2 uv, float lod)
     return gPbrAtlas.SampleLevel(gLinearSampler, atlasUv, clampedLod);
 }
 
-void rasterizeSingleDrawTri(uint drawTriIdx, bool writeVis64)
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void csClearModernVisBuffers(uint3 dtid : SV_DispatchThreadID)
+{
+    GpuAaaaFrameUniforms u = gModernUniforms[0].frame;
+    uint tilesX = (u.countsAndFlags.x + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint tilesY = (u.countsAndFlags.y + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint numTiles = tilesX * tilesY;
+    if (dtid.x <= numTiles)
+    {
+        gModernTileBins[dtid.x] = 0u;
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csRasterDepthPrepass(uint3 dtid : SV_DispatchThreadID)
 {
     ModernGpuUniforms mu = gModernUniforms[0];
+    uint drawTriIdx = dtid.x;
     if (drawTriIdx >= mu.modernCounts.x)
     {
         return;
@@ -250,6 +289,12 @@ void rasterizeSingleDrawTri(uint drawTriIdx, bool writeVis64)
     {
         return;
     }
+
+    uint tilesX = (width + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint tilesY = (height + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint numTiles = tilesX * tilesY;
+    uint listsBase = numTiles + 16u;
+    uint overflowBase = listsBase + numTiles * MODERN_MAX_TILE_TRIS;
 
     GpuModernDrawTri tri = gDrawTris[drawTriIdx];
     GpuModernInstance inst = gInstances[tri.instanceIdx];
@@ -276,6 +321,8 @@ void rasterizeSingleDrawTri(uint drawTriIdx, bool writeVis64)
     GpuAaaaMaterial mat = gMaterials[matIdx];
     float alphaCutoff = mat.roughUvCutoffCoat.z;
     float uvScale = max(mat.roughUvCutoffCoat.y, 0.01);
+    uint hasAlphaCut = (alphaCutoff > 0.0) ? 0x80000000u : 0u;
+    uint packedMeta = (drawTriIdx & 0x3FFFFFFFu) | hasAlphaCut;
 
     uint subCount = nClip - 2u;
     [loop]
@@ -315,85 +362,213 @@ void rasterizeSingleDrawTri(uint drawTriIdx, bool writeVis64)
         float invZB = 1.0 / max(cB.camPos.z, NEAR_CLIP_Z);
         float invZC = 1.0 / max(cC.camPos.z, NEAR_CLIP_Z);
 
-        [loop]
-        for (uint py = minY; py <= maxY; ++py)
-        {
-            float sy = float(py) + 0.5;
-            [loop]
-            for (uint px = minX; px <= maxX; ++px)
-            {
-                float2 p = float2(float(px) + 0.5, sy);
-                float lA = ((pB.x - p.x) * (pC.y - p.y) - (pB.y - p.y) * (pC.x - p.x)) * invArea2;
-                float lB = ((pC.x - p.x) * (pA.y - p.y) - (pC.y - p.y) * (pA.x - p.x)) * invArea2;
-                float lC = 1.0 - lA - lB;
+        float gAx = (pB.y - pC.y) * invArea2;
+        float gAy = (pC.x - pB.x) * invArea2;
+        float gBx = (pC.y - pA.y) * invArea2;
+        float gBy = (pA.x - pC.x) * invArea2;
+        float gCx = -(gAx + gBx);
+        float gCy = -(gAy + gBy);
 
-                if (lA < -1e-5 || lB < -1e-5 || lC < -1e-5)
+        GpuModernProjectedTri proj;
+        proj.pC_invZAB = float4(pC.x, pC.y, invZA, invZB);
+        proj.gradAB = float4(gAx, gAy, gBx, gBy);
+        proj.invZC_baryA_meta = float4(invZC, cA.bary.y, cA.bary.z, asfloat(packedMeta));
+        proj.baryBC = float4(cB.bary.y, cB.bary.z, cC.bary.y, cC.bary.z);
+        proj.alphaCutParams = float4(alphaCutoff, uvScale, mat.baseColor.a, asfloat(mat.tiles.x));
+
+        uint subTriId = (drawTriIdx << 1u) | (s & 1u);
+        gProjectedTris[subTriId] = proj;
+
+        uint tMinX = minX / MODERN_TILE_PX;
+        uint tMaxX = maxX / MODERN_TILE_PX;
+        uint tMinY = minY / MODERN_TILE_PX;
+        uint tMaxY = maxY / MODERN_TILE_PX;
+        bool pushedOverflow = false;
+
+        [loop]
+        for (uint ty = tMinY; ty <= tMaxY; ++ty)
+        {
+            float dMinY = (float(ty * MODERN_TILE_PX) + 0.5) - pC.y;
+            float dMaxY = (float(ty * MODERN_TILE_PX + 15u) + 0.5) - pC.y;
+            float ayMax = ((gAy >= 0.0) ? dMaxY : dMinY) * gAy;
+            float byMax = ((gBy >= 0.0) ? dMaxY : dMinY) * gBy;
+            float cyMax = ((gCy >= 0.0) ? dMaxY : dMinY) * gCy;
+
+            [loop]
+            for (uint tx = tMinX; tx <= tMaxX; ++tx)
+            {
+                float dMinX = (float(tx * MODERN_TILE_PX) + 0.5) - pC.x;
+                float dMaxX = (float(tx * MODERN_TILE_PX + 15u) + 0.5) - pC.x;
+                float maxLA = ((gAx >= 0.0) ? dMaxX : dMinX) * gAx + ayMax;
+                float maxLB = ((gBx >= 0.0) ? dMaxX : dMinX) * gBx + byMax;
+                float maxLC = 1.0 + ((gCx >= 0.0) ? dMaxX : dMinX) * gCx + cyMax;
+                if (maxLA < -1e-4 || maxLB < -1e-4 || maxLC < -1e-4)
                 {
                     continue;
                 }
 
-                float invZ = max(lA * invZA + lB * invZB + lC * invZC, 1e-6);
-                float zInterp = 1.0 / invZ;
-                float wA = (lA * invZA) * zInterp;
-                float wB = (lB * invZB) * zInterp;
-                float wC = max(0.0, 1.0 - wA - wB);
-                float3 origBary = cA.bary * wA + cB.bary * wB + cC.bary * wC;
-
-                if (alphaCutoff > 0.0)
+                uint tileIdx = ty * tilesX + tx;
+                uint slot = 0u;
+                InterlockedAdd(gModernTileBins[tileIdx], 1u, slot);
+                if (slot < MODERN_MAX_TILE_TRIS)
                 {
-                    float2 uv = (float2(v0.u, v0.v) * origBary.x
-                               + float2(v1.u, v1.v) * origBary.y
-                               + float2(v2.u, v2.v) * origBary.z) * uvScale;
-                    float4 texSample = sampleAtlasTileLod(mat.tiles.x, uv, 0.0);
-                    if (texSample.a * mat.baseColor.a < alphaCutoff)
+                    gModernTileBins[listsBase + tileIdx * MODERN_MAX_TILE_TRIS + slot] = subTriId;
+                }
+                else if (!pushedOverflow)
+                {
+                    pushedOverflow = true;
+                    uint ovSlot = 0u;
+                    InterlockedAdd(gModernTileBins[numTiles], 1u, ovSlot);
+                    if (ovSlot < MODERN_MAX_OVERFLOW_TRIS)
                     {
-                        continue;
+                        gModernTileBins[overflowBase + ovSlot] = subTriId;
                     }
-                }
-
-                uint depthKey = asuint(invZ);
-                uint pxIdx = py * width + px;
-                if (!writeVis64)
-                {
-                    InterlockedMax(gBestDepthBits[pxIdx], depthKey);
-                }
-                else if (gBestDepthBits[pxIdx] == depthKey)
-                {
-                    uint bU = uint(clamp(origBary.y, 0.0, 1.0) * 65535.0 + 0.5) & 0xFFFFu;
-                    uint bV = uint(clamp(origBary.z, 0.0, 1.0) * 65535.0 + 0.5) & 0xFFFFu;
-                    gVis64Buffer[pxIdx] = uint2(drawTriIdx + 1u, bU | (bV << 16u));
                 }
             }
         }
     }
 }
 
+groupshared GpuModernProjectedTri sModernTriBatch[MODERN_LDS_BATCH];
+
+void evaluateProjectedSubTri(
+    GpuModernProjectedTri proj,
+    float2 p,
+    inout uint bestDepthBits,
+    inout uint bestTriPlus1,
+    inout uint bestBaryPacked)
+{
+    float2 d = p - proj.pC_invZAB.xy;
+    float lA = d.x * proj.gradAB.x + d.y * proj.gradAB.y;
+    float lB = d.x * proj.gradAB.z + d.y * proj.gradAB.w;
+    float lC = 1.0 - lA - lB;
+    if (lA < -1e-5 || lB < -1e-5 || lC < -1e-5)
+    {
+        return;
+    }
+
+    float invZA = proj.pC_invZAB.z;
+    float invZB = proj.pC_invZAB.w;
+    float invZC = proj.invZC_baryA_meta.x;
+    float invZ = max(lA * invZA + lB * invZB + lC * invZC, 1e-6);
+    uint depthKey = asuint(invZ);
+    uint packedMeta = asuint(proj.invZC_baryA_meta.w);
+    uint drawTriIdx = packedMeta & 0x3FFFFFFFu;
+    uint candTriPlus1 = drawTriIdx + 1u;
+
+    if (depthKey < bestDepthBits || (depthKey == bestDepthBits && bestTriPlus1 != 0u && candTriPlus1 >= bestTriPlus1))
+    {
+        return;
+    }
+
+    float zInterp = 1.0 / invZ;
+    float wA = (lA * invZA) * zInterp;
+    float wB = (lB * invZB) * zInterp;
+    float wC = max(0.0, 1.0 - wA - wB);
+    float origBaryY = proj.invZC_baryA_meta.y * wA + proj.baryBC.x * wB + proj.baryBC.z * wC;
+    float origBaryZ = proj.invZC_baryA_meta.z * wA + proj.baryBC.y * wB + proj.baryBC.w * wC;
+
+    if ((packedMeta & 0x80000000u) != 0u)
+    {
+        float origBaryX = max(0.0, 1.0 - origBaryY - origBaryZ);
+        GpuModernDrawTri dtri = gDrawTris[drawTriIdx];
+        GpuModernVertex v0 = gVertices[dtri.i0];
+        GpuModernVertex v1 = gVertices[dtri.i1];
+        GpuModernVertex v2 = gVertices[dtri.i2];
+        float2 uv = (float2(v0.u, v0.v) * origBaryX
+                   + float2(v1.u, v1.v) * origBaryY
+                   + float2(v2.u, v2.v) * origBaryZ) * proj.alphaCutParams.y;
+        float4 texSample = sampleAtlasTileLod(asuint(proj.alphaCutParams.w), uv, 0.0);
+        if (texSample.a * proj.alphaCutParams.z < proj.alphaCutParams.x)
+        {
+            return;
+        }
+    }
+
+    bestDepthBits = depthKey;
+    bestTriPlus1 = candTriPlus1;
+    uint bU = uint(clamp(origBaryY, 0.0, 1.0) * 65535.0 + 0.5) & 0xFFFFu;
+    uint bV = uint(clamp(origBaryZ, 0.0, 1.0) * 65535.0 + 0.5) & 0xFFFFu;
+    bestBaryPacked = bU | (bV << 16u);
+}
+
 [shader("compute")]
-[numthreads(256, 1, 1)]
-void csClearModernVisBuffers(uint3 dtid : SV_DispatchThreadID)
+[numthreads(16, 16, 1)]
+void csRasterVis64Write(
+    uint3 groupId : SV_GroupID,
+    uint3 dtid : SV_DispatchThreadID,
+    uint groupIndex : SV_GroupIndex)
 {
     GpuAaaaFrameUniforms u = gModernUniforms[0].frame;
-    uint totalPx = u.countsAndFlags.x * u.countsAndFlags.y;
-    uint idx = dtid.x;
-    if (idx < totalPx)
+    uint width = u.countsAndFlags.x;
+    uint height = u.countsAndFlags.y;
+    uint tilesX = (width + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint tilesY = (height + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint numTiles = tilesX * tilesY;
+    uint tileIdx = groupId.y * tilesX + groupId.x;
+
+    bool activePx = (dtid.x < width) && (dtid.y < height);
+    uint rawCount = (tileIdx < numTiles) ? gModernTileBins[tileIdx] : 0u;
+    if (rawCount == 0u)
     {
-        gBestDepthBits[idx] = 0u;
-        gVis64Buffer[idx] = uint2(0u, 0u);
+        if (activePx)
+        {
+            uint pxIdx = dtid.y * width + dtid.x;
+            gBestDepthBits[pxIdx] = 0u;
+            gVis64Buffer[pxIdx] = uint2(0u, 0u);
+        }
+        return;
     }
-}
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void csRasterDepthPrepass(uint3 dtid : SV_DispatchThreadID)
-{
-    rasterizeSingleDrawTri(dtid.x, false);
-}
+    uint listsBase = numTiles + 16u;
+    uint tileListOff = listsBase + tileIdx * MODERN_MAX_TILE_TRIS;
+    uint binnedCount = min(rawCount, MODERN_MAX_TILE_TRIS);
+    float2 p = float2(float(dtid.x) + 0.5, float(dtid.y) + 0.5);
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void csRasterVis64Write(uint3 dtid : SV_DispatchThreadID)
-{
-    rasterizeSingleDrawTri(dtid.x, true);
+    uint bestDepthBits = 0u;
+    uint bestTriPlus1 = 0u;
+    uint bestBaryPacked = 0u;
+
+    [loop]
+    for (uint batchBase = 0u; batchBase < binnedCount; batchBase += MODERN_LDS_BATCH)
+    {
+        uint batchLen = min(MODERN_LDS_BATCH, binnedCount - batchBase);
+        if (groupIndex < batchLen)
+        {
+            uint subTriId = gModernTileBins[tileListOff + batchBase + groupIndex];
+            sModernTriBatch[groupIndex] = gProjectedTris[subTriId];
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (activePx)
+        {
+            [loop]
+            for (uint bi = 0u; bi < batchLen; ++bi)
+            {
+                evaluateProjectedSubTri(sModernTriBatch[bi], p, bestDepthBits, bestTriPlus1, bestBaryPacked);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (rawCount > MODERN_MAX_TILE_TRIS && activePx)
+    {
+        uint overflowBase = listsBase + numTiles * MODERN_MAX_TILE_TRIS;
+        uint ovCount = min(gModernTileBins[numTiles], MODERN_MAX_OVERFLOW_TRIS);
+        [loop]
+        for (uint oi = 0u; oi < ovCount; ++oi)
+        {
+            uint subTriId = gModernTileBins[overflowBase + oi];
+            evaluateProjectedSubTri(gProjectedTris[subTriId], p, bestDepthBits, bestTriPlus1, bestBaryPacked);
+        }
+    }
+
+    if (activePx)
+    {
+        uint pxIdx = dtid.y * width + dtid.x;
+        gBestDepthBits[pxIdx] = bestDepthBits;
+        gVis64Buffer[pxIdx] = uint2(bestTriPlus1, bestBaryPacked);
+    }
 }
 
 [shader("compute")]

@@ -435,12 +435,7 @@ impl WindowedPersistentGpuCache {
                     self.pipeline = None;
                 }
             }
-        } else if want_modern
-            && self.modern_pipeline.is_some()
-            && extent_changed
-            && !topology_changed
-            && !mode_changed
-        {
+        } else if want_modern && self.modern_pipeline.is_some() && extent_changed && !mode_changed {
             if let Some(ref mut mpipe) = self.modern_pipeline {
                 if mpipe.resize_attachments(width, height).is_ok() {
                     self.built_extent = (width, height);
@@ -453,13 +448,92 @@ impl WindowedPersistentGpuCache {
 
         // Incremental streaming fast-path: when runtime models, materials, or textures are appended
         // (`topology_changed` while all previously built meshes & 3D textures remain intact), stream
-        // ONLY the newly added BLASes and atlas tiles without tearing down `VulkanAaaaPipeline`!
+        // ONLY the newly added BLASes/vertices and atlas tiles without tearing down the GPU pipeline!
         let mut need_full_rebuild = if want_modern {
-            self.modern_pipeline.is_none() || topology_changed || mode_changed
+            self.modern_pipeline.is_none() || mode_changed
         } else {
             self.pipeline.is_none() || mode_changed
         };
-        if !want_modern && !need_full_rebuild && topology_changed {
+        if want_modern && !need_full_rebuild && topology_changed {
+            let can_append = if let Some(ref mpipe) = self.modern_pipeline {
+                store.textures().len() >= self.tex_slot_to_tile.len()
+                    && (7 + store.textures().len() as u32) <= mpipe.pbr_tile_capacity()
+                    && store.materials().len().max(1) <= mpipe.material_capacity()
+                    && self.mesh_id_meta.iter().all(|(&id, &(vc, ic, def))| {
+                        store.meshes().get(&id).is_some_and(|m| {
+                            m.positions.len() == vc && m.indices.len() == ic && m.deformable == def
+                        })
+                    })
+            } else {
+                false
+            };
+
+            if can_append {
+                let mut stream_ok = true;
+                if let Some(ref mut mpipe) = self.modern_pipeline {
+                    let old_tex_len = self.tex_slot_to_tile.len();
+                    for (tex_idx, tex) in store.textures().iter().enumerate().skip(old_tex_len) {
+                        let tile_idx = 7 + (tex_idx as u32);
+                        if mpipe
+                            .queue_pbr_atlas_tile_update(
+                                tile_idx, tex.width, tex.height, &tex.rgba8,
+                            )
+                            .is_ok()
+                        {
+                            self.tex_slot_to_tile.push(tile_idx);
+                        } else {
+                            stream_ok = false;
+                            break;
+                        }
+                    }
+
+                    if stream_ok {
+                        let mut new_ids = Vec::new();
+                        let mut new_meshes = Vec::new();
+                        let mut new_deform = Vec::new();
+                        for (&mesh_id, m) in store.meshes() {
+                            if !self.mesh_id_to_slot.contains_key(&mesh_id) {
+                                new_ids.push((
+                                    mesh_id,
+                                    (m.positions.len(), m.indices.len(), m.deformable),
+                                ));
+                                new_meshes.push(monorok_rhi_vk::GpuRtMeshAsset {
+                                    positions: m.positions.clone(),
+                                    normals: m.normals.clone(),
+                                    uvs: m.uvs.clone(),
+                                    indices: m.indices.clone(),
+                                });
+                                new_deform.push(m.deformable);
+                            }
+                        }
+                        if !new_meshes.is_empty() {
+                            let base_slot = mpipe.mesh_count() as u32;
+                            if mpipe.append_meshes(&new_meshes, &new_deform).is_ok() {
+                                for (idx, (mesh_id, meta)) in new_ids.into_iter().enumerate() {
+                                    self.mesh_id_to_slot.insert(mesh_id, base_slot + idx as u32);
+                                    self.mesh_id_meta.insert(mesh_id, meta);
+                                }
+                            } else {
+                                stream_ok = false;
+                            }
+                        }
+                    }
+
+                    if stream_ok {
+                        let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile);
+                        mpipe.update_materials(&gpu_mats);
+                    }
+                }
+                if stream_ok {
+                    self.built_generation = store.topology_generation();
+                    let _ = store.take_materials_dirty();
+                } else {
+                    need_full_rebuild = true;
+                }
+            } else {
+                need_full_rebuild = true;
+            }
+        } else if !want_modern && !need_full_rebuild && topology_changed {
             let can_append = if let Some(ref pipe) = self.pipeline {
                 store.textures().len() >= self.tex_slot_to_tile.len()
                     && (7 + store.textures().len() as u32) <= pipe.pbr_tile_capacity()
@@ -657,7 +731,6 @@ impl WindowedPersistentGpuCache {
             let gpu_mats = encode_store_gpu_materials(store, &tex_slot_to_tile);
 
             if want_modern {
-                let (mod_w, mod_h, pbr_rgba8) = packer.build_atlas_rgba8();
                 if let (Some(mc), Some(md), Some(mv), Some(mh), Some(ms)) = (
                     self.modern_clear_spirv.as_deref(),
                     self.modern_depth_spirv.as_deref(),
@@ -665,7 +738,12 @@ impl WindowedPersistentGpuCache {
                     self.modern_hiz_spirv.as_deref(),
                     self.modern_shade_spirv.as_deref(),
                 ) {
-                    self.modern_pipeline = vk_gpu
+                    let (mod_w, mod_h, pbr_rgba8) = if interactive {
+                        (pbr_w, pbr_h, Vec::new())
+                    } else {
+                        packer.build_atlas_rgba8()
+                    };
+                    let mut created = vk_gpu
                         .create_modern_raster_pipeline(&monorok_rhi_vk::ModernRasterInitDesc {
                             clear_spirv: mc,
                             clear_entry: "csClearModernVisBuffers",
@@ -695,6 +773,12 @@ impl WindowedPersistentGpuCache {
                             msdf_atlas_rgba8: &self.msdf_atlas_rgba,
                         })
                         .ok();
+                    if interactive {
+                        if let Some(ref mut mpipe) = created {
+                            let _ = mpipe.upload_pbr_tiles_batch(packer.tiles());
+                        }
+                    }
+                    self.modern_pipeline = created;
                 }
             } else if let (
                 Some(photon_spv),
@@ -771,25 +855,27 @@ impl WindowedPersistentGpuCache {
 
         // Stream any newly registered or updated `1024×1024` UI sprite/font sheets inline!
         let ui_cap = if want_modern {
-            0
+            self.modern_pipeline
+                .as_ref()
+                .map_or(0, |p| p.ui_tile_capacity() as usize)
         } else {
             self.pipeline
                 .as_ref()
                 .map_or(0, |p| p.ui_tile_capacity() as usize)
         };
-        if let Some(ref mut pipe) = self.pipeline {
-            if store.ui_texture_count() < self.ui_tex_uploaded_count {
-                self.ui_tex_uploaded_count = 0;
-            }
-            if store.ui_texture_count() > self.ui_tex_uploaded_count {
-                let end = store.ui_texture_count().min(ui_cap);
-                for (slot, tex) in store
-                    .ui_textures()
-                    .iter()
-                    .enumerate()
-                    .take(end)
-                    .skip(self.ui_tex_uploaded_count)
-                {
+        if store.ui_texture_count() < self.ui_tex_uploaded_count {
+            self.ui_tex_uploaded_count = 0;
+        }
+        if store.ui_texture_count() > self.ui_tex_uploaded_count {
+            let end = store.ui_texture_count().min(ui_cap);
+            for (slot, tex) in store
+                .ui_textures()
+                .iter()
+                .enumerate()
+                .take(end)
+                .skip(self.ui_tex_uploaded_count)
+            {
+                if let Some(ref mut pipe) = self.pipeline {
                     let _ = pipe.queue_ui_atlas_tile_update(
                         slot as u32,
                         tex.width,
@@ -797,15 +883,31 @@ impl WindowedPersistentGpuCache {
                         &tex.rgba8,
                     );
                 }
-                self.ui_tex_uploaded_count = store.ui_texture_count();
+                if let Some(ref mut mpipe) = self.modern_pipeline {
+                    let _ = mpipe.queue_ui_atlas_tile_update(
+                        slot as u32,
+                        tex.width,
+                        tex.height,
+                        &tex.rgba8,
+                    );
+                }
             }
+            self.ui_tex_uploaded_count = store.ui_texture_count();
         }
         store.drain_dirty_ui_textures_into(&mut self.dirty_ids_scratch);
-        if let Some(ref mut pipe) = self.pipeline {
-            for &dirty_ui_slot in &self.dirty_ids_scratch {
-                if (dirty_ui_slot as usize) < ui_cap {
-                    if let Some(tex) = store.ui_textures().get(dirty_ui_slot as usize) {
+        for &dirty_ui_slot in &self.dirty_ids_scratch {
+            if (dirty_ui_slot as usize) < ui_cap {
+                if let Some(tex) = store.ui_textures().get(dirty_ui_slot as usize) {
+                    if let Some(ref mut pipe) = self.pipeline {
                         let _ = pipe.queue_ui_atlas_tile_update(
+                            dirty_ui_slot,
+                            tex.width,
+                            tex.height,
+                            &tex.rgba8,
+                        );
+                    }
+                    if let Some(ref mut mpipe) = self.modern_pipeline {
+                        let _ = mpipe.queue_ui_atlas_tile_update(
                             dirty_ui_slot,
                             tex.width,
                             tex.height,
