@@ -1,10 +1,12 @@
 //! Deterministic Reciprocal Velocity Obstacles (`ORCA` / `RVO2`, van den Berg et al.) local
-//! crowd avoidance solver operating on the horizontal XZ plane.
-
-use std::collections::BTreeMap;
+//! crowd avoidance solver operating on the horizontal XZ plane with zero steady-state heap
+//! allocations (`GEN-008`, `AI-002`).
 
 use monorok_core::{Vec2, Vec3};
 use monorok_ecs::Entity;
+
+const SPATIAL_HASH_BUCKETS: usize = 1_024;
+const EMPTY_LINK: u32 = u32::MAX;
 
 /// Individual steering agent inside a [`CrowdSimulator`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,11 +27,27 @@ struct OrcaLine {
     direction: Vec2,
 }
 
-/// Deterministic spatial-hashed ORCA local collision-avoidance crowd simulator.
+#[inline]
+const fn hash_cell(cx: i32, cz: i32) -> usize {
+    let h = (cx as u32)
+        .wrapping_mul(0x8DA6_B343)
+        .wrapping_add((cz as u32).wrapping_mul(0xD816_3841));
+    (h as usize) & (SPATIAL_HASH_BUCKETS - 1)
+}
+
+/// Deterministic flat-linked-cell spatial-hashed ORCA local collision-avoidance crowd simulator
+/// (`0` heap allocations per [`Self::step`] in steady state!).
 #[derive(Clone, Debug)]
 pub struct CrowdSimulator {
     pub agents: Vec<CrowdAgent>,
     pub cell_size: f32,
+    bucket_heads: Vec<u32>,
+    agent_cells: Vec<(i32, i32)>,
+    agent_next: Vec<u32>,
+    next_vels_scratch: Vec<Vec3>,
+    neighbors_scratch: Vec<usize>,
+    lines_scratch: Vec<OrcaLine>,
+    proj_lines_scratch: Vec<OrcaLine>,
 }
 
 impl Default for CrowdSimulator {
@@ -44,6 +62,13 @@ impl CrowdSimulator {
         Self {
             agents: Vec::new(),
             cell_size: cell_size.max(0.5),
+            bucket_heads: vec![EMPTY_LINK; SPATIAL_HASH_BUCKETS],
+            agent_cells: Vec::new(),
+            agent_next: Vec::new(),
+            next_vels_scratch: Vec::new(),
+            neighbors_scratch: Vec::new(),
+            lines_scratch: Vec::new(),
+            proj_lines_scratch: Vec::new(),
         }
     }
 
@@ -83,49 +108,62 @@ impl CrowdSimulator {
         }
     }
 
-    /// Computes collision-free ORCA velocities for all agents and integrates positions over `dt`.
+    /// Computes collision-free ORCA velocities for all agents and integrates positions over `dt`
+    /// with **zero** steady-state heap allocations (`GEN-008`).
     pub fn step(&mut self, dt: f32) {
-        if dt <= 0.0 || self.agents.is_empty() {
+        let count = self.agents.len();
+        if dt <= 0.0 || count == 0 {
             return;
         }
         let inv_cell = 1.0 / self.cell_size;
-        let mut grid: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
-        for (idx, ag) in self.agents.iter().enumerate() {
+        self.bucket_heads.fill(EMPTY_LINK);
+        self.agent_cells.clear();
+        self.agent_cells.reserve(count);
+        self.agent_next.resize(count, EMPTY_LINK);
+        self.next_vels_scratch.clear();
+        self.next_vels_scratch.reserve(count);
+
+        for ag in &self.agents {
             let cx = (ag.position.x * inv_cell).floor() as i32;
             let cz = (ag.position.z * inv_cell).floor() as i32;
-            grid.entry((cx, cz)).or_default().push(idx);
+            self.agent_cells.push((cx, cz));
+        }
+        // Insert in reverse order so bucket traversal naturally visits ascending agent indices!
+        for idx in (0..count).rev() {
+            let (cx, cz) = self.agent_cells[idx];
+            let b = hash_cell(cx, cz);
+            self.agent_next[idx] = self.bucket_heads[b];
+            self.bucket_heads[b] = idx as u32;
         }
 
-        let mut next_vels = Vec::with_capacity(self.agents.len());
-        let mut lines = Vec::new();
-        let mut neighbors = Vec::new();
-
-        for (idx, ag) in self.agents.iter().enumerate() {
-            lines.clear();
-            neighbors.clear();
+        for idx in 0..count {
+            let ag = self.agents[idx];
+            self.lines_scratch.clear();
+            self.neighbors_scratch.clear();
             let search_range = ag.max_speed * ag.time_horizon + ag.radius * 4.0;
             let cell_rad = ((search_range * inv_cell).ceil() as i32).clamp(1, 6);
-            let cx = (ag.position.x * inv_cell).floor() as i32;
-            let cz = (ag.position.z * inv_cell).floor() as i32;
+            let (cx, cz) = self.agent_cells[idx];
 
             for dz in -cell_rad..=cell_rad {
                 for dx in -cell_rad..=cell_rad {
-                    if let Some(bucket) = grid.get(&(cx + dx, cz + dz)) {
-                        for &other_idx in bucket {
-                            if other_idx != idx {
-                                neighbors.push(other_idx);
-                            }
+                    let qx = cx + dx;
+                    let qz = cz + dz;
+                    let mut cur = self.bucket_heads[hash_cell(qx, qz)];
+                    while cur != EMPTY_LINK {
+                        let other_idx = cur as usize;
+                        if other_idx != idx && self.agent_cells[other_idx] == (qx, qz) {
+                            self.neighbors_scratch.push(other_idx);
                         }
+                        cur = self.agent_next[other_idx];
                     }
                 }
             }
-            neighbors.sort_unstable();
+            self.neighbors_scratch.sort_unstable();
 
             let pos_a = Vec2::new(ag.position.x, ag.position.z);
             let vel_a = Vec2::new(ag.velocity.x, ag.velocity.z);
             let mut pref_a = Vec2::new(ag.preferred_velocity.x, ag.preferred_velocity.z);
-            if !neighbors.is_empty() && pref_a.length_sq() > 1e-4 {
-                // Keep-right pedestrian roundabout bias + deterministic per-ID micro-variation when crowded.
+            if !self.neighbors_scratch.is_empty() && pref_a.length_sq() > 1e-4 {
                 let h = ((ag.id.wrapping_mul(0x9E37_79B9)) & 0xFF) as f32 / 255.0;
                 let angle = 0.28 + 0.05 * h;
                 let (s, c) = angle.sin_cos();
@@ -133,17 +171,19 @@ impl CrowdSimulator {
                     * (0.94 + 0.06 * h);
             }
 
-            for &other_idx in &neighbors {
+            for ni in 0..self.neighbors_scratch.len() {
+                let other_idx = self.neighbors_scratch[ni];
                 let other = &self.agents[other_idx];
                 let pos_b = Vec2::new(other.position.x, other.position.z);
                 let vel_b = Vec2::new(other.velocity.x, other.velocity.z);
                 let rel_pos = pos_b - pos_a;
                 let dist_sq = rel_pos.length_sq();
                 let combined_r = ag.radius + other.radius;
-                if dist_sq > (search_range + other.radius) * (search_range + other.radius) {
+                let max_r = search_range + other.radius;
+                if dist_sq > max_r * max_r {
                     continue;
                 }
-                lines.push(build_orca_halfplane(
+                self.lines_scratch.push(build_orca_halfplane(
                     rel_pos,
                     vel_a,
                     vel_b,
@@ -154,11 +194,20 @@ impl CrowdSimulator {
                 ));
             }
 
-            let solved_2d = solve_orca_2d(&lines, ag.max_speed, pref_a);
-            next_vels.push(Vec3::new(solved_2d.x, ag.preferred_velocity.y, solved_2d.y));
+            let solved_2d = solve_orca_2d(
+                &self.lines_scratch,
+                ag.max_speed,
+                pref_a,
+                &mut self.proj_lines_scratch,
+            );
+            self.next_vels_scratch.push(Vec3::new(
+                solved_2d.x,
+                ag.preferred_velocity.y,
+                solved_2d.y,
+            ));
         }
 
-        for (ag, nv) in self.agents.iter_mut().zip(next_vels) {
+        for (ag, &nv) in self.agents.iter_mut().zip(&self.next_vels_scratch) {
             ag.velocity = nv;
             ag.position += nv * dt;
         }
@@ -302,13 +351,19 @@ fn solve_lp2(lines: &[OrcaLine], radius: f32, opt_vel: Vec2, direction_opt: bool
     (lines.len(), result)
 }
 
-fn solve_orca_2d(lines: &[OrcaLine], max_speed: f32, pref_vel: Vec2) -> Vec2 {
+fn solve_orca_2d(
+    lines: &[OrcaLine],
+    max_speed: f32,
+    pref_vel: Vec2,
+    proj_lines: &mut Vec<OrcaLine>,
+) -> Vec2 {
     let (fail_line, mut result) = solve_lp2(lines, max_speed, pref_vel, false);
     if fail_line < lines.len() {
         let mut distance = 0.0_f32;
         for i in fail_line..lines.len() {
             if det2(lines[i].direction, lines[i].point - result) > distance {
-                let mut proj_lines = Vec::with_capacity(i);
+                proj_lines.clear();
+                proj_lines.reserve(i);
                 for prev in &lines[..i] {
                     let det_d = det2(lines[i].direction, prev.direction);
                     let pt = if det_d.abs() <= 1e-6 {
@@ -328,7 +383,7 @@ fn solve_orca_2d(lines: &[OrcaLine], max_speed: f32, pref_vel: Vec2) -> Vec2 {
                     });
                 }
                 let opt_dir = Vec2::new(-lines[i].direction.y, lines[i].direction.x);
-                let (proj_fail, candidate) = solve_lp2(&proj_lines, max_speed, opt_dir, true);
+                let (proj_fail, candidate) = solve_lp2(proj_lines, max_speed, opt_dir, true);
                 if proj_fail == proj_lines.len() {
                     result = candidate;
                 }

@@ -17,7 +17,9 @@ pub use behavior::{
     UtilityConsideration,
 };
 pub use crowd::{CrowdAgent, CrowdSimulator};
-pub use navmesh::{NavMesh, NavMeshBuildConfig, NavPath, NavPoly, NavWaypoint, OffMeshLink};
+pub use navmesh::{
+    NavMesh, NavMeshBuildConfig, NavPath, NavPathScratch, NavPoly, NavWaypoint, OffMeshLink,
+};
 pub use rts_grid::{
     compute_squad_formation_slots, CellVisibility, FlowField2D, FogOfWarGrid, SquadFormation,
     FLOW_COST_IMPASSABLE,
@@ -71,6 +73,18 @@ mod tests {
             .waypoints
             .iter()
             .any(|w| w.off_mesh_link_id == Some(link_id)));
+
+        let mut scratch = NavPathScratch::default();
+        let mut reused_path = NavPath::default();
+        for _ in 0..8 {
+            assert!(nav.find_path_into(
+                Vec3::new(-4.0, 0.0, -4.0),
+                Vec3::new(4.0, 0.0, -4.0),
+                &mut scratch,
+                &mut reused_path
+            ));
+            assert_eq!(reused_path, jump_path);
+        }
     }
 
     #[test]

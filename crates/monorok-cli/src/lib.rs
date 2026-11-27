@@ -784,6 +784,8 @@ pub struct BudgetBenchmarkReport {
     pub physics_100_bodies_step_us: f64,
     /// 1,000 `PhysicsWorld` BVH-accelerated oriented raycasts in microseconds (`PHY-006`).
     pub bvh_1000_raycasts_us: f64,
+    /// 64-agent zero-alloc ORCA crowd avoidance step + generation-stamped `NavMesh::find_path_into` query (`AI-001`).
+    pub ai_nav_and_orca_64_us: f64,
 }
 
 struct EmptyBenchGame;
@@ -897,6 +899,7 @@ pub fn run_budget_benchmarks() -> BudgetBenchmarkReport {
     let luau_tick_call_us = ((clock.elapsed_nanos() - scr_start) as f64 / 500.0) / 1_000.0;
 
     let (physics_100_bodies_step_us, bvh_1000_raycasts_us) = bench_physics_and_raycasts(&clock);
+    let ai_nav_and_orca_64_us = bench_ai_nav_and_orca(&clock);
 
     BudgetBenchmarkReport {
         empty_frame_us,
@@ -904,7 +907,44 @@ pub fn run_budget_benchmarks() -> BudgetBenchmarkReport {
         luau_tick_call_us,
         physics_100_bodies_step_us,
         bvh_1000_raycasts_us,
+        ai_nav_and_orca_64_us,
     }
+}
+
+fn bench_ai_nav_and_orca(clock: &HardwareClock) -> f64 {
+    let hf = monorok::physics::HeightFieldCollider::new(12, 12, 2.0, &[0.0; 144]);
+    let nav = monorok::ai::NavMesh::build_from_heightfield(
+        &hf,
+        &monorok::ai::NavMeshBuildConfig::default(),
+    );
+    let mut scratch = monorok::ai::NavPathScratch::default();
+    let mut out_path = monorok::ai::NavPath::default();
+    let mut crowd = monorok::ai::CrowdSimulator::new(3.0);
+    for k in 0..64u32 {
+        let ang = (k as f32) * (std::f32::consts::TAU / 64.0);
+        let start = Vec3::new(ang.cos() * 9.0, 0.0, ang.sin() * 9.0);
+        crowd.add_agent(None, start, 0.35, 3.5);
+        crowd.set_agent_goal(k as usize, -start, 0.2);
+    }
+    let _ = nav.find_path_into(
+        Vec3::new(-9.0, 0.0, -9.0),
+        Vec3::new(9.0, 0.0, 9.0),
+        &mut scratch,
+        &mut out_path,
+    );
+    crowd.step(1.0 / 60.0);
+
+    let ai_start = clock.elapsed_nanos();
+    for _ in 0..50 {
+        let _ = std::hint::black_box(nav.find_path_into(
+            Vec3::new(-9.0, 0.0, -9.0),
+            Vec3::new(9.0, 0.0, 9.0),
+            &mut scratch,
+            &mut out_path,
+        ));
+        crowd.step(1.0 / 60.0);
+    }
+    ((clock.elapsed_nanos() - ai_start) as f64 / 50.0) / 1_000.0
 }
 
 fn bench_physics_and_raycasts(clock: &HardwareClock) -> (f64, f64) {
@@ -1000,6 +1040,7 @@ mod tests {
         assert!(bench.frame_graph_100_passes_us >= 0.0);
         assert!(bench.physics_100_bodies_step_us > 0.0);
         assert!(bench.bvh_1000_raycasts_us > 0.0);
+        assert!(bench.ai_nav_and_orca_64_us > 0.0);
 
         let studio_frames = run_studio_window(None, false, Some(2)).unwrap();
         assert_eq!(studio_frames, 2);

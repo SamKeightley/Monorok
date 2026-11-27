@@ -534,6 +534,7 @@ impl WindowedPersistentGpuCache {
     ///
     /// # Errors
     /// Returns [`monorok_rhi::RhiError`] if GPU execution fails.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn render_aaaa_frame(
         &mut self,
@@ -1898,6 +1899,7 @@ impl Dx12PersistentGpuCache {
     ///
     /// # Errors
     /// Returns [`monorok_rhi::RhiError`] if `DXR 1.1` / `DXIL` compilation is unavailable or GPU execution fails.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn render_aaaa_frame(
         &mut self,
@@ -2268,6 +2270,7 @@ impl Dx12PersistentGpuCache {
 
     /// Full windowed DirectX 12 Ultimate AAAA frame entry point with GPU `UiTree`, `SpriteBatcher`,
     /// `Canvas2D`, 3-channel MSDF vector text, `OverlayLayerDesc`, and zero-copy swapchain present (`GPU-002`).
+    #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn render_windowed_aaaa_frame(
         &mut self,
