@@ -10,7 +10,8 @@ pub mod streaming;
 #[cfg(feature = "animation")]
 pub use asset_store::RuntimeSkinnedRig;
 pub use asset_store::{
-    EngineAssetStore, GpuSkinStreamData, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
+    DirectGpuInstanceDesc, EngineAssetStore, GpuSkinStreamData, OverlayLayerDesc,
+    RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc,
     RuntimeTextureAsset, SceneEnvironment, SurfaceInteractionStamp,
 };
 pub use serialization::{

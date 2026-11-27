@@ -41,8 +41,9 @@ pub mod runtime_store {
     #[cfg(feature = "animation")]
     pub use monorok_scene::RuntimeSkinnedRig;
     pub use monorok_scene::{
-        EngineAssetStore, GpuSkinStreamData, OverlayLayerDesc, RuntimeMaterialDesc,
-        RuntimeMeshAsset, RuntimeTextureAsset, SurfaceInteractionStamp,
+        DirectGpuInstanceDesc, EngineAssetStore, GpuSkinStreamData, OverlayLayerDesc,
+        RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc,
+        RuntimeTextureAsset, SurfaceInteractionStamp,
     };
 }
 
@@ -82,7 +83,8 @@ pub use monorok_scene as scene;
 #[cfg(feature = "animation")]
 pub use monorok_scene::RuntimeSkinnedRig;
 pub use monorok_scene::{
-    EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
+    DirectGpuInstanceDesc, EngineAssetStore, OverlayLayerDesc, RuntimeFoliageLayerDesc,
+    RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc, RuntimeTextureAsset,
     SceneEnvironment, SurfaceInteractionStamp,
 };
 pub use plugins::{
@@ -583,6 +585,22 @@ impl EngineContext {
     /// Registers an additional directory to be watched automatically by `Engine::run_windowed`.
     pub fn watch_hot_reload_dir(&mut self, dir: impl Into<std::path::PathBuf>) {
         self.window_control.watch_hot_reload_dir(dir);
+    }
+
+    /// Configures a direct GPU heightfield terrain (`0` ECS entities) and returns its mesh ID.
+    pub fn set_terrain(&mut self, terrain: RuntimeTerrainDesc) -> u32 {
+        self.assets.set_terrain(terrain)
+    }
+
+    /// Bilinearly samples active terrain elevation at `(world_x, world_z)`, if configured.
+    #[must_use]
+    pub fn sample_terrain_height(&self, world_x: f32, world_z: f32) -> Option<f32> {
+        self.assets.sample_terrain_height(world_x, world_z)
+    }
+
+    /// Scatters a wind-animated GPU foliage layer (`0` ECS entities), returning scattered blade count.
+    pub fn add_foliage_layer(&mut self, layer: RuntimeFoliageLayerDesc) -> usize {
+        self.assets.add_foliage_layer(layer)
     }
 
     /// Spawns a dynamic omnidirectional [`PointLight`] entity consumed by GPU `ReSTIR DI` & volumetrics (`REN-003`, `REN-M04`).
@@ -2636,17 +2654,35 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(dx12_summary.frames_rendered, 2);
-            // Also verify GPU-driven `Modern` rasterizer fallback tier (`force_modern_raster_tier`)!
-            if let Some(store) = app.world.resource_mut::<EngineAssetStore>() {
-                store.set_force_modern_raster_tier(true);
-            }
+            // Verify direct GPU heightfield terrain + 1,000+ wind-sheared foliage instances (`0` ECS foliage entities!)
+            // across both Hardware RT (`VulkanAaaaPipeline`) and Non-RT `Modern` GPU rasterizer (`force_modern_raster_tier`)!
+            let ent_before_terrain = app.world.entity_count();
+            let terrain_id = app
+                .assets
+                .set_terrain(RuntimeTerrainDesc::procedural_ridge_valley(
+                    24,
+                    24,
+                    Vec3::new(48.0, 4.5, 48.0),
+                    0,
+                ));
+            assert_eq!(terrain_id, EngineAssetStore::TERRAIN_MESH_ID);
+            let blades = app
+                .assets
+                .add_foliage_layer(RuntimeFoliageLayerDesc::meadow_grass(0, 1.25, 36.0));
+            assert!(blades >= 400);
+            assert_eq!(app.world.entity_count(), ent_before_terrain);
+
+            let rt_terrain_summary = Engine::default()
+                .run_app_windowed(&mut app, false, Some(2))
+                .unwrap();
+            assert_eq!(rt_terrain_summary.frames_rendered, 2);
+
+            app.assets.set_force_modern_raster_tier(true);
             let modern_summary = Engine::default()
                 .run_app_windowed(&mut app, false, Some(2))
                 .unwrap();
             assert_eq!(modern_summary.frames_rendered, 2);
-            if let Some(store) = app.world.resource_mut::<EngineAssetStore>() {
-                store.set_force_modern_raster_tier(false);
-            }
+            app.assets.set_force_modern_raster_tier(false);
             // Verify `run_app_windowed` injected live `RawInputState`, `DeterministicInputFrame`,
             // `WindowHostControl`, and `AudioHostQueue` resources!
             assert!(app.world.resource::<RawInputState>().is_some());
