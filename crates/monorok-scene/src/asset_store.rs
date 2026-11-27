@@ -594,6 +594,140 @@ impl RuntimeMeshAsset {
             deformable: false,
         }
     }
+
+    /// Computes a tight local-space bounding sphere `(center, radius)` enclosing all vertices.
+    #[must_use]
+    pub fn compute_bounding_sphere(&self) -> (Vec3, f32) {
+        if self.positions.is_empty() {
+            return (Vec3::ZERO, 0.5);
+        }
+        let mut min_p = Vec3::splat(f32::INFINITY);
+        let mut max_p = Vec3::splat(f32::NEG_INFINITY);
+        for &[x, y, z] in &self.positions {
+            let v = Vec3::new(x, y, z);
+            min_p = min_p.min(v);
+            max_p = max_p.max(v);
+        }
+        let center = (min_p + max_p) * 0.5;
+        let mut max_r2 = 0.0_f32;
+        for &[x, y, z] in &self.positions {
+            let d2 = (Vec3::new(x, y, z) - center).length_sq();
+            if d2 > max_r2 {
+                max_r2 = d2;
+            }
+        }
+        (center, max_r2.sqrt().max(0.01))
+    }
+
+    /// Generates a decimated LOD mesh (`target_ratio` in `0.05..=1.0`) via deterministic 3D
+    /// spatial vertex clustering, preserving smooth normals and UVs while dropping collapsed faces.
+    #[must_use]
+    pub fn generate_lod(&self, target_ratio: f32) -> Self {
+        let ratio = target_ratio.clamp(0.05, 1.0);
+        if ratio >= 0.98 || self.positions.len() < 12 || self.indices.len() < 12 {
+            return self.clone();
+        }
+        let mut min_p = Vec3::splat(f32::INFINITY);
+        let mut max_p = Vec3::splat(f32::NEG_INFINITY);
+        for &[x, y, z] in &self.positions {
+            let v = Vec3::new(x, y, z);
+            min_p = min_p.min(v);
+            max_p = max_p.max(v);
+        }
+        let span = (max_p - min_p).max(Vec3::splat(1e-4));
+        let target_verts = ((self.positions.len() as f32) * ratio).max(4.0);
+        let grid_dim = (target_verts.cbrt().ceil() as u32).clamp(2, 128);
+        let gd_f = grid_dim as f32;
+
+        let mut cell_to_new: BTreeMap<(u32, u32, u32), usize> = BTreeMap::new();
+        let mut acc_pos: Vec<Vec3> = Vec::new();
+        let mut acc_nrm: Vec<Vec3> = Vec::new();
+        let mut acc_uv: Vec<[f32; 2]> = Vec::new();
+        let mut acc_cnt: Vec<f32> = Vec::new();
+        let mut remap = Vec::with_capacity(self.positions.len());
+
+        for (vi, &[px, py, pz]) in self.positions.iter().enumerate() {
+            let gx = (((px - min_p.x) / span.x) * gd_f)
+                .floor()
+                .clamp(0.0, gd_f - 1.0) as u32;
+            let gy = (((py - min_p.y) / span.y) * gd_f)
+                .floor()
+                .clamp(0.0, gd_f - 1.0) as u32;
+            let gz = (((pz - min_p.z) / span.z) * gd_f)
+                .floor()
+                .clamp(0.0, gd_f - 1.0) as u32;
+            let new_idx = *cell_to_new.entry((gx, gy, gz)).or_insert_with(|| {
+                let id = acc_pos.len();
+                acc_pos.push(Vec3::ZERO);
+                acc_nrm.push(Vec3::ZERO);
+                acc_uv.push([0.0, 0.0]);
+                acc_cnt.push(0.0);
+                id
+            });
+            acc_pos[new_idx] += Vec3::new(px, py, pz);
+            let n = self.normals.get(vi).copied().unwrap_or([0.0, 1.0, 0.0]);
+            acc_nrm[new_idx] += Vec3::new(n[0], n[1], n[2]);
+            let uv = self.uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
+            acc_uv[new_idx][0] += uv[0];
+            acc_uv[new_idx][1] += uv[1];
+            acc_cnt[new_idx] += 1.0;
+            remap.push(new_idx as u32);
+        }
+
+        let mut new_positions = Vec::with_capacity(acc_pos.len());
+        let mut new_normals = Vec::with_capacity(acc_pos.len());
+        let mut new_uvs = Vec::with_capacity(acc_pos.len());
+        for i in 0..acc_pos.len() {
+            let inv = 1.0 / acc_cnt[i].max(1.0);
+            let p = acc_pos[i] * inv;
+            let n = acc_nrm[i].normalize_or_zero();
+            let safe_n = if n == Vec3::ZERO { Vec3::Y } else { n };
+            new_positions.push([p.x, p.y, p.z]);
+            new_normals.push([safe_n.x, safe_n.y, safe_n.z]);
+            new_uvs.push([acc_uv[i][0] * inv, acc_uv[i][1] * inv]);
+        }
+
+        let mut new_indices = Vec::new();
+        for tri in self.indices.chunks_exact(3) {
+            let (Some(&a), Some(&b), Some(&c)) = (
+                remap.get(tri[0] as usize),
+                remap.get(tri[1] as usize),
+                remap.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            if a != b && b != c && a != c {
+                let pa = Vec3::new(
+                    new_positions[a as usize][0],
+                    new_positions[a as usize][1],
+                    new_positions[a as usize][2],
+                );
+                let pb = Vec3::new(
+                    new_positions[b as usize][0],
+                    new_positions[b as usize][1],
+                    new_positions[b as usize][2],
+                );
+                let pc = Vec3::new(
+                    new_positions[c as usize][0],
+                    new_positions[c as usize][1],
+                    new_positions[c as usize][2],
+                );
+                if (pb - pa).cross(pc - pa).length_sq() > 1e-10 {
+                    new_indices.extend_from_slice(&[a, b, c]);
+                }
+            }
+        }
+        if new_indices.len() < 3 {
+            return self.clone();
+        }
+        Self {
+            positions: new_positions,
+            normals: new_normals,
+            uvs: new_uvs,
+            indices: new_indices,
+            deformable: false,
+        }
+    }
 }
 
 /// Multi-lobe Disney / glTF 2.0 + Dielectric Glass Refraction runtime PBR material descriptor (`SHD-006`, `REN-M03`, `REN-H06`).
@@ -929,7 +1063,154 @@ struct FoliageBladeSeed {
     phase: f32,
 }
 
-/// Backend-agnostic GPU instance transform + motion-vector record emitted for terrain & foliage.
+/// Distance threshold mapping a base mesh to a coarser LOD mesh asset (`REN-006`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshLodStep {
+    pub min_distance_m: f32,
+    pub mesh_asset_id: u32,
+}
+
+/// Live 3D GPU-instanced curl-noise particle emitter descriptor (`SHD-004`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RuntimeVfxEmitterDesc {
+    pub origin: Vec3,
+    pub emit_direction: Vec3,
+    pub spread_cone_rad: f32,
+    pub spawn_rate_hz: f32,
+    pub initial_speed_min: f32,
+    pub initial_speed_max: f32,
+    pub lifetime_sec: f32,
+    pub gravity: Vec3,
+    pub drag: f32,
+    pub curl_strength: f32,
+    pub curl_frequency: f32,
+    pub floor_y: Option<f32>,
+    pub restitution: f32,
+    pub start_size: f32,
+    pub end_size: f32,
+    pub velocity_stretch: f32,
+    pub material_slot: u32,
+    pub max_particles: u32,
+    pub seed: u32,
+}
+
+impl RuntimeVfxEmitterDesc {
+    /// High-velocity floor-bouncing impact/forge sparks preset.
+    #[must_use]
+    pub const fn sparks(origin: Vec3, material_slot: u32) -> Self {
+        Self {
+            origin,
+            emit_direction: Vec3::Y,
+            spread_cone_rad: 0.55,
+            spawn_rate_hz: 90.0,
+            initial_speed_min: 3.5,
+            initial_speed_max: 7.5,
+            lifetime_sec: 1.2,
+            gravity: Vec3::new(0.0, -7.8, 0.0),
+            drag: 0.55,
+            curl_strength: 1.8,
+            curl_frequency: 1.6,
+            floor_y: Some(0.0),
+            restitution: 0.48,
+            start_size: 0.10,
+            end_size: 0.02,
+            velocity_stretch: 0.07,
+            material_slot,
+            max_particles: 256,
+            seed: 0xA53C_9E41,
+        }
+    }
+
+    /// Rising curl-turbulent ember / campfire plume preset.
+    #[must_use]
+    pub const fn ember_plume(origin: Vec3, material_slot: u32) -> Self {
+        Self {
+            origin,
+            emit_direction: Vec3::Y,
+            spread_cone_rad: 0.30,
+            spawn_rate_hz: 48.0,
+            initial_speed_min: 1.2,
+            initial_speed_max: 2.8,
+            lifetime_sec: 2.2,
+            gravity: Vec3::new(0.0, 0.85, 0.0),
+            drag: 0.35,
+            curl_strength: 2.4,
+            curl_frequency: 1.1,
+            floor_y: None,
+            restitution: 0.0,
+            start_size: 0.14,
+            end_size: 0.03,
+            velocity_stretch: 0.03,
+            material_slot,
+            max_particles: 192,
+            seed: 0x7F4A_7C15,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveSceneParticle {
+    position: Vec3,
+    prev_position: Vec3,
+    velocity: Vec3,
+    age_sec: f32,
+    lifetime_sec: f32,
+}
+
+#[derive(Clone, Debug)]
+struct RuntimeVfxEmitterState {
+    desc: RuntimeVfxEmitterDesc,
+    particles: Vec<LiveSceneParticle>,
+    spawn_accum: f32,
+    rng_state: u64,
+}
+
+impl RuntimeVfxEmitterState {
+    fn next_unit(&mut self) -> f32 {
+        self.rng_state ^= self.rng_state << 13;
+        self.rng_state ^= self.rng_state >> 7;
+        self.rng_state ^= self.rng_state << 17;
+        ((self.rng_state >> 40) as u32 as f32) / ((1u32 << 24) as f32)
+    }
+
+    fn emit_burst(&mut self, count: usize) -> usize {
+        let cap = self.desc.max_particles.clamp(1, 2_048) as usize;
+        let dir0 = self.desc.emit_direction.normalize_or_zero();
+        let up_dir = if dir0 == Vec3::ZERO { Vec3::Y } else { dir0 };
+        let tangent = if up_dir.y.abs() < 0.98 {
+            up_dir.cross(Vec3::Y).normalize_or_zero()
+        } else {
+            up_dir.cross(Vec3::X).normalize_or_zero()
+        };
+        let bitangent = up_dir.cross(tangent).normalize_or_zero();
+        let mut spawned = 0;
+        for _ in 0..count {
+            if self.particles.len() >= cap {
+                break;
+            }
+            let r1 = self.next_unit() * 2.0 - 1.0;
+            let r2 = self.next_unit() * 2.0 - 1.0;
+            let rs = self.next_unit();
+            let dir = (up_dir
+                + tangent * (r1 * self.desc.spread_cone_rad)
+                + bitangent * (r2 * self.desc.spread_cone_rad))
+                .normalize_or_zero();
+            let speed = self.desc.initial_speed_min
+                + (self.desc.initial_speed_max - self.desc.initial_speed_min) * rs;
+            self.particles.push(LiveSceneParticle {
+                position: self.desc.origin,
+                prev_position: self.desc.origin,
+                velocity: dir * speed,
+                age_sec: 0.0,
+                lifetime_sec: self.desc.lifetime_sec.max(0.05),
+            });
+            spawned += 1;
+        }
+        spawned
+    }
+}
+
+/// Backend-agnostic GPU instance transform + motion-vector record emitted for terrain, foliage & VFX.
 #[derive(Clone, Copy, Debug)]
 pub struct DirectGpuInstanceDesc {
     pub mesh_asset_id: u32,
@@ -946,6 +1227,8 @@ pub struct DirectGpuInstanceDesc {
 #[allow(clippy::struct_excessive_bools)]
 pub struct EngineAssetStore {
     meshes: BTreeMap<u32, RuntimeMeshAsset>,
+    mesh_bounding_spheres: BTreeMap<u32, (Vec3, f32)>,
+    mesh_lod_chains: BTreeMap<u32, Vec<MeshLodStep>>,
     prev_deformable_positions: BTreeMap<u32, Vec<[f32; 3]>>,
     materials: Vec<RuntimeMaterialDesc>,
     textures: Vec<RuntimeTextureAsset>,
@@ -958,6 +1241,7 @@ pub struct EngineAssetStore {
     gpu_skin_streams: BTreeMap<u32, GpuSkinStreamData>,
     active_terrain: Option<RuntimeTerrainDesc>,
     foliage_layers: Vec<(RuntimeFoliageLayerDesc, Vec<FoliageBladeSeed>)>,
+    vfx_emitters: Vec<RuntimeVfxEmitterState>,
     use_gpu_compute_skinning: bool,
     use_bc7_material_array: bool,
     force_modern_raster_tier: bool,
@@ -982,9 +1266,13 @@ pub struct EngineAssetStore {
 impl Default for EngineAssetStore {
     fn default() -> Self {
         let mut meshes = BTreeMap::new();
+        let mut mesh_bounding_spheres = BTreeMap::new();
         let cube = RuntimeMeshAsset::unit_cube();
+        let cube_bs = cube.compute_bounding_sphere();
         meshes.insert(0, cube.clone());
         meshes.insert(1, cube);
+        mesh_bounding_spheres.insert(0, cube_bs);
+        mesh_bounding_spheres.insert(1, cube_bs);
         let materials = vec![
             RuntimeMaterialDesc::default(),
             RuntimeMaterialDesc {
@@ -999,6 +1287,8 @@ impl Default for EngineAssetStore {
         ];
         Self {
             meshes,
+            mesh_bounding_spheres,
+            mesh_lod_chains: BTreeMap::new(),
             prev_deformable_positions: BTreeMap::new(),
             materials,
             textures: Vec::new(),
@@ -1011,6 +1301,7 @@ impl Default for EngineAssetStore {
             gpu_skin_streams: BTreeMap::new(),
             active_terrain: None,
             foliage_layers: Vec::new(),
+            vfx_emitters: Vec::new(),
             use_gpu_compute_skinning: true,
             use_bc7_material_array: true,
             force_modern_raster_tier: false,
@@ -1039,6 +1330,8 @@ impl EngineAssetStore {
     pub const TERRAIN_MESH_ID: u32 = 0x7FFF_0000;
     /// Reserved mesh slot ID for the built-in crossed-blade grass tuft mesh.
     pub const FOLIAGE_TUFT_MESH_ID: u32 = 0x7FFF_0001;
+    /// Reserved mesh slot ID for camera-facing 3D VFX billboard particles.
+    pub const VFX_QUAD_MESH_ID: u32 = 0x7FFF_0002;
     /// High bit tagging a 2D UI sprite/font sheet stored in the dedicated high-resolution
     /// `1024×1024`-per-tile `gUiHiResAtlas` rather than the 3D `gPbrAtlas`.
     pub const UI_TEXTURE_ID_FLAG: u32 = 0x4000_0000;
@@ -1098,19 +1391,86 @@ impl EngineAssetStore {
         &self.textures
     }
 
+    #[must_use]
+    pub fn mesh_bounding_sphere(&self, mesh_asset_id: u32) -> (Vec3, f32) {
+        self.mesh_bounding_spheres
+            .get(&mesh_asset_id)
+            .copied()
+            .unwrap_or((Vec3::ZERO, 1.0))
+    }
+
+    /// Associates sorted distance LOD steps (`LOD1..LODn`) with `base_mesh_id`.
+    pub fn register_mesh_lod_chain(&mut self, base_mesh_id: u32, mut lods: Vec<MeshLodStep>) {
+        lods.sort_by(|a, b| a.min_distance_m.total_cmp(&b.min_distance_m));
+        if lods.is_empty() {
+            self.mesh_lod_chains.remove(&base_mesh_id);
+        } else {
+            self.mesh_lod_chains.insert(base_mesh_id, lods);
+        }
+    }
+
+    /// Generates decimated LOD meshes (`(min_distance_m, target_ratio)`) from `base_mesh_id`,
+    /// registers them on this store, and wires the automatic LOD chain, returning new mesh IDs.
+    pub fn build_auto_lod_chain(
+        &mut self,
+        base_mesh_id: u32,
+        distances_and_ratios: &[(f32, f32)],
+    ) -> Vec<u32> {
+        let Some(base_mesh) = self.meshes.get(&base_mesh_id).cloned() else {
+            return Vec::new();
+        };
+        let mut created_ids = Vec::with_capacity(distances_and_ratios.len());
+        let mut steps = Vec::with_capacity(distances_and_ratios.len());
+        for &(dist, ratio) in distances_and_ratios {
+            let decimated = base_mesh.generate_lod(ratio);
+            let id = self.register_mesh(decimated);
+            created_ids.push(id);
+            steps.push(MeshLodStep {
+                min_distance_m: dist.max(0.0),
+                mesh_asset_id: id,
+            });
+        }
+        self.register_mesh_lod_chain(base_mesh_id, steps);
+        created_ids
+    }
+
+    /// Resolves the active LOD `mesh_asset_id` for `base_mesh_id` at `camera_distance_m`.
+    #[must_use]
+    pub fn resolve_mesh_lod(&self, base_mesh_id: u32, camera_distance_m: f32) -> u32 {
+        let Some(steps) = self.mesh_lod_chains.get(&base_mesh_id) else {
+            return base_mesh_id;
+        };
+        let mut chosen = base_mesh_id;
+        for step in steps {
+            if camera_distance_m >= step.min_distance_m
+                && self.meshes.contains_key(&step.mesh_asset_id)
+            {
+                chosen = step.mesh_asset_id;
+            }
+        }
+        chosen
+    }
+
     pub fn insert_mesh(&mut self, mesh_asset_id: u32, mesh: RuntimeMeshAsset) {
+        let bs = mesh.compute_bounding_sphere();
         if mesh.deformable {
             self.prev_deformable_positions
                 .insert(mesh_asset_id, mesh.positions.clone());
         } else {
             self.prev_deformable_positions.remove(&mesh_asset_id);
         }
+        self.mesh_bounding_spheres.insert(mesh_asset_id, bs);
         self.meshes.insert(mesh_asset_id, mesh);
         self.topology_generation = self.topology_generation.wrapping_add(1);
     }
 
     pub fn register_mesh(&mut self, mesh: RuntimeMeshAsset) -> u32 {
-        let next_id = self.meshes.keys().next_back().map_or(2, |&k| k + 1);
+        let next_id = self
+            .meshes
+            .keys()
+            .rev()
+            .find(|&&k| k < Self::TERRAIN_MESH_ID)
+            .map_or(2, |&k| k + 1);
         self.insert_mesh(next_id, mesh);
         next_id
     }
@@ -1118,6 +1478,8 @@ impl EngineAssetStore {
     /// Unloads a streamed or dynamic mesh from [`EngineAssetStore`] and advances `topology_generation`.
     pub fn remove_mesh(&mut self, mesh_asset_id: u32) -> bool {
         self.prev_deformable_positions.remove(&mesh_asset_id);
+        self.mesh_bounding_spheres.remove(&mesh_asset_id);
+        self.mesh_lod_chains.remove(&mesh_asset_id);
         self.dirty_deformable_meshes
             .retain(|&id| id != mesh_asset_id);
         let existed = self.meshes.remove(&mesh_asset_id).is_some();
@@ -1142,6 +1504,8 @@ impl EngineAssetStore {
         let prev = std::mem::replace(&mut entry.positions, new_positions);
         self.prev_deformable_positions.insert(mesh_asset_id, prev);
         entry.normals = new_normals;
+        let bs = entry.compute_bounding_sphere();
+        self.mesh_bounding_spheres.insert(mesh_asset_id, bs);
         if !self.dirty_deformable_meshes.contains(&mesh_asset_id) {
             self.dirty_deformable_meshes.push(mesh_asset_id);
         }
@@ -1719,6 +2083,115 @@ impl EngineAssetStore {
         self.foliage_layers.iter().map(|(_, s)| s.len()).sum()
     }
 
+    fn build_vfx_quad_mesh() -> RuntimeMeshAsset {
+        RuntimeMeshAsset {
+            positions: vec![
+                [-0.5, -0.5, 0.0],
+                [0.5, -0.5, 0.0],
+                [0.5, 0.5, 0.0],
+                [-0.5, 0.5, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+            indices: vec![0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2],
+            deformable: false,
+        }
+    }
+
+    /// Spawns a live 3D GPU-instanced curl-noise VFX emitter (`0` ECS entities) and returns its `emitter_id`.
+    pub fn spawn_vfx_emitter(&mut self, desc: RuntimeVfxEmitterDesc) -> u32 {
+        if !self.meshes.contains_key(&Self::VFX_QUAD_MESH_ID) {
+            self.insert_mesh(Self::VFX_QUAD_MESH_ID, Self::build_vfx_quad_mesh());
+        }
+        let id = self.vfx_emitters.len() as u32;
+        let cap = desc.max_particles.clamp(1, 2_048) as usize;
+        let rng_state = if desc.seed == 0 {
+            0x9E37_79B9_7F4A_7C15 ^ u64::from(id + 1)
+        } else {
+            (u64::from(desc.seed) << 1) | 1
+        };
+        self.vfx_emitters.push(RuntimeVfxEmitterState {
+            desc,
+            particles: Vec::with_capacity(cap),
+            spawn_accum: 0.0,
+            rng_state,
+        });
+        id
+    }
+
+    /// Emits an immediate burst of `count` 3D particles from `emitter_id`.
+    pub fn emit_vfx_burst(&mut self, emitter_id: u32, count: usize) -> usize {
+        self.vfx_emitters
+            .get_mut(emitter_id as usize)
+            .map_or(0, |em| em.emit_burst(count))
+    }
+
+    /// Updates the world-space emission origin of `emitter_id` (e.g. attached to a moving projectile).
+    pub fn set_vfx_emitter_origin(&mut self, emitter_id: u32, origin: Vec3) -> bool {
+        if let Some(em) = self.vfx_emitters.get_mut(emitter_id as usize) {
+            em.desc.origin = origin;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_vfx_emitters(&mut self) {
+        self.vfx_emitters.clear();
+    }
+
+    #[must_use]
+    pub fn active_vfx_particle_count(&self) -> usize {
+        self.vfx_emitters.iter().map(|e| e.particles.len()).sum()
+    }
+
+    /// Steps all active 3D VFX emitters with divergence-free trigonometric curl noise, gravity,
+    /// drag, and floor-bounce physics (`0` heap allocations in steady state, `GEN-008`).
+    pub fn step_vfx_emitters(&mut self, dt_sec: f32) {
+        let dt = dt_sec.clamp(0.0, 0.1);
+        if dt <= 0.0 {
+            return;
+        }
+        for em in &mut self.vfx_emitters {
+            em.spawn_accum += em.desc.spawn_rate_hz.max(0.0) * dt;
+            let to_spawn = em.spawn_accum.floor() as usize;
+            em.spawn_accum -= to_spawn as f32;
+            if to_spawn > 0 {
+                let _ = em.emit_burst(to_spawn);
+            }
+            let grav = em.desc.gravity;
+            let drag = (1.0 - em.desc.drag.max(0.0) * dt).max(0.0);
+            let cs = em.desc.curl_strength;
+            let cf = em.desc.curl_frequency.max(0.01);
+            let floor_y = em.desc.floor_y;
+            let rest = em.desc.restitution.clamp(0.0, 1.0);
+            em.particles.retain_mut(|p| {
+                p.age_sec += dt;
+                if p.age_sec >= p.lifetime_sec {
+                    return false;
+                }
+                p.prev_position = p.position;
+                let q = p.position * cf;
+                let curl = Vec3::new(
+                    monorok_core::det_cos(q.y) - monorok_core::det_cos(q.z),
+                    monorok_core::det_cos(q.z) - monorok_core::det_cos(q.x),
+                    monorok_core::det_cos(q.x) - monorok_core::det_cos(q.y),
+                ) * cs;
+                p.velocity = (p.velocity + (grav + curl) * dt) * drag;
+                p.position += p.velocity * dt;
+                if let Some(fy) = floor_y {
+                    if p.position.y < fy {
+                        p.position.y = fy;
+                        if p.velocity.y < 0.0 {
+                            p.velocity.y = -p.velocity.y * rest;
+                        }
+                    }
+                }
+                true
+            });
+        }
+    }
+
     /// Appends frustum- and distance-culled direct GPU instances for [`Self::terrain`] and all
     /// wind-sheared [`Self::add_foliage_layer`] layers (with exact `prev_transform_3x4` wind motion vectors!).
     #[allow(clippy::too_many_lines)]
@@ -1808,6 +2281,58 @@ impl EngineAssetStore {
                         [-s, wdz * bend_prev, c, seed.position.z],
                     ],
                 });
+            }
+        }
+
+        if !self.vfx_emitters.is_empty() && out.len() < max_instances {
+            let view_fwd = if fwd == Vec3::ZERO { Vec3::NEG_Z } else { fwd };
+            let cam_right = {
+                let r = view_fwd.cross(Vec3::Y).normalize_or_zero();
+                if r == Vec3::ZERO {
+                    Vec3::X
+                } else {
+                    r
+                }
+            };
+            let cam_up = cam_right.cross(view_fwd).normalize_or_zero();
+            let normal_z = -view_fwd;
+
+            for (ei, em) in self.vfx_emitters.iter().enumerate() {
+                for (pi, p) in em.particles.iter().enumerate() {
+                    if out.len() >= max_instances {
+                        return;
+                    }
+                    let t = (p.age_sec / p.lifetime_sec.max(1e-3)).clamp(0.0, 1.0);
+                    let size = (em.desc.start_size + (em.desc.end_size - em.desc.start_size) * t)
+                        .max(0.005);
+                    let speed = p.velocity.length();
+                    let (rx, uy) = if speed > 1e-3 && em.desc.velocity_stretch > 0.0 {
+                        let v_dir = p.velocity / speed;
+                        let stretch = size + speed * em.desc.velocity_stretch;
+                        let side = v_dir.cross(view_fwd).normalize_or_zero();
+                        let safe_side = if side == Vec3::ZERO { cam_right } else { side };
+                        (safe_side * size, v_dir * stretch)
+                    } else {
+                        (cam_right * size, cam_up * size)
+                    };
+                    let nz = normal_z * size;
+                    out.push(DirectGpuInstanceDesc {
+                        mesh_asset_id: Self::VFX_QUAD_MESH_ID,
+                        material_slot: em.desc.material_slot,
+                        custom_id: 0x00FF_8000 + ((ei as u32) << 10) + (pi as u32),
+                        cast_shadows: false,
+                        transform_3x4: [
+                            [rx.x, uy.x, nz.x, p.position.x],
+                            [rx.y, uy.y, nz.y, p.position.y],
+                            [rx.z, uy.z, nz.z, p.position.z],
+                        ],
+                        prev_transform_3x4: [
+                            [rx.x, uy.x, nz.x, p.prev_position.x],
+                            [rx.y, uy.y, nz.y, p.prev_position.y],
+                            [rx.z, uy.z, nz.z, p.prev_position.z],
+                        ],
+                    });
+                }
             }
         }
     }
@@ -1994,5 +2519,46 @@ impl EngineAssetStore {
             count += 1;
         }
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_lod_chain_and_live_3d_vfx_emitters_work_deterministically() {
+        let mut store = EngineAssetStore::default();
+        let hi_sphere = RuntimeMeshAsset::uv_sphere(1.0, 24, 16);
+        let hi_tris = hi_sphere.indices.len() / 3;
+        let base_id = store.register_mesh(hi_sphere);
+        let lod_ids = store.build_auto_lod_chain(base_id, &[(20.0, 0.45), (50.0, 0.18)]);
+        assert_eq!(lod_ids.len(), 2);
+        let lod1_tris = store.meshes().get(&lod_ids[0]).unwrap().indices.len() / 3;
+        let lod2_tris = store.meshes().get(&lod_ids[1]).unwrap().indices.len() / 3;
+        assert!(lod1_tris < hi_tris);
+        assert!(lod2_tris <= lod1_tris);
+        assert_eq!(store.resolve_mesh_lod(base_id, 5.0), base_id);
+        assert_eq!(store.resolve_mesh_lod(base_id, 25.0), lod_ids[0]);
+        assert_eq!(store.resolve_mesh_lod(base_id, 75.0), lod_ids[1]);
+
+        let em =
+            store.spawn_vfx_emitter(RuntimeVfxEmitterDesc::sparks(Vec3::new(0.0, 1.5, -4.0), 1));
+        assert_eq!(store.emit_vfx_burst(em, 24), 24);
+        store.step_vfx_emitters(1.0 / 60.0);
+        assert!(store.active_vfx_particle_count() >= 24);
+
+        let mut direct = Vec::new();
+        store.emit_terrain_and_foliage_instances(
+            Vec3::new(0.0, 1.5, 2.0),
+            Vec3::NEG_Z,
+            0.032,
+            0.016,
+            512,
+            &mut direct,
+        );
+        assert!(direct
+            .iter()
+            .any(|d| d.mesh_asset_id == EngineAssetStore::VFX_QUAD_MESH_ID));
     }
 }
