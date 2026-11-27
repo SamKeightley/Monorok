@@ -1390,18 +1390,18 @@ impl Engine {
         };
         let clock = FixedClock::new(self.fixed_dt_nanos);
 
-        self.drive_windowed_session(visible, max_frames, backend, |init_extent| {
-            ctx.window_extent = init_extent;
-            let game = G::setup(&mut ctx);
-            GameHostSession {
-                ctx,
-                game,
-                clock,
-                core_schedule,
-                #[cfg(feature = "render")]
-                extract_packet: monorok_render::RenderExtractPacket::default(),
-            }
-        })
+        let window = Win32Window::create(&self.window, visible)?;
+        ctx.window_extent = window.client_size();
+        let game = G::setup(&mut ctx);
+        let mut session = GameHostSession {
+            ctx,
+            game,
+            clock,
+            core_schedule,
+            #[cfg(feature = "render")]
+            extract_packet: monorok_render::RenderExtractPacket::default(),
+        };
+        Ok(self.drive_windowed_session(window, visible, max_frames, backend, &mut session))
     }
 
     /// Runs a plugin-assembled [`AppBuilder`] (`Plugin`s, `State<S>`, `Events<E>`, `Resources`,
@@ -1442,22 +1442,23 @@ impl Engine {
             ctrl.borderless_fullscreen = self.window.borderless_fullscreen;
             ctrl.render_backend = backend;
         }
-        self.drive_windowed_session(visible, max_frames, backend, |_init_extent| {
-            AppHostSession {
-                app,
-                overlay: LiveInspectorOverlay::default(),
-            }
-        })
+        let window = Win32Window::create(&self.window, visible)?;
+        let mut session = AppHostSession {
+            app,
+            overlay: LiveInspectorOverlay::default(),
+        };
+        Ok(self.drive_windowed_session(window, visible, max_frames, backend, &mut session))
     }
 
     #[allow(clippy::too_many_lines)]
-    fn drive_windowed_session<S: WindowedHostSession>(
+    fn drive_windowed_session(
         &self,
+        mut window: Win32Window,
         visible: bool,
         max_frames: Option<u64>,
         backend_pref: WindowBackendPreference,
-        build_session: impl FnOnce((u32, u32)) -> S,
-    ) -> Result<EngineRunSummary, String> {
+        session: &mut dyn WindowedHostSession,
+    ) -> EngineRunSummary {
         #[cfg(feature = "audio")]
         struct AudioFeederGuard {
             stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1472,8 +1473,6 @@ impl Engine {
                 }
             }
         }
-
-        let mut window = Win32Window::create(&self.window, visible)?;
         let audio_ring = std::sync::Arc::new(
             monorok_platform::SpscSampleRing::with_power_of_two_capacity(65_536),
         );
@@ -1534,7 +1533,6 @@ impl Engine {
             .as_ref()
             .map(runtime_store::Dx12PersistentGpuCache::initialize);
 
-        let mut session = build_session(window.client_size());
         let mut live_watchers: Vec<DirectoryWatcher> = session
             .hot_reload_dirs()
             .into_iter()
@@ -1804,7 +1802,7 @@ impl Engine {
             frames_rendered += 1;
         }
 
-        Ok(session.into_summary(frames_rendered, fixed_ticks_run))
+        session.summary(frames_rendered, fixed_ticks_run)
     }
 }
 
@@ -1860,7 +1858,7 @@ trait WindowedHostSession {
     ) -> runtime_store::AaaaFrameOutcome;
     #[cfg(feature = "backend-vulkan")]
     fn render_software_fallback(&self, width: u32, height: u32) -> Vec<u8>;
-    fn into_summary(self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary;
+    fn summary(&self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary;
 }
 
 struct GameHostSession<G: Game> {
@@ -2116,7 +2114,7 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
         }
     }
 
-    fn into_summary(self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary {
+    fn summary(&self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary {
         #[cfg(feature = "render")]
         let extracted_instances = self.extract_packet.instances.len();
         #[cfg(not(feature = "render"))]
@@ -2341,7 +2339,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         }
     }
 
-    fn into_summary(self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary {
+    fn summary(&self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary {
         EngineRunSummary {
             frames_rendered,
             fixed_ticks_run,

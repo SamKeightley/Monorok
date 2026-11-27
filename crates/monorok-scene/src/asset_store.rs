@@ -1486,7 +1486,7 @@ impl EngineAssetStore {
     }
 
     /// Appends frustum- and distance-culled direct GPU instances for [`Self::terrain`] and all
-    /// wind-sheared [`Self::foliage_layers`] (with exact `prev_transform_3x4` wind motion vectors!).
+    /// wind-sheared [`Self::add_foliage_layer`] layers (with exact `prev_transform_3x4` wind motion vectors!).
     #[allow(clippy::too_many_lines)]
     pub fn emit_terrain_and_foliage_instances(
         &self,
