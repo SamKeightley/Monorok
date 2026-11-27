@@ -135,6 +135,11 @@ pub struct WindowedPersistentGpuCache {
     hist_resolve_spirv: Option<Vec<u8>>,
     atrous_spirv: Option<Vec<u8>>,
     post_spirv: Option<Vec<u8>>,
+    modern_clear_spirv: Option<Vec<u8>>,
+    modern_depth_spirv: Option<Vec<u8>>,
+    modern_vis64_spirv: Option<Vec<u8>>,
+    modern_hiz_spirv: Option<Vec<u8>>,
+    modern_shade_spirv: Option<Vec<u8>>,
     ui_bin_spirv: Option<Vec<u8>>,
     ui_spirv: Option<Vec<u8>>,
     skin_spirv: Option<Vec<u8>>,
@@ -144,6 +149,7 @@ pub struct WindowedPersistentGpuCache {
     msdf_atlas_rgba: Vec<u8>,
     msdf_atlas: monorok_2d::MsdfGlyphAtlas,
     pipeline: Option<monorok_rhi_vk::VulkanAaaaPipeline>,
+    modern_pipeline: Option<monorok_rhi_vk::VulkanModernRasterPipeline>,
     mesh_id_to_slot: BTreeMap<u32, u32>,
     tex_slot_to_tile: Vec<u32>,
     skin_bind_cache: BTreeMap<u32, Vec<monorok_rhi::GpuBindSkinVertex>>,
@@ -160,8 +166,10 @@ pub struct WindowedPersistentGpuCache {
     prev_camera_fwd: Option<monorok_math::Vec3>,
     built_generation: u64,
     built_extent: (u32, u32),
+    built_modern_mode: bool,
     bc7_array_vram_bytes: u64,
     gpu_skin_dispatches: u64,
+    modern_frames_rendered: u64,
 }
 
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
@@ -178,6 +186,7 @@ impl std::fmt::Debug for WindowedPersistentGpuCache {
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
 impl WindowedPersistentGpuCache {
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn initialize(vk_gpu: &monorok_rhi_vk::Vulkan13Device) -> Self {
         let mut sc = monorok_shader::SlangCompiler::discover();
         let shaders_dir = engine_shaders_dir();
@@ -203,12 +212,9 @@ impl WindowedPersistentGpuCache {
             hist_resolve_spirv,
             atrous_spirv,
             post_spirv,
-            ui_bin_spirv,
-            ui_spirv,
         ) = if has_rt && sc.is_available() {
             let aaaa_path = shaders_dir.join("aaaa_pbr_gi_post.slang");
-            let ui_path = shaders_dir.join("ui_msdf_composite.slang");
-            if aaaa_path.is_file() && ui_path.is_file() {
+            if aaaa_path.is_file() {
                 (
                     compile_entry(&mut sc, &aaaa_path, "csEmitCausticPhotons"),
                     compile_entry(&mut sc, &aaaa_path, "csAaaaPrimaryReStirGiVolumetrics"),
@@ -216,14 +222,49 @@ impl WindowedPersistentGpuCache {
                     compile_entry(&mut sc, &aaaa_path, "csResolveLuminanceHistogram"),
                     compile_entry(&mut sc, &aaaa_path, "csAaaaSvgfAtrousWavelet"),
                     compile_entry(&mut sc, &aaaa_path, "csAaaaSvgfTemporalAndCinematicPost"),
+                )
+            } else {
+                (None, None, None, None, None, None)
+            }
+        } else {
+            (None, None, None, None, None, None)
+        };
+
+        let (ui_bin_spirv, ui_spirv) = if sc.is_available() {
+            let ui_path = shaders_dir.join("ui_msdf_composite.slang");
+            if ui_path.is_file() {
+                (
                     compile_entry(&mut sc, &ui_path, "csBinUiTiles"),
                     compile_entry(&mut sc, &ui_path, "csCompositeUiSpritesAndMsdf"),
                 )
             } else {
-                (None, None, None, None, None, None, None, None)
+                (None, None)
             }
         } else {
-            (None, None, None, None, None, None, None, None)
+            (None, None)
+        };
+
+        let (
+            modern_clear_spirv,
+            modern_depth_spirv,
+            modern_vis64_spirv,
+            modern_hiz_spirv,
+            modern_shade_spirv,
+        ) = if sc.is_available() {
+            let mod_path = shaders_dir.join("modern_vis64_pbr_raster.slang");
+            if mod_path.is_file() {
+                (
+                    compile_entry(&mut sc, &mod_path, "csClearModernVisBuffers"),
+                    compile_entry(&mut sc, &mod_path, "csRasterDepthPrepass"),
+                    compile_entry(&mut sc, &mod_path, "csRasterVis64Write"),
+                    compile_entry(&mut sc, &mod_path, "csBuildModernHiZMip"),
+                    compile_entry(&mut sc, &mod_path, "csShadeModernVis64PbrAndPost"),
+                )
+            } else {
+                (None, None, None, None, None)
+            }
+        } else {
+            (None, None, None, None, None)
         };
 
         let (skin_spirv, hiz_spirv) = if sc.is_available() {
@@ -251,6 +292,11 @@ impl WindowedPersistentGpuCache {
             hist_resolve_spirv,
             atrous_spirv,
             post_spirv,
+            modern_clear_spirv,
+            modern_depth_spirv,
+            modern_vis64_spirv,
+            modern_hiz_spirv,
+            modern_shade_spirv,
             ui_bin_spirv,
             ui_spirv,
             skin_spirv,
@@ -260,6 +306,7 @@ impl WindowedPersistentGpuCache {
             msdf_atlas_rgba,
             msdf_atlas,
             pipeline: None,
+            modern_pipeline: None,
             mesh_id_to_slot: BTreeMap::new(),
             tex_slot_to_tile: Vec::new(),
             skin_bind_cache: BTreeMap::new(),
@@ -276,8 +323,10 @@ impl WindowedPersistentGpuCache {
             prev_camera_fwd: None,
             built_generation: 0,
             built_extent: (0, 0),
+            built_modern_mode: false,
             bc7_array_vram_bytes: 0,
             gpu_skin_dispatches: 0,
+            modern_frames_rendered: 0,
         }
     }
 
@@ -291,7 +340,14 @@ impl WindowedPersistentGpuCache {
         self.gpu_skin_dispatches
     }
 
-    /// Renders a hardware ray-traced Vulkan 1.3 AAAA frame (`GPU-001`, `REN-H06`).
+    #[must_use]
+    pub const fn modern_frames_rendered(&self) -> u64 {
+        self.modern_frames_rendered
+    }
+
+    /// Renders a hardware ray-traced Vulkan 1.3 AAAA frame (`GPU-001`, `REN-H06`), or automatically
+    /// dispatches the zero-RT-extension GPU `Visibility64` + `Hi-Z` + GGX PBR `Modern` rasterizer
+    /// on non-RT GPUs or when [`monorok_scene::EngineAssetStore::force_modern_raster_tier`] is enabled.
     ///
     /// # Errors
     /// Returns [`monorok_rhi::RhiError`] if GPU execution fails.
@@ -312,33 +368,38 @@ impl WindowedPersistentGpuCache {
         present_to_swapchain: bool,
         readback_rgba: bool,
     ) -> AaaaFrameOutcome {
-        let (
-            Some(photon_spv),
-            Some(rt_spv),
-            Some(hb_spv),
-            Some(hr_spv),
-            Some(post_spv),
-            Some(ui_bin_spv),
-            Some(ui_spv),
-        ) = (
-            self.photon_spirv.as_deref(),
-            self.rt_spirv.as_deref(),
-            self.hist_build_spirv.as_deref(),
-            self.hist_resolve_spirv.as_deref(),
-            self.post_spirv.as_deref(),
-            self.ui_bin_spirv.as_deref(),
-            self.ui_spirv.as_deref(),
-        )
+        let (Some(ui_bin_spv), Some(ui_spv)) =
+            (self.ui_bin_spirv.as_deref(), self.ui_spirv.as_deref())
         else {
             return AaaaFrameOutcome::Unavailable;
         };
 
+        let want_modern = store.force_modern_raster_tier()
+            || !monorok_rhi::GraphicsDevice::capabilities(vk_gpu).hardware_ray_tracing
+            || self.rt_spirv.is_none();
+
+        if want_modern
+            && (self.modern_clear_spirv.is_none()
+                || self.modern_depth_spirv.is_none()
+                || self.modern_vis64_spirv.is_none()
+                || self.modern_hiz_spirv.is_none()
+                || self.modern_shade_spirv.is_none())
+        {
+            return AaaaFrameOutcome::Unavailable;
+        }
+
         let extent_changed = self.built_extent != (width, height);
         let topology_changed = self.built_generation != store.topology_generation();
+        let mode_changed = self.built_modern_mode != want_modern;
 
-        // Fast resize path: if ONLY the viewport dimensions changed (`!topology_changed`), resize
-        // resolution-dependent GPU attachments in place without rebuilding BLASes, textures, or PSOs!
-        if self.pipeline.is_some() && extent_changed && !topology_changed {
+        // Fast resize path: if ONLY the viewport dimensions changed (`!topology_changed && !mode_changed`),
+        // resize resolution-dependent GPU attachments in place without rebuilding meshes, textures, or PSOs!
+        if !want_modern
+            && self.pipeline.is_some()
+            && extent_changed
+            && !topology_changed
+            && !mode_changed
+        {
             if let Some(ref mut pipe) = self.pipeline {
                 if pipe.resize_attachments(width, height).is_ok() {
                     self.built_extent = (width, height);
@@ -347,10 +408,31 @@ impl WindowedPersistentGpuCache {
                     self.pipeline = None;
                 }
             }
+        } else if want_modern
+            && self.modern_pipeline.is_some()
+            && extent_changed
+            && !topology_changed
+            && !mode_changed
+        {
+            if let Some(ref mut mpipe) = self.modern_pipeline {
+                if mpipe.resize_attachments(width, height).is_ok() {
+                    self.built_extent = (width, height);
+                    self.prev_view_proj = None;
+                } else {
+                    self.modern_pipeline = None;
+                }
+            }
         }
 
-        if self.pipeline.is_none() || topology_changed {
+        let need_rebuild = if want_modern {
+            self.modern_pipeline.is_none() || topology_changed || mode_changed
+        } else {
+            self.pipeline.is_none() || topology_changed || mode_changed
+        };
+
+        if need_rebuild {
             self.pipeline = None;
+            self.modern_pipeline = None;
 
             let max_tex_dim = store
                 .textures()
@@ -455,44 +537,98 @@ impl WindowedPersistentGpuCache {
 
             let gpu_mats = encode_store_gpu_materials(store, &tex_slot_to_tile);
 
-            self.pipeline = vk_gpu
-                .create_aaaa_pipeline(&monorok_rhi_vk::AaaaPipelineInitDesc {
-                    photon_spirv: photon_spv,
-                    photon_entry: "csEmitCausticPhotons",
-                    rt_spirv: rt_spv,
-                    rt_entry: "csAaaaPrimaryReStirGiVolumetrics",
-                    hist_build_spirv: hb_spv,
-                    hist_build_entry: "csBuildLuminanceHistogram",
-                    hist_resolve_spirv: hr_spv,
-                    hist_resolve_entry: "csResolveLuminanceHistogram",
-                    atrous_spirv: self.atrous_spirv.as_deref(),
-                    atrous_entry: "csAaaaSvgfAtrousWavelet",
-                    post_spirv: post_spv,
-                    post_entry: "csAaaaSvgfTemporalAndCinematicPost",
-                    ui_bin_spirv: ui_bin_spv,
-                    ui_bin_entry: "csBinUiTiles",
-                    ui_spirv: ui_spv,
-                    ui_entry: "csCompositeUiSpritesAndMsdf",
-                    width,
-                    height,
-                    meshes: &gpu_meshes,
-                    deformable_flags: &deform_flags,
-                    opaque_flags: &opaque_flags,
-                    materials: &gpu_mats,
-                    pbr_atlas_w: pbr_w,
-                    pbr_atlas_h: pbr_h,
-                    pbr_atlas_tile_px: packer.tile_px(),
-                    pbr_atlas_rgba8: &pbr_rgba8,
-                    msdf_atlas_w: self.msdf_atlas_w,
-                    msdf_atlas_h: self.msdf_atlas_h,
-                    msdf_atlas_rgba8: &self.msdf_atlas_rgba,
-                })
-                .ok();
+            if want_modern {
+                if let (Some(mc), Some(md), Some(mv), Some(mh), Some(ms)) = (
+                    self.modern_clear_spirv.as_deref(),
+                    self.modern_depth_spirv.as_deref(),
+                    self.modern_vis64_spirv.as_deref(),
+                    self.modern_hiz_spirv.as_deref(),
+                    self.modern_shade_spirv.as_deref(),
+                ) {
+                    self.modern_pipeline = vk_gpu
+                        .create_modern_raster_pipeline(&monorok_rhi_vk::ModernRasterInitDesc {
+                            clear_spirv: mc,
+                            clear_entry: "csClearModernVisBuffers",
+                            depth_spirv: md,
+                            depth_entry: "csRasterDepthPrepass",
+                            vis64_spirv: mv,
+                            vis64_entry: "csRasterVis64Write",
+                            hiz_spirv: mh,
+                            hiz_entry: "csBuildModernHiZMip",
+                            shade_spirv: ms,
+                            shade_entry: "csShadeModernVis64PbrAndPost",
+                            ui_bin_spirv: ui_bin_spv,
+                            ui_bin_entry: "csBinUiTiles",
+                            ui_spirv: ui_spv,
+                            ui_entry: "csCompositeUiSpritesAndMsdf",
+                            width,
+                            height,
+                            meshes: &gpu_meshes,
+                            deformable_flags: &deform_flags,
+                            materials: &gpu_mats,
+                            pbr_atlas_w: pbr_w,
+                            pbr_atlas_h: pbr_h,
+                            pbr_atlas_tile_px: packer.tile_px(),
+                            pbr_atlas_rgba8: &pbr_rgba8,
+                            msdf_atlas_w: self.msdf_atlas_w,
+                            msdf_atlas_h: self.msdf_atlas_h,
+                            msdf_atlas_rgba8: &self.msdf_atlas_rgba,
+                        })
+                        .ok();
+                }
+            } else if let (
+                Some(photon_spv),
+                Some(rt_spv),
+                Some(hb_spv),
+                Some(hr_spv),
+                Some(post_spv),
+            ) = (
+                self.photon_spirv.as_deref(),
+                self.rt_spirv.as_deref(),
+                self.hist_build_spirv.as_deref(),
+                self.hist_resolve_spirv.as_deref(),
+                self.post_spirv.as_deref(),
+            ) {
+                self.pipeline = vk_gpu
+                    .create_aaaa_pipeline(&monorok_rhi_vk::AaaaPipelineInitDesc {
+                        photon_spirv: photon_spv,
+                        photon_entry: "csEmitCausticPhotons",
+                        rt_spirv: rt_spv,
+                        rt_entry: "csAaaaPrimaryReStirGiVolumetrics",
+                        hist_build_spirv: hb_spv,
+                        hist_build_entry: "csBuildLuminanceHistogram",
+                        hist_resolve_spirv: hr_spv,
+                        hist_resolve_entry: "csResolveLuminanceHistogram",
+                        atrous_spirv: self.atrous_spirv.as_deref(),
+                        atrous_entry: "csAaaaSvgfAtrousWavelet",
+                        post_spirv: post_spv,
+                        post_entry: "csAaaaSvgfTemporalAndCinematicPost",
+                        ui_bin_spirv: ui_bin_spv,
+                        ui_bin_entry: "csBinUiTiles",
+                        ui_spirv: ui_spv,
+                        ui_entry: "csCompositeUiSpritesAndMsdf",
+                        width,
+                        height,
+                        meshes: &gpu_meshes,
+                        deformable_flags: &deform_flags,
+                        opaque_flags: &opaque_flags,
+                        materials: &gpu_mats,
+                        pbr_atlas_w: pbr_w,
+                        pbr_atlas_h: pbr_h,
+                        pbr_atlas_tile_px: packer.tile_px(),
+                        pbr_atlas_rgba8: &pbr_rgba8,
+                        msdf_atlas_w: self.msdf_atlas_w,
+                        msdf_atlas_h: self.msdf_atlas_h,
+                        msdf_atlas_rgba8: &self.msdf_atlas_rgba,
+                    })
+                    .ok();
+            }
             self.mesh_id_to_slot = id_map;
             self.tex_slot_to_tile = tex_slot_to_tile;
             self.built_generation = store.topology_generation();
             self.built_extent = (width, height);
-            if extent_changed {
+            self.built_modern_mode = want_modern;
+            if extent_changed || mode_changed {
                 self.prev_view_proj = None;
             }
             store.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
@@ -500,9 +636,12 @@ impl WindowedPersistentGpuCache {
             let _ = store.take_materials_dirty();
         }
 
-        let Some(pipeline) = self.pipeline.as_mut() else {
+        if want_modern && self.modern_pipeline.is_none() {
             return AaaaFrameOutcome::Unavailable;
-        };
+        }
+        if !want_modern && self.pipeline.is_none() {
+            return AaaaFrameOutcome::Unavailable;
+        }
 
         store.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
         for &dirty_tex in &self.dirty_ids_scratch {
@@ -510,14 +649,25 @@ impl WindowedPersistentGpuCache {
                 self.tex_slot_to_tile.get(dirty_tex as usize),
                 store.textures().get(dirty_tex as usize),
             ) {
-                let _ = pipeline
-                    .queue_pbr_atlas_tile_update(tile_idx, tex.width, tex.height, &tex.rgba8);
+                if let Some(ref mut pipe) = self.pipeline {
+                    let _ = pipe
+                        .queue_pbr_atlas_tile_update(tile_idx, tex.width, tex.height, &tex.rgba8);
+                }
+                if let Some(ref mut mpipe) = self.modern_pipeline {
+                    let _ = mpipe
+                        .queue_pbr_atlas_tile_update(tile_idx, tex.width, tex.height, &tex.rgba8);
+                }
             }
         }
 
         if store.take_materials_dirty() {
             let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile);
-            let _ = pipeline.update_materials(&gpu_mats);
+            if let Some(ref mut pipe) = self.pipeline {
+                let _ = pipe.update_materials(&gpu_mats);
+            }
+            if let Some(ref mut mpipe) = self.modern_pipeline {
+                mpipe.update_materials(&gpu_mats);
+            }
         }
 
         store.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
@@ -562,12 +712,21 @@ impl WindowedPersistentGpuCache {
                                 2,
                                 2,
                             ) {
-                                let _ = pipeline.refit_deformable_blas_with_prev(
-                                    slot as usize,
-                                    &gpu_pos,
-                                    prev_pos,
-                                    &m.normals,
-                                );
+                                if let Some(ref mut pipe) = self.pipeline {
+                                    let _ = pipe.refit_deformable_blas_with_prev(
+                                        slot as usize,
+                                        &gpu_pos,
+                                        prev_pos,
+                                        &m.normals,
+                                    );
+                                }
+                                if let Some(ref mut mpipe) = self.modern_pipeline {
+                                    let _ = mpipe.update_deformable_mesh(
+                                        slot as usize,
+                                        &gpu_pos,
+                                        &m.normals,
+                                    );
+                                }
                                 self.gpu_skin_dispatches += 1;
                                 refitted_on_gpu = true;
                             }
@@ -575,12 +734,18 @@ impl WindowedPersistentGpuCache {
                     }
                 }
                 if !refitted_on_gpu {
-                    let _ = pipeline.refit_deformable_blas_with_prev(
-                        slot as usize,
-                        &m.positions,
-                        prev_pos,
-                        &m.normals,
-                    );
+                    if let Some(ref mut pipe) = self.pipeline {
+                        let _ = pipe.refit_deformable_blas_with_prev(
+                            slot as usize,
+                            &m.positions,
+                            prev_pos,
+                            &m.normals,
+                        );
+                    }
+                    if let Some(ref mut mpipe) = self.modern_pipeline {
+                        let _ =
+                            mpipe.update_deformable_mesh(slot as usize, &m.positions, &m.normals);
+                    }
                 }
             }
         }
@@ -880,10 +1045,7 @@ impl WindowedPersistentGpuCache {
                 rgba8: &ov.rgba8,
             });
 
-        let Some(pipeline) = self.pipeline.as_mut() else {
-            return AaaaFrameOutcome::Unavailable;
-        };
-        match pipeline.render_frame(&monorok_rhi_vk::AaaaFrameDesc {
+        let frame_desc = monorok_rhi_vk::AaaaFrameDesc {
             uniforms: &uniforms,
             instances: &self.instances_scratch,
             lights: &self.lights_scratch,
@@ -895,10 +1057,32 @@ impl WindowedPersistentGpuCache {
             overlay_rgba,
             present_to_swapchain,
             readback_rgba,
-        }) {
-            Ok(Some(rgba)) => AaaaFrameOutcome::ReadbackRgba(rgba),
-            Ok(None) => AaaaFrameOutcome::PresentedZeroCopy,
-            Err(_) => AaaaFrameOutcome::Unavailable,
+        };
+
+        if want_modern {
+            let Some(mpipe) = self.modern_pipeline.as_mut() else {
+                return AaaaFrameOutcome::Unavailable;
+            };
+            match mpipe.render_frame(&frame_desc) {
+                Ok(Some(rgba)) => {
+                    self.modern_frames_rendered += 1;
+                    AaaaFrameOutcome::ReadbackRgba(rgba)
+                }
+                Ok(None) => {
+                    self.modern_frames_rendered += 1;
+                    AaaaFrameOutcome::PresentedZeroCopy
+                }
+                Err(_) => AaaaFrameOutcome::Unavailable,
+            }
+        } else {
+            let Some(pipeline) = self.pipeline.as_mut() else {
+                return AaaaFrameOutcome::Unavailable;
+            };
+            match pipeline.render_frame(&frame_desc) {
+                Ok(Some(rgba)) => AaaaFrameOutcome::ReadbackRgba(rgba),
+                Ok(None) => AaaaFrameOutcome::PresentedZeroCopy,
+                Err(_) => AaaaFrameOutcome::Unavailable,
+            }
         }
     }
 }

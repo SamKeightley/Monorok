@@ -772,6 +772,7 @@ pub struct GpuSkinStreamData {
 /// Retains runtime meshes, Disney PBR materials, decoded `RGBA8` textures, skeletal rigs, and
 /// coupled physics surface interaction stamps.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct EngineAssetStore {
     meshes: BTreeMap<u32, RuntimeMeshAsset>,
     prev_deformable_positions: BTreeMap<u32, Vec<[f32; 3]>>,
@@ -782,6 +783,7 @@ pub struct EngineAssetStore {
     gpu_skin_streams: BTreeMap<u32, GpuSkinStreamData>,
     use_gpu_compute_skinning: bool,
     use_bc7_material_array: bool,
+    force_modern_raster_tier: bool,
     #[cfg(feature = "animation")]
     skinned_rigs: BTreeMap<u32, RuntimeSkinnedRig>,
     #[cfg(feature = "animation")]
@@ -824,6 +826,7 @@ impl Default for EngineAssetStore {
             gpu_skin_streams: BTreeMap::new(),
             use_gpu_compute_skinning: true,
             use_bc7_material_array: true,
+            force_modern_raster_tier: false,
             #[cfg(feature = "animation")]
             skinned_rigs: BTreeMap::new(),
             #[cfg(feature = "animation")]
@@ -1100,6 +1103,17 @@ impl EngineAssetStore {
 
     pub fn set_gpu_compute_skinning_enabled(&mut self, enabled: bool) {
         self.use_gpu_compute_skinning = enabled;
+    }
+
+    #[must_use]
+    pub const fn force_modern_raster_tier(&self) -> bool {
+        self.force_modern_raster_tier
+    }
+
+    /// Forces `WindowedPersistentGpuCache` onto the non-RT GPU Compute `Visibility64` + `Hi-Z` +
+    /// Clustered GGX PBR `Modern` rasterizer tier even on ray-tracing hardware (`REN-M01`..`REN-M05`).
+    pub fn set_force_modern_raster_tier(&mut self, enabled: bool) {
+        self.force_modern_raster_tier = enabled;
     }
 
     #[must_use]
