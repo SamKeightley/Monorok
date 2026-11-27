@@ -885,7 +885,7 @@ impl WindowedPersistentGpuCache {
             let est_hires_cap = if want_modern {
                 0
             } else if interactive {
-                160
+                monorok_rhi_vk::HIRES_3D_INTERACTIVE_LAYERS
             } else {
                 2
             };
@@ -1356,7 +1356,7 @@ impl WindowedPersistentGpuCache {
                     let cam_dist =
                         (monorok_math::Vec3::new(sph[0], sph[1], sph[2]) - env.camera_eye).length();
                     let keep_rt_shadow =
-                        !want_modern && r.cast_shadows && cam_dist <= 35.0 + sph[3];
+                        !want_modern && r.cast_shadows && cam_dist <= 160.0 + sph[3];
                     if !in_frustum && !keep_rt_shadow {
                         culled_cnt += 1;
                         continue;
@@ -2091,7 +2091,7 @@ impl Dx12PersistentGpuCache {
                     let world_c = monorok_math::Vec3::new(sph[0], sph[1], sph[2]);
                     let rel = world_c - env.camera_eye;
                     let cam_dist = rel.length();
-                    if (!r.cast_shadows || cam_dist > 35.0 + world_r)
+                    if (!r.cast_shadows || cam_dist > 160.0 + world_r)
                         && rel.dot(safe_fwd) + world_r < 0.04
                     {
                         continue;

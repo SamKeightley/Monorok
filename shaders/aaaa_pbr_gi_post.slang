@@ -101,10 +101,45 @@ struct GpuPhysicsSurfaceStamp
 
 struct GpuAaaaGbufferSample
 {
-    float4 radianceAndDepth;        // xyz = noisyHdr, w = linearDepth
+    float4 radianceAndDepth;        // xyz = demodulatedHdrIrradiance (or fullHdr), w = linearDepth
     float4 normalAndRoughness;      // xyz = worldNormal, w = roughness
-    float4 worldPosAndHit;          // xyz = reprojectionWorldPos (`ReBLUR` virtual pos on smooth reflectors!), w = hitMask
+    float4 worldPosAndHit;          // xyz = reprojectionWorldPos (`ReBLUR` virtual pos on smooth reflectors!), w = packedHitAndDemod
 };
+
+float packGbufferHitAndDemod(bool hit, bool isDemod, float3 demodFactor)
+{
+    if (!hit)
+    {
+        return 0.0;
+    }
+    if (!isDemod)
+    {
+        return 1.0;
+    }
+    float3 enc = sqrt(clamp(demodFactor, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)));
+    uint r9 = uint(round(enc.x * 511.0)) & 511u;
+    uint g10 = uint(round(enc.y * 1023.0)) & 1023u;
+    uint b9 = uint(round(enc.z * 511.0)) & 511u;
+    return asfloat(0x20000000u | r9 | (g10 << 9u) | (b9 << 19u));
+}
+
+bool isGbufferHit(float packedW)
+{
+    return asuint(packedW) != 0u;
+}
+
+float3 unpackGbufferDemodFactor(float packedW)
+{
+    uint bits = asuint(packedW);
+    if ((bits >> 28u) != 2u)
+    {
+        return float3(1.0, 1.0, 1.0);
+    }
+    float rx = float(bits & 511u) / 511.0;
+    float gy = float((bits >> 9u) & 1023u) / 1023.0;
+    float bz = float((bits >> 19u) & 511u) / 511.0;
+    return float3(rx * rx, gy * gy, bz * bz);
+}
 
 static const float PI = 3.14159265359;
 static const uint SHARC_CACHE_SIZE = 65536u;
@@ -437,9 +472,28 @@ float4 sampleMaterialTex(uint tileIndex, float2 rawUv, uint texW, uint tilePx, f
     if (tileIndex >= HIRES_3D_TILE_OFFSET)
     {
         float layerIdx = float(tileIndex - HIRES_3D_TILE_OFFSET);
-        return gHiResPbrArray.SampleLevel(gLinearSampler, float3(rawUv, layerIdx), clamp(mipLod, 0.0, 4.0));
+        return gHiResPbrArray.SampleLevel(gLinearSampler, float3(rawUv, layerIdx), clamp(mipLod, 0.0, 6.0));
     }
     return gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(tileIndex, rawUv, texW, tilePx, mipLod), mipLod);
+}
+
+float4 sampleMaterialTexGrad(
+    uint tileIndex,
+    float2 rawUv,
+    float2 ddxUv,
+    float2 ddyUv,
+    uint texW,
+    uint tilePx
+)
+{
+    if (tileIndex >= HIRES_3D_TILE_OFFSET)
+    {
+        float layerIdx = float(tileIndex - HIRES_3D_TILE_OFFSET);
+        return gHiResPbrArray.SampleGrad(gLinearSampler, float3(rawUv, layerIdx), ddxUv, ddyUv);
+    }
+    float maxFoot2 = max(dot(ddxUv, ddxUv), dot(ddyUv, ddyUv)) * float(tilePx * tilePx);
+    float isoMip = clamp(0.5 * log2(max(1.0, maxFoot2)), 0.0, 3.0);
+    return gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(tileIndex, rawUv, texW, tilePx, isoMip), isoMip);
 }
 
 float3 rotateAroundY(float3 v, float angleRad)
@@ -715,6 +769,103 @@ float3 evalTerrainSplatAlbedo(
                 );
                 float3 dz = linearToGammaApprox(
                     sampleMaterialTex(dt, uvSideZ, texW, tilePx, detailLod).xyz
+                );
+                dSample = dx * triW.x + dSample * triW.y + dz * triW.z;
+            }
+            detailGamma += dSample * w;
+            activeSum += w;
+        }
+    }
+    if (activeSum > 1e-4)
+    {
+        detailGamma /= activeSum;
+    }
+    float3 combinedGamma = clamp(2.0 * linearToGammaApprox(baseLinearAlbedo) * detailGamma, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    return pow(combinedGamma, float3(2.2, 2.2, 2.2));
+}
+
+float3 evalTerrainSplatAlbedoGrad(
+    GpuAaaaMaterial mat,
+    float3 baseLinearAlbedo,
+    float2 uvBase,
+    float2 ddxBase,
+    float2 ddyBase,
+    float3 hitPos,
+    float3 dPdx,
+    float3 dPdy,
+    float3 nGeom,
+    uint texW,
+    uint tilePx
+)
+{
+    uint maskTilePlus1 = uint(round(max(0.0, mat.splatParams.x)));
+    if (maskTilePlus1 == 0u)
+    {
+        return baseLinearAlbedo;
+    }
+    uint maskTile = maskTilePlus1 - 1u;
+    float4 rawMask = sampleMaterialTexGrad(maskTile, uvBase, ddxBase, ddyBase, texW, tilePx);
+    float maskSum = rawMask.x + rawMask.y + rawMask.z + rawMask.w;
+    float4 mask = (maskSum > 1e-4) ? (rawMask / maskSum) : float4(1.0, 0.0, 0.0, 0.0);
+
+    float detailScale = max(0.5, mat.splatParams.y);
+    float uvPerMetre = mat.splatParams.z;
+    float2 uvTop = uvBase * detailScale;
+    float2 ddxTop = ddxBase * detailScale;
+    float2 ddyTop = ddyBase * detailScale;
+
+    bool useTriplanar = false;
+    float3 triW = float3(0.0, 1.0, 0.0);
+    float2 uvSideX = uvTop;
+    float2 uvSideZ = uvTop;
+    float2 ddxSideX = ddxTop;
+    float2 ddySideX = ddyTop;
+    float2 ddxSideZ = ddxTop;
+    float2 ddySideZ = ddyTop;
+    if (uvPerMetre > 0.0)
+    {
+        float3 p6 = pow(abs(nGeom), float3(6.0, 6.0, 6.0));
+        float pSum = max(p6.x + p6.y + p6.z, 1e-4);
+        triW = p6 / pSum;
+        if ((triW.x + triW.z) > 0.02)
+        {
+            useTriplanar = true;
+            uvSideX = hitPos.zy * uvPerMetre;
+            uvSideZ = hitPos.xy * uvPerMetre;
+            ddxSideX = clamp(dPdx.zy * uvPerMetre, float2(-0.25, -0.25), float2(0.25, 0.25));
+            ddySideX = clamp(dPdy.zy * uvPerMetre, float2(-0.25, -0.25), float2(0.25, 0.25));
+            ddxSideZ = clamp(dPdx.xy * uvPerMetre, float2(-0.25, -0.25), float2(0.25, 0.25));
+            ddySideZ = clamp(dPdy.xy * uvPerMetre, float2(-0.25, -0.25), float2(0.25, 0.25));
+        }
+    }
+
+    uint detailTiles[4] = {
+        mat.splatDetailTiles.x,
+        mat.splatDetailTiles.y,
+        mat.splatDetailTiles.z,
+        mat.splatDetailTiles.w
+    };
+    float maskWeights[4] = { mask.x, mask.y, mask.z, mask.w };
+
+    float3 detailGamma = float3(0.0, 0.0, 0.0);
+    float activeSum = 0.0;
+    [unroll]
+    for (int ch = 0; ch < 4; ++ch)
+    {
+        float w = maskWeights[ch];
+        if (w > 0.002)
+        {
+            uint dt = detailTiles[ch];
+            float3 dSample = linearToGammaApprox(
+                sampleMaterialTexGrad(dt, uvTop, ddxTop, ddyTop, texW, tilePx).xyz
+            );
+            if (useTriplanar)
+            {
+                float3 dx = linearToGammaApprox(
+                    sampleMaterialTexGrad(dt, uvSideX, ddxSideX, ddySideX, texW, tilePx).xyz
+                );
+                float3 dz = linearToGammaApprox(
+                    sampleMaterialTexGrad(dt, uvSideZ, ddxSideZ, ddySideZ, texW, tilePx).xyz
                 );
                 dSample = dx * triW.x + dSample * triW.y + dz * triW.z;
             }
@@ -1182,9 +1333,10 @@ float3 shadeSecondaryHit(
         }
     }
 
-    // Smooth analytical sky/ground hemisphere bounce + bilinear photon caustics (zero unjittered SHARC voxel squares in mirrors!).
+    // Smooth analytical sky/ground hemisphere bounce + bilinear photon caustics (scaled by skyIntensity so indoor/night reflections stay dark!).
+    float secSkyInt = clamp(gUniforms[0].fogParams.w, 0.02, 1.35);
     float hemiUp = clamp(nWorld.y * 0.5 + 0.5, 0.0, 1.0);
-    float3 skyHemi = lerp(float3(0.11, 0.10, 0.09), float3(0.24, 0.30, 0.42), hemiUp);
+    float3 skyHemi = lerp(float3(0.024, 0.022, 0.020), float3(0.068, 0.085, 0.120), hemiUp) * secSkyInt;
     float3 sunBounce = sunColor * (sunScale * 0.06) * max(0.0, dot(nWorld, float3(-toSun.x, abs(toSun.y) * 0.35, -toSun.z)));
     float3 secCaustics = queryCausticPhotonGrid(hitPos);
     hdr += albedo * (1.0 - metal) * (skyHemi + sunBounce + secCaustics / PI);
@@ -1493,6 +1645,8 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     float outRough = 1.0;
     float3 reprojectionWorldPos = camEye + rayDir * 450.0;
     float hitMask = 0.0;
+    float3 surfaceAlbedo = float3(1.0, 1.0, 1.0);
+    float opaqueRoughMod = 0.0;
     float4 nextReservoir = float4(0.0, 0.0, 0.0, 0.0);
 
     if (rqPrimary.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -1531,38 +1685,6 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
         float uvScale = max(0.05, mat.roughUvCutoffCoat.y);
         float2 uv = (float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * bary.x + float2(v2.u, v2.v) * bary.y) * uvScale;
-
-        // Ray-Cone Mip-LOD Selection (Ray Tracing Gems Ch. 20): eliminates distant checkerboard moiré!
-        float coneWidth = (hitDist * fovTan * 2.0) / max(float(height), 64.0);
-        float effTexPx = (mat.tiles.x >= HIRES_3D_TILE_OFFSET) ? 512.0 : float(tilePx);
-        float rayMipLod = clamp(log2(max(1.0, coneWidth * uvScale * effTexPx * 0.28)), 0.0, 3.8);
-
-        float4 albedoTex = sampleMaterialTex(mat.tiles.x, uv, texW, tilePx, rayMipLod);
-        float4 normalTex = sampleMaterialTex(mat.tiles.y, uv, texW, tilePx, rayMipLod);
-        float4 mrTex = sampleMaterialTex(mat.tiles.z, uv, texW, tilePx, rayMipLod);
-
-        float3 albedo = evalTerrainSplatAlbedo(
-            mat,
-            mat.baseColor.xyz * albedoTex.xyz,
-            uv,
-            hitPos,
-            nGeom,
-            texW,
-            tilePx,
-            coneWidth
-        );
-        float roughness = clamp(mat.roughUvCutoffCoat.x * (0.5 + mrTex.y), 0.03, 1.0);
-        float metallic = clamp(mat.emissiveMetallic.w * (0.5 + mrTex.z), 0.0, 1.0);
-        float clearcoat = clamp(mat.roughUvCutoffCoat.w, 0.0, 1.0);
-        float clearcoatRough = clamp(mat.coatRoughSheenSubsurf.x, 0.03, 1.0);
-        float sheenRough = clamp(mat.coatRoughSheenSubsurf.y, 0.07, 1.0);
-        float sheenInt = max(0.0, mat.coatRoughSheenSubsurf.z);
-        float subsurf = isDielectricGlass(mat) ? 0.0 : clamp(mat.coatRoughSheenSubsurf.w, 0.0, 1.0);
-
-        float iridescenceInt;
-        float filmThickNm;
-        float dispersionStr;
-        unpackMaterialOptics(mat, iridescenceInt, filmThickNm, dispersionStr);
 
         float3 refUp = (abs(nGeom.y) < 0.98) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
         float3 tangent = normalize(cross(refUp, nGeom));
@@ -1606,12 +1728,81 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 bitangent = cross(nGeom, tangent) * handedness;
             }
         }
+
+        // Exact analytical ray-differential UV gradients (`Igehy 1999`) for `16×` hardware anisotropic `SampleGrad`!
+        float nScale0 = max(dot(meta.normalRow0.xyz, meta.normalRow0.xyz), 1e-8);
+        float nScale1 = max(dot(meta.normalRow1.xyz, meta.normalRow1.xyz), 1e-8);
+        float nScale2 = max(dot(meta.normalRow2.xyz, meta.normalRow2.xyz), 1e-8);
+        float3 e1 = float3(
+            dot(meta.normalRow0.xyz / nScale0, dp1),
+            dot(meta.normalRow1.xyz / nScale1, dp1),
+            dot(meta.normalRow2.xyz / nScale2, dp1)
+        );
+        float3 e2 = float3(
+            dot(meta.normalRow0.xyz / nScale0, dp2),
+            dot(meta.normalRow1.xyz / nScale1, dp2),
+            dot(meta.normalRow2.xyz / nScale2, dp2)
+        );
+        float pxStepX = (2.0 * fovTan * aspect) / max(float(width), 64.0);
+        float pxStepY = (2.0 * fovTan) / max(float(height), 64.0);
+        float3 rxVec = u.cameraRightExposure.xyz * (hitDist * pxStepX);
+        float3 ryVec = -u.cameraUpTime.xyz * (hitDist * pxStepY);
+        float denomN = dot(rayDir, nFace);
+        float safeDenom = (abs(denomN) > 0.08) ? denomN : ((denomN >= 0.0) ? 0.08 : -0.08);
+        float3 dPdx = rxVec - rayDir * (dot(rxVec, nFace) / safeDenom);
+        float3 dPdy = ryVec - rayDir * (dot(ryVec, nFace) / safeDenom);
+        float3 e1CrossE2 = cross(e1, e2);
+        float area2 = dot(e1CrossE2, e1CrossE2);
+        float2 ddxBase = float2(0.0, 0.0);
+        float2 ddyBase = float2(0.0, 0.0);
+        if (area2 > 1e-12)
+        {
+            float invArea2 = 0.85 / area2;
+            float2 dbDx = float2(dot(cross(dPdx, e2), e1CrossE2), dot(cross(e1, dPdx), e1CrossE2)) * invArea2;
+            float2 dbDy = float2(dot(cross(dPdy, e2), e1CrossE2), dot(cross(e1, dPdy), e1CrossE2)) * invArea2;
+            ddxBase = duv1 * dbDx.x + duv2 * dbDx.y;
+            ddyBase = duv1 * dbDy.x + duv2 * dbDy.y;
+        }
+        float2 ddxUv = clamp(ddxBase * uvScale, float2(-0.25, -0.25), float2(0.25, 0.25));
+        float2 ddyUv = clamp(ddyBase * uvScale, float2(-0.25, -0.25), float2(0.25, 0.25));
+        float rayMipLod = clamp(0.5 * log2(max(1.0, max(dot(ddxUv, ddxUv), dot(ddyUv, ddyUv)) * 262144.0)), 0.0, 4.0);
+
+        float4 albedoTex = sampleMaterialTexGrad(mat.tiles.x, uv, ddxUv, ddyUv, texW, tilePx);
+        float4 normalTex = sampleMaterialTexGrad(mat.tiles.y, uv, ddxUv, ddyUv, texW, tilePx);
+        float4 mrTex = sampleMaterialTexGrad(mat.tiles.z, uv, ddxUv, ddyUv, texW, tilePx);
+
+        float3 albedo = evalTerrainSplatAlbedoGrad(
+            mat,
+            mat.baseColor.xyz * albedoTex.xyz,
+            uv,
+            ddxUv,
+            ddyUv,
+            hitPos,
+            dPdx,
+            dPdy,
+            nGeom,
+            texW,
+            tilePx
+        );
+        float roughness = clamp(mat.roughUvCutoffCoat.x * (0.5 + mrTex.y), 0.03, 1.0);
+        float metallic = clamp(mat.emissiveMetallic.w * (0.5 + mrTex.z), 0.0, 1.0);
+        float clearcoat = clamp(mat.roughUvCutoffCoat.w, 0.0, 1.0);
+        float clearcoatRough = clamp(mat.coatRoughSheenSubsurf.x, 0.03, 1.0);
+        float sheenRough = clamp(mat.coatRoughSheenSubsurf.y, 0.07, 1.0);
+        float sheenInt = max(0.0, mat.coatRoughSheenSubsurf.z);
+        float subsurf = isDielectricGlass(mat) ? 0.0 : clamp(mat.coatRoughSheenSubsurf.w, 0.0, 1.0);
+
+        float iridescenceInt;
+        float filmThickNm;
+        float dispersionStr;
+        unpackMaterialOptics(mat, iridescenceInt, filmThickNm, dispersionStr);
+
         float3 nWorld = nGeom;
         float2 normalDelta = normalTex.xy - float2(0.5019608, 0.5019608);
         if (dot(normalDelta, normalDelta) > 0.00015)
         {
             float3 tsNormal = normalize(float3(normalDelta * 2.0, max(0.28, normalTex.z * 2.0 - 1.0)));
-            nWorld = normalize(tangent * (tsNormal.x * 0.58) + bitangent * (tsNormal.y * 0.58) + nGeom * tsNormal.z);
+            nWorld = normalize(tangent * (tsNormal.x * 0.85) + bitangent * (tsNormal.y * 0.85) + nGeom * tsNormal.z);
             float viewDot = dot(nWorld, -rayDir);
             if (viewDot < 0.02)
             {
@@ -1862,6 +2053,11 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             // ================================================================
             // Branch B: Opaque + Thin-Film + Photon Caustics + ReSTIR GI + ReBLUR
             // ================================================================
+            surfaceAlbedo = albedo;
+            if (dot(mat.emissiveMetallic.xyz, float3(1.0, 1.0, 1.0)) < 0.05 && (mat.tiles.w & 1u) == 0u)
+            {
+                opaqueRoughMod = smoothstep(0.16, 0.34, roughness) * (1.0 - smoothstep(0.15, 0.55, metallic));
+            }
             float3 directHdr = float3(0.0, 0.0, 0.0);
             if (sunScale > 0.001)
             {
@@ -1975,7 +2171,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             giRay.Origin = rayOriginBias;
             giRay.Direction = giDir;
             giRay.TMin = 0.02;
-            giRay.TMax = 28.0;
+            giRay.TMax = 120.0;
             RayQuery<RAY_FLAG_NONE> rqGi;
             rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, giRay);
             while (rqGi.Proceed())
@@ -1997,6 +2193,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
 
             float3 giSampleIrr = float3(0.0, 0.0, 0.0);
             float giAo = 1.0;
+            float hemiBoost = u.colorGradeParams.w;
             if (rqGi.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
                 float giHitT = rqGi.CommittedRayT();
@@ -2015,27 +2212,49 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 float3 bAlbedo = bMat.baseColor.xyz
                     * sampleMaterialTex(bMat.tiles.x, bUv, texW, tilePx, 2.5).xyz;
                 float3 bnWorld = interpolateWorldNormal(bInst, bPrim, bBary);
+                if (dot(bnWorld, -giDir) < 0.0)
+                {
+                    bnWorld = -bnWorld;
+                }
                 uint bCell = hashCascadedSharcCell(bouncePos, bnWorld, camEye, blueU.x - 0.5);
                 float4 cachedBounce = gRadianceCache[bCell];
-                float3 bounceDirect = bMat.emissiveMetallic.xyz + bAlbedo * max(0.0, dot(bnWorld, toSun)) * sunColor * (sunScale * 0.25);
-                giSampleIrr = ((cachedBounce.w > 0.5) ? lerp(bounceDirect, cachedBounce.xyz, 0.80) : bounceDirect) * giAo;
+                if (cachedBounce.w > 0.5)
+                {
+                    giSampleIrr = cachedBounce.xyz * giAo;
+                }
+                else
+                {
+                    float3 bounceDirect = bMat.emissiveMetallic.xyz;
+                    float bnSun = dot(bnWorld, toSun);
+                    if (sunScale > 0.01 && bnSun > 0.02)
+                    {
+                        RayDesc bSunRay;
+                        bSunRay.Origin = bouncePos + bnWorld * 0.05;
+                        bSunRay.Direction = toSun;
+                        bSunRay.TMin = 0.02;
+                        bSunRay.TMax = 120.0;
+                        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBSun;
+                        rqBSun.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, bSunRay);
+                        while (rqBSun.Proceed()) {}
+                        if (rqBSun.CommittedStatus() == COMMITTED_NOTHING)
+                        {
+                            bounceDirect += bAlbedo * bnSun * sunColor * (sunScale * 0.30);
+                        }
+                    }
+                    giSampleIrr = bounceDirect * giAo;
+                }
+                if (hemiBoost > 0.001)
+                {
+                    giSampleIrr += float3(0.22, 0.25, 0.30) * (skyIntensity * 0.014 * min(hemiBoost, 1.0) * giAo);
+                }
             }
             else
             {
-                giSampleIrr = evalPhysicalSky(giDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec) * 0.90;
+                float hemiUp = 0.42 + 0.58 * clamp(nWorld.y * 0.5 + 0.5, 0.0, 1.0);
+                float openSkyScale = 0.90 + max(0.0, hemiBoost) * 0.55 * hemiUp;
+                giSampleIrr = evalPhysicalSky(giDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec) * openSkyScale;
             }
             giSampleIrr = min(giSampleIrr, float3(4.0, 4.0, 4.0));
-            float hemiBoost = u.colorGradeParams.w;
-            if (hemiBoost > 0.001)
-            {
-                float hemiUp = 0.42 + 0.58 * clamp(nWorld.y * 0.5 + 0.5, 0.0, 1.0);
-                float3 skyZenith = evalPhysicalSky(
-                    normalize(float3(toSun.x * 0.15, 0.85, toSun.z * 0.15)),
-                    toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec
-                );
-                float3 ambTint = lerp(float3(0.26, 0.29, 0.35) * skyIntensity, skyZenith, 0.50);
-                giSampleIrr += ambTint * (hemiBoost * hemiUp * giAo);
-            }
 
             // Binder et al. tangent-plane jittered + cascade-dithered SHARC lookup (eliminates discrete cell & cascade boundaries!)
             float2 sharcJit = (ignBlue2d(px + 11u, py + 23u, frameIdx) - float2(0.5, 0.5)) * max(0.04, hitDist * 0.012);
@@ -2232,6 +2451,8 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     }
 
     // Ray-Marched Volumetric Height Fog, Spotlight Beams & Crepuscular Caustic God-Rays (`REN-M08`).
+    float fogTransmittance = 1.0;
+    float aerialFogAmount = 0.0;
     float fogEndM = u.colorGradeParams.x;
     float fogDensity = u.sunColorFogDensity.w;
     if (weatherMode >= 2u && fogEndM <= 0.0)
@@ -2294,6 +2515,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 transmittance *= stepTrans;
             }
         }
+        fogTransmittance = transmittance;
         finalRadiance = finalRadiance * transmittance + fogScatter;
     }
 
@@ -2306,6 +2528,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         float span = max(fogEndM - fogStartM, 1.0);
         float tFog = clamp((hitDist - fogStartM) / span, 0.0, 1.0);
         float fogAmount = clamp(1.0 - exp(-2.5 * tFog * (0.45 + 0.55 * tFog)), 0.0, 0.97);
+        aerialFogAmount = fogAmount;
         float3 horizonDir = normalize(float3(rayDir.x, max(0.03, rayDir.y * 0.25 + 0.04), rayDir.z));
         float3 skyHorizon = evalPhysicalSky(horizonDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
         float3 baseFogCol = (u.fogColorStart.x >= 0.0)
@@ -2318,11 +2541,32 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     float3 weatherLightTint = float3(0.55, 0.64, 0.78) * skyIntensity + sunColor * (sunScale * 0.18);
     finalRadiance += evalWeatherParticles(camEye, rayDir, hitDist, timeSec, weatherMode, weatherInt, weatherLightTint);
 
+    // SVGF Albedo Demodulation (`Schied et al. HPG 2017`): store demodulated irradiance in `gGbufferOut`
+    // and pack `9+10+9` perceptual `sqrt(demodFactor)` in `worldPosAndHit.w` so temporal accumulation
+    // and `9×9` + `5×5` À-Trous spatial denoising never blur 1K/2K primary-hit surface textures!
+    float modShare = (hitMask > 0.5)
+        ? clamp(opaqueRoughMod * fogTransmittance * (1.0 - aerialFogAmount), 0.0, 1.0)
+        : 0.0;
+    float packedHitDemod;
+    float3 storedRadiance = finalRadiance;
+    if (modShare > 0.05)
+    {
+        float3 safeAlb = clamp(surfaceAlbedo, float3(0.04, 0.04, 0.04), float3(1.0, 1.0, 1.0));
+        float3 targetDemod = lerp(float3(1.0, 1.0, 1.0), safeAlb, modShare);
+        packedHitDemod = packGbufferHitAndDemod(true, true, targetDemod);
+        float3 exactDemod = max(unpackGbufferDemodFactor(packedHitDemod), float3(0.02, 0.02, 0.02));
+        storedRadiance = finalRadiance / exactDemod;
+    }
+    else
+    {
+        packedHitDemod = packGbufferHitAndDemod(hitMask > 0.5, false, float3(1.0, 1.0, 1.0));
+    }
+
     gReservoirOut[idx] = nextReservoir;
     GpuAaaaGbufferSample outSample;
-    outSample.radianceAndDepth = float4(min(finalRadiance, float3(64.0, 64.0, 64.0)), hitDist);
+    outSample.radianceAndDepth = float4(min(storedRadiance, float3(64.0, 64.0, 64.0)), hitDist);
     outSample.normalAndRoughness = float4(outNormal, outRough);
-    outSample.worldPosAndHit = float4(reprojectionWorldPos, hitMask);
+    outSample.worldPosAndHit = float4(reprojectionWorldPos, packedHitDemod);
     gGbufferOut[idx] = outSample;
 }
 
@@ -2374,7 +2618,8 @@ void csBuildLuminanceHistogram(
     uint sy = dispatchThreadId.y * 2u;
     if (sx < u.countsAndFlags.x && sy < u.countsAndFlags.y)
     {
-        float3 rad = gGbufferIn[sy * u.countsAndFlags.x + sx].radianceAndDepth.xyz;
+        GpuAaaaGbufferSample gs = gGbufferIn[sy * u.countsAndFlags.x + sx];
+        float3 rad = gs.radianceAndDepth.xyz * unpackGbufferDemodFactor(gs.worldPosAndHit.w);
         float luma = dot(rad, float3(0.2126, 0.7152, 0.0722));
         uint bin = 0u;
         if (luma > 1e-4)
@@ -2382,7 +2627,11 @@ void csBuildLuminanceHistogram(
             float normLog = clamp((log2(luma) - HIST_MIN_LOG_LUMA) / HIST_RANGE_LOG_LUMA, 0.0, 1.0);
             bin = min(255u, uint(round(normLog * 254.0)) + 1u);
         }
-        InterlockedAdd(sLocalHist[bin], 1u);
+        // Center-weighted camera metering (Unreal-style viewport focus weighting):
+        float2 uvC = (float2(float(sx), float(sy)) / max(float2(float(u.countsAndFlags.x), float(u.countsAndFlags.y)), float2(1.0, 1.0))) * 2.0 - float2(1.0, 1.0);
+        float r2 = dot(uvC, uvC);
+        uint meterWeight = (r2 < 0.22) ? 3u : ((r2 < 0.60) ? 2u : 1u);
+        InterlockedAdd(sLocalHist[bin], meterWeight);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -2442,13 +2691,22 @@ void csResolveLuminanceHistogram(uint groupIndex : SV_GroupIndex)
         }
 
         float avgLog = (weightAccum > 0.5) ? (weightedLogSum / weightAccum) : -1.0;
-        float targetEv = clamp(avgLog + 1.45, -3.0, 14.0);
+        float baseEv = u.cameraRightExposure.w;
+        float rawEv = (avgLog + 1.35) + (baseEv - 0.45);
+        // Bounded Unreal-style `[minEv, maxEv]` eye-adaptation window around `baseEv`:
+        // adapts ~3x brighter inside dark buildings over ~1.1 s without washing out pitch-black bunkers,
+        // and adapts crisply back down over ~0.35 s when stepping out into sunlight!
+        float targetEv = clamp(rawEv, baseEv - 1.55, baseEv + 1.35);
         float4 expState = gExposureState[0];
+        float curTime = u.cameraUpTime.w;
+        float dt = (expState.z > 0.5 && curTime > expState.y)
+            ? clamp(curTime - expState.y, 1.0 / 240.0, 0.10)
+            : (1.0 / 60.0);
         float prevEv = (expState.z > 0.5 && (flags & 1u) == 0u) ? expState.x : targetEv;
-        float speed = (targetEv >= prevEv) ? 3.5 : 1.25;
-        float alphaExp = 1.0 - exp(-speed * (1.0 / 60.0));
+        float speed = (targetEv >= prevEv) ? 3.2 : 1.35;
+        float alphaExp = 1.0 - exp(-speed * dt);
         float nextEv = prevEv + (targetEv - prevEv) * alphaExp;
-        gExposureState[0] = float4(nextEv, nextEv, 1.0, targetEv);
+        gExposureState[0] = float4(nextEv, curTime, 1.0, targetEv);
     }
 }
 
@@ -2660,7 +2918,7 @@ void csAaaaSvgfAtrousWavelet(
     float4 centerTS = sTempRadStd[cLds];
     float centerDepth = sAtrousRadDepth[cLds].w;
     float4 centerNR = sAtrousNormRough[cLds];
-    float hitMask = sAtrousWorldHit[cLds].w;
+    bool hit = isGbufferHit(sAtrousWorldHit[cLds].w);
 
     float3 centerRad = centerTS.xyz;
     float centerStd = centerTS.w;
@@ -2689,7 +2947,7 @@ void csAaaaSvgfAtrousWavelet(
             float qLuma = dot(qTS.xyz, float3(0.2126, 0.7152, 0.0722));
 
             float kSpatial = (kx == 0 && ky == 0) ? (wx * wy) : (wx * wy * sharpMirrorSuppress);
-            float wN = (hitMask > 0.5) ? pow(max(0.0, dot(centerNorm, qNorm)), 32.0) : 1.0;
+            float wN = hit ? pow(max(0.0, dot(centerNorm, qNorm)), 32.0) : 1.0;
             float wZ = exp(-abs(centerDepth - qDepth) / max(0.06 * centerDepth, 0.04));
             float wL = exp(-abs(centerLuma - qLuma) / phiL);
             float w = kSpatial * wN * wZ * wL;
@@ -2709,6 +2967,14 @@ void csAaaaSvgfAtrousWavelet(
 // `12×12` `groupshared` LDS tile preload (`8×8` threads + `2`-pixel halo on all 4 sides = `144` samples!)
 groupshared float4 sTileRadDepth[144];
 groupshared float4 sTileNormRough[144];
+groupshared float3 sTileDemod[144];
+
+float3 fetchModulatedPostRad(uint pIdx, bool atrousActive)
+{
+    GpuAaaaGbufferSample gs = gGbufferIn[pIdx];
+    float3 irr = atrousActive ? gAtrousBuffer[pIdx].xyz : gs.radianceAndDepth.xyz;
+    return irr * unpackGbufferDemodFactor(gs.worldPosAndHit.w);
+}
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -2738,6 +3004,7 @@ void csAaaaSvgfTemporalAndCinematicPost(
         float3 srcRad = atrousActive ? gAtrousBuffer[gIdx].xyz : s.radianceAndDepth.xyz;
         sTileRadDepth[loadIdx] = float4(srcRad, s.radianceAndDepth.w);
         sTileNormRough[loadIdx] = s.normalAndRoughness;
+        sTileDemod[loadIdx] = unpackGbufferDemodFactor(s.worldPosAndHit.w);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -2757,7 +3024,9 @@ void csAaaaSvgfTemporalAndCinematicPost(
 
     float4 centerRD = sTileRadDepth[cLds];
     float4 centerNR = sTileNormRough[cLds];
+    float3 centerDemod = sTileDemod[cLds];
     GpuAaaaGbufferSample centerFull = gGbufferIn[idx];
+    bool centerHit = isGbufferHit(centerFull.worldPosAndHit.w);
 
     float3 centerRad = centerRD.xyz;
     float centerDepth = centerRD.w;
@@ -2777,7 +3046,7 @@ void csAaaaSvgfTemporalAndCinematicPost(
     float3 dofAccum = float3(0.0, 0.0, 0.0);
     float dofWeightSum = 0.0;
 
-    // 4-Sector Kuwahara Painterly accumulators (evaluated free from `sTileRadDepth` LDS!)
+    // 4-Sector Kuwahara Painterly accumulators (evaluated free from `sTileRadDepth * sTileDemod` LDS!)
     float3 kuwMean[4] = { float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0) };
     float3 kuwSq[4] = { float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0) };
     float kuwCnt[4] = { 0.0, 0.0, 0.0, 0.0 };
@@ -2796,52 +3065,54 @@ void csAaaaSvgfTemporalAndCinematicPost(
             uint qLds = uint((cy + dy) * 12 + (cx + dx));
             float4 qRD = sTileRadDepth[qLds];
             float4 qNR = sTileNormRough[qLds];
-            float3 qRad = qRD.xyz;
+            float3 qIrr = qRD.xyz;
+            float3 qFullRad = qIrr * sTileDemod[qLds];
             float qDepth = qRD.w;
 
             if (!atrousActive && abs(dx) <= 1 && abs(dy) <= 1)
             {
-                float3 qYcc = rgbToYCoCgPost(qRad);
+                float3 qYcc = rgbToYCoCgPost(qIrr);
                 m1Ycc += qYcc;
                 m2Ycc += qYcc * qYcc;
             }
 
-            // Accumulate overlapping `3×3` Kuwahara painterly quadrants!
-            if (dx <= 0 && dy <= 0) { kuwMean[0] += qRad; kuwSq[0] += qRad * qRad; kuwCnt[0] += 1.0; }
-            if (dx >= 0 && dy <= 0) { kuwMean[1] += qRad; kuwSq[1] += qRad * qRad; kuwCnt[1] += 1.0; }
-            if (dx <= 0 && dy >= 0) { kuwMean[2] += qRad; kuwSq[2] += qRad * qRad; kuwCnt[2] += 1.0; }
-            if (dx >= 0 && dy >= 0) { kuwMean[3] += qRad; kuwSq[3] += qRad * qRad; kuwCnt[3] += 1.0; }
+            // Accumulate overlapping `3×3` Kuwahara painterly quadrants on modulated HDR!
+            if (dx <= 0 && dy <= 0) { kuwMean[0] += qFullRad; kuwSq[0] += qFullRad * qFullRad; kuwCnt[0] += 1.0; }
+            if (dx >= 0 && dy <= 0) { kuwMean[1] += qFullRad; kuwSq[1] += qFullRad * qFullRad; kuwCnt[1] += 1.0; }
+            if (dx <= 0 && dy >= 0) { kuwMean[2] += qFullRad; kuwSq[2] += qFullRad * qFullRad; kuwCnt[2] += 1.0; }
+            if (dx >= 0 && dy >= 0) { kuwMean[3] += qFullRad; kuwSq[3] += qFullRad * qFullRad; kuwCnt[3] += 1.0; }
 
             // Karis-weighted soft-knee bloom core (prevents single-pixel specular firefly spikes!)
-            float qLuma = dot(qRad, float3(0.2126, 0.7152, 0.0722));
-            if (qLuma > 1.05)
+            float qFullLuma = dot(qFullRad, float3(0.2126, 0.7152, 0.0722));
+            if (qFullLuma > 1.05)
             {
-                float karisW = ((qLuma - 1.05) / qLuma) / (1.0 + qLuma * 0.14);
-                bloomAccum += qRad * karisW;
+                float karisW = ((qFullLuma - 1.05) / qFullLuma) / (1.0 + qFullLuma * 0.14);
+                bloomAccum += qFullRad * karisW;
             }
 
             float dist2 = float(dx * dx + dy * dy);
             if (centerCoc > 0.05 && dist2 <= centerCoc * centerCoc + 0.5)
             {
-                dofAccum += qRad;
+                dofAccum += qFullRad;
                 dofWeightSum += 1.0;
             }
 
+            float qIrrLuma = dot(qIrr, float3(0.2126, 0.7152, 0.0722));
             float kSpatial = (dx == 0 && dy == 0) ? (wx * wy) : (wx * wy * sharpMirrorSuppress);
-            float wN = (centerFull.worldPosAndHit.w > 0.5) ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 28.0) : 1.0;
+            float wN = centerHit ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 28.0) : 1.0;
             float wZ = exp(-abs(centerDepth - qDepth) / max(0.07 * centerDepth, 0.04));
             float lumaPhi = max(0.06, centerLuma * lerp(0.40, 1.25, centerRough) + 0.04);
-            float wL = exp(-abs(centerLuma - qLuma) / lumaPhi);
+            float wL = exp(-abs(centerLuma - qIrrLuma) / lumaPhi);
             float w = kSpatial * wN * wZ * wL;
             sumW += w;
-            sumHdr += qRad * w;
+            sumHdr += qIrr * w;
         }
     }
 
-    float3 denoisedHdr = (sumW > 1e-5) ? (sumHdr / sumW) : centerRad;
+    float3 denoisedIrr = (sumW > 1e-5) ? (sumHdr / sumW) : centerRad;
 
     // Screen-space object/skeletal/camera motion vector `motionPx` (+ fallback temporal pass if `!atrousActive`)!
-    float3 resolvedHdr = denoisedHdr;
+    float3 resolvedIrr = denoisedIrr;
     float2 motionPx = float2(0.0, 0.0);
     float reprojectedDepth = length(centerFull.worldPosAndHit.xyz - u.cameraEyeFov.xyz);
     if ((flags & 1u) == 0u)
@@ -2867,15 +3138,18 @@ void csAaaaSvgfTemporalAndCinematicPost(
                     float3 sigma = sqrt(var) * gamma + float3(0.015, 0.015, 0.015);
                     float3 clampedPrev = ycocgToRgbPost(clamp(rgbToYCoCgPost(prevSample.xyz), mu - sigma, mu + sigma));
                     float blendAlpha = lerp(0.09, 0.24, clamp(motionLen * 0.08, 0.0, 1.0));
-                    resolvedHdr = lerp(clampedPrev, denoisedHdr, blendAlpha);
+                    resolvedIrr = lerp(clampedPrev, denoisedIrr, blendAlpha);
                 }
             }
         }
     }
     if (!atrousActive)
     {
-        gHistoryOut[idx] = float4(resolvedHdr, reprojectedDepth);
+        gHistoryOut[idx] = float4(resolvedIrr, reprojectedDepth);
     }
+
+    // Remodulate denoised lighting/GI irradiance with crisp unblurred primary-hit surface albedo!
+    float3 resolvedHdr = resolvedIrr * centerDemod;
 
     int packedMode = int(round(u.postParams1.w));
     float tonemapMode = float(packedMode % 4);
@@ -2939,7 +3213,7 @@ void csAaaaSvgfTemporalAndCinematicPost(
                 float mDepth = gGbufferIn[mIdx].radianceAndDepth.w;
                 // Foreground/same-plane depth gate prevents background bleeding onto stationary foreground!
                 float depthGate = (mDepth <= centerDepth * 1.15 + 0.25) ? 0.65 : 0.15;
-                float3 tapRad = atrousActive ? gAtrousBuffer[mIdx].xyz : gGbufferIn[mIdx].radianceAndDepth.xyz;
+                float3 tapRad = fetchModulatedPostRad(mIdx, atrousActive);
                 mbSum += tapRad * depthGate;
                 mbW += depthGate;
             }
@@ -2954,8 +3228,8 @@ void csAaaaSvgfTemporalAndCinematicPost(
         int2 dPx = int2(round(ppeDuality * float2(float(width), float(height))));
         uint dIdxA = uint(clamp(int(py) + dPx.y, 0, int(height) - 1)) * width + uint(clamp(int(px) + dPx.x, 0, int(width) - 1));
         uint dIdxB = uint(clamp(int(py) - dPx.y, 0, int(height) - 1)) * width + uint(clamp(int(px) - dPx.x, 0, int(width) - 1));
-        float3 radA = atrousActive ? gAtrousBuffer[dIdxA].xyz : gGbufferIn[dIdxA].radianceAndDepth.xyz;
-        float3 radB = atrousActive ? gAtrousBuffer[dIdxB].xyz : gGbufferIn[dIdxB].radianceAndDepth.xyz;
+        float3 radA = fetchModulatedPostRad(dIdxA, atrousActive);
+        float3 radB = fetchModulatedPostRad(dIdxB, atrousActive);
         postHdr = 0.45 * postHdr + 0.275 * (radA + radB);
     }
     float ppeBlur = clamp(u.ppeNoiseBlur.w, 0.0, 0.92);
@@ -2967,10 +3241,10 @@ void csAaaaSvgfTemporalAndCinematicPost(
         uint bU = uint(clamp(int(py) - blurR, 0, int(height) - 1)) * width + uint(px);
         uint bD = uint(clamp(int(py) + blurR, 0, int(height) - 1)) * width + uint(px);
         float3 blurAvg = 0.25 * (
-            (atrousActive ? gAtrousBuffer[bL].xyz : gGbufferIn[bL].radianceAndDepth.xyz) +
-            (atrousActive ? gAtrousBuffer[bR].xyz : gGbufferIn[bR].radianceAndDepth.xyz) +
-            (atrousActive ? gAtrousBuffer[bU].xyz : gGbufferIn[bU].radianceAndDepth.xyz) +
-            (atrousActive ? gAtrousBuffer[bD].xyz : gGbufferIn[bD].radianceAndDepth.xyz)
+            fetchModulatedPostRad(bL, atrousActive) +
+            fetchModulatedPostRad(bR, atrousActive) +
+            fetchModulatedPostRad(bU, atrousActive) +
+            fetchModulatedPostRad(bD, atrousActive)
         );
         postHdr = lerp(postHdr, blurAvg, ppeBlur * 0.75);
     }
@@ -2986,8 +3260,8 @@ void csAaaaSvgfTemporalAndCinematicPost(
         int by = clamp(int(round(float(py) - radial.y)), 0, int(height) - 1);
         uint rIdx = uint(ry) * width + uint(rx);
         uint bIdx = uint(by) * width + uint(bx);
-        float rCh = atrousActive ? gAtrousBuffer[rIdx].x : gGbufferIn[rIdx].radianceAndDepth.x;
-        float bCh = atrousActive ? gAtrousBuffer[bIdx].z : gGbufferIn[bIdx].radianceAndDepth.z;
+        float rCh = fetchModulatedPostRad(rIdx, atrousActive).x;
+        float bCh = fetchModulatedPostRad(bIdx, atrousActive).z;
         postHdr.x = lerp(postHdr.x, rCh, 0.45);
         postHdr.z = lerp(postHdr.z, bCh, 0.45);
     }
@@ -3011,8 +3285,8 @@ void csAaaaSvgfTemporalAndCinematicPost(
                 int2 d2 = kHaloDirs[hi] * ((hi < 4) ? 14 : 10);
                 uint idx1 = uint(clamp(int(py) + d1.y, 0, int(height) - 1)) * width + uint(clamp(int(px) + d1.x, 0, int(width) - 1));
                 uint idx2 = uint(clamp(int(py) + d2.y, 0, int(height) - 1)) * width + uint(clamp(int(px) + d2.x, 0, int(width) - 1));
-                float3 b1 = gAtrousBuffer[idx1].xyz;
-                float3 b2 = gAtrousBuffer[idx2].xyz;
+                float3 b1 = fetchModulatedPostRad(idx1, true);
+                float3 b2 = fetchModulatedPostRad(idx2, true);
                 float l1 = dot(b1, float3(0.2126, 0.7152, 0.0722));
                 float l2 = dot(b2, float3(0.2126, 0.7152, 0.0722));
                 if (l1 > 1.05)
