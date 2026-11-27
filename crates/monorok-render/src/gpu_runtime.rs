@@ -534,7 +534,7 @@ impl WindowedPersistentGpuCache {
                     }
 
                     if stream_ok {
-                        let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile);
+                        let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile, 0);
                         mpipe.update_materials(&gpu_mats);
                     }
                 }
