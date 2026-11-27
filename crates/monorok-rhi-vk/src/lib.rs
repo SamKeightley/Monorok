@@ -1976,6 +1976,21 @@ mod tests {
                 assert!(mod_rgba
                     .chunks_exact(4)
                     .any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20));
+                assert_eq!(modern_pipe.mesh_count(), 2);
+                assert!(modern_pipe.ui_tile_capacity() >= 4);
+                let streamed_tri = GpuRtMeshAsset {
+                    positions: vec![[-1.0, 0.2, -1.0], [1.0, 0.2, -1.0], [0.0, 1.5, -1.0]],
+                    normals: vec![[0.0, 0.0, 1.0]; 3],
+                    uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+                    indices: vec![0, 1, 2],
+                };
+                modern_pipe
+                    .append_meshes(&[streamed_tri], &[false])
+                    .unwrap();
+                assert_eq!(modern_pipe.mesh_count(), 3);
+                modern_pipe
+                    .queue_ui_atlas_tile_update(0, 4, 4, &[255u8; 64])
+                    .unwrap();
                 modern_pipe.resize_attachments(64, 36).unwrap();
                 assert_eq!(modern_pipe.extent(), (64, 36));
                 assert_eq!(modern_pipe.resizes_executed(), 1);

@@ -18,7 +18,7 @@ use monorok_rhi::{
 use crate::vk_aaaa::{AaaaFrameDesc, FRAMES_IN_FLIGHT};
 use crate::vk_common::{
     compile_cached_pso, update_mipmapped_rgba8_atlas_tile, upload_mipmapped_rgba8_sampled_atlas,
-    upload_rgba8_sampled_atlas, CachedComputePso,
+    upload_rgba8_sampled_atlas, upload_sparse_tiled_rgba8_atlas, CachedComputePso,
 };
 use crate::vk_hal::imp::{
     VkBuffer, VkBufferCopy, VkCommandBuffer, VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo,
@@ -60,6 +60,14 @@ const MAX_MODERN_STAMPS: usize = 64;
 const MAX_MODERN_UI_QUADS: usize = 4_096;
 const MAX_MODERN_UI_GLYPHS: usize = 16_384;
 const MAX_MODERN_OVERLAY_BYTES: usize = 32 + 1_920 * 1_080 * 4;
+const MODERN_MAX_TILE_TRIS: u64 = 512;
+const MODERN_MAX_OVERFLOW_TRIS: u64 = 16_384;
+const GPU_PROJECTED_TRI_BYTES: u64 = 80;
+
+fn modern_tile_bins_byte_size(width: u32, height: u32) -> u64 {
+    let num_tiles = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+    ((num_tiles + 16) + num_tiles * MODERN_MAX_TILE_TRIS + MODERN_MAX_OVERFLOW_TRIS) * 4
+}
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -199,9 +207,14 @@ pub struct VulkanModernRasterPipeline {
     atlas_h: u32,
     atlas_tile_px: u32,
     atlas_mip_levels: u32,
+    ui_atlas_w: u32,
+    ui_atlas_h: u32,
+    ui_atlas_tile_px: u32,
+    total_packed_verts: u32,
     mesh_slices: Vec<ModernMeshSlice>,
     pending_deform_updates: Vec<(u32, Vec<u8>)>,
     queued_tile_updates: Vec<QueuedTileUpdate>,
+    queued_ui_tile_updates: Vec<QueuedTileUpdate>,
     draw_tris_scratch: Vec<GpuModernDrawTri>,
     gpu_instances_scratch: Vec<GpuModernInstance>,
     verts_buf: VkBuffer,
@@ -218,6 +231,12 @@ pub struct VulkanModernRasterPipeline {
     hiz_buf: VkBuffer,
     hiz_mem: VkDeviceMemory,
     hiz_size: u64,
+    proj_tris_buf: VkBuffer,
+    proj_tris_mem: VkDeviceMemory,
+    proj_tris_size: u64,
+    modern_tile_bins_buf: VkBuffer,
+    modern_tile_bins_mem: VkDeviceMemory,
+    modern_tile_bins_size: u64,
     ui_bins_buf: VkBuffer,
     ui_bins_mem: VkDeviceMemory,
     ui_bins_size: u64,
@@ -230,6 +249,10 @@ pub struct VulkanModernRasterPipeline {
     pbr_atlas_mem: VkDeviceMemory,
     pbr_atlas_view: VkImageView,
     pbr_atlas_sampler: VkSampler,
+    ui_atlas_img: VkImage,
+    ui_atlas_mem: VkDeviceMemory,
+    ui_atlas_view: VkImageView,
+    ui_atlas_sampler: VkSampler,
     msdf_atlas_img: VkImage,
     msdf_atlas_mem: VkDeviceMemory,
     msdf_atlas_view: VkImageView,
@@ -351,6 +374,8 @@ impl VulkanModernRasterPipeline {
                 indices: mesh.indices.clone(),
             });
         }
+        let interactive_slack = desc.width >= 640 || desc.pbr_atlas_rgba8.is_empty();
+        let total_packed_verts = packed_verts.len() as u32;
         if packed_verts.is_empty() {
             packed_verts.push(GpuModernVertex {
                 position: [0.0; 3],
@@ -361,7 +386,11 @@ impl VulkanModernRasterPipeline {
         }
 
         let verts_bytes = as_pod_bytes(&packed_verts);
-        let verts_size = verts_bytes.len() as u64;
+        let verts_size = if interactive_slack {
+            (verts_bytes.len() as u64 * 2).max(16 * 1024 * 1024)
+        } else {
+            (verts_bytes.len() as u64 + 131_072).max(131_072)
+        };
         let (verts_buf, verts_mem) = guard.create_device_local_buffer(
             verts_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -370,7 +399,11 @@ impl VulkanModernRasterPipeline {
         )?;
 
         let mats_bytes = as_pod_bytes(desc.materials);
-        let mats_cap = mats_bytes.len().max(size_of::<GpuAaaaMaterial>() * 64);
+        let mats_cap = if interactive_slack {
+            mats_bytes.len().max(size_of::<GpuAaaaMaterial>() * 4_096)
+        } else {
+            mats_bytes.len().max(size_of::<GpuAaaaMaterial>() * 256)
+        };
         let mats_upload =
             create_persistent_upload(&guard, mats_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?;
         mats_upload.write_bytes(mats_bytes);
@@ -380,6 +413,13 @@ impl VulkanModernRasterPipeline {
         let depth_size = (pixel_count * 4).max(16);
         let vis64_size = (pixel_count * 8).max(16);
         let hiz_size = (half_count * 4).max(16);
+        let proj_tris_cap = if interactive_slack {
+            (MAX_MODERN_DRAW_TRIS as u64) * 2
+        } else {
+            16_384 * 2
+        };
+        let proj_tris_size = proj_tris_cap * GPU_PROJECTED_TRI_BYTES;
+        let modern_tile_bins_size = modern_tile_bins_byte_size(desc.width, desc.height);
         let tiles_x = u64::from(desc.width.div_ceil(16));
         let tiles_y = u64::from(desc.height.div_ceil(16));
         let ui_bins_size = (tiles_x * tiles_y * 64 * 4).max(256);
@@ -393,6 +433,18 @@ impl VulkanModernRasterPipeline {
         let (vis64_buf, vis64_mem) =
             guard.create_device_local_buffer(vis64_size, dev_rw, None, false)?;
         let (hiz_buf, hiz_mem) = guard.create_device_local_buffer(hiz_size, dev_rw, None, false)?;
+        let (proj_tris_buf, proj_tris_mem) = guard.create_device_local_buffer(
+            proj_tris_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            false,
+        )?;
+        let (modern_tile_bins_buf, modern_tile_bins_mem) = guard.create_device_local_buffer(
+            modern_tile_bins_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            false,
+        )?;
         let (ui_bins_buf, ui_bins_mem) = guard.create_device_local_buffer(
             ui_bins_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -405,12 +457,37 @@ impl VulkanModernRasterPipeline {
             guard.create_host_buffer(final_rgba_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
 
         let (pbr_atlas_img, pbr_atlas_mem, pbr_atlas_view, pbr_atlas_sampler, atlas_mip_levels) =
-            upload_mipmapped_rgba8_sampled_atlas(
+            if desc.pbr_atlas_rgba8.is_empty() {
+                upload_sparse_tiled_rgba8_atlas(
+                    &guard,
+                    desc.pbr_atlas_w,
+                    desc.pbr_atlas_h,
+                    desc.pbr_atlas_tile_px.max(16),
+                    5,
+                    &[],
+                )?
+            } else {
+                upload_mipmapped_rgba8_sampled_atlas(
+                    &guard,
+                    desc.pbr_atlas_w,
+                    desc.pbr_atlas_h,
+                    desc.pbr_atlas_tile_px.max(16),
+                    desc.pbr_atlas_rgba8,
+                )?
+            };
+        let (ui_atlas_w, ui_atlas_h, ui_atlas_tile_px) = if interactive_slack {
+            (8_192, 8_192, 1_024)
+        } else {
+            (64, 64, 32)
+        };
+        let (ui_atlas_img, ui_atlas_mem, ui_atlas_view, ui_atlas_sampler, _) =
+            upload_sparse_tiled_rgba8_atlas(
                 &guard,
-                desc.pbr_atlas_w,
-                desc.pbr_atlas_h,
-                desc.pbr_atlas_tile_px.max(16),
-                desc.pbr_atlas_rgba8,
+                ui_atlas_w,
+                ui_atlas_h,
+                ui_atlas_tile_px,
+                1,
+                &[],
             )?;
         let (msdf_atlas_img, msdf_atlas_mem, msdf_atlas_view, msdf_atlas_sampler) =
             upload_rgba8_sampled_atlas(
@@ -446,6 +523,8 @@ impl VulkanModernRasterPipeline {
             sbo_binding(10),
             sbo_binding(11),
             sbo_binding(12),
+            sbo_binding(13),
+            sbo_binding(14),
         ];
 
         let ui_bindings = [
@@ -594,15 +673,13 @@ impl VulkanModernRasterPipeline {
                 ui_set = sets[1];
             }
 
-            let deform_vtx_upload = if max_deform_verts > 0 {
-                Some(create_persistent_upload(
-                    &guard,
-                    max_deform_verts * size_of::<GpuModernVertex>(),
-                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                )?)
-            } else {
-                None
-            };
+            let deform_cap_verts =
+                max_deform_verts.max(if interactive_slack { 16_384 } else { 1_024 });
+            let deform_vtx_upload = Some(create_persistent_upload(
+                &guard,
+                deform_cap_verts * size_of::<GpuModernVertex>(),
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            )?);
 
             ring_slots.push(ModernRingSlot {
                 cmd_pool,
@@ -674,9 +751,14 @@ impl VulkanModernRasterPipeline {
             atlas_h: desc.pbr_atlas_h,
             atlas_tile_px: desc.pbr_atlas_tile_px.max(16),
             atlas_mip_levels,
+            ui_atlas_w,
+            ui_atlas_h,
+            ui_atlas_tile_px,
+            total_packed_verts,
             mesh_slices,
             pending_deform_updates: Vec::new(),
             queued_tile_updates: Vec::new(),
+            queued_ui_tile_updates: Vec::new(),
             draw_tris_scratch: Vec::with_capacity(1_024),
             gpu_instances_scratch: Vec::with_capacity(256),
             verts_buf,
@@ -693,6 +775,12 @@ impl VulkanModernRasterPipeline {
             hiz_buf,
             hiz_mem,
             hiz_size,
+            proj_tris_buf,
+            proj_tris_mem,
+            proj_tris_size,
+            modern_tile_bins_buf,
+            modern_tile_bins_mem,
+            modern_tile_bins_size,
             ui_bins_buf,
             ui_bins_mem,
             ui_bins_size,
@@ -705,6 +793,10 @@ impl VulkanModernRasterPipeline {
             pbr_atlas_mem,
             pbr_atlas_view,
             pbr_atlas_sampler,
+            ui_atlas_img,
+            ui_atlas_mem,
+            ui_atlas_view,
+            ui_atlas_sampler,
             msdf_atlas_img,
             msdf_atlas_mem,
             msdf_atlas_view,
@@ -748,6 +840,11 @@ impl VulkanModernRasterPipeline {
             sampler: self.msdf_atlas_sampler,
             image_view: 0,
             image_layout: 0,
+        };
+        let ui_hi_img_info = VkDescriptorImageInfo {
+            sampler: 0,
+            image_view: self.ui_atlas_view,
+            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
 
         for slot in &self.ring_slots {
@@ -807,10 +904,20 @@ impl VulkanModernRasterPipeline {
                     offset: 0,
                     range: self.final_rgba_size,
                 },
+                VkDescriptorBufferInfo {
+                    buffer: self.proj_tris_buf,
+                    offset: 0,
+                    range: self.proj_tris_size,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: self.modern_tile_bins_buf,
+                    offset: 0,
+                    range: self.modern_tile_bins_size,
+                },
             ];
 
-            let sbo_bindings_idx = [0u32, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12];
-            let mut writes = Vec::with_capacity(22);
+            let sbo_bindings_idx = [0u32, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14];
+            let mut writes = Vec::with_capacity(26);
             for (bi, &binding) in sbo_bindings_idx.iter().enumerate() {
                 writes.push(VkWriteDescriptorSet {
                     s_type: STYPE_WRITE_DESCRIPTOR_SET,
@@ -941,7 +1048,7 @@ impl VulkanModernRasterPipeline {
                 dst_array_element: 0,
                 descriptor_count: 1,
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                p_image_info: addr_of!(pbr_img_info).cast::<c_void>(),
+                p_image_info: addr_of!(ui_hi_img_info).cast::<c_void>(),
                 p_buffer_info: null(),
                 p_texel_buffer_view: null(),
             });
@@ -975,9 +1082,52 @@ impl VulkanModernRasterPipeline {
         self.resizes_executed
     }
 
+    #[must_use]
+    pub fn mesh_count(&self) -> usize {
+        self.mesh_slices.len()
+    }
+
+    #[must_use]
+    pub const fn pbr_tile_capacity(&self) -> u32 {
+        let g = self.atlas_w / self.atlas_tile_px;
+        if g > 1 {
+            g * g
+        } else {
+            1
+        }
+    }
+
+    #[must_use]
+    pub const fn ui_tile_capacity(&self) -> u32 {
+        let g = self.ui_atlas_w / self.ui_atlas_tile_px;
+        if g > 1 {
+            g * g
+        } else {
+            1
+        }
+    }
+
+    #[must_use]
+    pub const fn material_capacity(&self) -> usize {
+        self.mats_upload.cap_bytes / size_of::<GpuAaaaMaterial>()
+    }
+
     /// Updates materials in-place without rebuilding meshes, atlases, or PSOs.
     pub fn update_materials(&mut self, materials: &[GpuAaaaMaterial]) {
         self.mats_upload.write_bytes(as_pod_bytes(materials));
+    }
+
+    /// Queues a batch of initial `tile_px × tile_px` `RGBA8` PBR/sprite tiles for upload.
+    ///
+    /// # Errors
+    /// Returns [`RhiError::InvalidDescriptorSlot`] if any tile slice is invalid.
+    pub fn upload_pbr_tiles_batch(&mut self, tiles: &[Vec<u8>]) -> Result<(), RhiError> {
+        let tp = self.atlas_tile_px;
+        let cap = self.pbr_tile_capacity() as usize;
+        for (idx, tile) in tiles.iter().enumerate().take(cap) {
+            self.queue_pbr_atlas_tile_update(idx as u32, tp, tp, tile)?;
+        }
+        Ok(())
     }
 
     /// Queues a dynamic `RGBA8` PBR/sprite tile update for GPU mip-chain upload on the next frame.
@@ -991,15 +1141,200 @@ impl VulkanModernRasterPipeline {
         src_h: u32,
         rgba8: &[u8],
     ) -> Result<(), RhiError> {
-        if src_w == 0 || src_h == 0 || rgba8.len() < (src_w as usize) * (src_h as usize) * 4 {
+        if src_w == 0
+            || src_h == 0
+            || rgba8.len() < (src_w as usize) * (src_h as usize) * 4
+            || tile_index >= self.pbr_tile_capacity()
+        {
             return Err(RhiError::InvalidDescriptorSlot);
         }
-        self.queued_tile_updates.push(QueuedTileUpdate {
-            tile_index,
-            src_w,
-            src_h,
-            rgba8: rgba8.to_vec(),
-        });
+        if let Some(existing) = self
+            .queued_tile_updates
+            .iter_mut()
+            .find(|u| u.tile_index == tile_index)
+        {
+            existing.src_w = src_w;
+            existing.src_h = src_h;
+            existing.rgba8.clear();
+            existing.rgba8.extend_from_slice(rgba8);
+        } else {
+            self.queued_tile_updates.push(QueuedTileUpdate {
+                tile_index,
+                src_w,
+                src_h,
+                rgba8: rgba8.to_vec(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Queues a crisp `1024×1024` (or `ui_atlas_tile_px`) UI sprite/bitmap-font sheet tile upload.
+    ///
+    /// # Errors
+    /// Returns [`RhiError::InvalidDescriptorSlot`] if dimensions, buffer length, or `tile_index` are invalid.
+    pub fn queue_ui_atlas_tile_update(
+        &mut self,
+        tile_index: u32,
+        src_w: u32,
+        src_h: u32,
+        rgba8: &[u8],
+    ) -> Result<(), RhiError> {
+        if src_w == 0
+            || src_h == 0
+            || rgba8.len() < (src_w as usize) * (src_h as usize) * 4
+            || tile_index >= self.ui_tile_capacity()
+        {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        if let Some(existing) = self
+            .queued_ui_tile_updates
+            .iter_mut()
+            .find(|u| u.tile_index == tile_index)
+        {
+            existing.src_w = src_w;
+            existing.src_h = src_h;
+            existing.rgba8.clear();
+            existing.rgba8.extend_from_slice(rgba8);
+        } else {
+            self.queued_ui_tile_updates.push(QueuedTileUpdate {
+                tile_index,
+                src_w,
+                src_h,
+                rgba8: rgba8.to_vec(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Appends newly streamed runtime meshes into `verts_buf` in place without rebuilding existing
+    /// meshes, atlases, or compute PSOs.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if pre-allocated slack capacity in `verts_buf` is exceeded.
+    #[allow(clippy::too_many_lines)]
+    pub fn append_meshes(
+        &mut self,
+        meshes: &[GpuRtMeshAsset],
+        deformable_flags: &[bool],
+    ) -> Result<(), RhiError> {
+        if meshes.is_empty() {
+            return Ok(());
+        }
+        let base_vtx = self.total_packed_verts;
+        let mut new_verts: Vec<GpuModernVertex> = Vec::new();
+        let mut new_slices: Vec<ModernMeshSlice> = Vec::with_capacity(meshes.len());
+        let mut max_new_deform = 0usize;
+
+        for (mi, mesh) in meshes.iter().enumerate() {
+            if mesh.positions.len() < 3 || mesh.indices.len() < 3 || mesh.indices.len() % 3 != 0 {
+                return Err(RhiError::InvalidDescriptorSlot);
+            }
+            if deformable_flags.get(mi).copied().unwrap_or(false) {
+                max_new_deform = max_new_deform.max(mesh.positions.len());
+            }
+            let first_vertex = base_vtx + (new_verts.len() as u32);
+            let v_cnt = mesh.positions.len();
+            for vi in 0..v_cnt {
+                let uv = mesh.uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
+                let nrm = mesh.normals.get(vi).copied().unwrap_or([0.0, 1.0, 0.0]);
+                new_verts.push(GpuModernVertex {
+                    position: mesh.positions[vi],
+                    u: uv[0],
+                    normal: nrm,
+                    v: uv[1],
+                });
+            }
+            new_slices.push(ModernMeshSlice {
+                first_vertex,
+                vertex_count: v_cnt as u32,
+                uvs: mesh.uvs.clone(),
+                indices: mesh.indices.clone(),
+            });
+        }
+
+        let vtx_dst_off = u64::from(base_vtx) * (size_of::<GpuModernVertex>() as u64);
+        let vtx_bytes = as_pod_bytes(&new_verts);
+        let vtx_byte_len = vtx_bytes.len() as u64;
+        if vtx_dst_off + vtx_byte_len > self.verts_size {
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+        if max_new_deform > 0 {
+            let req_bytes = max_new_deform * size_of::<GpuModernVertex>();
+            for slot in &self.ring_slots {
+                if slot
+                    .deform_vtx_upload
+                    .as_ref()
+                    .is_none_or(|u| u.cap_bytes < req_bytes)
+                {
+                    return Err(RhiError::OutOfDeviceMemory);
+                }
+            }
+        }
+
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        if self.last_submitted_timeline > 0 {
+            let wait = VkSemaphoreWaitInfo {
+                s_type: STYPE_SEMAPHORE_WAIT_INFO,
+                p_next: null(),
+                flags: 0,
+                semaphore_count: 1,
+                p_semaphores: addr_of!(guard.timeline_semaphore),
+                p_values: addr_of!(self.last_submitted_timeline),
+            };
+            // SAFETY: Synchronizes with any in-flight queue submission before copying appended vertices.
+            unsafe {
+                let _ =
+                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+            }
+        }
+        let (stage_buf, stage_mem) = guard.create_host_buffer(
+            vtx_byte_len.max(16),
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            Some(vtx_bytes),
+        )?;
+        let copy = VkBufferCopy {
+            src_offset: 0,
+            dst_offset: vtx_dst_off,
+            size: vtx_byte_len,
+        };
+        // SAFETY: Uploads appended vertices into pre-allocated slack inside `self.verts_buf`.
+        unsafe {
+            let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+            let begin = VkCommandBufferBeginInfo {
+                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+            (guard.dev_fns.cmd_copy_buffer)(
+                guard.command_buffer,
+                stage_buf,
+                self.verts_buf,
+                1,
+                addr_of!(copy),
+            );
+            let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+            let submit = VkSubmitInfo {
+                s_type: STYPE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: addr_of!(guard.command_buffer),
+                signal_semaphore_count: 0,
+                p_signal_semaphores: null(),
+            };
+            let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+            let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+            (guard.dev_fns.destroy_buffer)(guard.device, stage_buf, null());
+            (guard.dev_fns.free_memory)(guard.device, stage_mem, null());
+        }
+        drop(guard);
+
+        self.total_packed_verts = base_vtx + (new_verts.len() as u32);
+        self.mesh_slices.extend(new_slices);
         Ok(())
     }
 
@@ -1055,6 +1390,7 @@ impl VulkanModernRasterPipeline {
                 (self.depth_buf, self.depth_mem),
                 (self.vis64_buf, self.vis64_mem),
                 (self.hiz_buf, self.hiz_mem),
+                (self.modern_tile_bins_buf, self.modern_tile_bins_mem),
                 (self.ui_bins_buf, self.ui_bins_mem),
                 (self.final_rgba_buf, self.final_rgba_mem),
                 (self.readback_stage_buf, self.readback_stage_mem),
@@ -1068,6 +1404,7 @@ impl VulkanModernRasterPipeline {
         self.depth_size = (pixel_count * 4).max(16);
         self.vis64_size = (pixel_count * 8).max(16);
         self.hiz_size = (half_count * 4).max(16);
+        self.modern_tile_bins_size = modern_tile_bins_byte_size(new_width, new_height);
         let tiles_x = u64::from(new_width.div_ceil(16));
         let tiles_y = u64::from(new_height.div_ceil(16));
         self.ui_bins_size = (tiles_x * tiles_y * 64 * 4).max(256);
@@ -1082,6 +1419,12 @@ impl VulkanModernRasterPipeline {
             guard.create_device_local_buffer(self.vis64_size, dev_rw, None, false)?;
         (self.hiz_buf, self.hiz_mem) =
             guard.create_device_local_buffer(self.hiz_size, dev_rw, None, false)?;
+        (self.modern_tile_bins_buf, self.modern_tile_bins_mem) = guard.create_device_local_buffer(
+            self.modern_tile_bins_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            false,
+        )?;
         (self.ui_bins_buf, self.ui_bins_mem) = guard.create_device_local_buffer(
             self.ui_bins_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -1234,6 +1577,8 @@ impl VulkanModernRasterPipeline {
             }
         }
 
+        let max_draw_tris = ((self.proj_tris_size / (2 * GPU_PROJECTED_TRI_BYTES)) as usize)
+            .min(MAX_MODERN_DRAW_TRIS);
         self.gpu_instances_scratch.clear();
         self.draw_tris_scratch.clear();
         for inst in frame.instances.iter().take(MAX_MODERN_INSTANCES) {
@@ -1261,7 +1606,7 @@ impl VulkanModernRasterPipeline {
                 ],
             });
             for idx_tri in slice.indices.chunks_exact(3) {
-                if self.draw_tris_scratch.len() >= MAX_MODERN_DRAW_TRIS {
+                if self.draw_tris_scratch.len() >= max_draw_tris {
                     break;
                 }
                 self.draw_tris_scratch.push(GpuModernDrawTri {
@@ -1281,6 +1626,20 @@ impl VulkanModernRasterPipeline {
                 self.atlas_h,
                 self.atlas_tile_px,
                 self.atlas_mip_levels,
+                tu.tile_index,
+                tu.src_w,
+                tu.src_h,
+                &tu.rgba8,
+            );
+        }
+        for tu in std::mem::take(&mut self.queued_ui_tile_updates) {
+            let _ = update_mipmapped_rgba8_atlas_tile(
+                &guard,
+                self.ui_atlas_img,
+                self.ui_atlas_w,
+                self.ui_atlas_h,
+                self.ui_atlas_tile_px,
+                1,
                 tu.tile_index,
                 tu.src_w,
                 tu.src_h,
@@ -1488,7 +1847,11 @@ impl VulkanModernRasterPipeline {
                 dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
             };
 
-            // Pass 0: Clear `gBestDepthBits` + `gVis64Buffer`
+            let tiles_x = self.width.div_ceil(16);
+            let tiles_y = self.height.div_ceil(16);
+            let num_tiles = tiles_x * tiles_y;
+
+            // Pass 0: Clear `16x16` per-tile triangle bin counters (`O(tiles)`)
             (guard.dev_fns.cmd_bind_pipeline)(
                 slot.cmd_buf,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1504,7 +1867,7 @@ impl VulkanModernRasterPipeline {
                 0,
                 null(),
             );
-            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, pixel_count.div_ceil(256), 1, 1);
+            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, (num_tiles + 1).div_ceil(256), 1, 1);
 
             (guard.dev_fns.cmd_pipeline_barrier)(
                 slot.cmd_buf,
@@ -1520,35 +1883,13 @@ impl VulkanModernRasterPipeline {
             );
 
             if draw_tri_count > 0 {
-                let tri_groups = draw_tri_count.div_ceil(64);
-                // Pass 1: Lockless `InterlockedMax` Reverse-Z depth prepass
+                // Pass 1: Sutherland-Hodgman near-plane clip, sub-pixel edge setup & exact `16x16` tile binning
                 (guard.dev_fns.cmd_bind_pipeline)(
                     slot.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     self.depth_pso.pipeline,
                 );
-                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tri_groups, 1, 1);
-
-                (guard.dev_fns.cmd_pipeline_barrier)(
-                    slot.cmd_buf,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0,
-                    1,
-                    addr_of!(rw_barrier).cast::<c_void>(),
-                    0,
-                    null(),
-                    0,
-                    null(),
-                );
-
-                // Pass 2: Deterministic `Visibility64` winner write
-                (guard.dev_fns.cmd_bind_pipeline)(
-                    slot.cmd_buf,
-                    VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.vis64_pso.pipeline,
-                );
-                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tri_groups, 1, 1);
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, draw_tri_count.div_ceil(64), 1, 1);
 
                 (guard.dev_fns.cmd_pipeline_barrier)(
                     slot.cmd_buf,
@@ -1563,6 +1904,27 @@ impl VulkanModernRasterPipeline {
                     null(),
                 );
             }
+
+            // Pass 2: `[numthreads(16, 16, 1)]` LDS SIMT tile `Visibility64` + Reverse-Z rasterizer (`0` global depth atomics!)
+            (guard.dev_fns.cmd_bind_pipeline)(
+                slot.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.vis64_pso.pipeline,
+            );
+            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles_x, tiles_y, 1);
+
+            (guard.dev_fns.cmd_pipeline_barrier)(
+                slot.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                addr_of!(rw_barrier).cast::<c_void>(),
+                0,
+                null(),
+                0,
+                null(),
+            );
 
             // Pass 3: Reverse-Z `Hi-Z` mip builder
             (guard.dev_fns.cmd_bind_pipeline)(
@@ -1975,6 +2337,12 @@ impl Drop for VulkanModernRasterPipeline {
                     self.pbr_atlas_mem,
                 ),
                 (
+                    self.ui_atlas_sampler,
+                    self.ui_atlas_view,
+                    self.ui_atlas_img,
+                    self.ui_atlas_mem,
+                ),
+                (
                     self.msdf_atlas_sampler,
                     self.msdf_atlas_view,
                     self.msdf_atlas_img,
@@ -2000,6 +2368,8 @@ impl Drop for VulkanModernRasterPipeline {
                 (self.depth_buf, self.depth_mem),
                 (self.vis64_buf, self.vis64_mem),
                 (self.hiz_buf, self.hiz_mem),
+                (self.proj_tris_buf, self.proj_tris_mem),
+                (self.modern_tile_bins_buf, self.modern_tile_bins_mem),
                 (self.ui_bins_buf, self.ui_bins_mem),
                 (self.final_rgba_buf, self.final_rgba_mem),
                 (self.readback_stage_buf, self.readback_stage_mem),
