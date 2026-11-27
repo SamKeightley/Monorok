@@ -915,7 +915,7 @@ mod imp {
             }
 
             if visible {
-                // SAFETY: `hwnd` is a valid window handle.
+                // SAFETY: `hwnd` and `state_ptr` are valid for the newly created window.
                 unsafe {
                     if config.borderless_fullscreen {
                         let sw = GetSystemMetrics(SM_CXSCREEN).max(64);
@@ -924,6 +924,18 @@ mod imp {
                             SetWindowPos(hwnd, 0, 0, 0, sw, sh, SWP_NOZORDER | SWP_FRAMECHANGED);
                     }
                     let _ = ShowWindow(hwnd, SW_SHOW);
+                    let mut rc = Rect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if GetClientRect(hwnd, addr_of_mut!(rc)) != 0 {
+                        let cw = (rc.right - rc.left).max(64) as u32;
+                        let ch = (rc.bottom - rc.top).max(64) as u32;
+                        (*state_ptr).width = cw;
+                        (*state_ptr).height = ch;
+                    }
                 }
             }
 
@@ -1052,6 +1064,16 @@ mod imp {
                         h,
                         SWP_NOZORDER | SWP_FRAMECHANGED,
                     );
+                }
+                let mut rc = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetClientRect(self.hwnd, addr_of_mut!(rc)) != 0 && !self.state_ptr.is_null() {
+                    (*self.state_ptr).width = (rc.right - rc.left).max(64) as u32;
+                    (*self.state_ptr).height = (rc.bottom - rc.top).max(64) as u32;
                 }
             }
         }

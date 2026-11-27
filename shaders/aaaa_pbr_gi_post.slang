@@ -113,6 +113,18 @@ float hash2d(float2 p)
     return float(pcgHash(hx ^ hy) & 0x00FFFFFFu) / 16777216.0;
 }
 
+// Spatiotemporal Interleaved Gradient Noise + R2 golden-ratio quasi-random sequence (`Jimenez 2014`)
+// distributing adjacent pixels' 1-SPP hemisphere directions with blue-noise spatial separation.
+float2 ignBlue2d(uint px, uint py, uint frameIdx)
+{
+    uint f = frameIdx & 63u;
+    float2 p = float2(float(px) + 5.588238 * float(f), float(py) + 5.588238 * float(f));
+    float u1 = frac(52.9829189 * frac(0.06711056 * p.x + 0.00583715 * p.y));
+    float2 q = float2(float(px) + 3.2471795 * float(f) + 17.0, float(py) + 7.549709 * float(f) + 31.0);
+    float u2 = frac(52.9829189 * frac(0.06711056 * q.y + 0.00583715 * q.x));
+    return float2(u1, u2);
+}
+
 float haltonSeq(uint index, uint baseVal)
 {
     float f = 1.0;
@@ -754,6 +766,12 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (rqIn.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
             uint exInst = rqIn.CommittedInstanceID();
+            GpuAaaaMaterial exMat = gMaterials[gInstances[exInst].materialIndex];
+            if (!isDielectricGlass(exMat) && ior >= 1.38)
+            {
+                // Single-sheet architectural window panes transmit un-focused light without discrete photon dots.
+                return;
+            }
             float3 exPos = inRay.Origin + refr1 * rqIn.CommittedRayT();
             float3 nEx = interpolateWorldNormal(exInst, rqIn.CommittedPrimitiveIndex(), rqIn.CommittedTriangleBarycentrics());
             if (dot(nEx, refr1) < 0.0)
@@ -765,10 +783,14 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
             causticOrigin = exPos + causticDir * 0.025;
             photonPower *= lerp(float3(1.0, 1.0, 1.0), mat0.baseColor.xyz, 0.85);
         }
-        else
+        else if (ior < 1.38)
         {
             causticDir = refr1;
             causticOrigin = hit0 + refr1 * 0.03;
+        }
+        else
+        {
+            return;
         }
     }
     else if (mat0.emissiveMetallic.w > 0.78 && mat0.roughUvCutoffCoat.x < 0.22)
@@ -1075,6 +1097,7 @@ float3 shadeSecondaryOrGlassHit(
     float3 outOrig = inRay.Origin;
     float3 outDir = refrIn;
     float3 beer = float3(1.0, 1.0, 1.0);
+    bool closedGlass = false;
     if (rqIn.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
         float tIn = rqIn.CommittedRayT();
@@ -1082,6 +1105,7 @@ float3 shadeSecondaryOrGlassHit(
         GpuAaaaMaterial exMat = gMaterials[gInstances[exInst].materialIndex];
         if (isDielectricGlass(exMat))
         {
+            closedGlass = true;
             float3 sigmaA = (float3(1.0, 1.0, 1.0) - clamp(mat.baseColor.xyz, float3(0.02, 0.02, 0.02), float3(1.0, 1.0, 1.0))) * 1.5;
             beer = exp(-sigmaA * min(tIn, 5.0));
             float3 nEx = interpolateWorldNormal(exInst, rqIn.CommittedPrimitiveIndex(), rqIn.CommittedTriangleBarycentrics());
@@ -1093,6 +1117,12 @@ float3 shadeSecondaryOrGlassHit(
             outDir = (dot(candEx, candEx) < 1e-4) ? reflect(refrIn, -nEx) : normalize(candEx);
             outOrig = (inRay.Origin + refrIn * tIn) + outDir * 0.025;
         }
+    }
+    if (!closedGlass && ior >= 1.38)
+    {
+        outOrig = hitPos + inRayDir * 0.025;
+        outDir = inRayDir;
+        beer = lerp(float3(1.0, 1.0, 1.0), clamp(mat.baseColor.xyz, float3(0.05, 0.05, 0.05), float3(1.0, 1.0, 1.0)), 0.35);
     }
 
     // Trace transmitted ray (and pass cleanly through a 2nd glass wall if e.g. candle inside hollow glass box!)
@@ -1506,6 +1536,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             float3 exitDirR = refrDir1;
             float3 exitDirB = refrDir1;
             float3 beerAbsorption = float3(1.0, 1.0, 1.0);
+            bool hitClosedGlassExit = false;
 
             if (rqInside.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
@@ -1515,6 +1546,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 GpuAaaaMaterial exitMat = gMaterials[gInstances[exitInst].materialIndex];
                 if (isDielectricGlass(exitMat))
                 {
+                    hitClosedGlassExit = true;
                     float3 sigmaA = (float3(1.0, 1.0, 1.0) - clamp(albedo, float3(0.02, 0.02, 0.02), float3(1.0, 1.0, 1.0))) * 1.65;
                     beerAbsorption = exp(-sigmaA * min(tInside, 6.0));
                     float3 nExit = interpolateWorldNormal(exitInst, rqInside.CommittedPrimitiveIndex(), rqInside.CommittedTriangleBarycentrics());
@@ -1531,6 +1563,24 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                     exitDirB = (dot(candB, candB) < 1e-4) ? exitDirG : normalize(candB);
                     exitOrigin = exitPos + exitDirG * 0.025;
                 }
+                else if (ior < 1.38)
+                {
+                    // Single-surface water plane (`IOR ~ 1.33`): apply Beer-Lambert underwater murk over depth!
+                    float3 sigmaWater = (float3(1.0, 1.0, 1.0) - clamp(albedo, float3(0.01, 0.01, 0.01), float3(1.0, 1.0, 1.0))) * 0.65;
+                    beerAbsorption = exp(-sigmaWater * min(tInside, 8.0));
+                }
+            }
+
+            if (!hitClosedGlassExit && ior >= 1.38)
+            {
+                // Thin single-sheet architectural window pane: parallel front/back Snell faces cancel
+                // angular ray bending (`exitDir == rayDir`), preventing prism distortion through windows!
+                float3 panePerturb = (nMicro - nGeom) * 0.05;
+                exitOrigin = hitPos + rayDir * 0.025;
+                exitDirG = normalize(rayDir + panePerturb);
+                exitDirR = exitDirG;
+                exitDirB = exitDirG;
+                beerAbsorption = lerp(float3(1.0, 1.0, 1.0), clamp(albedo, float3(0.05, 0.05, 0.05), float3(1.0, 1.0, 1.0)), 0.35);
             }
 
             // Trace central Green channel (with nested 2nd-glass support) + simultaneous Red/Blue Cauchy channels (zero temporal flicker!)
@@ -1612,9 +1662,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             float3 directHdr = float3(0.0, 0.0, 0.0);
             if (sunScale > 0.001)
             {
-                float2 diskJit = float2(rand01(rngSeed) - 0.5, rand01(rngSeed) - 0.5) * 0.010;
-                float3 sunRayDir = normalize(toSun + tangent * diskJit.x + bitangent * diskJit.y);
-                float3 sunTrans = traceShadowTransmittance(rayOriginBias, sunRayDir, 220.0, texW, tilePx);
+                float3 sunTrans = traceShadowTransmittance(rayOriginBias, toSun, 220.0, texW, tilePx);
                 float3 sunBsdf = evalDisneyMultiLobeBsdf(
                     nWorld, -rayDir, toSun, albedo, metallic, roughness,
                     clearcoat, clearcoatRough, sheenInt, sheenRough, subsurf, iridescenceInt, filmThickNm
@@ -1628,11 +1676,19 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
 
             if (lightCount > 0u)
             {
-                if (lightCount <= 6u)
+                if (lightCount <= 64u)
                 {
+                    // Deterministic range-culled direct evaluation for up to 64 punctual/spot emitters
+                    // (zero stochastic RIS light-selection fireflies or per-pixel shadow speckle!).
                     for (uint li = 0u; li < lightCount; ++li)
                     {
                         GpuAaaaPunctualLight lt = gLights[li];
+                        float3 toLt = lt.posRange.xyz - hitPos;
+                        float range = max(0.05, lt.posRange.w);
+                        if (dot(toLt, toLt) >= range * range)
+                        {
+                            continue;
+                        }
                         float3 lDir;
                         float lDist;
                         float3 liRad = evaluateLightAttenuation(lt, hitPos, lDir, lDist);
@@ -1645,9 +1701,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                             float3 visTr = float3(1.0, 1.0, 1.0);
                             if (lt.outerRadiusShadowVol.z > 0.5 && lDist > 0.04)
                             {
-                                float srcRad = lt.outerRadiusShadowVol.y;
-                                float3 jDir = normalize(lDir + (tangent * (rand01(rngSeed) - 0.5) + bitangent * (rand01(rngSeed) - 0.5)) * (srcRad / max(lDist, 0.25)));
-                                visTr = traceShadowTransmittance(rayOriginBias, jDir, lDist - 0.03, texW, tilePx);
+                                visTr = traceShadowTransmittance(rayOriginBias, lDir, lDist - 0.03, texW, tilePx);
                             }
                             directHdr += bsdf * liRad * visTr;
                         }
@@ -1655,7 +1709,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 }
                 else
                 {
-                    uint candCount = min(lightCount, 16u);
+                    uint candCount = 16u;
                     float weightSum = 0.0;
                     uint chosenIdx = 0u;
                     float chosenPdf = 0.0;
@@ -1664,7 +1718,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
 
                     for (uint ci = 0u; ci < candCount; ++ci)
                     {
-                        uint li = (candCount == lightCount) ? ci : uint(min(float(lightCount - 1u), floor(rand01(rngSeed) * float(lightCount))));
+                        uint li = uint(min(float(lightCount - 1u), floor(rand01(rngSeed) * float(lightCount))));
                         GpuAaaaPunctualLight lt = gLights[li];
                         float3 lDir;
                         float lDist;
@@ -1674,7 +1728,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                             clearcoat, clearcoatRough, sheenInt, sheenRough, subsurf, iridescenceInt, filmThickNm
                         ) * liRad;
                         float targetPdf = dot(contrib, float3(0.2126, 0.7152, 0.0722));
-                        float risW = (candCount == lightCount) ? targetPdf : (targetPdf / max(sourcePdf, 1e-6));
+                        float risW = targetPdf / max(sourcePdf, 1e-6);
                         weightSum += risW;
                         if (weightSum > 0.0 && rand01(rngSeed) * weightSum <= risW)
                         {
@@ -1694,16 +1748,16 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                         {
                             visTr = traceShadowTransmittance(rayOriginBias, toWin / winDist, winDist - 0.03, texW, tilePx);
                         }
-                        float normFactor = (candCount == lightCount) ? 1.0 : (1.0 / float(candCount));
-                        float restirW = (weightSum * normFactor) / max(chosenPdf, 1e-5);
-                        directHdr += chosenUnshadowed * visTr * min(restirW, 8.0);
+                        float restirW = (weightSum / float(candCount)) / max(chosenPdf, 1e-5);
+                        directHdr += chosenUnshadowed * visTr * min(restirW, 4.0);
                     }
                 }
             }
 
-            // Cosine-Weighted GI Sample + `65,536`-Slot Cascaded Jittered SHARC + Spatiotemporal ReSTIR GI Reservoir!
-            float u1 = rand01(rngSeed);
-            float u2 = rand01(rngSeed);
+            // Cosine-Weighted GI Sample (spatiotemporal IGN blue-noise stratified) + `65,536`-Slot Cascaded SHARC + ReSTIR GI!
+            float2 blueU = ignBlue2d(px, py, frameIdx);
+            float u1 = blueU.x;
+            float u2 = blueU.y;
             float rDisk = sqrt(u1);
             float phi = 2.0 * PI * u2;
             float3 giLocal = float3(rDisk * cos(phi), rDisk * sin(phi), sqrt(max(0.0, 1.0 - u1)));
@@ -1753,7 +1807,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 float3 bAlbedo = bMat.baseColor.xyz
                     * gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(bMat.tiles.x, bUv, texW, tilePx, 2.5), 2.5).xyz;
                 float3 bnWorld = interpolateWorldNormal(bInst, bPrim, bBary);
-                uint bCell = hashCascadedSharcCell(bouncePos, bnWorld, camEye, rand01(rngSeed) - 0.5);
+                uint bCell = hashCascadedSharcCell(bouncePos, bnWorld, camEye, blueU.x - 0.5);
                 float4 cachedBounce = gRadianceCache[bCell];
                 float3 bounceDirect = bMat.emissiveMetallic.xyz + bAlbedo * max(0.0, dot(bnWorld, toSun)) * sunColor * (sunScale * 0.25);
                 giSampleIrr = ((cachedBounce.w > 0.5) ? lerp(bounceDirect, cachedBounce.xyz, 0.80) : bounceDirect) * giAo;
@@ -1762,6 +1816,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             {
                 giSampleIrr = evalPhysicalSky(giDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec) * 0.90;
             }
+            giSampleIrr = min(giSampleIrr, float3(4.0, 4.0, 4.0));
             float hemiBoost = u.colorGradeParams.w;
             if (hemiBoost > 0.001)
             {
@@ -1775,11 +1830,11 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             }
 
             // Binder et al. tangent-plane jittered + cascade-dithered SHARC lookup (eliminates discrete cell & cascade boundaries!)
-            float2 sharcJit = float2(rand01(rngSeed) - 0.5, rand01(rngSeed) - 0.5) * max(0.08, hitDist * 0.025);
+            float2 sharcJit = (ignBlue2d(px + 11u, py + 23u, frameIdx) - float2(0.5, 0.5)) * max(0.04, hitDist * 0.012);
             float3 jitteredWorldPos = hitPos + tangent * sharcJit.x + bitangent * sharcJit.y;
-            uint primaryCell = hashCascadedSharcCell(jitteredWorldPos, nGeom, camEye, rand01(rngSeed) - 0.5);
+            uint primaryCell = hashCascadedSharcCell(jitteredWorldPos, nGeom, camEye, blueU.y - 0.5);
             float4 prevCache = gRadianceCache[primaryCell];
-            float3 sharcIrr = (prevCache.w > 0.5) ? lerp(giSampleIrr, prevCache.xyz, 0.42) : giSampleIrr;
+            float3 sharcIrr = (prevCache.w > 0.5) ? lerp(giSampleIrr, prevCache.xyz, 0.68) : giSampleIrr;
 
             // Spatiotemporal ReSTIR GI Reservoir reuse (`prevViewProj`, Ouyang et al. HPG 2021, M <= 12 cap for instant GI response!)
             float3 resolvedGiIrr = sharcIrr;
@@ -2368,10 +2423,11 @@ void csAaaaSvgfTemporalAndCinematicPost(
             }
 
             float sharpMirrorSuppress = smoothstep(0.032, 0.095, centerRough);
-            float kSpatial = (dx == 0 && dy == 0) ? 1.0 : (exp(-dist2 * 0.45) * sharpMirrorSuppress);
-            float wN = (centerFull.worldPosAndHit.w > 0.5) ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 28.0) : 1.0;
+            float spatialFalloff = lerp(0.55, 0.20, centerRough);
+            float kSpatial = (dx == 0 && dy == 0) ? 1.0 : (exp(-dist2 * spatialFalloff) * sharpMirrorSuppress);
+            float wN = (centerFull.worldPosAndHit.w > 0.5) ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 24.0) : 1.0;
             float wZ = exp(-abs(centerDepth - qDepth) / max(0.08 * centerDepth, 0.05));
-            float lumaPhi = lerp(1.4, 5.2, centerRough);
+            float lumaPhi = max(0.06, centerLuma * lerp(0.40, 1.25, centerRough) + 0.04);
             float wL = exp(-abs(centerLuma - qLuma) / lumaPhi);
             float w = kSpatial * wN * wZ * wL;
             sumW += w;
@@ -2402,10 +2458,10 @@ void csAaaaSvgfTemporalAndCinematicPost(
                 float3 mu = m1Ycc / 9.0;
                 float3 var = max(float3(0.0, 0.0, 0.0), m2Ycc / 9.0 - mu * mu);
                 float motionLen = length(motionPx);
-                float gamma = lerp(1.38, 0.85, clamp(motionLen * 0.15, 0.0, 1.0));
+                float gamma = lerp(1.65, 1.15, clamp(motionLen * 0.08, 0.0, 1.0));
                 float3 sigma = sqrt(var) * gamma + float3(0.015, 0.015, 0.015);
                 float3 clampedPrev = ycocgToRgbPost(clamp(rgbToYCoCgPost(prevSample.xyz), mu - sigma, mu + sigma));
-                float blendAlpha = lerp(0.13, 0.34, clamp(motionLen * 0.1, 0.0, 1.0));
+                float blendAlpha = lerp(0.08, 0.18, clamp(motionLen * 0.06, 0.0, 1.0));
                 resolvedHdr = lerp(clampedPrev, denoisedHdr, blendAlpha);
             }
         }

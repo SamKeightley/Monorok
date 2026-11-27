@@ -1497,9 +1497,19 @@ impl Engine {
                 raw_input.is_key_down(KeyCode::AltLeft) || raw_input.is_key_down(KeyCode::AltRight);
             let alt_enter = alt_held && raw_input.key_just_pressed(KeyCode::Enter);
 
+            #[cfg(feature = "backend-vulkan")]
+            let viewport_size = if visible {
+                let (sw, sh) = vk_gpu.swapchain_extent().unwrap_or((cw, ch));
+                (sw.max(64), sh.max(64))
+            } else {
+                (cw, ch)
+            };
+            #[cfg(not(feature = "backend-vulkan"))]
+            let viewport_size = (cw, ch);
+
             session.step_frame(
                 &raw_input,
-                (cw, ch),
+                viewport_size,
                 frames_rendered,
                 frame_nanos,
                 frame_dt,
@@ -1522,7 +1532,7 @@ impl Engine {
             {
                 let (rw, rh) = if visible {
                     let (sw, sh) = vk_gpu.swapchain_extent().unwrap_or((cw, ch));
-                    (sw.clamp(64, 3840), sh.clamp(64, 2160))
+                    (sw.max(64), sh.max(64))
                 } else if cw <= 1600 && ch <= 900 {
                     (cw.max(64), ch.max(64))
                 } else {
