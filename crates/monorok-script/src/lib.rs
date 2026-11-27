@@ -5,6 +5,7 @@
 //! hot-reload module state migration (`SCR-005`), crash-proof error policy (`SCR-006`), and
 //! capability-based sandboxing (`SCR-007`).
 
+pub mod bytecode;
 pub mod csharp_abi;
 pub mod dap;
 pub mod lexer;
@@ -12,6 +13,8 @@ pub mod polyglot;
 pub mod schema_toml;
 pub mod timers;
 pub mod vm;
+
+pub use bytecode::{BytecodeChunk, BytecodeOp, HostBuiltinId};
 
 pub use csharp_abi::{
     monorok_ai_find_path_next, monorok_anim_set_param, monorok_audio_play_sfx,
@@ -26,7 +29,7 @@ pub use dap::{DapDebugSession, DapPauseSnapshot, DapStackFrame, DapStepMode, Dap
 pub use polyglot::{CSharpHostBridge, FfiEntity, FfiVec3};
 pub use schema_toml::parse_engine_schema_toml;
 pub use timers::{ScheduledScriptTimer, ScriptTimerScheduler};
-pub use vm::{compile_luau_script, CompiledLuauScript, LuauValue, LuauVm};
+pub use vm::{compile_luau_script, CompiledLuauScript, LuauTable, LuauValue, LuauVm};
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -761,5 +764,43 @@ end";
         let n = client.read(&mut resp_buf).unwrap();
         let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
         assert!(resp_str.contains("\"verified\":true"));
+    }
+
+    #[test]
+    fn register_bytecode_vm_and_hybrid_luau_table_execute_hot_loops_cleanly() {
+        use monorok_input::{ActionMap, RawInputState};
+
+        let mut world = World::new();
+        let input = ActionMap::new().sample_frame(&RawInputState::new(), 0);
+        let mut vm = LuauVm::new(SandboxPolicy::default());
+        let src = r"
+            function add_scaled(a, b)
+                return a * 2 + b
+            end
+
+            function run_bytecode_bench(n)
+                local arr = { 1, 2, 3, 4 }
+                for idx = 5, n do
+                    arr[idx] = add_scaled(arr[idx - 1], 1)
+                end
+                arr.tag = 'ok'
+                state.arr_len = #arr
+                return arr[n]
+            end
+        ";
+        vm.load_or_reload("bytecode_hot.luau", src, &mut world, &input)
+            .unwrap();
+        let out = vm
+            .call(
+                "run_bytecode_bench",
+                &[LuauValue::Number(8.0)],
+                &mut world,
+                &input,
+            )
+            .unwrap();
+        // arr[4]=4 -> arr[5]=9 -> arr[6]=19 -> arr[7]=39 -> arr[8]=79, and `#arr` is O(1) = 8!
+        assert_eq!(out, LuauValue::Number(79.0));
+        assert_eq!(vm.state_var("arr_len"), LuauValue::Number(8.0));
+        assert!(vm.bytecode_function_op_count("run_bytecode_bench").unwrap() > 0);
     }
 }

@@ -42,12 +42,11 @@ pub use vehicle::{
     VehicleConstraint, VehicleControlInput, VehicleDriveMode, WheelSettings, WheelState,
 };
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use monorok_core::{Arena, Fnv64Hasher, GenerationId, JobPool, Quat, Vec2, Vec3};
 
 use dynamics6dof::{
-    apply_manifold_warmstart, solve_6dof_contact_impulse, solve_6dof_position_ngs, solve_joint_pair,
+    apply_manifold_warmstart, solve_6dof_contact_impulse, solve_6dof_position_ngs,
+    solve_joint_pair, solve_joint_position_ngs,
 };
 use narrowphase::{cast_ray_oriented_shape, collide_oriented_shapes, compute_world_aabb};
 
@@ -406,14 +405,24 @@ pub struct PhysicsWorld {
     static_bvh_rebuilds: u64,
     island_builder: IslandBuilder,
     last_island_count: u32,
+    bvh_entries_scratch: Vec<(BodyHandle, Aabb)>,
+    dynamic_handles_scratch: Vec<BodyHandle>,
     pairs_scratch: Vec<(BodyHandle, BodyHandle)>,
-    warm_cache: BTreeMap<(BodyHandle, BodyHandle), CachedManifold>,
-    joints: Vec<DistanceJoint>,
+    warm_cache: Vec<((BodyHandle, BodyHandle), CachedManifold)>,
+    warm_cache_next: Vec<((BodyHandle, BodyHandle), CachedManifold)>,
     constraints: Vec<JointConstraint>,
     handles_scratch: Vec<BodyHandle>,
     manifolds_scratch: Vec<ContactManifold>,
-    prev_contacts: BTreeSet<(BodyHandle, BodyHandle)>,
-    curr_contacts: BTreeSet<(BodyHandle, BodyHandle)>,
+    resolved_pen_scratch: Vec<[f32; 4]>,
+    solver_bodies_scratch: Vec<RigidBodyState>,
+    solver_handles_scratch: Vec<BodyHandle>,
+    par_manifolds_scratch: Vec<(usize, ContactManifold, usize, usize)>,
+    par_joints_scratch: Vec<(usize, usize, usize)>,
+    par_island_ranges: Vec<(usize, usize, usize, usize, usize, usize, usize)>,
+    solver_slot_map: Vec<u32>,
+    solver_slot_gen: Vec<u32>,
+    prev_contacts: Vec<(BodyHandle, BodyHandle)>,
+    curr_contacts: Vec<(BodyHandle, BodyHandle)>,
     events: Vec<CollisionEvent>,
 }
 
@@ -448,14 +457,24 @@ impl PhysicsWorld {
             static_bvh_rebuilds: 0,
             island_builder: IslandBuilder::new(),
             last_island_count: 0,
+            bvh_entries_scratch: Vec::with_capacity(128),
+            dynamic_handles_scratch: Vec::with_capacity(64),
             pairs_scratch: Vec::with_capacity(128),
-            warm_cache: BTreeMap::new(),
-            joints: Vec::new(),
+            warm_cache: Vec::with_capacity(64),
+            warm_cache_next: Vec::with_capacity(64),
             constraints: Vec::new(),
             handles_scratch: Vec::with_capacity(64),
             manifolds_scratch: Vec::with_capacity(64),
-            prev_contacts: BTreeSet::new(),
-            curr_contacts: BTreeSet::new(),
+            resolved_pen_scratch: Vec::with_capacity(64),
+            solver_bodies_scratch: Vec::with_capacity(64),
+            solver_handles_scratch: Vec::with_capacity(64),
+            par_manifolds_scratch: Vec::with_capacity(64),
+            par_joints_scratch: Vec::with_capacity(32),
+            par_island_ranges: Vec::with_capacity(16),
+            solver_slot_map: Vec::new(),
+            solver_slot_gen: Vec::new(),
+            prev_contacts: Vec::with_capacity(64),
+            curr_contacts: Vec::with_capacity(64),
             events: Vec::new(),
         }
     }
@@ -612,25 +631,56 @@ impl PhysicsWorld {
         match (shape_a, shape_b) {
             (ColliderShape::Compound { compound_id }, other) => {
                 let comp = self.compounds.get(compound_id as usize)?;
-                let mut best: Option<NarrowphaseManifold> = None;
-                let mut max_p = 0.0_f32;
+                let mut merged: Option<NarrowphaseManifold> = None;
+                let mut normal_accum = Vec3::ZERO;
                 for child in &comp.children {
                     let cp = pos_a + rot_a * child.local_position;
                     let cr = (rot_a * child.local_rotation).normalize();
                     if let Some(m) =
                         self.collide_shapes_full(child.shape, cp, cr, other, pos_b, rot_b)
                     {
-                        let p = m.penetrations[..m.point_count]
+                        let child_max_p = m.penetrations[..m.point_count]
                             .iter()
                             .copied()
                             .fold(0.0_f32, f32::max);
-                        if p > max_p {
-                            max_p = p;
-                            best = Some(m);
+                        normal_accum += m.normal * child_max_p.max(0.001);
+                        if let Some(ref mut acc) = merged {
+                            for k in 0..m.point_count {
+                                let pt = m.points[k];
+                                let pen = m.penetrations[k];
+                                let dup = (0..acc.point_count)
+                                    .any(|i| (acc.points[i] - pt).length_sq() < 0.0025);
+                                if dup {
+                                    continue;
+                                }
+                                if acc.point_count < 4 {
+                                    let slot = acc.point_count;
+                                    acc.points[slot] = pt;
+                                    acc.penetrations[slot] = pen;
+                                    acc.point_count += 1;
+                                } else if let Some((min_idx, &min_pen)) = acc.penetrations[..4]
+                                    .iter()
+                                    .enumerate()
+                                    .min_by(|(_, x), (_, y)| x.total_cmp(y))
+                                {
+                                    if pen > min_pen {
+                                        acc.points[min_idx] = pt;
+                                        acc.penetrations[min_idx] = pen;
+                                    }
+                                }
+                            }
+                        } else {
+                            merged = Some(m);
                         }
                     }
                 }
-                best
+                if let Some(ref mut acc) = merged {
+                    let n = normal_accum.normalize_or_zero();
+                    if n != Vec3::ZERO {
+                        acc.normal = n;
+                    }
+                }
+                merged
             }
             (other, ColliderShape::Compound { compound_id }) => self
                 .collide_shapes_full(
@@ -656,28 +706,32 @@ impl PhysicsWorld {
         }
     }
 
-    /// Updates Jolt's Dual `BroadPhase` (`NonMoving` static BVH rebuilt ONLY when static geometry
-    /// changes; `Moving` dynamic BVH rebuilt over active/moving bodies).
+    /// Updates Dual `BroadPhase` (`NonMoving` static BVH rebuilt ONLY when static geometry
+    /// changes; `Moving` dynamic BVH incrementally refit against fat AABBs without reallocating).
     pub fn rebuild_broadphase(&mut self) {
         if self.non_moving_dirty {
-            let static_entries: Vec<(BodyHandle, Aabb)> = self
-                .bodies
-                .iter()
-                .filter(|(_, b)| b.inv_mass == 0.0)
-                .map(|(h, b)| (h, self.body_world_aabb(b).expanded(0.02)))
-                .collect();
-            self.non_moving_broadphase.rebuild(static_entries);
+            self.bvh_entries_scratch.clear();
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass == 0.0 {
+                    self.bvh_entries_scratch
+                        .push((h, self.body_world_aabb(b).expanded(0.02)));
+                }
+            }
+            self.non_moving_broadphase
+                .rebuild(self.bvh_entries_scratch.drain(..));
             self.non_moving_dirty = false;
             self.static_bvh_rebuilds += 1;
         }
         if self.moving_dirty {
-            let moving_entries: Vec<(BodyHandle, Aabb)> = self
-                .bodies
-                .iter()
-                .filter(|(_, b)| b.inv_mass > 0.0)
-                .map(|(h, b)| (h, self.body_world_aabb(b).expanded(0.02)))
-                .collect();
-            self.moving_broadphase.rebuild(moving_entries);
+            self.bvh_entries_scratch.clear();
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass > 0.0 {
+                    self.bvh_entries_scratch
+                        .push((h, self.body_world_aabb(b).expanded(0.02)));
+                }
+            }
+            self.moving_broadphase
+                .update_or_rebuild(&self.bvh_entries_scratch);
             self.moving_dirty = false;
         }
     }
@@ -741,7 +795,16 @@ impl PhysicsWorld {
     }
 
     pub fn add_distance_joint(&mut self, joint: DistanceJoint) {
-        self.joints.push(joint);
+        let d = joint.target_distance.max(0.0);
+        self.constraints.push(JointConstraint::Distance {
+            body_a: joint.body_a,
+            body_b: joint.body_b,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            min_distance: d,
+            max_distance: d,
+            stiffness: joint.stiffness,
+        });
     }
 
     pub fn add_joint_constraint(&mut self, constraint: JointConstraint) {
@@ -858,7 +921,94 @@ impl PhysicsWorld {
         self.cast_ray_filtered(origin, direction, max_distance, SpatialQueryFilter::DEFAULT)
     }
 
-    /// Filtered BVH-accelerated oriented raycast (`PHY-006`).
+    #[inline]
+    fn visit_broadphase_ray<F: FnMut(BodyHandle, &RigidBodyState)>(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_distance: f32,
+        mut visitor: F,
+    ) {
+        if self.non_moving_dirty {
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass == 0.0 {
+                    visitor(h, b);
+                }
+            }
+        } else {
+            self.non_moving_broadphase
+                .visit_ray(origin, dir, max_distance, |h| {
+                    if let Some(b) = self.bodies.get(h) {
+                        visitor(h, b);
+                    }
+                });
+        }
+        if self.moving_dirty {
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass > 0.0 {
+                    visitor(h, b);
+                }
+            }
+        } else {
+            self.moving_broadphase
+                .visit_ray(origin, dir, max_distance, |h| {
+                    if let Some(b) = self.bodies.get(h) {
+                        visitor(h, b);
+                    }
+                });
+        }
+    }
+
+    #[inline]
+    fn visit_broadphase_swept<F: FnMut(BodyHandle, &RigidBodyState)>(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        query_extents: Vec3,
+        max_distance: f32,
+        mut visitor: F,
+    ) {
+        if self.non_moving_dirty {
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass == 0.0 {
+                    visitor(h, b);
+                }
+            }
+        } else {
+            self.non_moving_broadphase.visit_swept_aabb(
+                origin,
+                dir,
+                query_extents,
+                max_distance,
+                |h| {
+                    if let Some(b) = self.bodies.get(h) {
+                        visitor(h, b);
+                    }
+                },
+            );
+        }
+        if self.moving_dirty {
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass > 0.0 {
+                    visitor(h, b);
+                }
+            }
+        } else {
+            self.moving_broadphase.visit_swept_aabb(
+                origin,
+                dir,
+                query_extents,
+                max_distance,
+                |h| {
+                    if let Some(b) = self.bodies.get(h) {
+                        visitor(h, b);
+                    }
+                },
+            );
+        }
+    }
+
+    /// Filtered zero-allocation BVH-accelerated oriented raycast (`PHY-006`, `GEN-008`).
     #[must_use]
     pub fn cast_ray_filtered(
         &self,
@@ -874,7 +1024,7 @@ impl PhysicsWorld {
         let mut closest: Option<RayHit> = None;
         let mut best_dist = max_distance;
 
-        let mut test_handle = |handle: BodyHandle, body: &RigidBodyState| {
+        self.visit_broadphase_ray(origin, dir, max_distance, |handle, body| {
             if !filter.matches(handle, body.layers) {
                 return;
             }
@@ -886,7 +1036,12 @@ impl PhysicsWorld {
                 body.position,
                 body.orientation,
             ) {
-                if dist <= best_dist {
+                if dist < best_dist
+                    || ((dist - best_dist).abs() <= 1e-6
+                        && closest.is_none_or(|c| {
+                            (handle.index, handle.generation) < (c.body.index, c.body.generation)
+                        }))
+                {
                     best_dist = dist;
                     closest = Some(RayHit {
                         body: handle,
@@ -896,29 +1051,7 @@ impl PhysicsWorld {
                     });
                 }
             }
-        };
-
-        if self.non_moving_dirty || self.moving_dirty {
-            for (handle, body) in self.bodies.iter() {
-                test_handle(handle, body);
-            }
-        } else {
-            let mut candidates = Vec::new();
-            self.non_moving_broadphase
-                .query_ray(origin, dir, max_distance, &mut candidates);
-            for h in &candidates {
-                if let Some(b) = self.bodies.get(*h) {
-                    test_handle(*h, b);
-                }
-            }
-            self.moving_broadphase
-                .query_ray(origin, dir, max_distance, &mut candidates);
-            for h in &candidates {
-                if let Some(b) = self.bodies.get(*h) {
-                    test_handle(*h, b);
-                }
-            }
-        }
+        });
         closest
     }
 
@@ -941,7 +1074,7 @@ impl PhysicsWorld {
         )
     }
 
-    /// Filtered convex shape-cast (`Box`, `Sphere`, `Capsule`) via Minkowski sum (`PHY-006`).
+    /// Filtered BVH-accelerated convex shape-cast (`Box`, `Sphere`, `Capsule`) via Minkowski sum (`PHY-006`).
     #[must_use]
     pub fn cast_shape_filtered(
         &self,
@@ -959,9 +1092,9 @@ impl PhysicsWorld {
         let mut closest: Option<RayHit> = None;
         let mut best_dist = max_distance;
 
-        for (handle, body) in self.bodies.iter() {
+        self.visit_broadphase_swept(origin, dir, query_ext, max_distance, |handle, body| {
             if !filter.matches(handle, body.layers) {
-                continue;
+                return;
             }
             let candidate = if let (
                 ColliderShape::Sphere { radius: r },
@@ -988,9 +1121,10 @@ impl PhysicsWorld {
                     min: target_aabb.min - query_ext,
                     max: target_aabb.max + query_ext,
                 };
-                expanded.cast_ray(origin, dir, best_dist).map(|(t, n)| {
-                    if matches!(body.shape, ColliderShape::Box { .. }) {
-                        cast_ray_oriented_shape(
+                expanded
+                    .cast_ray(origin, dir, best_dist)
+                    .and_then(|(t, n)| match body.shape {
+                        ColliderShape::Box { .. } => cast_ray_oriented_shape(
                             origin,
                             dir,
                             best_dist + query_ext.length(),
@@ -1002,12 +1136,19 @@ impl PhysicsWorld {
                             &self.convex_hulls,
                             &self.trimeshes,
                             &self.heightfields,
-                        )
-                        .unwrap_or((t, n))
-                    } else {
-                        (t, n)
-                    }
-                })
+                        ),
+                        ColliderShape::TriMesh { .. } | ColliderShape::HeightField { .. } => self
+                            .cast_ray_shape_full(
+                                origin,
+                                dir,
+                                best_dist + query_ext.y,
+                                body.shape,
+                                body.position,
+                                body.orientation,
+                            )
+                            .map(|(tm_t, tm_n)| ((tm_t - query_ext.y).max(0.0), tm_n)),
+                        _ => Some((t, n)),
+                    })
             };
             if let Some((dist, normal)) = candidate {
                 if dist <= best_dist {
@@ -1020,17 +1161,20 @@ impl PhysicsWorld {
                     });
                 }
             }
-        }
+        });
         closest
     }
 
-    /// Returns all collider handles containing `point` matching `filter` (`PHY-006`).
-    #[must_use]
-    pub fn point_intersections(&self, point: Vec3, filter: SpatialQueryFilter) -> Vec<BodyHandle> {
-        let mut hits = Vec::new();
-        for (handle, body) in self.bodies.iter() {
+    /// Zero-allocation visitor over all collider handles containing `point` matching `filter` (`PHY-006`).
+    pub fn visit_point_intersections(
+        &self,
+        point: Vec3,
+        filter: SpatialQueryFilter,
+        mut visitor: impl FnMut(BodyHandle),
+    ) {
+        let mut test_body = |handle: BodyHandle, body: &RigidBodyState| {
             if !filter.matches(handle, body.layers) {
-                continue;
+                return;
             }
             let inside = match body.shape {
                 ColliderShape::Sphere { radius } => {
@@ -1042,13 +1186,104 @@ impl PhysicsWorld {
                         && lp.y.abs() <= half_extents.y
                         && lp.z.abs() <= half_extents.z
                 }
+                ColliderShape::Capsule {
+                    half_height,
+                    radius,
+                } => {
+                    let lp = body.orientation.conjugate() * (point - body.position);
+                    let clamped_y = lp.y.clamp(-half_height, half_height);
+                    (lp - Vec3::new(0.0, clamped_y, 0.0)).length_sq() <= radius * radius
+                }
+                ColliderShape::Cylinder {
+                    half_height,
+                    radius,
+                } => {
+                    let lp = body.orientation.conjugate() * (point - body.position);
+                    lp.y.abs() <= half_height && (lp.x * lp.x + lp.z * lp.z) <= radius * radius
+                }
                 _ => self.body_world_aabb(body).contains_point(point),
             };
             if inside {
-                hits.push(handle);
+                visitor(handle);
             }
+        };
+
+        if self.non_moving_dirty {
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass == 0.0 {
+                    test_body(h, b);
+                }
+            }
+        } else {
+            self.non_moving_broadphase.visit_point(point, |h| {
+                if let Some(b) = self.bodies.get(h) {
+                    test_body(h, b);
+                }
+            });
         }
+        if self.moving_dirty {
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass > 0.0 {
+                    test_body(h, b);
+                }
+            }
+        } else {
+            self.moving_broadphase.visit_point(point, |h| {
+                if let Some(b) = self.bodies.get(h) {
+                    test_body(h, b);
+                }
+            });
+        }
+    }
+
+    /// Returns all collider handles containing `point` matching `filter` via BVH point traversal (`PHY-006`).
+    #[must_use]
+    pub fn point_intersections(&self, point: Vec3, filter: SpatialQueryFilter) -> Vec<BodyHandle> {
+        let mut hits = Vec::new();
+        self.visit_point_intersections(point, filter, |h| hits.push(h));
+        hits.sort_by_key(|h| (h.index, h.generation));
+        hits.dedup();
         hits
+    }
+
+    /// Zero-allocation visitor over all collider handles overlapping `query_aabb` matching `filter` (`PHY-006`).
+    pub fn visit_aabb_intersections(
+        &self,
+        query_aabb: Aabb,
+        filter: SpatialQueryFilter,
+        mut visitor: impl FnMut(BodyHandle),
+    ) {
+        let mut test_body = |h: BodyHandle, b: &RigidBodyState| {
+            if filter.matches(h, b.layers) && self.body_world_aabb(b).intersects(&query_aabb) {
+                visitor(h);
+            }
+        };
+        if self.non_moving_dirty {
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass == 0.0 {
+                    test_body(h, b);
+                }
+            }
+        } else {
+            self.non_moving_broadphase.visit_aabb(query_aabb, |h| {
+                if let Some(b) = self.bodies.get(h) {
+                    test_body(h, b);
+                }
+            });
+        }
+        if self.moving_dirty {
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass > 0.0 {
+                    test_body(h, b);
+                }
+            }
+        } else {
+            self.moving_broadphase.visit_aabb(query_aabb, |h| {
+                if let Some(b) = self.bodies.get(h) {
+                    test_body(h, b);
+                }
+            });
+        }
     }
 
     /// Returns all collider handles overlapping `query_aabb` matching `filter` (`PHY-006`).
@@ -1058,32 +1293,10 @@ impl PhysicsWorld {
         query_aabb: Aabb,
         filter: SpatialQueryFilter,
     ) -> Vec<BodyHandle> {
-        if !self.non_moving_dirty && !self.moving_dirty {
-            let mut raw = Vec::new();
-            let mut mov = Vec::new();
-            self.non_moving_broadphase.query_aabb(query_aabb, &mut raw);
-            self.moving_broadphase.query_aabb(query_aabb, &mut mov);
-            raw.extend(mov);
-            raw.sort_by_key(|h| (h.index, h.generation));
-            raw.dedup();
-            return raw
-                .into_iter()
-                .filter(|&h| {
-                    self.bodies.get(h).is_some_and(|b| {
-                        filter.matches(h, b.layers)
-                            && self.body_world_aabb(b).intersects(&query_aabb)
-                    })
-                })
-                .collect();
-        }
         let mut hits = Vec::new();
-        for (handle, body) in self.bodies.iter() {
-            if filter.matches(handle, body.layers)
-                && self.body_world_aabb(body).intersects(&query_aabb)
-            {
-                hits.push(handle);
-            }
-        }
+        self.visit_aabb_intersections(query_aabb, filter, |h| hits.push(h));
+        hits.sort_by_key(|h| (h.index, h.generation));
+        hits.dedup();
         hits
     }
 
@@ -1156,7 +1369,7 @@ impl PhysicsWorld {
                 continue;
             };
 
-            self.curr_contacts.insert((ha, hb));
+            self.curr_contacts.push((ha, hb));
             if a.is_sensor || b.is_sensor || (a.sleeping && b.sleeping) {
                 continue;
             }
@@ -1176,7 +1389,17 @@ impl PhysicsWorld {
             let mut normal_impulses = [0.0_f32; 4];
             let mut tangent_impulses = [Vec2::ZERO; 4];
             let mut restitution_bias = [0.0_f32; 4];
-            let cached = self.warm_cache.get(&(ha, hb)).copied();
+            let cached = self
+                .warm_cache
+                .binary_search_by(|(k, _)| {
+                    k.0.index
+                        .cmp(&ha.index)
+                        .then_with(|| k.0.generation.cmp(&ha.generation))
+                        .then_with(|| k.1.index.cmp(&hb.index))
+                        .then_with(|| k.1.generation.cmp(&hb.generation))
+                })
+                .ok()
+                .map(|idx| self.warm_cache[idx].1);
 
             for k in 0..np.point_count {
                 let pt = np.points[k];
@@ -1232,242 +1455,463 @@ impl PhysicsWorld {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn build_current_islands(&mut self) -> Vec<SimulationIsland> {
-        let dynamic_handles: Vec<BodyHandle> = self
-            .handles_scratch
-            .iter()
-            .copied()
-            .filter(|&h| self.bodies.get(h).is_some_and(|b| b.inv_mass > 0.0))
-            .collect();
+    fn refresh_islands_in_place(&mut self) -> usize {
+        self.dynamic_handles_scratch.clear();
+        for &h in &self.handles_scratch {
+            if self.bodies.get(h).is_some_and(|b| b.inv_mass > 0.0) {
+                self.dynamic_handles_scratch.push(h);
+            }
+        }
         let bodies_ref = &self.bodies;
-        let islands = self.island_builder.build_islands(
-            &dynamic_handles,
+        let islands = self.island_builder.build_islands_in_place(
+            &self.dynamic_handles_scratch,
             |h| bodies_ref.get(h).is_some_and(|b| b.inv_mass > 0.0),
             &self.manifolds_scratch,
             &self.constraints,
-            &self.joints,
         );
         self.last_island_count = islands.len() as u32;
-        islands
+        islands.len()
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        clippy::too_many_arguments,
-        clippy::type_complexity
-    )]
-    fn solve_single_island_on_local_map(
-        island: &SimulationIsland,
-        mut local_bodies: BTreeMap<(u32, u32), RigidBodyState>,
-        mut local_manifolds: Vec<(usize, ContactManifold)>,
+    #[inline]
+    fn solve_pair_indices_mut(
+        bodies: &mut [RigidBodyState],
+        idx_a: usize,
+        idx_b: usize,
+    ) -> Option<(&mut RigidBodyState, &mut RigidBodyState)> {
+        if idx_a == idx_b || idx_a >= bodies.len() || idx_b >= bodies.len() {
+            return None;
+        }
+        if idx_a < idx_b {
+            let (left, right) = bodies.split_at_mut(idx_b);
+            Some((&mut left[idx_a], &mut right[0]))
+        } else {
+            let (left, right) = bodies.split_at_mut(idx_a);
+            Some((&mut right[0], &mut left[idx_b]))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_island_flat_arrays(
+        bodies: &mut [RigidBodyState],
+        manifolds: &mut [(usize, ContactManifold, usize, usize)],
+        resolved_pens: &mut [[f32; 4]],
+        joint_links: &[(usize, usize, usize)],
         constraints: &[JointConstraint],
-        joints: &[DistanceJoint],
         solver_iterations: usize,
         position_iterations: usize,
         sub_dt: f32,
-    ) -> (
-        BTreeMap<(u32, u32), RigidBodyState>,
-        Vec<(usize, ContactManifold)>,
     ) {
         for _ in 0..solver_iterations {
-            for (_, m) in &mut local_manifolds {
-                if m.body_a == m.body_b {
-                    continue;
-                }
-                let ka = (m.body_a.index, m.body_a.generation);
-                let kb = (m.body_b.index, m.body_b.generation);
-                let (Some(mut a), Some(mut b)) = (
-                    local_bodies.get(&ka).copied(),
-                    local_bodies.get(&kb).copied(),
-                ) else {
-                    continue;
-                };
-                solve_6dof_contact_impulse(m, &mut a, &mut b);
-                if a.inv_mass > 0.0 {
-                    local_bodies.insert(ka, a);
-                }
-                if b.inv_mass > 0.0 {
-                    local_bodies.insert(kb, b);
+            for &mut (_, ref mut m, ia, ib) in manifolds.iter_mut() {
+                if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
+                    solve_6dof_contact_impulse(m, a, b);
                 }
             }
-            for &c_idx in &island.constraint_indices {
+            for &(c_idx, ia, ib) in joint_links {
                 let joint = constraints[c_idx];
-                let (ha, hb) = joint.bodies();
-                if ha == hb {
-                    continue;
-                }
-                let ka = (ha.index, ha.generation);
-                let kb = (hb.index, hb.generation);
-                let (Some(mut a), Some(mut b)) = (
-                    local_bodies.get(&ka).copied(),
-                    local_bodies.get(&kb).copied(),
-                ) else {
-                    continue;
-                };
-                solve_joint_pair(&joint, &mut a, &mut b, sub_dt);
-                if a.inv_mass > 0.0 {
-                    local_bodies.insert(ka, a);
-                }
-                if b.inv_mass > 0.0 {
-                    local_bodies.insert(kb, b);
+                if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
+                    solve_joint_pair(&joint, a, b, sub_dt);
                 }
             }
         }
 
         let pos_iters = position_iterations.max(1);
-        let mut resolved_pen = vec![0.0_f32; local_manifolds.len()];
         for _ in 0..pos_iters {
-            for (mi_local, (_, m)) in local_manifolds.iter().enumerate() {
-                let ka = (m.body_a.index, m.body_a.generation);
-                let kb = (m.body_b.index, m.body_b.generation);
-                let (Some(mut a), Some(mut b)) = (
-                    local_bodies.get(&ka).copied(),
-                    local_bodies.get(&kb).copied(),
-                ) else {
-                    continue;
-                };
-                solve_6dof_position_ngs(m, &mut resolved_pen[mi_local], &mut a, &mut b, 0.45);
-                if a.inv_mass > 0.0 {
-                    local_bodies.insert(ka, a);
-                }
-                if b.inv_mass > 0.0 {
-                    local_bodies.insert(kb, b);
+            for (mi_local, &(_, ref m, ia, ib)) in manifolds.iter().enumerate() {
+                if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
+                    solve_6dof_position_ngs(m, &mut resolved_pens[mi_local], a, b, 0.45);
                 }
             }
-            for &j_idx in &island.distance_joint_indices {
-                let j = joints[j_idx];
-                let ka = (j.body_a.index, j.body_a.generation);
-                let kb = (j.body_b.index, j.body_b.generation);
-                let (Some(mut a), Some(mut b)) = (
-                    local_bodies.get(&ka).copied(),
-                    local_bodies.get(&kb).copied(),
-                ) else {
-                    continue;
-                };
-                let inv_sum = a.inv_mass + b.inv_mass;
-                if inv_sum <= 0.0 {
-                    continue;
-                }
-                let delta = b.position - a.position;
-                let dist = delta.length();
-                if dist > 1e-6 {
-                    let n = delta / dist;
-                    let err = dist - j.target_distance;
-                    let corr = n * ((err / inv_sum) * j.stiffness.clamp(0.0, 1.0));
-                    if a.inv_mass > 0.0 {
-                        a.position += a.locked_axes.filter_linear(corr * a.inv_mass);
-                        local_bodies.insert(ka, a);
-                    }
-                    if b.inv_mass > 0.0 {
-                        b.position -= b.locked_axes.filter_linear(corr * b.inv_mass);
-                        local_bodies.insert(kb, b);
-                    }
+            for &(c_idx, ia, ib) in joint_links {
+                let joint = constraints[c_idx];
+                if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
+                    solve_joint_position_ngs(&joint, a, b);
                 }
             }
         }
-        (local_bodies, local_manifolds)
     }
 
     #[allow(clippy::too_many_lines, clippy::type_complexity)]
     fn solve_velocity_and_position_constraints(&mut self, sub_dt: f32, pool: Option<&JobPool>) {
-        let islands = self.build_current_islands();
+        let _ = self.refresh_islands_in_place();
         let solver_iters = self.solver_iterations;
         let pos_iters = self.position_iterations;
 
-        let gather_island_inputs = |isl: &SimulationIsland, world: &Self| {
-            let mut local_bodies: BTreeMap<(u32, u32), RigidBodyState> = BTreeMap::new();
-            for &h in &isl.dynamic_bodies {
-                if let Some(&b) = world.bodies.get(h) {
-                    local_bodies.insert((h.index, h.generation), b);
-                }
-            }
-            let mut local_manifolds = Vec::with_capacity(isl.manifold_indices.len());
-            for &m_idx in &isl.manifold_indices {
-                let m = world.manifolds_scratch[m_idx];
-                for h in [m.body_a, m.body_b] {
-                    if let Some(&b) = world.bodies.get(h) {
-                        local_bodies.entry((h.index, h.generation)).or_insert(b);
-                    }
-                }
-                local_manifolds.push((m_idx, m));
-            }
-            for &c_idx in &isl.constraint_indices {
-                let (ha, hb) = world.constraints[c_idx].bodies();
-                for h in [ha, hb] {
-                    if let Some(&b) = world.bodies.get(h) {
-                        local_bodies.entry((h.index, h.generation)).or_insert(b);
-                    }
-                }
-            }
-            for &j_idx in &isl.distance_joint_indices {
-                let dj = world.joints[j_idx];
-                for h in [dj.body_a, dj.body_b] {
-                    if let Some(&b) = world.bodies.get(h) {
-                        local_bodies.entry((h.index, h.generation)).or_insert(b);
-                    }
-                }
-            }
-            (local_bodies, local_manifolds)
-        };
-
-        let results: Vec<(
-            BTreeMap<(u32, u32), RigidBodyState>,
-            Vec<(usize, ContactManifold)>,
-        )> = if let Some(job_pool) = pool {
-            let inputs: Vec<_> = islands
+        if let Some(job_pool) = pool {
+            // Zero-steady-state-allocation parallel `JobPool` island solver packing all islands
+            // contiguously into pre-allocated scratch buffers and splitting disjoint `&mut` slices (`GEN-008`, `DET-004`)!
+            let max_slot = self
+                .handles_scratch
                 .iter()
-                .map(|isl| (isl.clone(), gather_island_inputs(isl, self)))
-                .collect();
-            let constraints_ref = &self.constraints;
-            let joints_ref = &self.joints;
-            job_pool.parallel_map_deterministic(&inputs, 1, |_i, (isl, (lb, lm))| {
-                Self::solve_single_island_on_local_map(
-                    isl,
-                    lb.clone(),
-                    lm.clone(),
+                .map(|h| h.index as usize)
+                .max()
+                .unwrap_or(0);
+            if self.solver_slot_map.len() <= max_slot {
+                self.solver_slot_map.resize(max_slot + 1, u32::MAX);
+                self.solver_slot_gen.resize(max_slot + 1, 0);
+            }
+
+            self.solver_bodies_scratch.clear();
+            self.solver_handles_scratch.clear();
+            self.par_manifolds_scratch.clear();
+            self.par_joints_scratch.clear();
+            self.par_island_ranges.clear();
+
+            {
+                let bodies_ref = &self.bodies;
+                let manifolds_ref = &self.manifolds_scratch;
+                let constraints_ref = &self.constraints;
+                let islands_slice = self.island_builder.build_islands_in_place(
+                    &self.dynamic_handles_scratch,
+                    |h| bodies_ref.get(h).is_some_and(|b| b.inv_mass > 0.0),
+                    manifolds_ref,
                     constraints_ref,
-                    joints_ref,
-                    solver_iters,
-                    pos_iters,
-                    sub_dt,
-                )
-            })
-        } else {
-            islands
-                .iter()
-                .map(|isl| {
-                    let (lb, lm) = gather_island_inputs(isl, self);
-                    Self::solve_single_island_on_local_map(
-                        isl,
-                        lb,
-                        lm,
-                        &self.constraints,
-                        &self.joints,
-                        solver_iters,
-                        pos_iters,
-                        sub_dt,
-                    )
-                })
-                .collect()
-        };
+                );
 
-        // Deterministically commit solved island bodies & manifolds in canonical island order (`DET-004`).
-        for (isl, (solved_bodies, solved_manifolds)) in islands.iter().zip(results) {
-            for &h in &isl.dynamic_bodies {
-                if let Some(&updated) = solved_bodies.get(&(h.index, h.generation)) {
+                for isl in islands_slice {
+                    let b_start = self.solver_bodies_scratch.len();
+                    let m_start = self.par_manifolds_scratch.len();
+                    let j_start = self.par_joints_scratch.len();
+                    let dyn_count = isl.dynamic_bodies.len();
+
+                    let mut ensure_local = |h: BodyHandle,
+                                            sb: &mut Vec<RigidBodyState>,
+                                            sh: &mut Vec<BodyHandle>|
+                     -> Option<usize> {
+                        let s = h.index as usize;
+                        if s < self.solver_slot_map.len()
+                            && self.solver_slot_gen[s] == h.generation
+                            && self.solver_slot_map[s] != u32::MAX
+                        {
+                            return Some(self.solver_slot_map[s] as usize);
+                        }
+                        let b = *bodies_ref.get(h)?;
+                        let local_idx = sb.len() - b_start;
+                        sb.push(b);
+                        sh.push(h);
+                        if s < self.solver_slot_map.len() {
+                            self.solver_slot_map[s] = local_idx as u32;
+                            self.solver_slot_gen[s] = h.generation;
+                        }
+                        Some(local_idx)
+                    };
+
+                    for &h in &isl.dynamic_bodies {
+                        let _ = ensure_local(
+                            h,
+                            &mut self.solver_bodies_scratch,
+                            &mut self.solver_handles_scratch,
+                        );
+                    }
+                    for &m_idx in &isl.manifold_indices {
+                        let m = manifolds_ref[m_idx];
+                        let ia = ensure_local(
+                            m.body_a,
+                            &mut self.solver_bodies_scratch,
+                            &mut self.solver_handles_scratch,
+                        );
+                        let ib = ensure_local(
+                            m.body_b,
+                            &mut self.solver_bodies_scratch,
+                            &mut self.solver_handles_scratch,
+                        );
+                        if let (Some(ia), Some(ib)) = (ia, ib) {
+                            self.par_manifolds_scratch.push((m_idx, m, ia, ib));
+                        }
+                    }
+                    for &c_idx in &isl.constraint_indices {
+                        let (ha, hb) = constraints_ref[c_idx].bodies();
+                        let ia = ensure_local(
+                            ha,
+                            &mut self.solver_bodies_scratch,
+                            &mut self.solver_handles_scratch,
+                        );
+                        let ib = ensure_local(
+                            hb,
+                            &mut self.solver_bodies_scratch,
+                            &mut self.solver_handles_scratch,
+                        );
+                        if let (Some(ia), Some(ib)) = (ia, ib) {
+                            self.par_joints_scratch.push((c_idx, ia, ib));
+                        }
+                    }
+
+                    let b_end = self.solver_bodies_scratch.len();
+                    for &h in &self.solver_handles_scratch[b_start..b_end] {
+                        let s = h.index as usize;
+                        if s < self.solver_slot_map.len() {
+                            self.solver_slot_map[s] = u32::MAX;
+                        }
+                    }
+                    let m_len = self.par_manifolds_scratch.len() - m_start;
+                    let j_len = self.par_joints_scratch.len() - j_start;
+                    self.par_island_ranges.push((
+                        b_start,
+                        b_end - b_start,
+                        dyn_count,
+                        m_start,
+                        m_len,
+                        j_start,
+                        j_len,
+                    ));
+                }
+            }
+
+            self.resolved_pen_scratch.clear();
+            self.resolved_pen_scratch
+                .resize(self.par_manifolds_scratch.len(), [0.0; 4]);
+
+            // Partition contiguous scratch buffers into disjoint `&mut` island tasks and solve concurrently!
+            {
+                let constraints_ref = &self.constraints;
+                let joints_all = &self.par_joints_scratch;
+                let mut rem_bodies = self.solver_bodies_scratch.as_mut_slice();
+                let mut rem_mans = self.par_manifolds_scratch.as_mut_slice();
+                let mut rem_pens = self.resolved_pen_scratch.as_mut_slice();
+
+                let mut island_slices = Vec::with_capacity(self.par_island_ranges.len());
+                for &(_, b_len, _, _, m_len, j_start, j_len) in &self.par_island_ranges {
+                    let (b_slice, b_rest) = rem_bodies.split_at_mut(b_len);
+                    let (m_slice, m_rest) = rem_mans.split_at_mut(m_len);
+                    let (p_slice, p_rest) = rem_pens.split_at_mut(m_len);
+                    rem_bodies = b_rest;
+                    rem_mans = m_rest;
+                    rem_pens = p_rest;
+                    island_slices.push(std::sync::Mutex::new(Some((
+                        b_slice,
+                        m_slice,
+                        p_slice,
+                        &joints_all[j_start..j_start + j_len],
+                    ))));
+                }
+
+                let worker_n = job_pool.worker_count().min(island_slices.len().max(1));
+                if worker_n <= 1 || island_slices.len() <= 1 {
+                    for slot in &island_slices {
+                        if let Some((bs, ms, ps, js)) = slot.lock().ok().and_then(|mut g| g.take())
+                        {
+                            Self::solve_island_flat_arrays(
+                                bs,
+                                ms,
+                                ps,
+                                js,
+                                constraints_ref,
+                                solver_iters,
+                                pos_iters,
+                                sub_dt,
+                            );
+                        }
+                    }
+                } else {
+                    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                    let slices_ref = &island_slices;
+                    std::thread::scope(|scope| {
+                        for _ in 0..worker_n {
+                            scope.spawn(|| loop {
+                                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= slices_ref.len() {
+                                    break;
+                                }
+                                if let Some((bs, ms, ps, js)) =
+                                    slices_ref[i].lock().ok().and_then(|mut g| g.take())
+                                {
+                                    Self::solve_island_flat_arrays(
+                                        bs,
+                                        ms,
+                                        ps,
+                                        js,
+                                        constraints_ref,
+                                        solver_iters,
+                                        pos_iters,
+                                        sub_dt,
+                                    );
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+
+            for &(b_start, _, dyn_count, _, _, _, _) in &self.par_island_ranges {
+                for local_i in 0..dyn_count {
+                    let h = self.solver_handles_scratch[b_start + local_i];
                     if let Some(slot) = self.bodies.get_mut(h) {
-                        *slot = updated;
+                        *slot = self.solver_bodies_scratch[b_start + local_i];
                     }
                 }
             }
-            for (m_idx, m) in solved_manifolds {
+            for &(m_idx, m, _, _) in &self.par_manifolds_scratch {
                 self.manifolds_scratch[m_idx] = m;
+            }
+        } else {
+            // Zero-steady-state-allocation sequential island solver over pre-allocated `Vec` buffers (`GEN-008`)!
+            let max_slot = self
+                .handles_scratch
+                .iter()
+                .map(|h| h.index as usize)
+                .max()
+                .unwrap_or(0);
+            if self.solver_slot_map.len() <= max_slot {
+                self.solver_slot_map.resize(max_slot + 1, u32::MAX);
+                self.solver_slot_gen.resize(max_slot + 1, 0);
+            }
+
+            let manifolds_len = self.manifolds_scratch.len();
+            self.resolved_pen_scratch.clear();
+            self.resolved_pen_scratch.resize(manifolds_len, [0.0; 4]);
+
+            let islands_slice = {
+                let bodies_ref = &self.bodies;
+                self.island_builder.build_islands_in_place(
+                    &self.dynamic_handles_scratch,
+                    |h| bodies_ref.get(h).is_some_and(|b| b.inv_mass > 0.0),
+                    &self.manifolds_scratch,
+                    &self.constraints,
+                )
+            };
+
+            for isl in islands_slice {
+                self.solver_bodies_scratch.clear();
+                self.solver_handles_scratch.clear();
+                let dyn_count = isl.dynamic_bodies.len();
+
+                {
+                    let bodies_ro = &self.bodies;
+                    let map_body = |h: BodyHandle,
+                                    sb: &mut Vec<RigidBodyState>,
+                                    sh: &mut Vec<BodyHandle>,
+                                    smap: &mut [u32],
+                                    sgen: &mut [u32]|
+                     -> Option<usize> {
+                        let s = h.index as usize;
+                        if s < smap.len() && sgen[s] == h.generation && smap[s] != u32::MAX {
+                            return Some(smap[s] as usize);
+                        }
+                        let b = *bodies_ro.get(h)?;
+                        let idx = sb.len();
+                        sb.push(b);
+                        sh.push(h);
+                        if s < smap.len() {
+                            smap[s] = idx as u32;
+                            sgen[s] = h.generation;
+                        }
+                        Some(idx)
+                    };
+
+                    for &h in &isl.dynamic_bodies {
+                        let _ = map_body(
+                            h,
+                            &mut self.solver_bodies_scratch,
+                            &mut self.solver_handles_scratch,
+                            &mut self.solver_slot_map,
+                            &mut self.solver_slot_gen,
+                        );
+                    }
+                    for &m_idx in &isl.manifold_indices {
+                        let m = self.manifolds_scratch[m_idx];
+                        let _ = map_body(
+                            m.body_a,
+                            &mut self.solver_bodies_scratch,
+                            &mut self.solver_handles_scratch,
+                            &mut self.solver_slot_map,
+                            &mut self.solver_slot_gen,
+                        );
+                        let _ = map_body(
+                            m.body_b,
+                            &mut self.solver_bodies_scratch,
+                            &mut self.solver_handles_scratch,
+                            &mut self.solver_slot_map,
+                            &mut self.solver_slot_gen,
+                        );
+                    }
+                    for &c_idx in &isl.constraint_indices {
+                        let (ha, hb) = self.constraints[c_idx].bodies();
+                        let _ = map_body(
+                            ha,
+                            &mut self.solver_bodies_scratch,
+                            &mut self.solver_handles_scratch,
+                            &mut self.solver_slot_map,
+                            &mut self.solver_slot_gen,
+                        );
+                        let _ = map_body(
+                            hb,
+                            &mut self.solver_bodies_scratch,
+                            &mut self.solver_handles_scratch,
+                            &mut self.solver_slot_map,
+                            &mut self.solver_slot_gen,
+                        );
+                    }
+                }
+
+                for _ in 0..solver_iters {
+                    for &m_idx in &isl.manifold_indices {
+                        let m = &mut self.manifolds_scratch[m_idx];
+                        let ia = self.solver_slot_map[m.body_a.index as usize] as usize;
+                        let ib = self.solver_slot_map[m.body_b.index as usize] as usize;
+                        if let Some((a, b)) =
+                            Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
+                        {
+                            solve_6dof_contact_impulse(m, a, b);
+                        }
+                    }
+                    for &c_idx in &isl.constraint_indices {
+                        let joint = self.constraints[c_idx];
+                        let (ha, hb) = joint.bodies();
+                        let ia = self.solver_slot_map[ha.index as usize] as usize;
+                        let ib = self.solver_slot_map[hb.index as usize] as usize;
+                        if let Some((a, b)) =
+                            Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
+                        {
+                            solve_joint_pair(&joint, a, b, sub_dt);
+                        }
+                    }
+                }
+
+                for _ in 0..pos_iters.max(1) {
+                    for &m_idx in &isl.manifold_indices {
+                        let m = &self.manifolds_scratch[m_idx];
+                        let ia = self.solver_slot_map[m.body_a.index as usize] as usize;
+                        let ib = self.solver_slot_map[m.body_b.index as usize] as usize;
+                        if let Some((a, b)) =
+                            Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
+                        {
+                            solve_6dof_position_ngs(
+                                m,
+                                &mut self.resolved_pen_scratch[m_idx],
+                                a,
+                                b,
+                                0.45,
+                            );
+                        }
+                    }
+                    for &c_idx in &isl.constraint_indices {
+                        let joint = self.constraints[c_idx];
+                        let (ha, hb) = joint.bodies();
+                        let ia = self.solver_slot_map[ha.index as usize] as usize;
+                        let ib = self.solver_slot_map[hb.index as usize] as usize;
+                        if let Some((a, b)) =
+                            Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
+                        {
+                            solve_joint_position_ngs(&joint, a, b);
+                        }
+                    }
+                }
+
+                for i in 0..dyn_count {
+                    let h = self.solver_handles_scratch[i];
+                    if let Some(slot) = self.bodies.get_mut(h) {
+                        *slot = self.solver_bodies_scratch[i];
+                    }
+                }
+                for &h in &self.solver_handles_scratch {
+                    self.solver_slot_map[h.index as usize] = u32::MAX;
+                }
             }
         }
 
-        // Persist converged impulses into `warm_cache` for next frame/substep (`PHY-004`).
-        self.warm_cache.clear();
+        // Persist converged impulses into sorted flat `warm_cache` without heap allocations (`PHY-004`).
+        self.warm_cache_next.clear();
         for m in &self.manifolds_scratch {
             let mut pts = [CachedContactPoint {
                 point: Vec3::ZERO,
@@ -1481,13 +1925,49 @@ impl PhysicsWorld {
                     tangent_impulse: m.tangent_impulses[k],
                 };
             }
-            self.warm_cache.insert(
+            self.warm_cache_next.push((
                 (m.body_a, m.body_b),
                 CachedManifold {
                     points: pts,
                     count: m.point_count,
                 },
-            );
+            ));
+        }
+        self.warm_cache_next.sort_by(|(a, _), (b, _)| {
+            a.0.index
+                .cmp(&b.0.index)
+                .then_with(|| a.0.generation.cmp(&b.0.generation))
+                .then_with(|| a.1.index.cmp(&b.1.index))
+                .then_with(|| a.1.generation.cmp(&b.1.generation))
+        });
+        std::mem::swap(&mut self.warm_cache, &mut self.warm_cache_next);
+    }
+
+    #[inline]
+    fn inflate_primitive_for_ccd(shape: ColliderShape, core_radius: f32) -> Option<ColliderShape> {
+        let r_ext = Vec3::splat(core_radius);
+        match shape {
+            ColliderShape::Box { half_extents } => Some(ColliderShape::Box {
+                half_extents: half_extents + r_ext,
+            }),
+            ColliderShape::Sphere { radius } => Some(ColliderShape::Sphere {
+                radius: radius + core_radius,
+            }),
+            ColliderShape::Capsule {
+                radius,
+                half_height,
+            } => Some(ColliderShape::Capsule {
+                radius: radius + core_radius,
+                half_height,
+            }),
+            ColliderShape::Cylinder {
+                radius,
+                half_height,
+            } => Some(ColliderShape::Cylinder {
+                radius: radius + core_radius,
+                half_height: half_height + core_radius,
+            }),
+            _ => None,
         }
     }
 
@@ -1502,20 +1982,58 @@ impl PhysicsWorld {
     ) -> Option<f32> {
         let mut best_toi: Option<f32> = None;
         let r_ext = Vec3::splat(core_radius);
-        for (other_h, other) in self.bodies.iter() {
+
+        self.visit_broadphase_swept(start_pos, dir, r_ext, step_len, |other_h, other| {
             if other_h == self_handle || other.is_sensor || !layers.interacts_with(other.layers) {
-                continue;
+                return;
             }
             let limit = best_toi.unwrap_or(step_len);
-            let target_aabb = self.body_world_aabb(other);
-            let expanded = Aabb {
-                min: target_aabb.min - r_ext,
-                max: target_aabb.max + r_ext,
+            let hit_t = if let Some(inflated) =
+                Self::inflate_primitive_for_ccd(other.shape, core_radius)
+            {
+                self.cast_ray_shape_full(
+                    start_pos,
+                    dir,
+                    limit,
+                    inflated,
+                    other.position,
+                    other.orientation,
+                )
+                .map(|(t, _)| t)
+            } else if let ColliderShape::Compound { compound_id } = other.shape {
+                self.compounds.get(compound_id as usize).and_then(|comp| {
+                    let mut best_sub: Option<f32> = None;
+                    for sub in &comp.children {
+                        let child_pos = other.position + (other.orientation * sub.local_position);
+                        let child_rot = (other.orientation * sub.local_rotation).normalize();
+                        let sub_lim = best_sub.unwrap_or(limit);
+                        let inflated = Self::inflate_primitive_for_ccd(sub.shape, core_radius)
+                            .unwrap_or(sub.shape);
+                        if let Some((t, _)) = self.cast_ray_shape_full(
+                            start_pos, dir, sub_lim, inflated, child_pos, child_rot,
+                        ) {
+                            best_sub = Some(t);
+                        }
+                    }
+                    best_sub
+                })
+            } else {
+                self.cast_ray_shape_full(
+                    start_pos,
+                    dir,
+                    limit + core_radius,
+                    other.shape,
+                    other.position,
+                    other.orientation,
+                )
+                .map(|(t, _)| (t - core_radius).max(0.0))
             };
-            if let Some((t, _)) = expanded.cast_ray(start_pos, dir, limit) {
-                best_toi = Some(t);
+            if let Some(t) = hit_t {
+                if t <= limit {
+                    best_toi = Some(t);
+                }
             }
-        }
+        });
         best_toi
     }
 
@@ -1555,8 +2073,53 @@ impl PhysicsWorld {
                 body.angular_velocity = body
                     .locked_axes
                     .filter_angular((body.angular_velocity + ang_acc * sub_dt) * 0.998);
-                body.orientation =
-                    integrate_orientation(body.orientation, body.angular_velocity, sub_dt);
+                let max_r = body.shape.bounding_radius();
+                let ang_arc = body.angular_velocity.length() * max_r * sub_dt;
+                if body.ccd_enabled && ang_arc > core_r * 0.5 && max_r > 1e-4 {
+                    let steps =
+                        ((ang_arc / (core_r * 0.45).max(0.02)).ceil() as usize).clamp(2, 16);
+                    let query_box =
+                        Aabb::from_center_extents(body.position, Vec3::splat(max_r + 0.1));
+                    let filter = SpatialQueryFilter {
+                        mask: body.layers.memberships | body.layers.filters,
+                        excluded: Some(h),
+                    };
+                    let step_dt = sub_dt / (steps as f32);
+                    for _ in 0..steps {
+                        let next_q =
+                            integrate_orientation(body.orientation, body.angular_velocity, step_dt);
+                        let mut hit_obstacle = false;
+                        self.visit_aabb_intersections(query_box, filter, |oh| {
+                            if hit_obstacle {
+                                return;
+                            }
+                            if let Some(ob) = self.bodies.get(oh) {
+                                if !ob.is_sensor
+                                    && body.layers.interacts_with(ob.layers)
+                                    && self
+                                        .collide_shapes_full(
+                                            body.shape,
+                                            body.position,
+                                            next_q,
+                                            ob.shape,
+                                            ob.position,
+                                            ob.orientation,
+                                        )
+                                        .is_some()
+                                {
+                                    hit_obstacle = true;
+                                }
+                            }
+                        });
+                        body.orientation = next_q;
+                        if hit_obstacle {
+                            break;
+                        }
+                    }
+                } else {
+                    body.orientation =
+                        integrate_orientation(body.orientation, body.angular_velocity, sub_dt);
+                }
 
                 if let Some(slot) = self.bodies.get_mut(h) {
                     *slot = body;
@@ -1568,17 +2131,53 @@ impl PhysicsWorld {
 
     fn emit_contact_lifecycle_events(&mut self) {
         self.events.clear();
-        for &(ha, hb) in &self.curr_contacts {
-            if self.prev_contacts.contains(&(ha, hb)) {
-                self.events.push(CollisionEvent::Persisting(ha, hb));
-            } else {
-                self.events.push(CollisionEvent::Started(ha, hb));
+        self.curr_contacts.sort_by(|a, b| {
+            a.0.index
+                .cmp(&b.0.index)
+                .then_with(|| a.0.generation.cmp(&b.0.generation))
+                .then_with(|| a.1.index.cmp(&b.1.index))
+                .then_with(|| a.1.generation.cmp(&b.1.generation))
+        });
+        self.curr_contacts.dedup();
+
+        let cmp_pair = |a: &(BodyHandle, BodyHandle), b: &(BodyHandle, BodyHandle)| {
+            a.0.index
+                .cmp(&b.0.index)
+                .then_with(|| a.0.generation.cmp(&b.0.generation))
+                .then_with(|| a.1.index.cmp(&b.1.index))
+                .then_with(|| a.1.generation.cmp(&b.1.generation))
+        };
+
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < self.curr_contacts.len() && j < self.prev_contacts.len() {
+            let ca = self.curr_contacts[i];
+            let pa = self.prev_contacts[j];
+            match cmp_pair(&ca, &pa) {
+                std::cmp::Ordering::Equal => {
+                    self.events.push(CollisionEvent::Persisting(ca.0, ca.1));
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    self.events.push(CollisionEvent::Started(ca.0, ca.1));
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    self.events.push(CollisionEvent::Ended(pa.0, pa.1));
+                    j += 1;
+                }
             }
         }
-        for &(ha, hb) in &self.prev_contacts {
-            if !self.curr_contacts.contains(&(ha, hb)) {
-                self.events.push(CollisionEvent::Ended(ha, hb));
-            }
+        while i < self.curr_contacts.len() {
+            let ca = self.curr_contacts[i];
+            self.events.push(CollisionEvent::Started(ca.0, ca.1));
+            i += 1;
+        }
+        while j < self.prev_contacts.len() {
+            let pa = self.prev_contacts[j];
+            self.events.push(CollisionEvent::Ended(pa.0, pa.1));
+            j += 1;
         }
         std::mem::swap(&mut self.prev_contacts, &mut self.curr_contacts);
     }
@@ -1614,32 +2213,54 @@ impl PhysicsWorld {
             self.integrate_substep(sub_dt);
             self.collect_manifolds();
             self.solve_velocity_and_position_constraints(sub_dt, pool);
+            self.moving_dirty = true;
         }
 
-        // Atomic Jolt per-island sleep/wake evaluation!
-        let final_islands = self.build_current_islands();
+        // Keep both `NonMoving` and `Moving` BVHs synchronized with post-NGS body poses so all
+        // between-tick raycasts, `sweep_sphere`s, and point queries execute in `O(log N)`!
+        self.rebuild_broadphase();
+
+        // Atomic Jolt per-island sleep/wake evaluation in place!
+        self.dynamic_handles_scratch.clear();
+        for &h in &self.handles_scratch {
+            if self.bodies.get(h).is_some_and(|b| b.inv_mass > 0.0) {
+                self.dynamic_handles_scratch.push(h);
+            }
+        }
         let sleep_thresh = self.sleep_frames_threshold;
-        for isl in &final_islands {
-            let bodies_ref = &self.bodies;
-            let action =
-                evaluate_island_sleep(isl, 0.004, sleep_thresh, |h| bodies_ref.get(h).copied());
-            for &h in &isl.dynamic_bodies {
-                if let Some(body) = self.bodies.get_mut(h) {
-                    body.external_force = Vec3::ZERO;
-                    body.external_torque = Vec3::ZERO;
-                    match action {
-                        IslandSleepAction::WakeAll => {
-                            body.sleep_frames = 0;
-                            body.sleeping = false;
-                        }
-                        IslandSleepAction::IncrementQuietFrames => {
-                            body.sleep_frames = body.sleep_frames.saturating_add(1);
-                        }
-                        IslandSleepAction::PutIslandToSleep => {
-                            body.sleep_frames = sleep_thresh;
-                            body.sleeping = true;
-                            body.velocity = Vec3::ZERO;
-                            body.angular_velocity = Vec3::ZERO;
+        {
+            let final_islands = {
+                let bodies_ref = &self.bodies;
+                self.island_builder.build_islands_in_place(
+                    &self.dynamic_handles_scratch,
+                    |h| bodies_ref.get(h).is_some_and(|b| b.inv_mass > 0.0),
+                    &self.manifolds_scratch,
+                    &self.constraints,
+                )
+            };
+            self.last_island_count = final_islands.len() as u32;
+            for isl in final_islands {
+                let action = evaluate_island_sleep(isl, 0.004, sleep_thresh, |h| {
+                    self.bodies.get(h).copied()
+                });
+                for &h in &isl.dynamic_bodies {
+                    if let Some(body) = self.bodies.get_mut(h) {
+                        body.external_force = Vec3::ZERO;
+                        body.external_torque = Vec3::ZERO;
+                        match action {
+                            IslandSleepAction::WakeAll => {
+                                body.sleep_frames = 0;
+                                body.sleeping = false;
+                            }
+                            IslandSleepAction::IncrementQuietFrames => {
+                                body.sleep_frames = body.sleep_frames.saturating_add(1);
+                            }
+                            IslandSleepAction::PutIslandToSleep => {
+                                body.sleep_frames = sleep_thresh;
+                                body.sleeping = true;
+                                body.velocity = Vec3::ZERO;
+                                body.angular_velocity = Vec3::ZERO;
+                            }
                         }
                     }
                 }
@@ -2280,5 +2901,281 @@ mod tests {
             1.1,
             SpatialQueryFilter::DEFAULT
         ));
+
+        // 4-legged multi-child `CompoundCollider` table rests level without rocking!
+        let mut table_world = PhysicsWorld::new();
+        table_world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -0.5, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(10.0, 0.5, 10.0),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.8,
+        });
+        let table_shape = table_world.register_compound(vec![
+            CompoundSubShape {
+                local_position: Vec3::new(-0.6, -0.4, -0.6),
+                local_rotation: Quat::IDENTITY,
+                shape: ColliderShape::Sphere { radius: 0.15 },
+            },
+            CompoundSubShape {
+                local_position: Vec3::new(0.6, -0.4, -0.6),
+                local_rotation: Quat::IDENTITY,
+                shape: ColliderShape::Sphere { radius: 0.15 },
+            },
+            CompoundSubShape {
+                local_position: Vec3::new(-0.6, -0.4, 0.6),
+                local_rotation: Quat::IDENTITY,
+                shape: ColliderShape::Sphere { radius: 0.15 },
+            },
+            CompoundSubShape {
+                local_position: Vec3::new(0.6, -0.4, 0.6),
+                local_rotation: Quat::IDENTITY,
+                shape: ColliderShape::Sphere { radius: 0.15 },
+            },
+        ]);
+        let table = table_world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(0.0, 0.62, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(0.75),
+                inv_mass: 0.5,
+                restitution: 0.0,
+                friction: 0.85,
+            },
+            table_shape,
+        );
+        for _ in 0..45 {
+            let _ = table_world.step_deterministic(1.0 / 60.0);
+        }
+        let table_st = table_world.body(table).unwrap();
+        let up_y = (table_st.orientation * Vec3::Y).y;
+        assert!(up_y > 0.995, "4-legged compound table stayed level: {up_y}");
+    }
+
+    #[test]
+    fn incremental_fat_bvh_refits_within_margin_and_matches_brute_force() {
+        let mut tree = BvhAabbTree::new();
+        let mut items: Vec<(BodyHandle, Aabb)> = (0..32u32)
+            .map(|i| {
+                let x = ((i % 8) as f32) * 2.5 - 8.0;
+                let z = ((i / 8) as f32) * 2.5 - 4.0;
+                let h = BodyHandle {
+                    index: i,
+                    generation: 1,
+                };
+                let c = Vec3::new(x, 0.5, z);
+                (h, Aabb::from_center_extents(c, Vec3::splat(0.4)))
+            })
+            .collect();
+        assert!(tree.update_or_rebuild(&items));
+        assert!(!tree.is_empty());
+
+        // Small jitter `< FAT_AABB_MARGIN (0.12 m)` takes the `O(N)` bottom-up check/refit fast-path (`rebuilt == false`)!
+        for (_, aabb) in &mut items {
+            aabb.min += Vec3::new(0.04, 0.0, -0.03);
+            aabb.max += Vec3::new(0.04, 0.0, -0.03);
+        }
+        assert!(!tree.update_or_rebuild(&items));
+
+        let ray_o = Vec3::new(-12.0, 0.5, -4.0);
+        let ray_d = Vec3::X;
+        let mut bvh_ray_hits = Vec::new();
+        tree.visit_ray(ray_o, ray_d, 40.0, |h| bvh_ray_hits.push(h));
+        bvh_ray_hits.sort_by_key(|h| h.index);
+        let mut brute_hits: Vec<BodyHandle> = items
+            .iter()
+            .filter(|(_, b)| b.cast_ray(ray_o, ray_d, 40.0).is_some())
+            .map(|(h, _)| *h)
+            .collect();
+        brute_hits.sort_by_key(|h| h.index);
+        assert_eq!(bvh_ray_hits, brute_hits);
+
+        // > 25% of leaves jumping `> 0.12 m` triggers clean `O(N log N)` tree rebuild (`rebuilt == true`).
+        for (_, aabb) in &mut items[..12] {
+            *aabb = Aabb::from_center_extents(Vec3::new(25.0, 0.5, 25.0), Vec3::splat(0.4));
+        }
+        assert!(tree.update_or_rebuild(&items));
+    }
+
+    #[test]
+    fn xpbd_100_to_1_joint_chain_and_oriented_ccd_prevent_tunneling() {
+        let mut jw = PhysicsWorld::new();
+        let ceil = jw.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 10.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        let light_link = jw.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 9.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.2),
+            inv_mass: 1.0, // 1 kg
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        let heavy_bob = jw.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 7.5, 0.0),
+            velocity: Vec3::new(2.0, 0.0, 0.0),
+            half_extents: Vec3::splat(0.6),
+            inv_mass: 0.01, // 100 kg (`100:1` mass ratio!)
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        jw.add_joint_constraint(JointConstraint::Spherical {
+            body_a: ceil,
+            body_b: light_link,
+            anchor_a: Vec3::new(0.0, -0.5, 0.0),
+            anchor_b: Vec3::new(0.0, 0.5, 0.0),
+        });
+        jw.add_joint_constraint(JointConstraint::Distance {
+            body_a: light_link,
+            body_b: heavy_bob,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            min_distance: 1.4,
+            max_distance: 1.6,
+            stiffness: 0.95,
+        });
+        for _ in 0..60 {
+            let _ = jw.step_deterministic(1.0 / 60.0);
+        }
+        let bob_pos = jw.body(heavy_bob).unwrap().position;
+        let link_pos = jw.body(light_link).unwrap().position;
+        assert!(bob_pos.x.is_finite() && bob_pos.y.is_finite());
+        assert!((bob_pos - link_pos).length() <= 1.85);
+
+        // 3. Oriented `sweep_ccd_toi`: `180 m/s` projectile vs rotated `45°` thin OBB shield (`z = 0`)!
+        let mut ccd_world = PhysicsWorld::new();
+        let shield = ccd_world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 1.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(2.5, 2.5, 0.08),
+            inv_mass: 0.0,
+            restitution: 0.1,
+            friction: 0.4,
+        });
+        ccd_world.body_mut(shield).unwrap().orientation = Quat::from_rotation_y(0.45);
+        let bullet = ccd_world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(0.0, 1.0, 3.0),
+                velocity: Vec3::new(0.0, 0.0, -180.0),
+                half_extents: Vec3::splat(0.12),
+                inv_mass: 2.0,
+                restitution: 0.1,
+                friction: 0.2,
+            },
+            ColliderShape::Sphere { radius: 0.12 },
+        );
+        ccd_world.set_body_ccd(bullet, true);
+        let _ = ccd_world.step_deterministic(1.0 / 60.0);
+        // Without CCD, `z = 3.0 - 180/60 = 0.0 -> -3.0` tunnels past `z = 0`; with oriented CCD it stops in front (`z > -0.25`)!
+        assert!(ccd_world.body(bullet).unwrap().position.z > -0.25);
+
+        let mut visited = 0usize;
+        ccd_world.visit_aabb_intersections(
+            Aabb::from_center_extents(Vec3::new(0.0, 1.0, 0.0), Vec3::splat(4.0)),
+            SpatialQueryFilter::DEFAULT,
+            |_| visited += 1,
+        );
+        assert_eq!(visited, 2);
+    }
+
+    #[test]
+    fn zero_alloc_parallel_islands_clipped_hull_manifold_and_angular_ccd_work() {
+        // 1. 4-point clipped GJK/EPA `ConvexHull` manifold keeps a flat convex block level!
+        let mut hull_world = PhysicsWorld::new();
+        let floor = hull_world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -0.5, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(10.0, 0.5, 10.0),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.7,
+        });
+        let _ = floor;
+        let slab_hull = hull_world.register_convex_hull(vec![
+            Vec3::new(-0.8, -0.2, -0.8),
+            Vec3::new(0.8, -0.2, -0.8),
+            Vec3::new(0.8, -0.2, 0.8),
+            Vec3::new(-0.8, -0.2, 0.8),
+            Vec3::new(-0.8, 0.2, -0.8),
+            Vec3::new(0.8, 0.2, -0.8),
+            Vec3::new(0.8, 0.2, 0.8),
+            Vec3::new(-0.8, 0.2, 0.8),
+        ]);
+        let slab = hull_world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(0.0, 0.22, 0.0),
+                velocity: Vec3::new(0.0, -1.0, 0.0),
+                half_extents: Vec3::new(0.8, 0.2, 0.8),
+                inv_mass: 1.0,
+                restitution: 0.0,
+                friction: 0.7,
+            },
+            slab_hull,
+        );
+        for _ in 0..30 {
+            let _ = hull_world.step_deterministic(1.0 / 60.0);
+        }
+        assert!((hull_world.body(slab).unwrap().orientation * Vec3::Y).y > 0.99);
+
+        // 2. Zero-alloc `JobPool` parallel island solver matches sequential `step_deterministic` bit-for-bit!
+        let mut w_seq = PhysicsWorld::new();
+        let mut w_par = PhysicsWorld::new();
+        for w in [&mut w_seq, &mut w_par] {
+            w.add_body(RigidBodyDesc {
+                position: Vec3::new(0.0, -1.0, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::new(40.0, 1.0, 40.0),
+                inv_mass: 0.0,
+                restitution: 0.2,
+                friction: 0.6,
+            });
+            for k in 0..6 {
+                w.add_body(RigidBodyDesc {
+                    position: Vec3::new((k as f32) * 5.0 - 10.0, 1.2, 0.0),
+                    velocity: Vec3::new(0.3, -0.5, 0.0),
+                    half_extents: Vec3::splat(0.4),
+                    inv_mass: 1.0,
+                    restitution: 0.2,
+                    friction: 0.6,
+                });
+            }
+        }
+        let pool = JobPool::new(4);
+        for _ in 0..20 {
+            let r_seq = w_seq.step_deterministic(1.0 / 60.0);
+            let r_par = w_par.step_deterministic_parallel(&pool, 1.0 / 60.0);
+            assert_eq!(r_seq.state_hash, r_par.state_hash);
+        }
+
+        // 3. Angular conservative advancement CCD catches a fast-spinning (`90 rad/s`) thin blade hitting a pillar!
+        let mut rot_ccd = PhysicsWorld::new();
+        rot_ccd.gravity = Vec3::ZERO;
+        let _pillar = rot_ccd.add_body(RigidBodyDesc {
+            position: Vec3::new(1.2, 0.0, -0.35),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.18),
+            inv_mass: 0.0,
+            restitution: 0.1,
+            friction: 0.5,
+        });
+        let blade = rot_ccd.add_body(RigidBodyDesc {
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(1.8, 0.1, 0.05),
+            inv_mass: 1.0,
+            restitution: 0.1,
+            friction: 0.5,
+        });
+        rot_ccd.set_body_ccd(blade, true);
+        rot_ccd.body_mut(blade).unwrap().angular_velocity = Vec3::new(0.0, 90.0, 0.0);
+        let res = rot_ccd.step_deterministic(1.0 / 60.0);
+        // Without angular CCD, `90 rad/s * (1/60 s) = 1.5 rad (~86°)` sweeps straight past `-0.35 m` with `0` contacts!
+        assert!(res.contacts_solved >= 1);
     }
 }

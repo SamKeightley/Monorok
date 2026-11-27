@@ -20,25 +20,176 @@ use crate::{
     ScriptSfxEvent, ScriptVfxBurstEvent,
 };
 
-/// Runtime value inside the sandboxed Luau gameplay interpreter (`SCR-001`, `SCR-003`).
+/// Hybrid Luau table storing dense `1`-based integer array elements in a contiguous `Vec`
+/// (`O(1)` lookup with zero string formatting) alongside a deterministic `BTreeMap` hash part (`SCR-001`, `SCR-010`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LuauTable {
+    pub array: Vec<LuauValue>,
+    pub map: BTreeMap<String, LuauValue>,
+}
+
+impl LuauTable {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_array_capacity(cap: usize) -> Self {
+        Self {
+            array: Vec::with_capacity(cap),
+            map: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn total_entries(&self) -> usize {
+        self.array
+            .iter()
+            .filter(|v| !matches!(v, LuauValue::Nil))
+            .count()
+            + self.map.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get_str(&self, key: &str) -> LuauValue {
+        self.map.get(key).cloned().unwrap_or(LuauValue::Nil)
+    }
+
+    #[inline]
+    pub fn set_str(&mut self, key: String, val: LuauValue) {
+        if val == LuauValue::Nil {
+            self.map.remove(&key);
+        } else {
+            self.map.insert(key, val);
+        }
+    }
+
+    /// Looks up a key in either the `O(1)` dense array part (`1..=N`) or string map.
+    ///
+    /// # Errors
+    /// Returns [`ScriptError`] if `key` is neither a number nor a string.
+    #[inline]
+    pub fn get_value_key(
+        &self,
+        key: &LuauValue,
+        file: &str,
+        line: u32,
+    ) -> Result<LuauValue, ScriptError> {
+        match key {
+            LuauValue::Number(n) if (n.fract()).abs() < 1e-9 && *n >= 1.0 => {
+                let idx0 = (*n as usize) - 1;
+                if let Some(v) = self.array.get(idx0) {
+                    if *v != LuauValue::Nil {
+                        return Ok(v.clone());
+                    }
+                }
+                Ok(self
+                    .map
+                    .get(&(*n as i64).to_string())
+                    .cloned()
+                    .unwrap_or(LuauValue::Nil))
+            }
+            LuauValue::Number(n) => Ok(self
+                .map
+                .get(&(*n as i64).to_string())
+                .cloned()
+                .unwrap_or(LuauValue::Nil)),
+            LuauValue::Str(s) => Ok(self.get_str(s)),
+            other => Err(make_err(file, line, format!("invalid table key {other:?}"))),
+        }
+    }
+
+    /// Writes `val` at `key` in either the `O(1)` dense array part (`1..=N+1`) or string map.
+    ///
+    /// # Errors
+    /// Returns [`ScriptError`] if `key` is neither a number nor a string.
+    #[inline]
+    pub fn set_value_key(
+        &mut self,
+        key: &LuauValue,
+        val: LuauValue,
+        file: &str,
+        line: u32,
+    ) -> Result<(), ScriptError> {
+        match key {
+            LuauValue::Number(n) if (n.fract()).abs() < 1e-9 && *n >= 1.0 => {
+                let idx0 = (*n as usize) - 1;
+                if idx0 < self.array.len() {
+                    self.array[idx0] = val;
+                    return Ok(());
+                }
+                if idx0 == self.array.len() && val != LuauValue::Nil {
+                    self.array.push(val);
+                    return Ok(());
+                }
+                self.set_str((*n as i64).to_string(), val);
+                Ok(())
+            }
+            LuauValue::Number(n) => {
+                self.set_str((*n as i64).to_string(), val);
+                Ok(())
+            }
+            LuauValue::Str(s) => {
+                self.set_str(s.clone(), val);
+                Ok(())
+            }
+            other => Err(make_err(file, line, format!("invalid table key {other:?}"))),
+        }
+    }
+
+    #[must_use]
+    pub fn luau_len(&self) -> usize {
+        let mut n = 0usize;
+        while n < self.array.len() && self.array[n] != LuauValue::Nil {
+            n += 1;
+        }
+        while !self.map.is_empty() && self.map.contains_key(&((n + 1) as i64).to_string()) {
+            n += 1;
+        }
+        n
+    }
+
+    #[must_use]
+    pub fn iter_pairs(&self) -> Vec<(LuauValue, LuauValue)> {
+        let mut out = Vec::with_capacity(self.total_entries());
+        for (i, v) in self.array.iter().enumerate() {
+            if *v != LuauValue::Nil {
+                out.push((LuauValue::Number((i + 1) as f64), v.clone()));
+            }
+        }
+        for (k, v) in &self.map {
+            let kl = k.parse::<i64>().map_or_else(
+                |_| LuauValue::Str(k.clone()),
+                |n| LuauValue::Number(n as f64),
+            );
+            out.push((kl, v.clone()));
+        }
+        out
+    }
+}
+
+/// Runtime value inside the sandboxed Luau gameplay interpreter & register VM (`SCR-001`, `SCR-003`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum LuauValue {
+    Undefined,
     Nil,
     Bool(bool),
     Number(f64),
     Str(String),
     Vec3(Vec3),
     Entity(RawHandle),
-    Table(BTreeMap<String, LuauValue>),
+    Table(LuauTable),
 }
 
 impl LuauValue {
     #[must_use]
     pub const fn is_truthy(&self) -> bool {
-        !matches!(self, Self::Nil | Self::Bool(false))
+        !matches!(self, Self::Undefined | Self::Nil | Self::Bool(false))
     }
 
-    fn as_f32(&self, file: &str, line: u32) -> Result<f32, ScriptError> {
+    pub(crate) fn as_f32(&self, file: &str, line: u32) -> Result<f32, ScriptError> {
         match *self {
             Self::Number(n) => Ok(n as f32),
             _ => Err(make_err(
@@ -49,14 +200,14 @@ impl LuauValue {
         }
     }
 
-    fn as_vec3(&self, file: &str, line: u32) -> Result<Vec3, ScriptError> {
+    pub(crate) fn as_vec3(&self, file: &str, line: u32) -> Result<Vec3, ScriptError> {
         match *self {
             Self::Vec3(v) => Ok(v),
             _ => Err(make_err(file, line, format!("expected Vec3, got {self:?}"))),
         }
     }
 
-    fn as_handle(&self, file: &str, line: u32) -> Result<RawHandle, ScriptError> {
+    pub(crate) fn as_handle(&self, file: &str, line: u32) -> Result<RawHandle, ScriptError> {
         match *self {
             Self::Entity(h) => Ok(h),
             _ => Err(make_err(
@@ -70,7 +221,7 @@ impl LuauValue {
     #[must_use]
     pub fn display_string(&self) -> String {
         match self {
-            Self::Nil => "nil".to_string(),
+            Self::Undefined | Self::Nil => "nil".to_string(),
             Self::Bool(b) => b.to_string(),
             Self::Number(n) => {
                 if (n.fract()).abs() < 1e-9 {
@@ -82,21 +233,13 @@ impl LuauValue {
             Self::Str(s) => s.clone(),
             Self::Vec3(v) => format!("vec3({}, {}, {})", v.x, v.y, v.z),
             Self::Entity(h) => format!("entity(0x{:x})", h.packed),
-            Self::Table(m) => format!("table({} entries)", m.len()),
+            Self::Table(t) => format!("table({} entries)", t.total_entries()),
         }
     }
 }
 
-fn index_key_from_value(val: &LuauValue, file: &str, line: u32) -> Result<String, ScriptError> {
-    match val {
-        LuauValue::Str(s) => Ok(s.clone()),
-        LuauValue::Number(n) => Ok(format!("{}", *n as i64)),
-        other => Err(make_err(file, line, format!("invalid table key {other:?}"))),
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BinOp {
+pub enum BinOp {
     Add,
     Sub,
     Mul,
@@ -113,7 +256,7 @@ enum BinOp {
 }
 
 #[derive(Clone, Debug)]
-enum Expr {
+pub(crate) enum Expr {
     Literal(LuauValue),
     Var {
         name: String,
@@ -160,7 +303,7 @@ enum Expr {
 }
 
 #[derive(Clone, Debug)]
-enum Stmt {
+pub(crate) enum Stmt {
     Local {
         name: String,
         expr: Expr,
@@ -248,20 +391,21 @@ enum BlockFlow {
 }
 
 #[derive(Clone, Debug)]
-struct LuauFunc {
-    params: Vec<String>,
-    body: Vec<Stmt>,
+pub(crate) struct LuauFunc {
+    pub(crate) params: Vec<String>,
+    pub(crate) body: Vec<Stmt>,
 }
 
-/// Parsed, line-indexed Luau gameplay script ready for repeated zero-parse execution (`SCR-001`).
+/// Parsed & register-bytecode-compiled Luau gameplay script (`SCR-001`, `SCR-010`).
 #[derive(Clone, Debug)]
 pub struct CompiledLuauScript {
     pub source_name: String,
     functions: BTreeMap<String, LuauFunc>,
-    top_level: Vec<Stmt>,
+    bytecode_functions: BTreeMap<String, crate::bytecode::BytecodeChunk>,
+    top_level_bytecode: crate::bytecode::BytecodeChunk,
 }
 
-fn make_err(file: &str, line: u32, message: impl Into<String>) -> ScriptError {
+pub(crate) fn make_err(file: &str, line: u32, message: impl Into<String>) -> ScriptError {
     let msg = message.into();
     ScriptError {
         file: file.to_string(),
@@ -333,19 +477,26 @@ impl Parser {
 
     fn parse_module(&mut self) -> Result<CompiledLuauScript, ScriptError> {
         let mut functions = BTreeMap::new();
+        let mut bytecode_functions = BTreeMap::new();
         let mut top_level = Vec::new();
         while self.peek().kind != TokenKind::Eof {
             if self.peek().kind == TokenKind::KwFunction {
                 let (name, func) = self.parse_func_decl()?;
+                bytecode_functions.insert(
+                    name.clone(),
+                    crate::bytecode::compile_luau_func_bytecode(&func),
+                );
                 functions.insert(name, func);
             } else {
                 top_level.push(self.parse_stmt()?);
             }
         }
+        let top_level_bytecode = crate::bytecode::compile_top_level_bytecode(&top_level);
         Ok(CompiledLuauScript {
             source_name: self.file.clone(),
             functions,
-            top_level,
+            bytecode_functions,
+            top_level_bytecode,
         })
     }
 
@@ -752,11 +903,12 @@ pub fn compile_luau_script(
     parser.parse_module()
 }
 
-/// Live Luau VM hosting hot-reloadable modules and persistent `state.*` variables (`SCR-005`).
+/// Live Luau VM hosting register-bytecode modules, reusable register stack, and persistent `state.*` variables (`SCR-005`, `SCR-010`).
 #[derive(Clone, Debug, Default)]
 pub struct LuauVm {
     pub sandbox: SandboxPolicy,
     state_vars: BTreeMap<String, LuauValue>,
+    reg_stack: Vec<LuauValue>,
     module: Option<CompiledLuauScript>,
     reload_count: u32,
 }
@@ -767,6 +919,7 @@ impl LuauVm {
         Self {
             sandbox,
             state_vars: BTreeMap::new(),
+            reg_stack: Vec::with_capacity(64),
             module: None,
             reload_count: 0,
         }
@@ -775,6 +928,15 @@ impl LuauVm {
     #[must_use]
     pub const fn reload_count(&self) -> u32 {
         self.reload_count
+    }
+
+    #[must_use]
+    pub fn bytecode_function_op_count(&self, func_name: &str) -> Option<usize> {
+        self.module
+            .as_ref()?
+            .bytecode_functions
+            .get(func_name)
+            .map(|c| c.ops.len())
     }
 
     #[must_use]
@@ -794,17 +956,29 @@ impl LuauVm {
         input: &DeterministicInputFrame,
     ) -> Result<u32, ScriptError> {
         let compiled = compile_luau_script(source_name, src)?;
-        let top = compiled.top_level.clone();
         self.module = Some(compiled);
         self.reload_count += 1;
 
-        let mut locals = BTreeMap::new();
-        let mut ops = 0u32;
-        let _ = self.exec_block(&top, &mut locals, world, input, &mut ops, None)?;
+        if let Some(module) = &self.module {
+            let mut ops = 0u32;
+            let _ = crate::bytecode::execute_bytecode_chunk(
+                &module.source_name,
+                &module.top_level_bytecode,
+                &module.bytecode_functions,
+                &self.sandbox,
+                &mut self.state_vars,
+                &mut self.reg_stack,
+                0,
+                &[],
+                world,
+                input,
+                &mut ops,
+            )?;
+        }
         Ok(self.reload_count)
     }
 
-    /// Invokes a named Luau function safely.
+    /// Invokes a named Luau function via the zero-allocation register bytecode VM (`SCR-010`).
     ///
     /// # Errors
     /// Returns [`ScriptError`] if the function is missing, a handle is stale, or instruction budget expires.
@@ -815,7 +989,30 @@ impl LuauVm {
         world: &mut World,
         input: &DeterministicInputFrame,
     ) -> Result<LuauValue, ScriptError> {
-        self.call_with_debugger(func_name, args, world, input, None)
+        let Some(module) = &self.module else {
+            return Err(make_err("<unloaded>", 1, "no Luau module loaded"));
+        };
+        let Some(chunk) = module.bytecode_functions.get(func_name) else {
+            return Err(make_err(
+                &module.source_name,
+                1,
+                format!("function '{func_name}' not found"),
+            ));
+        };
+        let mut ops = 0u32;
+        crate::bytecode::execute_bytecode_chunk(
+            &module.source_name,
+            chunk,
+            &module.bytecode_functions,
+            &self.sandbox,
+            &mut self.state_vars,
+            &mut self.reg_stack,
+            0,
+            args,
+            world,
+            input,
+            &mut ops,
+        )
     }
 
     /// Invokes a named Luau function with an optional [`DapDebugSession`] attached (`SCR-008`).
@@ -932,25 +1129,20 @@ impl LuauVm {
                 } => {
                     self.charge_op(*line, ops)?;
                     let k_val = self.eval_expr(key_expr, locals, world, input, ops)?;
-                    let key = index_key_from_value(&k_val, &file, *line)?;
                     let v = self.eval_expr(val_expr, locals, world, input, ops)?;
                     let target_slot = if *is_state {
                         self.state_vars.get_mut(var_name)
                     } else {
                         locals.get_mut(var_name)
                     };
-                    let Some(LuauValue::Table(map)) = target_slot else {
+                    let Some(LuauValue::Table(tbl)) = target_slot else {
                         return Err(make_err(
                             &file,
                             *line,
                             format!("'{var_name}' is not a table"),
                         ));
                     };
-                    if v == LuauValue::Nil {
-                        map.remove(&key);
-                    } else {
-                        map.insert(key, v);
-                    }
+                    tbl.set_value_key(&k_val, v, &file, *line)?;
                 }
                 Stmt::If {
                     branches,
@@ -1060,16 +1252,13 @@ impl LuauVm {
                     body,
                     line,
                 } => {
-                    let LuauValue::Table(pairs) =
+                    let LuauValue::Table(tbl) =
                         self.eval_expr(iter_expr, locals, world, input, ops)?
                     else {
                         return Err(make_err(&file, *line, "for..in requires a table value"));
                     };
-                    for (k, v) in pairs {
+                    for (k_luau, v) in tbl.iter_pairs() {
                         self.charge_op(*line, ops)?;
-                        let k_luau = k
-                            .parse::<i64>()
-                            .map_or_else(|_| LuauValue::Str(k), |n| LuauValue::Number(n as f64));
                         locals.insert(key_var.clone(), k_luau);
                         locals.insert(val_var.clone(), v);
                         let flow = self.exec_block(
@@ -1130,18 +1319,17 @@ impl LuauVm {
                 .ok_or_else(|| make_err(&file, *line, format!("undefined variable '{name}'"))),
             Expr::StateField { field } => Ok(self.state_var(field)),
             Expr::TableLit { entries } => {
-                let mut map = BTreeMap::new();
-                let mut seq_idx = 1i64;
+                let array_cap = entries.iter().filter(|(k, _)| k.is_none()).count();
+                let mut tbl = LuauTable::with_array_capacity(array_cap);
                 for (opt_k, val_expr) in entries {
                     let v = self.eval_expr(val_expr, locals, world, input, ops)?;
                     if let Some(k) = opt_k {
-                        map.insert(k.clone(), v);
+                        tbl.set_str(k.clone(), v);
                     } else {
-                        map.insert(seq_idx.to_string(), v);
-                        seq_idx += 1;
+                        tbl.array.push(v);
                     }
                 }
-                Ok(LuauValue::Table(map))
+                Ok(LuauValue::Table(tbl))
             }
             Expr::Member { base, field, line } => {
                 let b = self.eval_expr(base, locals, world, input, ops)?;
@@ -1156,7 +1344,7 @@ impl LuauVm {
                             format!("invalid Vec3 field '{field}'"),
                         )),
                     },
-                    LuauValue::Table(map) => Ok(map.get(field).cloned().unwrap_or(LuauValue::Nil)),
+                    LuauValue::Table(tbl) => Ok(tbl.get_str(field)),
                     other => Err(make_err(
                         &file,
                         *line,
@@ -1167,21 +1355,14 @@ impl LuauVm {
             Expr::Index { base, index, line } => {
                 let b = self.eval_expr(base, locals, world, input, ops)?;
                 let idx_v = self.eval_expr(index, locals, world, input, ops)?;
-                let key = index_key_from_value(&idx_v, &file, *line)?;
-                let LuauValue::Table(map) = b else {
+                let LuauValue::Table(tbl) = b else {
                     return Err(make_err(&file, *line, "bracket indexing requires a table"));
                 };
-                Ok(map.get(&key).cloned().unwrap_or(LuauValue::Nil))
+                tbl.get_value_key(&idx_v, &file, *line)
             }
             Expr::Len { inner, line } => match self.eval_expr(inner, locals, world, input, ops)? {
                 LuauValue::Str(s) => Ok(LuauValue::Number(s.len() as f64)),
-                LuauValue::Table(map) => {
-                    let mut n = 0i64;
-                    while map.contains_key(&(n + 1).to_string()) {
-                        n += 1;
-                    }
-                    Ok(LuauValue::Number(n as f64))
-                }
+                LuauValue::Table(tbl) => Ok(LuauValue::Number(tbl.luau_len() as f64)),
                 other => Err(make_err(
                     &file,
                     *line,
@@ -1608,7 +1789,7 @@ pub(crate) fn query_world_navmesh_next(world: &World, start: Vec3, goal: Vec3) -
     goal
 }
 
-fn eval_binary_values(
+pub(crate) fn eval_binary_values(
     file: &str,
     line: u32,
     op: BinOp,
