@@ -12,7 +12,7 @@ mod dx12_hal;
 mod dx12_rt;
 
 #[cfg(target_os = "windows")]
-pub use dx12_aaaa::Dx12AaaaPipeline;
+pub use dx12_aaaa::{Dx12AaaaPipeline, Dx12UiCompositeDesc};
 pub use monorok_rhi::{
     pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
     GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp,
@@ -388,6 +388,42 @@ impl Dx12Device {
             self.fence_counter,
         )
     }
+
+    /// Creates a persistent DirectX 12 Ultimate + DXR 1.1 AAAA renderer with integrated SM 6.6
+    /// GPU UI/MSDF/overlay compositing (`shaders/dx12_ui_composite.slang`, `GPU-002`, `UI-001`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if live DX12/DXR hardware is unavailable or PSO/BLAS creation fails.
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_aaaa_pipeline_with_ui(
+        &mut self,
+        dxil_bytes: &[u8],
+        ui_dxil_bytes: Option<&[u8]>,
+        msdf_atlas_w: u32,
+        msdf_atlas_h: u32,
+        msdf_atlas_rgba8: &[u8],
+        width: u32,
+        height: u32,
+        meshes: &[GpuRtMeshAsset],
+    ) -> Result<Dx12AaaaPipeline, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.fence_counter += 1;
+        Dx12AaaaPipeline::new_with_ui(
+            Arc::clone(hw),
+            dxil_bytes,
+            ui_dxil_bytes,
+            msdf_atlas_w,
+            msdf_atlas_h,
+            msdf_atlas_rgba8,
+            width,
+            height,
+            meshes,
+            self.fence_counter,
+        )
+    }
 }
 
 impl GraphicsDevice for Dx12Device {
@@ -619,6 +655,15 @@ mod tests {
                             monorok_shader::ShaderTarget::DxilSm6_6,
                         )
                         .unwrap();
+                    let aaaa_ui_dxil = compiler
+                        .compile_file(
+                            &shaders_dir.join("dx12_ui_composite.slang"),
+                            Some(&shaders_dir),
+                            "csDx12CompositeUiAndMsdf",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::DxilSm6_6,
+                        )
+                        .unwrap();
                     let quad_mesh = GpuRtMeshAsset {
                         positions: vec![
                             [-2.0, -2.0, 0.0],
@@ -631,8 +676,18 @@ mod tests {
                         indices: vec![0, 1, 2, 0, 2, 3],
                     };
                     let mut dx12_aaaa = dx12
-                        .create_aaaa_pipeline(&aaaa_dxil.bytecode, 64, 36, &[quad_mesh])
+                        .create_aaaa_pipeline_with_ui(
+                            &aaaa_dxil.bytecode,
+                            Some(&aaaa_ui_dxil.bytecode),
+                            4,
+                            4,
+                            &[255u8; 64],
+                            64,
+                            36,
+                            &[quad_mesh],
+                        )
                         .unwrap();
+                    assert_eq!(dx12_aaaa.per_frame_dx12_allocations(), 0);
                     let id4 = [
                         [1.0, 0.0, 0.0, 0.0],
                         [0.0, 1.0, 0.0, 0.0],
@@ -682,6 +737,59 @@ mod tests {
                     let center_px = ((18 * 64 + 32) * 4) as usize;
                     assert!(rb[center_px] > rb[center_px + 2]); // Warm lit red/orange quad at screen center!
                     assert_eq!(dx12_aaaa.frames_rendered(), 1);
+
+                    // Validate GPU UI quad compositing, incremental `append_meshes`, and in-place `resize_attachments`!
+                    let mut ui_quad_bytes = [0u8; 64];
+                    for (i, v) in [
+                        0.0f32, 0.0, 16.0, 16.0, // rectPx
+                        0.0, 0.2, 1.0, 1.0, // blue fillRgba
+                        1.0, 1.0, 1.0, 0.0, // borderRgba
+                        0.0, 0.0, 0.0, 0.0, // cornerBorderPad
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        ui_quad_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    let rb_ui = dx12_aaaa
+                        .render_frame_with_ui(
+                            &uni,
+                            &[inst],
+                            &[mat],
+                            &[],
+                            Some(&Dx12UiCompositeDesc {
+                                ui_quad_count: 1,
+                                ui_quads_bytes: &ui_quad_bytes,
+                                ..Dx12UiCompositeDesc::default()
+                            }),
+                            false,
+                            true,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let top_left = ((4 * 64 + 4) * 4) as usize;
+                    assert!(rb_ui[top_left + 2] > rb_ui[top_left]); // GPU UI quad painted crisp blue at (4,4)!
+
+                    let extra_tri = GpuRtMeshAsset {
+                        positions: vec![[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.5, 0.5]],
+                        normals: vec![[0.0, 0.0, 1.0]; 3],
+                        uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+                        indices: vec![0, 1, 2],
+                    };
+                    dx12_aaaa.append_meshes(&[extra_tri]).unwrap();
+                    assert_eq!(dx12_aaaa.mesh_count(), 2);
+
+                    dx12_aaaa.resize_attachments(640, 360).unwrap();
+                    assert_eq!(dx12_aaaa.extent(), (640, 360));
+                    assert_eq!(dx12_aaaa.resizes_executed(), 1);
+                    let mut uni_640 = uni;
+                    uni_640.counts_and_flags[0] = 640;
+                    uni_640.counts_and_flags[1] = 360;
+                    let zero_copy_res = dx12_aaaa
+                        .render_frame(&uni_640, &[inst], &[mat], &[], true, false)
+                        .unwrap();
+                    assert!(zero_copy_res.is_none());
+                    assert_eq!(dx12_aaaa.zero_copy_presents(), 1);
                 }
             }
             assert_eq!(dx12.device_removed_hresult(), 0);
