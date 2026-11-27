@@ -120,6 +120,10 @@ fn cmd_bench() -> ExitCode {
         "  PHY-006 1,000 BVH raycasts CPU   : {:8.2} us",
         rep.bvh_1000_raycasts_us
     );
+    println!(
+        "  AI-001  64-agent ORCA + A* Nav   : {:8.2} us  (0-alloc spatial hash + gen A*)",
+        rep.ai_nav_and_orca_64_us
+    );
     ExitCode::SUCCESS
 }
 

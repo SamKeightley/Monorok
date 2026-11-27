@@ -72,11 +72,26 @@ pub struct NavWaypoint {
 }
 
 /// Complete pathfinding result containing visited polygons, smoothed waypoints, and total cost.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NavPath {
     pub poly_corridor: Vec<u32>,
     pub waypoints: Vec<NavWaypoint>,
     pub total_cost: f32,
+}
+
+/// Reusable zero-steady-state-allocation A* + SSFA funnel scratchpad (`GEN-008`, `AI-001`).
+#[derive(Clone, Debug, Default)]
+pub struct NavPathScratch {
+    g_scores: Vec<f32>,
+    came_from: Vec<Option<(u32, StepEdge)>>,
+    seen_gen: Vec<u32>,
+    closed_gen: Vec<u32>,
+    cur_gen: u32,
+    open: BinaryHeap<AStarNode>,
+    rev_steps: Vec<(u32, Option<StepEdge>)>,
+    seg_portals: Vec<(Vec3, Vec3)>,
+    funnel_portals: Vec<(Vec3, Vec3)>,
+    funnel_pts: Vec<Vec3>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -406,48 +421,84 @@ impl NavMesh {
     /// Computes a deterministic shortest path from `start` to `goal` using A* over polygons/links
     /// followed by Simple Stupid Funnel (`SSFA`) string-pulling.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn find_path(&self, start: Vec3, goal: Vec3) -> Option<NavPath> {
-        let (start_poly, start_clamped) = self.find_nearest_poly(start)?;
-        let (goal_poly, goal_clamped) = self.find_nearest_poly(goal)?;
+        let mut scratch = NavPathScratch::default();
+        let mut out = NavPath::default();
+        if self.find_path_into(start, goal, &mut scratch, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Zero-steady-state-allocation pathfinding solver (`GEN-008`, `AI-001`) writing directly into
+    /// reusable `scratch` and `out_path` buffers using generation-stamped `O(visited)` A* state.
+    #[allow(clippy::too_many_lines)]
+    pub fn find_path_into(
+        &self,
+        start: Vec3,
+        goal: Vec3,
+        scratch: &mut NavPathScratch,
+        out_path: &mut NavPath,
+    ) -> bool {
+        out_path.poly_corridor.clear();
+        out_path.waypoints.clear();
+        out_path.total_cost = 0.0;
+
+        let Some((start_poly, start_clamped)) = self.find_nearest_poly(start) else {
+            return false;
+        };
+        let Some((goal_poly, goal_clamped)) = self.find_nearest_poly(goal) else {
+            return false;
+        };
         if start_poly == goal_poly {
-            return Some(NavPath {
-                poly_corridor: vec![start_poly],
-                waypoints: vec![
-                    NavWaypoint {
-                        position: start_clamped,
-                        off_mesh_link_id: None,
-                    },
-                    NavWaypoint {
-                        position: goal_clamped,
-                        off_mesh_link_id: None,
-                    },
-                ],
-                total_cost: (goal_clamped - start_clamped).length(),
+            out_path.poly_corridor.push(start_poly);
+            out_path.waypoints.push(NavWaypoint {
+                position: start_clamped,
+                off_mesh_link_id: None,
             });
+            out_path.waypoints.push(NavWaypoint {
+                position: goal_clamped,
+                off_mesh_link_id: None,
+            });
+            out_path.total_cost = (goal_clamped - start_clamped).length();
+            return true;
         }
 
         let n = self.polys.len();
-        let mut g_scores = vec![f32::INFINITY; n];
-        let mut came_from: Vec<Option<(u32, StepEdge)>> = vec![None; n];
-        let mut closed = vec![false; n];
-        let mut open = BinaryHeap::new();
+        if scratch.g_scores.len() < n {
+            scratch.g_scores.resize(n, f32::INFINITY);
+            scratch.came_from.resize(n, None);
+            scratch.seen_gen.resize(n, 0);
+            scratch.closed_gen.resize(n, 0);
+        }
+        scratch.cur_gen = scratch.cur_gen.wrapping_add(1);
+        if scratch.cur_gen == 0 {
+            scratch.seen_gen.fill(0);
+            scratch.closed_gen.fill(0);
+            scratch.cur_gen = 1;
+        }
+        let qgen = scratch.cur_gen;
 
-        g_scores[start_poly as usize] = 0.0;
-        let h0 = (goal_clamped - self.polys[start_poly as usize].center).length();
-        open.push(AStarNode {
+        scratch.open.clear();
+        let s_idx = start_poly as usize;
+        scratch.seen_gen[s_idx] = qgen;
+        scratch.g_scores[s_idx] = 0.0;
+        scratch.came_from[s_idx] = None;
+        let h0 = (goal_clamped - self.polys[s_idx].center).length();
+        scratch.open.push(AStarNode {
             poly_id: start_poly,
             f_score_bits: h0.to_bits(),
             g_score: 0.0,
         });
 
         let mut reached = false;
-        while let Some(curr) = open.pop() {
+        while let Some(curr) = scratch.open.pop() {
             let u = curr.poly_id as usize;
-            if closed[u] {
+            if scratch.closed_gen[u] == qgen {
                 continue;
             }
-            closed[u] = true;
+            scratch.closed_gen[u] = qgen;
             if curr.poly_id == goal_poly {
                 reached = true;
                 break;
@@ -459,17 +510,23 @@ impl NavMesh {
                     continue;
                 };
                 let v = nb_id as usize;
-                if closed[v] || self.polys[v].carved_disabled {
+                if scratch.closed_gen[v] == qgen || self.polys[v].carved_disabled {
                     continue;
                 }
                 let step_dist = (self.polys[v].center - u_poly.center).length();
                 let cost_scale = f32::midpoint(u_poly.area_cost, self.polys[v].area_cost);
                 let tentative_g = curr.g_score + step_dist * cost_scale;
-                if tentative_g < g_scores[v] {
-                    g_scores[v] = tentative_g;
-                    came_from[v] = Some((curr.poly_id, StepEdge::Portal { edge_idx }));
+                let prev_g = if scratch.seen_gen[v] == qgen {
+                    scratch.g_scores[v]
+                } else {
+                    f32::INFINITY
+                };
+                if tentative_g < prev_g {
+                    scratch.seen_gen[v] = qgen;
+                    scratch.g_scores[v] = tentative_g;
+                    scratch.came_from[v] = Some((curr.poly_id, StepEdge::Portal { edge_idx }));
                     let f = tentative_g + (goal_clamped - self.polys[v].center).length();
-                    open.push(AStarNode {
+                    scratch.open.push(AStarNode {
                         poly_id: nb_id,
                         f_score_bits: f.to_bits(),
                         g_score: tentative_g,
@@ -489,16 +546,23 @@ impl NavMesh {
                     continue;
                 };
                 let v = nb_id as usize;
-                if closed[v] || self.polys[v].carved_disabled {
+                if scratch.closed_gen[v] == qgen || self.polys[v].carved_disabled {
                     continue;
                 }
                 let link_len = (link.end_pos - link.start_pos).length().max(0.1);
                 let tentative_g = curr.g_score + link_len * link.cost_multiplier;
-                if tentative_g < g_scores[v] {
-                    g_scores[v] = tentative_g;
-                    came_from[v] = Some((curr.poly_id, StepEdge::OffMesh { link_idx, forward }));
+                let prev_g = if scratch.seen_gen[v] == qgen {
+                    scratch.g_scores[v]
+                } else {
+                    f32::INFINITY
+                };
+                if tentative_g < prev_g {
+                    scratch.seen_gen[v] = qgen;
+                    scratch.g_scores[v] = tentative_g;
+                    scratch.came_from[v] =
+                        Some((curr.poly_id, StepEdge::OffMesh { link_idx, forward }));
                     let f = tentative_g + (goal_clamped - self.polys[v].center).length();
-                    open.push(AStarNode {
+                    scratch.open.push(AStarNode {
                         poly_id: nb_id,
                         f_score_bits: f.to_bits(),
                         g_score: tentative_g,
@@ -508,32 +572,38 @@ impl NavMesh {
         }
 
         if !reached {
-            return None;
+            return false;
         }
 
-        let total_cost = g_scores[goal_poly as usize];
-        let mut rev_steps: Vec<(u32, Option<StepEdge>)> = Vec::new();
+        out_path.total_cost = scratch.g_scores[goal_poly as usize];
+        scratch.rev_steps.clear();
         let mut cursor = goal_poly;
-        rev_steps.push((goal_poly, None));
-        while let Some((prev_id, edge)) = came_from[cursor as usize] {
-            if let Some(last) = rev_steps.last_mut() {
+        scratch.rev_steps.push((goal_poly, None));
+        while scratch.seen_gen[cursor as usize] == qgen {
+            let Some((prev_id, edge)) = scratch.came_from[cursor as usize] else {
+                break;
+            };
+            if let Some(last) = scratch.rev_steps.last_mut() {
                 last.1 = Some(edge);
             }
-            rev_steps.push((prev_id, None));
+            scratch.rev_steps.push((prev_id, None));
             cursor = prev_id;
         }
-        rev_steps.reverse();
+        scratch.rev_steps.reverse();
 
-        let poly_corridor: Vec<u32> = rev_steps.iter().map(|(pid, _)| *pid).collect();
-        let mut waypoints = vec![NavWaypoint {
+        out_path.poly_corridor.reserve(scratch.rev_steps.len());
+        for &(pid, _) in &scratch.rev_steps {
+            out_path.poly_corridor.push(pid);
+        }
+        out_path.waypoints.push(NavWaypoint {
             position: start_clamped,
             off_mesh_link_id: None,
-        }];
+        });
 
         let mut seg_start_pos = start_clamped;
-        let mut seg_portals: Vec<(Vec3, Vec3)> = Vec::new();
+        scratch.seg_portals.clear();
 
-        for window in rev_steps.windows(2) {
+        for window in scratch.rev_steps.windows(2) {
             let from_id = window[0].0;
             let (_, Some(step_edge)) = window[1] else {
                 continue;
@@ -546,47 +616,53 @@ impl NavMesh {
                     let vb = p_from.vertices[(edge_idx + 1) % 3];
                     let (left, right) =
                         orient_portal_left_right(p_from.center, p_to.center, va, vb);
-                    seg_portals.push((left, right));
+                    scratch.seg_portals.push((left, right));
                 }
                 StepEdge::OffMesh { link_idx, forward } => {
-                    let link = &self.polys;
-                    let _ = link;
                     let om = &self.off_mesh_links[link_idx];
                     let (enter_pos, exit_pos) = if forward {
                         (om.start_pos, om.end_pos)
                     } else {
                         (om.end_pos, om.start_pos)
                     };
-                    let pulled = string_pull_funnel(seg_start_pos, enter_pos, &seg_portals);
-                    for pt in pulled.into_iter().skip(1) {
-                        waypoints.push(NavWaypoint {
+                    string_pull_funnel_into(
+                        seg_start_pos,
+                        enter_pos,
+                        &scratch.seg_portals,
+                        &mut scratch.funnel_portals,
+                        &mut scratch.funnel_pts,
+                    );
+                    for &pt in scratch.funnel_pts.iter().skip(1) {
+                        out_path.waypoints.push(NavWaypoint {
                             position: pt,
                             off_mesh_link_id: None,
                         });
                     }
-                    waypoints.push(NavWaypoint {
+                    out_path.waypoints.push(NavWaypoint {
                         position: exit_pos,
                         off_mesh_link_id: Some(om.id),
                     });
                     seg_start_pos = exit_pos;
-                    seg_portals.clear();
+                    scratch.seg_portals.clear();
                 }
             }
         }
 
-        let final_pts = string_pull_funnel(seg_start_pos, goal_clamped, &seg_portals);
-        for pt in final_pts.into_iter().skip(1) {
-            waypoints.push(NavWaypoint {
+        string_pull_funnel_into(
+            seg_start_pos,
+            goal_clamped,
+            &scratch.seg_portals,
+            &mut scratch.funnel_portals,
+            &mut scratch.funnel_pts,
+        );
+        for &pt in scratch.funnel_pts.iter().skip(1) {
+            out_path.waypoints.push(NavWaypoint {
                 position: pt,
                 off_mesh_link_id: None,
             });
         }
 
-        Some(NavPath {
-            poly_corridor,
-            waypoints,
-            total_cost,
-        })
+        true
     }
 }
 
@@ -666,14 +742,23 @@ fn orient_portal_left_right(from_c: Vec3, to_c: Vec3, va: Vec3, vb: Vec3) -> (Ve
     }
 }
 
-/// Simple Stupid Funnel Algorithm (`SSFA`, Mikko Mononen) computing the shortest taut 3D polyline.
-fn string_pull_funnel(start: Vec3, goal: Vec3, portals: &[(Vec3, Vec3)]) -> Vec<Vec3> {
-    let mut all_portals = Vec::with_capacity(portals.len() + 2);
+/// Simple Stupid Funnel Algorithm (`SSFA`, Mikko Mononen) computing the shortest taut 3D polyline
+/// into pre-allocated scratch buffers (`0` heap allocations in steady state).
+fn string_pull_funnel_into(
+    start: Vec3,
+    goal: Vec3,
+    portals: &[(Vec3, Vec3)],
+    all_portals: &mut Vec<(Vec3, Vec3)>,
+    pts: &mut Vec<Vec3>,
+) {
+    all_portals.clear();
+    all_portals.reserve(portals.len() + 2);
     all_portals.push((start, start));
     all_portals.extend_from_slice(portals);
     all_portals.push((goal, goal));
 
-    let mut pts = vec![start];
+    pts.clear();
+    pts.push(start);
     let mut portal_apex = start;
     let mut portal_left = start;
     let mut portal_right = start;
@@ -685,7 +770,6 @@ fn string_pull_funnel(start: Vec3, goal: Vec3, portals: &[(Vec3, Vec3)]) -> Vec<
     while i < all_portals.len() {
         let (left, right) = all_portals[i];
 
-        // 1. Tighten right side of funnel.
         if tri_area_2d(portal_apex, portal_right, right) <= 0.0 {
             if xz_dist_sq(portal_apex, portal_right) < 1e-10
                 || tri_area_2d(portal_apex, portal_left, right) > 0.0
@@ -707,7 +791,6 @@ fn string_pull_funnel(start: Vec3, goal: Vec3, portals: &[(Vec3, Vec3)]) -> Vec<
             }
         }
 
-        // 2. Tighten left side of funnel.
         if tri_area_2d(portal_apex, portal_left, left) >= 0.0 {
             if xz_dist_sq(portal_apex, portal_left) < 1e-10
                 || tri_area_2d(portal_apex, portal_right, left) < 0.0
@@ -737,5 +820,4 @@ fn string_pull_funnel(start: Vec3, goal: Vec3, portals: &[(Vec3, Vec3)]) -> Vec<
     } else if let Some(last) = pts.last_mut() {
         *last = goal;
     }
-    pts
 }

@@ -1288,6 +1288,26 @@ pub trait Game: Sized {
     fn late_update(&mut self, _ctx: &mut EngineContext, _frame_dt: f32) {}
 }
 
+trait DynGame {
+    fn fixed_update(&mut self, ctx: &mut EngineContext, fixed_dt: f32);
+    fn update(&mut self, ctx: &mut EngineContext, frame_dt: f32);
+    fn late_update(&mut self, ctx: &mut EngineContext, frame_dt: f32);
+}
+
+impl<G: Game> DynGame for G {
+    fn fixed_update(&mut self, ctx: &mut EngineContext, fixed_dt: f32) {
+        Game::fixed_update(self, ctx, fixed_dt);
+    }
+
+    fn update(&mut self, ctx: &mut EngineContext, frame_dt: f32) {
+        Game::update(self, ctx, frame_dt);
+    }
+
+    fn late_update(&mut self, ctx: &mut EngineContext, frame_dt: f32) {
+        Game::late_update(self, ctx, frame_dt);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineRunSummary {
     pub frames_rendered: u64,
@@ -1323,10 +1343,20 @@ impl Engine {
     /// Runs `frames` deterministic frames through the full `API-006` frame schedule.
     #[must_use]
     pub fn run_headless<G: Game>(&self, frames: u64) -> EngineRunSummary {
+        let mut ctx = EngineContext::default();
+        let mut game = G::setup(&mut ctx);
+        self.run_headless_dyn(frames, &mut ctx, &mut game)
+    }
+
+    fn run_headless_dyn(
+        &self,
+        frames: u64,
+        ctx: &mut EngineContext,
+        game: &mut dyn DynGame,
+    ) -> EngineRunSummary {
         let mut clock = FixedClock::new(self.fixed_dt_nanos);
         let mut platform = DesktopPlatform::new(self.window.clone(), AudioStreamConfig::default());
         let mut raw_input = RawInputState::new();
-        let mut ctx = EngineContext::default();
 
         let mut core_schedule = ParallelWaveSchedule::new();
         core_schedule
@@ -1337,7 +1367,6 @@ impl Engine {
         #[cfg(feature = "render")]
         let mut extract_packet = monorok_render::RenderExtractPacket::default();
 
-        let mut game = G::setup(&mut ctx);
         let fixed_dt = clock.dt_seconds();
         let mut fixed_ticks_run = 0u64;
 
@@ -1347,13 +1376,13 @@ impl Engine {
 
             let steps = clock.accumulate(self.fixed_dt_nanos, 4);
             for _ in 0..steps {
-                game.fixed_update(&mut ctx, fixed_dt);
+                game.fixed_update(ctx, fixed_dt);
                 core_schedule.step_parallel(&mut ctx.world, &ctx.job_pool, fixed_dt);
                 fixed_ticks_run += 1;
             }
 
-            game.update(&mut ctx, fixed_dt);
-            game.late_update(&mut ctx, fixed_dt);
+            game.update(ctx, fixed_dt);
+            game.late_update(ctx, fixed_dt);
             #[cfg(feature = "animation")]
             let _ = ctx.assets.step_all_skinned_rigs(fixed_dt);
             ctx.assets.step_surface_stamps(fixed_dt);
@@ -1410,11 +1439,16 @@ impl Engine {
         max_frames: Option<u64>,
         backend: WindowBackendPreference,
     ) -> Result<EngineRunSummary, String> {
-        let mut core_schedule = ParallelWaveSchedule::new();
-        core_schedule
-            .add_system(CapturePreviousTransformSystem)
-            .add_system(PhysicsIntegrationSystem)
-            .add_system(RenderCullAndSortSystem::default());
+        let (window, mut ctx) = self.prepare_windowed_ctx(visible, backend)?;
+        let mut game = G::setup(&mut ctx);
+        Ok(self.finish_windowed_game(window, ctx, &mut game, visible, max_frames, backend))
+    }
+
+    fn prepare_windowed_ctx(
+        &self,
+        visible: bool,
+        backend: WindowBackendPreference,
+    ) -> Result<(Win32Window, EngineContext), String> {
         let mut ctx = EngineContext {
             window_control: WindowHostControl {
                 borderless_fullscreen: self.window.borderless_fullscreen,
@@ -1424,11 +1458,26 @@ impl Engine {
             window_extent: (self.window.width, self.window.height),
             ..EngineContext::default()
         };
-        let clock = FixedClock::new(self.fixed_dt_nanos);
-
         let window = Win32Window::create(&self.window, visible)?;
         ctx.window_extent = window.client_size();
-        let game = G::setup(&mut ctx);
+        Ok((window, ctx))
+    }
+
+    fn finish_windowed_game(
+        &self,
+        window: Win32Window,
+        ctx: EngineContext,
+        game: &mut dyn DynGame,
+        visible: bool,
+        max_frames: Option<u64>,
+        backend: WindowBackendPreference,
+    ) -> EngineRunSummary {
+        let mut core_schedule = ParallelWaveSchedule::new();
+        core_schedule
+            .add_system(CapturePreviousTransformSystem)
+            .add_system(PhysicsIntegrationSystem)
+            .add_system(RenderCullAndSortSystem::default());
+        let clock = FixedClock::new(self.fixed_dt_nanos);
         let mut session = GameHostSession {
             ctx,
             game,
@@ -1437,7 +1486,7 @@ impl Engine {
             #[cfg(feature = "render")]
             extract_packet: monorok_render::RenderExtractPacket::default(),
         };
-        Ok(self.drive_windowed_session(window, visible, max_frames, backend, &mut session))
+        self.drive_windowed_session(window, visible, max_frames, backend, &mut session)
     }
 
     /// Runs a plugin-assembled [`AppBuilder`] (`Plugin`s, `State<S>`, `Events<E>`, `Resources`,
@@ -1486,6 +1535,7 @@ impl Engine {
         Ok(self.drive_windowed_session(window, visible, max_frames, backend, &mut session))
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_lines)]
     fn drive_windowed_session(
         &self,
@@ -1897,16 +1947,16 @@ trait WindowedHostSession {
     fn summary(&self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary;
 }
 
-struct GameHostSession<G: Game> {
+struct GameHostSession<'a> {
     ctx: EngineContext,
-    game: G,
+    game: &'a mut dyn DynGame,
     clock: FixedClock,
     core_schedule: ParallelWaveSchedule,
     #[cfg(feature = "render")]
     extract_packet: monorok_render::RenderExtractPacket,
 }
 
-impl<G: Game> WindowedHostSession for GameHostSession<G> {
+impl WindowedHostSession for GameHostSession<'_> {
     fn quit_requested(&self) -> bool {
         self.ctx.window_control.quit_requested
     }
