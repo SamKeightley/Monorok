@@ -5,9 +5,19 @@
 //! Isolates raw D3D12/DXGI COM vtables behind `monorok-rhi`'s 100% safe `GraphicsDevice` and
 //! `CommandEncoder` traits.
 
+#[cfg(target_os = "windows")]
+mod dx12_aaaa;
 mod dx12_hal;
 #[cfg(target_os = "windows")]
 mod dx12_rt;
+
+#[cfg(target_os = "windows")]
+pub use dx12_aaaa::Dx12AaaaPipeline;
+pub use monorok_rhi::{
+    pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
+    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp,
+    GpuRtMeshAsset, GpuRtMeshInstance, WeatherMode,
+};
 
 use std::sync::{Arc, Mutex};
 
@@ -351,6 +361,33 @@ impl Dx12Device {
         }
         Ok(self.fence_counter)
     }
+
+    /// Creates a persistent DirectX 12 Ultimate + DXR 1.1 AAAA ray-traced renderer (`Dx12AaaaPipeline`)
+    /// from compiled SM 6.6 `DXIL` (`shaders/dx12_aaaa_rt.slang`) and mesh assets (`GPU-002`, `REN-H06`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if live DX12/DXR hardware is unavailable or PSO/BLAS creation fails.
+    #[cfg(target_os = "windows")]
+    pub fn create_aaaa_pipeline(
+        &mut self,
+        dxil_bytes: &[u8],
+        width: u32,
+        height: u32,
+        meshes: &[GpuRtMeshAsset],
+    ) -> Result<Dx12AaaaPipeline, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.fence_counter += 1;
+        Dx12AaaaPipeline::new(
+            Arc::clone(hw),
+            dxil_bytes,
+            width,
+            height,
+            meshes,
+            self.fence_counter,
+        )
+    }
 }
 
 impl GraphicsDevice for Dx12Device {
@@ -571,6 +608,80 @@ mod tests {
                         .unwrap();
                     println!("Executed live DX12 DXIL + DXR 1.1 TraceRayInline: vis={vis:?}");
                     assert_eq!(vis, vec![0, 1]);
+
+                    // Live DirectX 12 Ultimate AAAA Ray-Tracing Pipeline (`shaders/dx12_aaaa_rt.slang`)!
+                    let aaaa_dxil = compiler
+                        .compile_file(
+                            &shaders_dir.join("dx12_aaaa_rt.slang"),
+                            Some(&shaders_dir),
+                            "csDx12AaaaPrimaryPbrGiPost",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::DxilSm6_6,
+                        )
+                        .unwrap();
+                    let quad_mesh = GpuRtMeshAsset {
+                        positions: vec![
+                            [-2.0, -2.0, 0.0],
+                            [2.0, -2.0, 0.0],
+                            [2.0, 2.0, 0.0],
+                            [-2.0, 2.0, 0.0],
+                        ],
+                        normals: vec![[0.0, 0.0, 1.0]; 4],
+                        uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                        indices: vec![0, 1, 2, 0, 2, 3],
+                    };
+                    let mut dx12_aaaa = dx12
+                        .create_aaaa_pipeline(&aaaa_dxil.bytecode, 64, 36, &[quad_mesh])
+                        .unwrap();
+                    let id4 = [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ];
+                    let uni = GpuAaaaFrameUniforms {
+                        view_proj: id4,
+                        prev_view_proj: id4,
+                        camera_eye_fov: [0.0, 0.0, 4.0, 0.55],
+                        camera_forward_aspect: [0.0, 0.0, -1.0, 64.0 / 36.0],
+                        camera_right_exposure: [1.0, 0.0, 0.0, 0.0],
+                        camera_up_time: [0.0, 1.0, 0.0, 1.0],
+                        sun_dir_lux: [0.3, 0.6, 0.7, 3.5],
+                        sun_color_fog_density: [1.0, 0.95, 0.88, 0.002],
+                        fog_params: [0.05, 0.6, 0.2, 1.0],
+                        post_params0: [0.1, 0.0, 0.1, 0.0],
+                        post_params1: [4.0, 0.0, 0.0, 1.0],
+                        fog_color_start: [-1.0, 0.0, 0.0, 0.0],
+                        color_grade_params: [0.0, 1.0, 1.0, 0.0],
+                        counts_and_flags: [64, 36, 1 << 16, 0],
+                    };
+                    let inst = GpuRtMeshInstance::stationary(
+                        0,
+                        0,
+                        1,
+                        [
+                            [1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                        ],
+                    );
+                    let mat = GpuAaaaMaterial {
+                        base_color: [0.85, 0.25, 0.15, 1.0],
+                        emissive_metallic: [0.05, 0.01, 0.0, 0.2],
+                        rough_uv_cutoff_coat: [0.35, 1.0, 0.0, 0.2],
+                        coat_rough_sheen_subsurf: [0.1, 0.5, 0.0, 0.0],
+                        tiles: [0, 1, 2, 0],
+                        splat_detail_tiles: [0; 4],
+                        splat_params: [0.0; 4],
+                    };
+                    let rb = dx12_aaaa
+                        .render_frame(&uni, &[inst], &[mat], &[], true, true)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(rb.len(), 64 * 36 * 4);
+                    let center_px = ((18 * 64 + 32) * 4) as usize;
+                    assert!(rb[center_px] > rb[center_px + 2]); // Warm lit red/orange quad at screen center!
+                    assert_eq!(dx12_aaaa.frames_rendered(), 1);
                 }
             }
             assert_eq!(dx12.device_removed_hresult(), 0);

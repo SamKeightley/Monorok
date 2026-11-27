@@ -10,8 +10,8 @@ pub mod heap;
 
 pub use aaaa_types::{
     pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp,
-    WeatherMode,
+    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
+    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, Visibility64Sample, WeatherMode,
 };
 pub use heap::{GpuHeapSubAllocator, GpuSubAllocation};
 

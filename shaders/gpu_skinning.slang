@@ -1,4 +1,133 @@
-// Monorok Engine v2.0 — GPU Compute Dual-Buffer 4-Bone Linear Blend Skinning & Motion Vectors (SPEC.md ANIM-003)
+// Monorok Engine v8.0 — GPU Compute Linear-Blend Skinning, Visibility64 + GPU Cursor Picker,
+// and Reverse-Z Hierarchical-Z (`Hi-Z`) Mip Pyramid (`SPEC.md ANIM-003, REN-005, REN-008, TOOL-003`)
+
+struct GpuSkinningUniforms
+{
+    uint vertexCount;
+    uint boneCount;
+    uint pad0;
+    uint pad1;
+};
+
+struct GpuBindSkinVertex
+{
+    float3 position;
+    float u;
+    float3 normal;
+    float v;
+    uint4 boneIndices;
+    float4 boneWeights;
+};
+
+struct GpuSkinnedPackedVertex
+{
+    float3 position;
+    float u;
+    float3 normal;
+    float v;
+    float3 prevPosition;
+    float pad0;
+};
+
+[[vk::binding(0, 0)]] StructuredBuffer<GpuSkinningUniforms> gSkinUni;
+[[vk::binding(1, 0)]] StructuredBuffer<GpuBindSkinVertex> gBindVerts;
+[[vk::binding(2, 0)]] StructuredBuffer<column_major float4x4> gCurrBones;
+[[vk::binding(3, 0)]] StructuredBuffer<column_major float4x4> gPrevBones;
+[[vk::binding(4, 0)]] RWStructuredBuffer<GpuSkinnedPackedVertex> gOutPackedVerts;
+[[vk::binding(5, 0)]] RWStructuredBuffer<float> gOutBlasPositionsF32;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csSkinVertices(uint3 tid : SV_DispatchThreadID)
+{
+    uint vi = tid.x;
+    GpuSkinningUniforms uni = gSkinUni[0];
+    if (vi >= uni.vertexCount)
+    {
+        return;
+    }
+
+    GpuBindSkinVertex bv = gBindVerts[vi];
+    float3 currPos = float3(0.0, 0.0, 0.0);
+    float3 prevPos = float3(0.0, 0.0, 0.0);
+    float3 currNrm = float3(0.0, 0.0, 0.0);
+
+    [unroll]
+    for (int lane = 0; lane < 4; ++lane)
+    {
+        float w = bv.boneWeights[lane];
+        if (w > 1e-6)
+        {
+            uint bi = min(bv.boneIndices[lane], max(1u, uni.boneCount) - 1u);
+            float4x4 mCurr = gCurrBones[bi];
+            float4x4 mPrev = gPrevBones[bi];
+            currPos += mul(mCurr, float4(bv.position, 1.0)).xyz * w;
+            prevPos += mul(mPrev, float4(bv.position, 1.0)).xyz * w;
+            currNrm += mul((float3x3)mCurr, bv.normal) * w;
+        }
+    }
+
+    float nLen = length(currNrm);
+    float3 safeNrm = (nLen > 1e-6) ? (currNrm / nLen) : float3(0.0, 1.0, 0.0);
+
+    GpuSkinnedPackedVertex outV;
+    outV.position = currPos;
+    outV.u = bv.u;
+    outV.normal = safeNrm;
+    outV.v = bv.v;
+    outV.prevPosition = prevPos;
+    outV.pad0 = 0.0;
+    gOutPackedVerts[vi] = outV;
+
+    uint baseF = vi * 3u;
+    gOutBlasPositionsF32[baseF + 0u] = currPos.x;
+    gOutBlasPositionsF32[baseF + 1u] = currPos.y;
+    gOutBlasPositionsF32[baseF + 2u] = currPos.z;
+}
+
+// ============================================================================
+// Reverse-Z (`1.0` near -> `0.0` far) Conservative `2x2` Hi-Z Mip Downsampler
+// ============================================================================
+
+struct GpuHiZUniforms
+{
+    uint srcWidth;
+    uint srcHeight;
+    uint dstWidth;
+    uint dstHeight;
+};
+
+[[vk::binding(0, 0)]] StructuredBuffer<GpuHiZUniforms> gHiZUni;
+[[vk::binding(1, 0)]] StructuredBuffer<float> gHiZSrc;
+[[vk::binding(2, 0)]] RWStructuredBuffer<float> gHiZDst;
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csDownsampleHiZMip(uint3 tid : SV_DispatchThreadID)
+{
+    GpuHiZUniforms u = gHiZUni[0];
+    if (tid.x >= u.dstWidth || tid.y >= u.dstHeight)
+    {
+        return;
+    }
+
+    uint sx0 = min(tid.x * 2u, u.srcWidth - 1u);
+    uint sy0 = min(tid.y * 2u, u.srcHeight - 1u);
+    uint sx1 = min(sx0 + 1u, u.srcWidth - 1u);
+    uint sy1 = min(sy0 + 1u, u.srcHeight - 1u);
+
+    // Under Reverse-Z (`1.0` = z_near, `0.0` = infinity), the conservative farthest depth in a `2x2`
+    // tile is `min(d00, d10, d01, d11)` so an object is occluded iff `objMaxReverseZ < tileMinReverseZ`!
+    float d00 = gHiZSrc[sy0 * u.srcWidth + sx0];
+    float d10 = gHiZSrc[sy0 * u.srcWidth + sx1];
+    float d01 = gHiZSrc[sy1 * u.srcWidth + sx0];
+    float d11 = gHiZSrc[sy1 * u.srcWidth + sx1];
+    gHiZDst[tid.y * u.dstWidth + tid.x] = min(min(d00, d10), min(d01, d11));
+}
+
+// ============================================================================
+// Backwards-Compatible Dual-Buffer Motion-Delta Skinning (`csDualBufferSkinning`)
+// ============================================================================
 
 struct GpuSkinDualPalette
 {
@@ -14,20 +143,13 @@ struct GpuSkinVertex
     float4 boneWeights;
 };
 
-[[vk::binding(0, 0)]]
-ConstantBuffer<GpuSkinDualPalette> gPalette;
-
-[[vk::binding(1, 0)]]
-StructuredBuffer<GpuSkinVertex> gBindVertices;
-
-[[vk::binding(2, 0)]]
-RWStructuredBuffer<uint> gMotionMicrometresOut;
+[[vk::binding(0, 0)]] ConstantBuffer<GpuSkinDualPalette> gPalette;
+[[vk::binding(1, 0)]] StructuredBuffer<GpuSkinVertex> gBindVertices;
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> gMotionMicrometresOut;
 
 float3 skinPoint4(float4x4 palette[16], float3 pos, uint4 indices, float4 weights)
 {
     float4 hp = float4(pos, 1.0);
-    // `monorok_core::Mat4` is column-major (`cols[0..4]`), matching SPIR-V `ConstantBuffer` column-major `float4x4`,
-    // so `mul(m, hp)` computes `M * hp` identically to `Mat4::transform_point3`!
     float3 accum = float3(0.0, 0.0, 0.0);
     if (weights.x > 0.0)
     {

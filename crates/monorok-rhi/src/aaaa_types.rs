@@ -154,3 +154,96 @@ impl GpuAaaaPunctualLight {
         }
     }
 }
+
+/// Backend-agnostic triangle mesh asset (`POSITION`, smooth `NORMAL`, `TEXCOORD_0`, `INDICES`)
+/// uploaded into Vulkan `VK_KHR_acceleration_structure` or DirectX 12 `DXR 1.1` `BLAS`es (`REN-H06`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuRtMeshAsset {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+}
+
+/// Backend-agnostic hardware `TLAS` instance binding a [`GpuRtMeshAsset`] and material (`REN-H06`),
+/// carrying both current (`transform_3x4`) and previous-frame (`prev_transform_3x4`) world matrices
+/// for exact dynamic rigid-body GPU motion vectors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuRtMeshInstance {
+    pub mesh_index: u32,
+    pub material_index: u32,
+    pub custom_id: u32,
+    pub cast_shadows: bool,
+    pub force_opaque: bool,
+    pub transform_3x4: [[f32; 4]; 3],
+    pub prev_transform_3x4: [[f32; 4]; 3],
+}
+
+impl GpuRtMeshInstance {
+    /// Creates a stationary, shadow-casting, opaque `TLAS` instance (`prev_transform_3x4 == transform_3x4`).
+    #[must_use]
+    pub const fn stationary(
+        mesh_index: u32,
+        material_index: u32,
+        custom_id: u32,
+        transform_3x4: [[f32; 4]; 3],
+    ) -> Self {
+        Self {
+            mesh_index,
+            material_index,
+            custom_id,
+            cast_shadows: true,
+            force_opaque: true,
+            transform_3x4,
+            prev_transform_3x4: transform_3x4,
+        }
+    }
+}
+
+/// 64-byte `#[repr(C, align(16))]` bind-pose vertex for GPU compute linear-blend skinning
+/// (`shaders/gpu_skinning.slang`, `ANIM-003`, `REN-008`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuBindSkinVertex {
+    pub position: [f32; 3],
+    pub u: f32,
+    pub normal: [f32; 3],
+    pub v: f32,
+    pub bone_indices: [u32; 4],
+    pub bone_weights: [f32; 4],
+}
+
+const _: () = assert!(size_of::<GpuBindSkinVertex>() == 64);
+
+/// 64-bit Visibility Buffer sample packing `12`-bit `instance_id`, `20`-bit `primitive_id`,
+/// and `2 × 16`-bit quantized barycentric `(u, v)` coordinates (`REN-002`, `REN-005`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Visibility64Sample(pub u64);
+
+impl Visibility64Sample {
+    pub const SKY_SENTINEL: Self = Self(u64::MAX);
+
+    #[inline]
+    #[must_use]
+    pub fn pack(instance_id: u32, primitive_id: u32, bary_u: f32, bary_v: f32) -> Self {
+        let inst = u64::from(instance_id & 0x0FFF);
+        let prim = u64::from(primitive_id & 0x000F_FFFF);
+        let bu = u64::from((bary_u.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
+        let bv = u64::from((bary_v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
+        Self((inst << 52) | (prim << 32) | (bu << 16) | bv)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn unpack(self) -> Option<(u32, u32, f32, f32)> {
+        if self == Self::SKY_SENTINEL {
+            return None;
+        }
+        let inst = ((self.0 >> 52) & 0x0FFF) as u32;
+        let prim = ((self.0 >> 32) & 0x000F_FFFF) as u32;
+        let bu = (((self.0 >> 16) & 0xFFFF) as f32) / 65535.0;
+        let bv = ((self.0 & 0xFFFF) as f32) / 65535.0;
+        Some((inst, prim, bu, bv))
+    }
+}

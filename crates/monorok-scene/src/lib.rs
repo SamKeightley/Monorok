@@ -3,13 +3,25 @@
 //! persistent [`StableId`] object references (`HND-004`), and hierarchical scene graphs with
 //! full 3D TRS (`position + rotation + scale`) breadth-first world-transform propagation.
 
+pub mod asset_store;
 pub mod serialization;
 pub mod streaming;
 
+#[cfg(feature = "animation")]
+pub use asset_store::RuntimeSkinnedRig;
+pub use asset_store::{
+    EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
+    SceneEnvironment, SurfaceInteractionStamp,
+};
 pub use serialization::{
     decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload,
     instantiate_prefab_with_overrides, serialize_scene_to_mrks, PrefabPropertyOverride,
     SaveGameData, SaveMigrationRegistry,
+};
+#[cfg(feature = "streaming-pack")]
+pub use streaming::{
+    decode_sector_mesh_blob, encode_sector_mesh_blob, AsyncWorldStreamingPipeline,
+    PendingSectorUpload,
 };
 pub use streaming::{SectorCoord, SectorResidency, SectorStreamEvent, WorldSectorStreamer};
 

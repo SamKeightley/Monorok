@@ -1,0 +1,1062 @@
+//! Zero-copy `VulkanAaaaPipeline` + textured GPU UI/Sprite/Tilemap/MSDF frame orchestration
+//! (`WindowedPersistentGpuCache`) shared by `monorok` and `monorok-studio` (`REN-H02`..`REN-H06`).
+
+#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+use std::collections::BTreeMap;
+
+/// Resolves the engine's `.slang` shader directory (`./shaders` if present, otherwise Monorok's
+/// Cargo Git-checkout `shaders/` folder) so downstream games find all built-in shaders automatically.
+#[must_use]
+pub fn engine_shaders_dir() -> std::path::PathBuf {
+    let local = std::path::Path::new("shaders");
+    if local.join("common.slang").is_file() {
+        return local.to_path_buf();
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map_or_else(|| local.to_path_buf(), |root| root.join("shaders"))
+}
+
+/// Output of [`WindowedPersistentGpuCache::render_aaaa_frame`] and [`Dx12PersistentGpuCache::render_aaaa_frame`].
+#[cfg(all(
+    any(feature = "backend-vulkan", feature = "backend-dx12"),
+    feature = "shaders",
+    target_os = "windows"
+))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AaaaFrameOutcome {
+    /// Frame executed & presented directly on GPU via zero-copy `vkCmdCopyBufferToImage`.
+    PresentedZeroCopy,
+    /// Frame executed on GPU and read back to CPU (`RGBA8`) for screenshot saving or off-screen testing.
+    ReadbackRgba(Vec<u8>),
+    /// Hardware ray tracing unavailable; caller should use software fallback presenter.
+    Unavailable,
+}
+
+#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+fn encode_store_gpu_materials(
+    store: &monorok_scene::EngineAssetStore,
+    tex_slot_to_tile: &[u32],
+) -> Vec<monorok_rhi_vk::GpuAaaaMaterial> {
+    store
+        .materials()
+        .iter()
+        .enumerate()
+        .map(|(idx, mat)| {
+            let albedo_tile = mat
+                .albedo_texture
+                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                .unwrap_or(if idx == 0 {
+                    0
+                } else {
+                    monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO
+                });
+            let normal_tile = mat
+                .normal_texture
+                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                .unwrap_or(if mat.albedo_texture.is_none() && idx == 0 {
+                    1
+                } else {
+                    monorok_rhi_vk::PbrAtlasPacker::TILE_FLAT_NORMAL
+                });
+            let mr_tile = mat
+                .metallic_roughness_texture
+                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                .unwrap_or(monorok_rhi_vk::PbrAtlasPacker::TILE_NEUTRAL_MR);
+            let is_glass = mat.base_color[3] < 0.98 && mat.alpha_cutoff <= 0.0;
+            let slot_w = if is_glass {
+                mat.ior.clamp(1.01, 2.65)
+            } else {
+                mat.subsurface
+            };
+            let resolve_detail = |opt: Option<u32>| -> u32 {
+                opt.and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                    .unwrap_or(monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO)
+            };
+            let mask_tile_plus_1 = mat
+                .splat_mask_texture
+                .and_then(|ts| tex_slot_to_tile.get(ts as usize).copied())
+                .map_or(0.0, |t| (t + 1) as f32);
+            monorok_rhi_vk::GpuAaaaMaterial {
+                base_color: mat.base_color,
+                emissive_metallic: [
+                    mat.emissive[0],
+                    mat.emissive[1],
+                    mat.emissive[2],
+                    mat.metallic,
+                ],
+                rough_uv_cutoff_coat: [
+                    mat.roughness,
+                    mat.uv_scale,
+                    mat.alpha_cutoff,
+                    mat.clearcoat,
+                ],
+                coat_rough_sheen_subsurf: [
+                    mat.clearcoat_roughness,
+                    mat.sheen_roughness,
+                    mat.sheen_intensity,
+                    slot_w,
+                ],
+                tiles: [
+                    albedo_tile,
+                    normal_tile,
+                    mr_tile,
+                    monorok_rhi_vk::pack_material_optical_flags(
+                        false,
+                        mat.thin_film_iridescence,
+                        mat.thin_film_thickness_nm,
+                        mat.spectral_dispersion,
+                    ),
+                ],
+                splat_detail_tiles: [
+                    resolve_detail(mat.splat_detail_textures[0]),
+                    resolve_detail(mat.splat_detail_textures[1]),
+                    resolve_detail(mat.splat_detail_textures[2]),
+                    resolve_detail(mat.splat_detail_textures[3]),
+                ],
+                splat_params: [
+                    mask_tile_plus_1,
+                    mat.splat_detail_scale.max(0.05),
+                    mat.splat_uv_per_metre.max(0.0),
+                    0.0,
+                ],
+            }
+        })
+        .collect()
+}
+
+/// Persistent hardware ray-traced GPU pipeline cache (`VulkanAaaaPipeline` + compiled SPIR-V + MSDF atlas).
+#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+pub struct WindowedPersistentGpuCache {
+    photon_spirv: Option<Vec<u8>>,
+    rt_spirv: Option<Vec<u8>>,
+    hist_build_spirv: Option<Vec<u8>>,
+    hist_resolve_spirv: Option<Vec<u8>>,
+    atrous_spirv: Option<Vec<u8>>,
+    post_spirv: Option<Vec<u8>>,
+    ui_bin_spirv: Option<Vec<u8>>,
+    ui_spirv: Option<Vec<u8>>,
+    msdf_atlas_w: u32,
+    msdf_atlas_h: u32,
+    msdf_atlas_rgba: Vec<u8>,
+    msdf_atlas: monorok_2d::MsdfGlyphAtlas,
+    pipeline: Option<monorok_rhi_vk::VulkanAaaaPipeline>,
+    mesh_id_to_slot: BTreeMap<u32, u32>,
+    tex_slot_to_tile: Vec<u32>,
+    instances_scratch: Vec<monorok_rhi_vk::GpuRtMeshInstance>,
+    lights_scratch: Vec<monorok_rhi_vk::GpuAaaaPunctualLight>,
+    stamps_scratch: Vec<monorok_rhi_vk::GpuPhysicsSurfaceStamp>,
+    ui_quads_scratch: Vec<monorok_2d::GpuUiQuadCmd>,
+    ui_glyphs_scratch: Vec<monorok_2d::GpuMsdfGlyphCmd>,
+    ui_quads_bytes_scratch: Vec<u8>,
+    ui_glyphs_bytes_scratch: Vec<u8>,
+    dirty_ids_scratch: Vec<u32>,
+    prev_view_proj: Option<monorok_math::Mat4>,
+    prev_camera_eye: Option<monorok_math::Vec3>,
+    prev_camera_fwd: Option<monorok_math::Vec3>,
+    built_generation: u64,
+    built_extent: (u32, u32),
+}
+
+#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+impl std::fmt::Debug for WindowedPersistentGpuCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowedPersistentGpuCache")
+            .field("has_pipeline", &self.pipeline.is_some())
+            .field("built_generation", &self.built_generation)
+            .field("built_extent", &self.built_extent)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+impl WindowedPersistentGpuCache {
+    #[must_use]
+    pub fn initialize(vk_gpu: &monorok_rhi_vk::Vulkan13Device) -> Self {
+        let mut sc = monorok_shader::SlangCompiler::discover();
+        let shaders_dir = engine_shaders_dir();
+        let has_rt = monorok_rhi::GraphicsDevice::capabilities(vk_gpu).hardware_ray_tracing;
+
+        let compile_entry =
+            |sc: &mut monorok_shader::SlangCompiler, path: &std::path::Path, entry: &str| {
+                sc.compile_file(
+                    path,
+                    Some(&shaders_dir),
+                    entry,
+                    monorok_shader::ShaderStage::Compute,
+                    monorok_shader::ShaderTarget::Spirv1_5,
+                )
+                .ok()
+                .map(|c| c.bytecode)
+            };
+
+        let (
+            photon_spirv,
+            rt_spirv,
+            hist_build_spirv,
+            hist_resolve_spirv,
+            atrous_spirv,
+            post_spirv,
+            ui_bin_spirv,
+            ui_spirv,
+        ) = if has_rt && sc.is_available() {
+            let aaaa_path = shaders_dir.join("aaaa_pbr_gi_post.slang");
+            let ui_path = shaders_dir.join("ui_msdf_composite.slang");
+            if aaaa_path.is_file() && ui_path.is_file() {
+                (
+                    compile_entry(&mut sc, &aaaa_path, "csEmitCausticPhotons"),
+                    compile_entry(&mut sc, &aaaa_path, "csAaaaPrimaryReStirGiVolumetrics"),
+                    compile_entry(&mut sc, &aaaa_path, "csBuildLuminanceHistogram"),
+                    compile_entry(&mut sc, &aaaa_path, "csResolveLuminanceHistogram"),
+                    compile_entry(&mut sc, &aaaa_path, "csAaaaSvgfAtrousWavelet"),
+                    compile_entry(&mut sc, &aaaa_path, "csAaaaSvgfTemporalAndCinematicPost"),
+                    compile_entry(&mut sc, &ui_path, "csBinUiTiles"),
+                    compile_entry(&mut sc, &ui_path, "csCompositeUiSpritesAndMsdf"),
+                )
+            } else {
+                (None, None, None, None, None, None, None, None)
+            }
+        } else {
+            (None, None, None, None, None, None, None, None)
+        };
+
+        let msdf_atlas = monorok_2d::build_default_msdf_atlas(24, 4.0);
+        let msdf_atlas_rgba = msdf_atlas.to_rgba8_bytes();
+        let (msdf_atlas_w, msdf_atlas_h) = (msdf_atlas.width, msdf_atlas.height);
+
+        Self {
+            photon_spirv,
+            rt_spirv,
+            hist_build_spirv,
+            hist_resolve_spirv,
+            atrous_spirv,
+            post_spirv,
+            ui_bin_spirv,
+            ui_spirv,
+            msdf_atlas_w,
+            msdf_atlas_h,
+            msdf_atlas_rgba,
+            msdf_atlas,
+            pipeline: None,
+            mesh_id_to_slot: BTreeMap::new(),
+            tex_slot_to_tile: Vec::new(),
+            instances_scratch: Vec::with_capacity(256),
+            lights_scratch: Vec::with_capacity(32),
+            stamps_scratch: Vec::with_capacity(32),
+            ui_quads_scratch: Vec::with_capacity(256),
+            ui_glyphs_scratch: Vec::with_capacity(1024),
+            ui_quads_bytes_scratch: Vec::with_capacity(256 * 64),
+            ui_glyphs_bytes_scratch: Vec::with_capacity(1024 * 48),
+            dirty_ids_scratch: Vec::with_capacity(16),
+            prev_view_proj: None,
+            prev_camera_eye: None,
+            prev_camera_fwd: None,
+            built_generation: 0,
+            built_extent: (0, 0),
+        }
+    }
+
+    /// Renders a hardware ray-traced Vulkan 1.3 AAAA frame (`GPU-001`, `REN-H06`).
+    ///
+    /// # Errors
+    /// Returns [`monorok_rhi::RhiError`] if GPU execution fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn render_aaaa_frame(
+        &mut self,
+        vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
+        store: &mut monorok_scene::EngineAssetStore,
+        world: &monorok_ecs::World,
+        env: &monorok_scene::SceneEnvironment,
+        ui_tree: Option<&mut monorok_ui::UiTree>,
+        sprite_batcher: Option<&mut monorok_2d::SpriteBatcher>,
+        canvas_2d: Option<&mut monorok_2d::Canvas2D>,
+        interpolation_alpha: f32,
+        width: u32,
+        height: u32,
+        time_seconds: f32,
+        present_to_swapchain: bool,
+        readback_rgba: bool,
+    ) -> AaaaFrameOutcome {
+        let (
+            Some(photon_spv),
+            Some(rt_spv),
+            Some(hb_spv),
+            Some(hr_spv),
+            Some(post_spv),
+            Some(ui_bin_spv),
+            Some(ui_spv),
+        ) = (
+            self.photon_spirv.as_deref(),
+            self.rt_spirv.as_deref(),
+            self.hist_build_spirv.as_deref(),
+            self.hist_resolve_spirv.as_deref(),
+            self.post_spirv.as_deref(),
+            self.ui_bin_spirv.as_deref(),
+            self.ui_spirv.as_deref(),
+        )
+        else {
+            return AaaaFrameOutcome::Unavailable;
+        };
+
+        let extent_changed = self.built_extent != (width, height);
+        let topology_changed = self.built_generation != store.topology_generation();
+
+        // Fast resize path: if ONLY the viewport dimensions changed (`!topology_changed`), resize
+        // resolution-dependent GPU attachments in place without rebuilding BLASes, textures, or PSOs!
+        if self.pipeline.is_some() && extent_changed && !topology_changed {
+            if let Some(ref mut pipe) = self.pipeline {
+                if pipe.resize_attachments(width, height).is_ok() {
+                    self.built_extent = (width, height);
+                    self.prev_view_proj = None;
+                } else {
+                    self.pipeline = None;
+                }
+            }
+        }
+
+        if self.pipeline.is_none() || topology_changed {
+            self.pipeline = None;
+
+            let max_tex_dim = store
+                .textures()
+                .iter()
+                .map(|t| t.width.max(t.height))
+                .max()
+                .unwrap_or(256);
+            let total_est_tiles = (store.textures().len() as u32).saturating_add(8);
+            let mut est_grid = 2u32;
+            while est_grid.saturating_mul(est_grid) < total_est_tiles {
+                est_grid = est_grid.saturating_mul(2);
+            }
+            let max_safe_tile_px = (8192 / est_grid).clamp(64, 1024);
+            let tile_px = if present_to_swapchain || width >= 640 {
+                max_tex_dim
+                    .next_power_of_two()
+                    .clamp(256, 1024)
+                    .min(max_safe_tile_px)
+            } else {
+                64
+            };
+            let mut packer = monorok_rhi_vk::PbrAtlasPacker::with_tile_size(tile_px);
+            let mut tex_slot_to_tile = Vec::with_capacity(store.textures().len());
+            for tex in store.textures() {
+                tex_slot_to_tile.push(packer.add_rgba8_texture(tex.width, tex.height, &tex.rgba8));
+            }
+            let (pbr_w, pbr_h, pbr_rgba8) = packer.build_atlas_rgba8();
+
+            let mats = store.materials();
+            let max_mat_idx = mats.len().saturating_sub(1);
+            let mut cutout_meshes = std::collections::BTreeSet::new();
+            for (_, r) in world.renderables.iter() {
+                let m_idx = (r.material_slot as usize).min(max_mat_idx);
+                if mats.get(m_idx).is_some_and(|m| m.alpha_cutoff > 0.0) {
+                    cutout_meshes.insert(r.meshlet_asset_id);
+                }
+            }
+            let mut gpu_meshes = Vec::with_capacity(store.meshes().len());
+            let mut deform_flags = Vec::with_capacity(store.meshes().len());
+            let mut opaque_flags = Vec::with_capacity(store.meshes().len());
+            let mut id_map = BTreeMap::new();
+            for (&mesh_id, m) in store.meshes() {
+                let slot = gpu_meshes.len() as u32;
+                id_map.insert(mesh_id, slot);
+                gpu_meshes.push(monorok_rhi_vk::GpuRtMeshAsset {
+                    positions: m.positions.clone(),
+                    normals: m.normals.clone(),
+                    uvs: m.uvs.clone(),
+                    indices: m.indices.clone(),
+                });
+                deform_flags.push(m.deformable);
+                opaque_flags.push(!cutout_meshes.contains(&mesh_id));
+            }
+
+            let gpu_mats = encode_store_gpu_materials(store, &tex_slot_to_tile);
+
+            self.pipeline = vk_gpu
+                .create_aaaa_pipeline(&monorok_rhi_vk::AaaaPipelineInitDesc {
+                    photon_spirv: photon_spv,
+                    photon_entry: "csEmitCausticPhotons",
+                    rt_spirv: rt_spv,
+                    rt_entry: "csAaaaPrimaryReStirGiVolumetrics",
+                    hist_build_spirv: hb_spv,
+                    hist_build_entry: "csBuildLuminanceHistogram",
+                    hist_resolve_spirv: hr_spv,
+                    hist_resolve_entry: "csResolveLuminanceHistogram",
+                    atrous_spirv: self.atrous_spirv.as_deref(),
+                    atrous_entry: "csAaaaSvgfAtrousWavelet",
+                    post_spirv: post_spv,
+                    post_entry: "csAaaaSvgfTemporalAndCinematicPost",
+                    ui_bin_spirv: ui_bin_spv,
+                    ui_bin_entry: "csBinUiTiles",
+                    ui_spirv: ui_spv,
+                    ui_entry: "csCompositeUiSpritesAndMsdf",
+                    width,
+                    height,
+                    meshes: &gpu_meshes,
+                    deformable_flags: &deform_flags,
+                    opaque_flags: &opaque_flags,
+                    materials: &gpu_mats,
+                    pbr_atlas_w: pbr_w,
+                    pbr_atlas_h: pbr_h,
+                    pbr_atlas_tile_px: packer.tile_px(),
+                    pbr_atlas_rgba8: &pbr_rgba8,
+                    msdf_atlas_w: self.msdf_atlas_w,
+                    msdf_atlas_h: self.msdf_atlas_h,
+                    msdf_atlas_rgba8: &self.msdf_atlas_rgba,
+                })
+                .ok();
+            self.mesh_id_to_slot = id_map;
+            self.tex_slot_to_tile = tex_slot_to_tile;
+            self.built_generation = store.topology_generation();
+            self.built_extent = (width, height);
+            if extent_changed {
+                self.prev_view_proj = None;
+            }
+            store.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
+            store.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
+            let _ = store.take_materials_dirty();
+        }
+
+        let Some(pipeline) = self.pipeline.as_mut() else {
+            return AaaaFrameOutcome::Unavailable;
+        };
+
+        store.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
+        for &dirty_tex in &self.dirty_ids_scratch {
+            if let (Some(&tile_idx), Some(tex)) = (
+                self.tex_slot_to_tile.get(dirty_tex as usize),
+                store.textures().get(dirty_tex as usize),
+            ) {
+                let _ = pipeline
+                    .queue_pbr_atlas_tile_update(tile_idx, tex.width, tex.height, &tex.rgba8);
+            }
+        }
+
+        if store.take_materials_dirty() {
+            let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile);
+            let _ = pipeline.update_materials(&gpu_mats);
+        }
+
+        store.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
+        for &dirty_id in &self.dirty_ids_scratch {
+            if let (Some(&slot), Some(m)) = (
+                self.mesh_id_to_slot.get(&dirty_id),
+                store.meshes().get(&dirty_id),
+            ) {
+                let prev_pos = store
+                    .prev_deformable_positions(dirty_id)
+                    .unwrap_or(&m.positions);
+                let _ = pipeline.refit_deformable_blas_with_prev(
+                    slot as usize,
+                    &m.positions,
+                    prev_pos,
+                    &m.normals,
+                );
+            }
+        }
+
+        // Sub-tick `alpha` transform interpolation (`PreviousTransform -> Transform`, `PHY-003`)
+        // plus true `prev_transform_3x4` for dynamic rigid-body GPU motion vectors!
+        let alpha = interpolation_alpha.clamp(0.0, 1.0);
+        let mats_slice = store.materials();
+        let max_mat = (mats_slice.len().saturating_sub(1)) as u32;
+        self.instances_scratch.clear();
+        for (e, r) in world.renderables.iter() {
+            if r.visible && !r.culled {
+                if let Some(&curr_tr) = world.transforms.get(e) {
+                    let prev_tr = world.previous_transforms.get(e).map_or(curr_tr, |pt| pt.0);
+                    let interp_tr = if alpha >= 0.999_9 {
+                        curr_tr
+                    } else {
+                        prev_tr.interpolate(&curr_tr, alpha)
+                    };
+                    let m = interp_tr.to_matrix();
+                    let pm = prev_tr.to_matrix();
+                    let mesh_slot = self
+                        .mesh_id_to_slot
+                        .get(&r.meshlet_asset_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let mat_idx = r.material_slot.min(max_mat);
+                    let force_opaque = mats_slice
+                        .get(mat_idx as usize)
+                        .is_none_or(|mat| mat.alpha_cutoff <= 0.0);
+                    self.instances_scratch
+                        .push(monorok_rhi_vk::GpuRtMeshInstance {
+                            mesh_index: mesh_slot,
+                            material_index: mat_idx,
+                            custom_id: e.index.saturating_add(1),
+                            cast_shadows: r.cast_shadows,
+                            force_opaque,
+                            transform_3x4: [
+                                [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
+                                [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
+                                [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
+                            ],
+                            prev_transform_3x4: [
+                                [pm.cols[0][0], pm.cols[1][0], pm.cols[2][0], pm.cols[3][0]],
+                                [pm.cols[0][1], pm.cols[1][1], pm.cols[2][1], pm.cols[3][1]],
+                                [pm.cols[0][2], pm.cols[1][2], pm.cols[2][2], pm.cols[3][2]],
+                            ],
+                        });
+                }
+            }
+        }
+
+        let (ui_quad_count, ui_glyph_count) = {
+            self.ui_quads_scratch.clear();
+            self.ui_glyphs_scratch.clear();
+            let tex_map = &self.tex_slot_to_tile;
+            let resolve_tile = |tex_id: u32| -> f32 {
+                if tex_id == u32::MAX {
+                    monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO as f32
+                } else {
+                    let fallback = if tex_id < 7 {
+                        tex_id
+                    } else {
+                        monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO
+                    };
+                    tex_map.get(tex_id as usize).copied().unwrap_or(fallback) as f32
+                }
+            };
+
+            if let Some(c2d) = canvas_2d {
+                c2d.drain_into_gpu_batches(
+                    width,
+                    height,
+                    &self.msdf_atlas,
+                    resolve_tile,
+                    &mut self.ui_quads_scratch,
+                    &mut self.ui_glyphs_scratch,
+                );
+            }
+            if let Some(sb) = sprite_batcher {
+                let _ = sb.build_batches();
+                for s in sb.sorted_sprites() {
+                    self.ui_quads_scratch
+                        .push(monorok_2d::GpuUiQuadCmd::textured_sprite(
+                            [s.position.x, s.position.y, s.size.x, s.size.y],
+                            [s.uv_min.x, s.uv_min.y, s.uv_max.x, s.uv_max.y],
+                            [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
+                            resolve_tile(s.atlas_texture_id),
+                        ));
+                }
+                sb.clear();
+            }
+            if let Some(ui) = ui_tree {
+                ui.compute_layout(width as f32, height as f32);
+                monorok_ui::append_ui_gpu_batches_into(
+                    ui,
+                    &self.msdf_atlas,
+                    ui.focused_node(),
+                    &mut self.ui_quads_scratch,
+                    &mut self.ui_glyphs_scratch,
+                );
+            }
+            let qc = self.ui_quads_scratch.len() as u32;
+            let gc = self.ui_glyphs_scratch.len() as u32;
+            monorok_2d::encode_ui_quads_bytes_into(
+                &self.ui_quads_scratch,
+                &mut self.ui_quads_bytes_scratch,
+            );
+            monorok_2d::encode_msdf_glyphs_bytes_into(
+                &self.ui_glyphs_scratch,
+                &mut self.ui_glyphs_bytes_scratch,
+            );
+            (qc, gc)
+        };
+
+        if self.instances_scratch.is_empty()
+            && ui_quad_count == 0
+            && ui_glyph_count == 0
+            && store.overlay_rgba8().is_none()
+        {
+            return AaaaFrameOutcome::Unavailable;
+        }
+
+        self.lights_scratch.clear();
+        for (e, pl) in world.point_lights.iter() {
+            if let Some(tr) = world.transforms.get(e) {
+                self.lights_scratch
+                    .push(monorok_rhi_vk::GpuAaaaPunctualLight::point(
+                        tr.position,
+                        pl.color,
+                        pl.intensity_lumens,
+                        pl.range_m,
+                        pl.source_radius_m,
+                        pl.cast_shadows,
+                    ));
+            }
+        }
+        for (e, sl) in world.spot_lights.iter() {
+            if let Some(tr) = world.transforms.get(e) {
+                self.lights_scratch
+                    .push(monorok_rhi_vk::GpuAaaaPunctualLight::spot(
+                        tr.position,
+                        tr.forward(),
+                        sl.color,
+                        sl.intensity_lumens,
+                        sl.range_m,
+                        sl.inner_cone_rad,
+                        sl.outer_cone_rad,
+                        sl.source_radius_m,
+                        sl.cast_shadows,
+                    ));
+            }
+        }
+
+        let fov_y = env.fov_y_degrees.clamp(20.0, 140.0).to_radians();
+        let aspect = (width as f32) / (height.max(1) as f32);
+        let fwd = {
+            let f = (env.camera_target - env.camera_eye).normalize_or_zero();
+            if f == monorok_math::Vec3::ZERO {
+                monorok_math::Vec3::NEG_Z
+            } else {
+                f
+            }
+        };
+        let right = {
+            let r = fwd.cross(monorok_math::Vec3::Y).normalize_or_zero();
+            if r == monorok_math::Vec3::ZERO {
+                monorok_math::Vec3::X
+            } else {
+                r
+            }
+        };
+        let up = right.cross(fwd).normalize_or_zero();
+        let to_sun = (-env.sun_direction).normalize_or_zero();
+
+        let curr_vp = crate::build_camera_view_proj_matrix(
+            env.camera_eye,
+            fwd,
+            right,
+            up,
+            fov_y,
+            aspect,
+            0.05,
+        );
+
+        let prev_vp = self.prev_view_proj.unwrap_or(curr_vp);
+        let teleport_cut = self
+            .prev_camera_eye
+            .is_some_and(|pe| (env.camera_eye - pe).length_sq() > 9.0)
+            || self.prev_camera_fwd.is_some_and(|pf| pf.dot(fwd) < 0.35);
+        let had_prev_vp = self.prev_view_proj.is_some() && !teleport_cut;
+        self.prev_view_proj = Some(curr_vp);
+        self.prev_camera_eye = Some(env.camera_eye);
+        self.prev_camera_fwd = Some(fwd);
+
+        let mut flags = 0u32;
+        if !had_prev_vp {
+            flags |= monorok_rhi_vk::GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
+        }
+        if env.enable_rt_reflections {
+            flags |= monorok_rhi_vk::GpuAaaaFrameUniforms::FLAG_ENABLE_RT_REFLECTIONS;
+        }
+        if env.enable_volumetric_god_rays {
+            flags |= monorok_rhi_vk::GpuAaaaFrameUniforms::FLAG_ENABLE_VOLUMETRIC_GOD_RAYS;
+        }
+        if env.auto_exposure {
+            flags |= monorok_rhi_vk::GpuAaaaFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE;
+        }
+        if env.enable_taa_jitter {
+            flags |= monorok_rhi_vk::GpuAaaaFrameUniforms::FLAG_ENABLE_TAA_JITTER;
+        }
+        flags |= env.weather_mode.pack_flags(env.weather_intensity);
+
+        let sun_scale = (env.sun_illuminance_lux / 32_000.0).clamp(0.0, 12.0);
+        let uniforms = monorok_rhi_vk::GpuAaaaFrameUniforms {
+            view_proj: curr_vp.cols,
+            prev_view_proj: prev_vp.cols,
+            camera_eye_fov: [
+                env.camera_eye.x,
+                env.camera_eye.y,
+                env.camera_eye.z,
+                (fov_y * 0.5).tan(),
+            ],
+            camera_forward_aspect: [fwd.x, fwd.y, fwd.z, aspect],
+            camera_right_exposure: [right.x, right.y, right.z, env.exposure_ev100],
+            camera_up_time: [up.x, up.y, up.z, time_seconds],
+            sun_dir_lux: [to_sun.x, to_sun.y, to_sun.z, sun_scale],
+            sun_color_fog_density: [
+                env.sun_color.x,
+                env.sun_color.y,
+                env.sun_color.z,
+                env.volumetric_fog_density,
+            ],
+            fog_params: [
+                env.fog_height_falloff,
+                0.62,
+                env.god_ray_intensity,
+                env.sky_intensity,
+            ],
+            post_params0: [
+                env.bloom_intensity,
+                env.chromatic_aberration,
+                env.vignette_intensity,
+                env.film_grain,
+            ],
+            post_params1: [
+                env.focus_distance_m,
+                env.aperture_coc_scale,
+                env.motion_blur_strength,
+                ((env.tonemap_mode as u32) + (env.art_style as u32) * 4) as f32,
+            ],
+            fog_color_start: match env.fog_color {
+                Some(fc) => [
+                    fc.x.max(0.0),
+                    fc.y.max(0.0),
+                    fc.z.max(0.0),
+                    env.fog_start_m.max(0.0),
+                ],
+                None => [-1.0, 0.0, 0.0, env.fog_start_m.max(0.0)],
+            },
+            color_grade_params: [
+                env.fog_end_m.max(0.0),
+                env.contrast.clamp(0.25, 3.0),
+                env.saturation.clamp(0.0, 3.0),
+                env.ambient_gi_boost.clamp(0.0, 4.0),
+            ],
+            counts_and_flags: [width, height, 0, flags],
+        };
+
+        self.stamps_scratch.clear();
+        for s in store.surface_stamps() {
+            self.stamps_scratch
+                .push(monorok_rhi_vk::GpuPhysicsSurfaceStamp {
+                    pos_radius: [s.position.x, s.position.y, s.position.z, s.radius_m],
+                    age_strength_kind: [
+                        s.age_sec,
+                        s.strength,
+                        if s.is_sonar_wavefront {
+                            2.0
+                        } else if s.is_snow_track {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        0.0,
+                    ],
+                });
+        }
+
+        let overlay_rgba = store
+            .overlay_rgba8()
+            .map(|ov| monorok_rhi_vk::AaaaOverlayDesc {
+                width: ov.width,
+                height: ov.height,
+                dst_rect: ov.dst_rect,
+                letterbox_bars: ov.letterbox_bars,
+                rgba8: &ov.rgba8,
+            });
+
+        let Some(pipeline) = self.pipeline.as_mut() else {
+            return AaaaFrameOutcome::Unavailable;
+        };
+        match pipeline.render_frame(&monorok_rhi_vk::AaaaFrameDesc {
+            uniforms: &uniforms,
+            instances: &self.instances_scratch,
+            lights: &self.lights_scratch,
+            surface_stamps: &self.stamps_scratch,
+            ui_quad_count,
+            ui_quads_bytes: &self.ui_quads_bytes_scratch,
+            ui_glyph_count,
+            ui_glyphs_bytes: &self.ui_glyphs_bytes_scratch,
+            overlay_rgba,
+            present_to_swapchain,
+            readback_rgba,
+        }) {
+            Ok(Some(rgba)) => AaaaFrameOutcome::ReadbackRgba(rgba),
+            Ok(None) => AaaaFrameOutcome::PresentedZeroCopy,
+            Err(_) => AaaaFrameOutcome::Unavailable,
+        }
+    }
+}
+
+/// Persistent DirectX 12 Ultimate + DXR 1.1 AAAA GPU pipeline cache (`Dx12AaaaPipeline` + SM 6.6 `DXIL`)
+/// providing cross-backend AAAA hardware ray-tracing parity with [`WindowedPersistentGpuCache`] (`GPU-002`).
+#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+pub struct Dx12PersistentGpuCache {
+    dxil_bytecode: Option<Vec<u8>>,
+    pipeline: Option<monorok_rhi_dx12::Dx12AaaaPipeline>,
+    mesh_id_to_slot: std::collections::BTreeMap<u32, u32>,
+    instances_scratch: Vec<monorok_rhi_dx12::GpuRtMeshInstance>,
+    lights_scratch: Vec<monorok_rhi_dx12::GpuAaaaPunctualLight>,
+    materials_scratch: Vec<monorok_rhi_dx12::GpuAaaaMaterial>,
+    prev_view_proj: Option<monorok_math::Mat4>,
+    built_generation: u64,
+    built_extent: (u32, u32),
+}
+
+#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+impl std::fmt::Debug for Dx12PersistentGpuCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dx12PersistentGpuCache")
+            .field("has_pipeline", &self.pipeline.is_some())
+            .field("built_generation", &self.built_generation)
+            .field("built_extent", &self.built_extent)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+impl Dx12PersistentGpuCache {
+    #[must_use]
+    pub fn initialize(dx12_gpu: &monorok_rhi_dx12::Dx12Device) -> Self {
+        let mut sc = monorok_shader::SlangCompiler::discover();
+        let shaders_dir = engine_shaders_dir();
+        let has_rt = monorok_rhi::GraphicsDevice::capabilities(dx12_gpu).hardware_ray_tracing;
+        let dxil_bytecode = if has_rt && sc.is_available() {
+            let slang_path = shaders_dir.join("dx12_aaaa_rt.slang");
+            slang_path
+                .is_file()
+                .then(|| {
+                    sc.compile_file(
+                        &slang_path,
+                        Some(&shaders_dir),
+                        "csDx12AaaaPrimaryPbrGiPost",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::DxilSm6_6,
+                    )
+                    .ok()
+                    .map(|c| c.bytecode)
+                })
+                .flatten()
+        } else {
+            None
+        };
+        Self {
+            dxil_bytecode,
+            pipeline: None,
+            mesh_id_to_slot: std::collections::BTreeMap::new(),
+            instances_scratch: Vec::with_capacity(256),
+            lights_scratch: Vec::with_capacity(32),
+            materials_scratch: Vec::with_capacity(32),
+            prev_view_proj: None,
+            built_generation: 0,
+            built_extent: (0, 0),
+        }
+    }
+
+    /// Renders a hardware ray-traced DirectX 12 Ultimate (`DXR 1.1`) AAAA frame (`GPU-002`).
+    ///
+    /// # Errors
+    /// Returns [`monorok_rhi::RhiError`] if `DXR 1.1` / `DXIL` compilation is unavailable or GPU execution fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn render_aaaa_frame(
+        &mut self,
+        dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
+        world: &monorok_ecs::World,
+        store: &monorok_scene::EngineAssetStore,
+        env: &monorok_scene::SceneEnvironment,
+        width: u32,
+        height: u32,
+        frame_index: u32,
+        time_seconds: f32,
+        interpolation_alpha: f32,
+        present_to_swapchain: bool,
+        readback_rgba: bool,
+    ) -> Result<Option<Vec<u8>>, monorok_rhi::RhiError> {
+        let Some(dxil) = self.dxil_bytecode.as_deref() else {
+            return Err(monorok_rhi::RhiError::BackendInitFailed);
+        };
+        if self.pipeline.is_none()
+            || self.built_generation != store.topology_generation()
+            || self.built_extent != (width, height)
+        {
+            let mut gpu_meshes = Vec::with_capacity(store.mesh_count());
+            self.mesh_id_to_slot.clear();
+            for (&mesh_id, m) in store.meshes() {
+                let slot = gpu_meshes.len() as u32;
+                self.mesh_id_to_slot.insert(mesh_id, slot);
+                gpu_meshes.push(monorok_rhi_dx12::GpuRtMeshAsset {
+                    positions: m.positions.clone(),
+                    normals: m.normals.clone(),
+                    uvs: m.uvs.clone(),
+                    indices: m.indices.clone(),
+                });
+            }
+            self.pipeline =
+                Some(dx12_gpu.create_aaaa_pipeline(dxil, width, height, &gpu_meshes)?);
+            self.built_generation = store.topology_generation();
+            self.built_extent = (width, height);
+            self.prev_view_proj = None;
+        }
+
+        self.materials_scratch.clear();
+        for mat in store.materials() {
+            self.materials_scratch
+                .push(monorok_rhi_dx12::GpuAaaaMaterial {
+                    base_color: mat.base_color,
+                    emissive_metallic: [
+                        mat.emissive[0],
+                        mat.emissive[1],
+                        mat.emissive[2],
+                        mat.metallic,
+                    ],
+                    rough_uv_cutoff_coat: [
+                        mat.roughness,
+                        mat.uv_scale,
+                        mat.alpha_cutoff,
+                        mat.clearcoat,
+                    ],
+                    coat_rough_sheen_subsurf: [
+                        mat.clearcoat_roughness,
+                        mat.sheen_roughness,
+                        mat.sheen_intensity,
+                        mat.subsurface,
+                    ],
+                    tiles: [0, 1, 2, 0],
+                    splat_detail_tiles: [0; 4],
+                    splat_params: [0.0; 4],
+                });
+        }
+
+        let alpha = interpolation_alpha.clamp(0.0, 1.0);
+        let max_mat = (self.materials_scratch.len().saturating_sub(1)) as u32;
+        self.instances_scratch.clear();
+        for (e, r) in world.renderables.iter() {
+            if r.visible && !r.culled {
+                if let Some(&curr_tr) = world.transforms.get(e) {
+                    let prev_tr = world.previous_transforms.get(e).map_or(curr_tr, |pt| pt.0);
+                    let interp = if alpha >= 0.999_9 {
+                        curr_tr
+                    } else {
+                        prev_tr.interpolate(&curr_tr, alpha)
+                    };
+                    let m = interp.to_matrix();
+                    let pm = prev_tr.to_matrix();
+                    let slot = self
+                        .mesh_id_to_slot
+                        .get(&r.meshlet_asset_id)
+                        .copied()
+                        .unwrap_or(0);
+                    self.instances_scratch
+                        .push(monorok_rhi_dx12::GpuRtMeshInstance {
+                            mesh_index: slot,
+                            material_index: r.material_slot.min(max_mat),
+                            custom_id: e.index.saturating_add(1),
+                            cast_shadows: r.cast_shadows,
+                            force_opaque: true,
+                            transform_3x4: [
+                                [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
+                                [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
+                                [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
+                            ],
+                            prev_transform_3x4: [
+                                [pm.cols[0][0], pm.cols[1][0], pm.cols[2][0], pm.cols[3][0]],
+                                [pm.cols[0][1], pm.cols[1][1], pm.cols[2][1], pm.cols[3][1]],
+                                [pm.cols[0][2], pm.cols[1][2], pm.cols[2][2], pm.cols[3][2]],
+                            ],
+                        });
+                }
+            }
+        }
+
+        self.lights_scratch.clear();
+        for (e, pl) in world.point_lights.iter() {
+            if let Some(tr) = world.transforms.get(e) {
+                self.lights_scratch
+                    .push(monorok_rhi_dx12::GpuAaaaPunctualLight::point(
+                        tr.position,
+                        pl.color,
+                        pl.intensity_lumens / 120.0,
+                        pl.range_m,
+                        0.05,
+                        true,
+                    ));
+            }
+        }
+
+        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+        let fov_y = env.fov_y_degrees.to_radians().clamp(0.25, 2.2);
+        let fwd = (env.camera_target - env.camera_eye).normalize_or_zero();
+        let safe_fwd = if fwd == monorok_math::Vec3::ZERO {
+            monorok_math::Vec3::NEG_Z
+        } else {
+            fwd
+        };
+        let right = safe_fwd.cross(monorok_math::Vec3::Y).normalize_or_zero();
+        let up = right.cross(safe_fwd).normalize_or_zero();
+        let curr_vp = monorok_math::Mat4::perspective_infinite_reverse_z_rh(fov_y, aspect, 0.1)
+            * monorok_math::Mat4::look_at_rh(
+                env.camera_eye,
+                env.camera_eye + safe_fwd,
+                monorok_math::Vec3::Y,
+            );
+        let prev_vp = self.prev_view_proj.unwrap_or(curr_vp);
+        self.prev_view_proj = Some(curr_vp);
+        let to_sun = (-env.sun_direction).normalize_or_zero();
+        let sun_scale = (env.sun_illuminance_lux / 32_000.0).clamp(0.0, 12.0);
+        let packed_counts =
+            (self.lights_scratch.len().min(1023) as u32) | ((frame_index & 0xFFFF) << 16);
+
+        let uni = monorok_rhi_dx12::GpuAaaaFrameUniforms {
+            view_proj: curr_vp.cols,
+            prev_view_proj: prev_vp.cols,
+            camera_eye_fov: [
+                env.camera_eye.x,
+                env.camera_eye.y,
+                env.camera_eye.z,
+                (fov_y * 0.5).tan(),
+            ],
+            camera_forward_aspect: [safe_fwd.x, safe_fwd.y, safe_fwd.z, aspect],
+            camera_right_exposure: [right.x, right.y, right.z, env.exposure_ev100],
+            camera_up_time: [up.x, up.y, up.z, time_seconds],
+            sun_dir_lux: [to_sun.x, to_sun.y, to_sun.z, sun_scale],
+            sun_color_fog_density: [
+                env.sun_color.x,
+                env.sun_color.y,
+                env.sun_color.z,
+                env.volumetric_fog_density,
+            ],
+            fog_params: [
+                env.fog_height_falloff,
+                0.62,
+                env.god_ray_intensity,
+                env.sky_intensity,
+            ],
+            post_params0: [
+                env.bloom_intensity,
+                env.chromatic_aberration,
+                env.vignette_intensity,
+                env.film_grain,
+            ],
+            post_params1: [
+                env.focus_distance_m,
+                env.aperture_coc_scale,
+                env.motion_blur_strength,
+                ((env.tonemap_mode as u32) + (env.art_style as u32) * 4) as f32,
+            ],
+            fog_color_start: match env.fog_color {
+                Some(fc) => [
+                    fc.x.max(0.0),
+                    fc.y.max(0.0),
+                    fc.z.max(0.0),
+                    env.fog_start_m.max(0.0),
+                ],
+                None => [-1.0, 0.0, 0.0, env.fog_start_m.max(0.0)],
+            },
+            color_grade_params: [
+                env.fog_end_m.max(0.0),
+                env.contrast.clamp(0.25, 3.0),
+                env.saturation.clamp(0.0, 3.0),
+                env.ambient_gi_boost.clamp(0.0, 4.0),
+            ],
+            counts_and_flags: [width, height, packed_counts, 0],
+        };
+
+        self.pipeline
+            .as_mut()
+            .ok_or(monorok_rhi::RhiError::BackendInitFailed)?
+            .render_frame(
+                &uni,
+                &self.instances_scratch,
+                &self.materials_scratch,
+                &self.lights_scratch,
+                present_to_swapchain,
+                readback_rgba,
+            )
+    }
+}
