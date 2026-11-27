@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use monorok_core::Vec2;
+use monorok_math::Vec2;
 
 use crate::SdfGlyphMetric;
 

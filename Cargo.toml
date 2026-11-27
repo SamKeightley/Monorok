@@ -1,7 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/monorok-math",
   "crates/monorok-core",
+  "crates/monorok-2d",
   "crates/monorok-ecs",
   "crates/monorok-scene",
   "crates/monorok-input",
@@ -9,6 +11,7 @@ members = [
   "crates/monorok-ai",
   "crates/monorok-audio",
   "crates/monorok-assets",
+  "crates/monorok-codecs",
   "crates/monorok-shader",
   "crates/monorok-anim",
   "crates/monorok-ui",
@@ -57,7 +60,9 @@ cast_possible_wrap = "allow"
 cast_sign_loss = "allow"
 
 [workspace.dependencies]
+monorok-math = { path = "crates/monorok-math" }
 monorok-core = { path = "crates/monorok-core" }
+monorok-2d = { path = "crates/monorok-2d" }
 monorok-ecs = { path = "crates/monorok-ecs" }
 monorok-scene = { path = "crates/monorok-scene" }
 monorok-input = { path = "crates/monorok-input" }
@@ -65,6 +70,7 @@ monorok-physics = { path = "crates/monorok-physics" }
 monorok-ai = { path = "crates/monorok-ai" }
 monorok-audio = { path = "crates/monorok-audio" }
 monorok-assets = { path = "crates/monorok-assets" }
+monorok-codecs = { path = "crates/monorok-codecs" }
 monorok-shader = { path = "crates/monorok-shader" }
 monorok-anim = { path = "crates/monorok-anim" }
 monorok-ui = { path = "crates/monorok-ui" }

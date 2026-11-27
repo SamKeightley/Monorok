@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use monorok_core::{Vec2, Vec4};
+use monorok_math::{Vec2, Vec4};
 
 use crate::{Sprite, SpriteBatcher};
 
