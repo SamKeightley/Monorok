@@ -769,6 +769,149 @@ pub struct GpuSkinStreamData {
     pub prev_bones: Vec<[[f32; 4]; 4]>,
 }
 
+/// Direct heightfield terrain descriptor rendered on GPU without per-chunk ECS entity overhead.
+#[derive(Clone, Debug)]
+pub struct RuntimeTerrainDesc {
+    pub cols: usize,
+    pub rows: usize,
+    pub world_size: Vec3,
+    pub center: Vec3,
+    pub material_slot: u32,
+    pub snow_line_m: f32,
+    /// Normalized `[0.0, 1.0]` height samples (`cols * rows`), scaled vertically by `world_size.y`.
+    pub heights: Vec<f32>,
+}
+
+impl RuntimeTerrainDesc {
+    /// Synthesizes a deterministic multi-octave ridge-and-valley terrain heightfield.
+    #[must_use]
+    pub fn procedural_ridge_valley(
+        cols: usize,
+        rows: usize,
+        world_size: Vec3,
+        material_slot: u32,
+    ) -> Self {
+        let c = cols.max(4);
+        let r = rows.max(4);
+        let mut heights = Vec::with_capacity(c * r);
+        for iz in 0..r {
+            let vz = (iz as f32) / ((r - 1) as f32) - 0.5;
+            for ix in 0..c {
+                let ux = (ix as f32) / ((c - 1) as f32) - 0.5;
+                let x = ux * world_size.x;
+                let z = vz * world_size.z;
+                let h1 = monorok_core::det_sin(x * 0.06) * monorok_core::det_cos(z * 0.06) * 0.35;
+                let h2 = 0.30 * (1.0 - monorok_core::det_sin(x * 0.13 + z * 0.09).abs());
+                let h3 = 0.12 * monorok_core::det_cos(x * 0.25 - z * 0.21);
+                heights.push((0.35 + h1 + h2 + h3).clamp(0.0, 1.0));
+            }
+        }
+        Self {
+            cols: c,
+            rows: r,
+            world_size,
+            center: Vec3::ZERO,
+            material_slot,
+            snow_line_m: world_size.y * 0.72,
+            heights,
+        }
+    }
+
+    /// Bilinearly samples world-space elevation `y` and surface normal at `(world_x, world_z)`.
+    #[must_use]
+    pub fn sample_height_and_normal(&self, world_x: f32, world_z: f32) -> (f32, Vec3) {
+        let c = self.cols.max(2);
+        let r = self.rows.max(2);
+        let sx = self.world_size.x.abs().max(0.1);
+        let sz = self.world_size.z.abs().max(0.1);
+        let u = (((world_x - self.center.x) / sx) + 0.5).clamp(0.0, 1.0);
+        let v = (((world_z - self.center.z) / sz) + 0.5).clamp(0.0, 1.0);
+        let gx = u * ((c - 1) as f32);
+        let gz = v * ((r - 1) as f32);
+        let ix = (gx.floor() as usize).min(c - 2);
+        let iz = (gz.floor() as usize).min(r - 2);
+        let tx = gx - (ix as f32);
+        let tz = gz - (iz as f32);
+        let at = |x: usize, z: usize| -> f32 {
+            self.heights.get(z * c + x).copied().unwrap_or(0.0) * self.world_size.y + self.center.y
+        };
+        let h00 = at(ix, iz);
+        let h10 = at(ix + 1, iz);
+        let h01 = at(ix, iz + 1);
+        let h11 = at(ix + 1, iz + 1);
+        let top = h00 + (h10 - h00) * tx;
+        let bot = h01 + (h11 - h01) * tx;
+        let h = top + (bot - top) * tz;
+        let cell_x = sx / ((c - 1) as f32);
+        let cell_z = sz / ((r - 1) as f32);
+        let dh_dx = ((h10 - h00) * (1.0 - tz) + (h11 - h01) * tz) / cell_x.max(1e-3);
+        let dh_dz = ((h01 - h00) * (1.0 - tx) + (h11 - h10) * tx) / cell_z.max(1e-3);
+        (h, Vec3::new(-dh_dx, 1.0, -dh_dz).normalize_or_zero())
+    }
+}
+
+/// GPU-instanced wind-swaying foliage scatter layer requiring **zero** ECS entities (`SHD-004`).
+#[derive(Clone, Debug)]
+pub struct RuntimeFoliageLayerDesc {
+    pub mesh_asset_id: u32,
+    pub material_slot: u32,
+    pub area_half_extents_xz: [f32; 2],
+    pub spacing_m: f32,
+    pub min_scale: f32,
+    pub max_scale: f32,
+    pub min_slope_ny: f32,
+    pub max_altitude_m: f32,
+    pub cull_distance_m: f32,
+    pub wind_direction_xz: [f32; 2],
+    pub wind_speed: f32,
+    pub wind_strength: f32,
+    pub cast_shadows: bool,
+    pub seed: u64,
+}
+
+impl RuntimeFoliageLayerDesc {
+    /// Creates a ready-to-render wind-animated meadow grass layer using [`EngineAssetStore::FOLIAGE_TUFT_MESH_ID`].
+    #[must_use]
+    pub const fn meadow_grass(material_slot: u32, spacing_m: f32, cull_distance_m: f32) -> Self {
+        Self {
+            mesh_asset_id: EngineAssetStore::FOLIAGE_TUFT_MESH_ID,
+            material_slot,
+            area_half_extents_xz: [32.0, 32.0],
+            spacing_m,
+            min_scale: 0.75,
+            max_scale: 1.35,
+            min_slope_ny: 0.78,
+            max_altitude_m: 1_000.0,
+            cull_distance_m,
+            wind_direction_xz: [0.85, 0.52],
+            wind_speed: 2.4,
+            wind_strength: 0.22,
+            cast_shadows: false,
+            seed: 0x517C_C1B7_2722_0A95,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FoliageBladeSeed {
+    position: Vec3,
+    yaw_sin: f32,
+    yaw_cos: f32,
+    scale: f32,
+    phase: f32,
+}
+
+/// Backend-agnostic GPU instance transform + motion-vector record emitted for terrain & foliage.
+#[derive(Clone, Copy, Debug)]
+pub struct DirectGpuInstanceDesc {
+    pub mesh_asset_id: u32,
+    pub material_slot: u32,
+    pub custom_id: u32,
+    pub cast_shadows: bool,
+    pub transform_3x4: [[f32; 4]; 3],
+    pub prev_transform_3x4: [[f32; 4]; 3],
+}
+
 /// Retains runtime meshes, Disney PBR materials, decoded `RGBA8` textures, skeletal rigs, and
 /// coupled physics surface interaction stamps.
 #[derive(Clone, Debug)]
@@ -781,6 +924,8 @@ pub struct EngineAssetStore {
     surface_stamps: Vec<SurfaceInteractionStamp>,
     overlay_layer: Option<OverlayLayerDesc>,
     gpu_skin_streams: BTreeMap<u32, GpuSkinStreamData>,
+    active_terrain: Option<RuntimeTerrainDesc>,
+    foliage_layers: Vec<(RuntimeFoliageLayerDesc, Vec<FoliageBladeSeed>)>,
     use_gpu_compute_skinning: bool,
     use_bc7_material_array: bool,
     force_modern_raster_tier: bool,
@@ -824,6 +969,8 @@ impl Default for EngineAssetStore {
             surface_stamps: Vec::new(),
             overlay_layer: None,
             gpu_skin_streams: BTreeMap::new(),
+            active_terrain: None,
+            foliage_layers: Vec::new(),
             use_gpu_compute_skinning: true,
             use_bc7_material_array: true,
             force_modern_raster_tier: false,
@@ -844,6 +991,11 @@ impl Default for EngineAssetStore {
 }
 
 impl EngineAssetStore {
+    /// Reserved mesh slot ID for [`Self::set_terrain`].
+    pub const TERRAIN_MESH_ID: u32 = 0x7FFF_0000;
+    /// Reserved mesh slot ID for the built-in crossed-blade grass tuft mesh.
+    pub const FOLIAGE_TUFT_MESH_ID: u32 = 0x7FFF_0001;
+
     #[must_use]
     pub const fn topology_generation(&self) -> u64 {
         self.topology_generation
@@ -1128,6 +1280,246 @@ impl EngineAssetStore {
     #[must_use]
     pub fn gpu_skin_stream(&self, mesh_asset_id: u32) -> Option<&GpuSkinStreamData> {
         self.gpu_skin_streams.get(&mesh_asset_id)
+    }
+
+    #[must_use]
+    pub const fn terrain(&self) -> Option<&RuntimeTerrainDesc> {
+        self.active_terrain.as_ref()
+    }
+
+    /// Samples world-space terrain elevation at `(world_x, world_z)` if a terrain is active.
+    #[must_use]
+    pub fn sample_terrain_height(&self, world_x: f32, world_z: f32) -> Option<f32> {
+        self.active_terrain
+            .as_ref()
+            .map(|t| t.sample_height_and_normal(world_x, world_z).0)
+    }
+
+    /// Registers a direct GPU heightfield terrain at [`Self::TERRAIN_MESH_ID`] without spawning ECS entities.
+    pub fn set_terrain(&mut self, terrain: RuntimeTerrainDesc) -> u32 {
+        let mesh = RuntimeMeshAsset::heightmap(
+            &terrain.heights,
+            terrain.cols,
+            terrain.rows,
+            terrain.world_size,
+        );
+        self.insert_mesh(Self::TERRAIN_MESH_ID, mesh);
+        self.active_terrain = Some(terrain);
+        Self::TERRAIN_MESH_ID
+    }
+
+    pub fn clear_terrain(&mut self) {
+        self.active_terrain = None;
+        let _ = self.remove_mesh(Self::TERRAIN_MESH_ID);
+    }
+
+    fn build_foliage_tuft_mesh() -> RuntimeMeshAsset {
+        RuntimeMeshAsset {
+            positions: vec![
+                [-0.18, 0.0, 0.0],
+                [0.18, 0.0, 0.0],
+                [0.0, 0.85, 0.0],
+                [0.0, 0.0, -0.18],
+                [0.0, 0.0, 0.18],
+                [0.0, 0.85, 0.0],
+            ],
+            normals: vec![
+                [0.0, 0.45, 0.89],
+                [0.0, 0.45, 0.89],
+                [0.0, 1.0, 0.0],
+                [0.89, 0.45, 0.0],
+                [0.89, 0.45, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            uvs: vec![
+                [0.0, 1.0],
+                [1.0, 1.0],
+                [0.5, 0.0],
+                [0.0, 1.0],
+                [1.0, 1.0],
+                [0.5, 0.0],
+            ],
+            indices: vec![0, 1, 2, 0, 2, 1, 3, 4, 5, 3, 5, 4],
+            deformable: false,
+        }
+    }
+
+    /// Scatters a wind-animated GPU foliage layer across the active terrain (or flat ground) with
+    /// **zero** per-blade ECS entities, returning the number of scattered seed blades (`SHD-004`).
+    pub fn add_foliage_layer(&mut self, layer: RuntimeFoliageLayerDesc) -> usize {
+        if layer.mesh_asset_id == Self::FOLIAGE_TUFT_MESH_ID
+            && !self.meshes.contains_key(&Self::FOLIAGE_TUFT_MESH_ID)
+        {
+            self.insert_mesh(Self::FOLIAGE_TUFT_MESH_ID, Self::build_foliage_tuft_mesh());
+        }
+        let sp = layer.spacing_m.max(0.35);
+        let (half_x, half_z, cx, cz) = if let Some(ref terr) = self.active_terrain {
+            (
+                terr.world_size.x.abs() * 0.5,
+                terr.world_size.z.abs() * 0.5,
+                terr.center.x,
+                terr.center.z,
+            )
+        } else {
+            (
+                layer.area_half_extents_xz[0].abs().max(1.0),
+                layer.area_half_extents_xz[1].abs().max(1.0),
+                0.0,
+                0.0,
+            )
+        };
+        let steps_x = ((half_x * 2.0) / sp).floor().max(1.0) as usize;
+        let steps_z = ((half_z * 2.0) / sp).floor().max(1.0) as usize;
+        let mut rng = if layer.seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            layer.seed
+        };
+        let mut next_u = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as u32 as f32) / ((1u32 << 24) as f32)
+        };
+
+        let mut seeds = Vec::new();
+        'outer: for iz in 0..steps_z {
+            for ix in 0..steps_x {
+                if seeds.len() >= 6_144 {
+                    break 'outer;
+                }
+                let jx = (next_u() - 0.5) * sp * 0.85;
+                let jz = (next_u() - 0.5) * sp * 0.85;
+                let wx = cx - half_x + ((ix as f32) + 0.5) * sp + jx;
+                let wz = cz - half_z + ((iz as f32) + 0.5) * sp + jz;
+                let (wy, ny) = if let Some(ref terr) = self.active_terrain {
+                    let (h, n) = terr.sample_height_and_normal(wx, wz);
+                    (h, n.y)
+                } else {
+                    (0.0, 1.0)
+                };
+                if ny < layer.min_slope_ny || wy > layer.max_altitude_m {
+                    continue;
+                }
+                let scale =
+                    layer.min_scale + next_u() * (layer.max_scale - layer.min_scale).max(0.0);
+                let yaw = next_u() * std::f32::consts::TAU;
+                let (yaw_sin, yaw_cos) = yaw.sin_cos();
+                let phase = next_u() * std::f32::consts::TAU;
+                seeds.push(FoliageBladeSeed {
+                    position: Vec3::new(wx, wy, wz),
+                    yaw_sin,
+                    yaw_cos,
+                    scale: scale.max(0.05),
+                    phase,
+                });
+            }
+        }
+        let count = seeds.len();
+        self.foliage_layers.push((layer, seeds));
+        count
+    }
+
+    pub fn clear_foliage_layers(&mut self) {
+        self.foliage_layers.clear();
+    }
+
+    #[must_use]
+    pub fn foliage_seed_count(&self) -> usize {
+        self.foliage_layers.iter().map(|(_, s)| s.len()).sum()
+    }
+
+    /// Appends frustum- and distance-culled direct GPU instances for [`Self::terrain`] and all
+    /// wind-sheared [`Self::foliage_layers`] (with exact `prev_transform_3x4` wind motion vectors!).
+    #[allow(clippy::too_many_lines)]
+    pub fn emit_terrain_and_foliage_instances(
+        &self,
+        camera_eye: Vec3,
+        camera_forward: Vec3,
+        curr_time_sec: f32,
+        prev_time_sec: f32,
+        max_instances: usize,
+        out: &mut Vec<DirectGpuInstanceDesc>,
+    ) {
+        out.clear();
+        if let Some(ref terr) = self.active_terrain {
+            let tr = [
+                [1.0, 0.0, 0.0, terr.center.x],
+                [0.0, 1.0, 0.0, terr.center.y],
+                [0.0, 0.0, 1.0, terr.center.z],
+            ];
+            out.push(DirectGpuInstanceDesc {
+                mesh_asset_id: Self::TERRAIN_MESH_ID,
+                material_slot: terr.material_slot,
+                custom_id: 0x00FF_0000,
+                cast_shadows: true,
+                transform_3x4: tr,
+                prev_transform_3x4: tr,
+            });
+        }
+
+        let fwd = camera_forward.normalize_or_zero();
+        for (layer, seeds) in &self.foliage_layers {
+            let max_d = layer.cull_distance_m.max(1.0);
+            let max_d2 = max_d * max_d;
+            let w_len = (layer.wind_direction_xz[0] * layer.wind_direction_xz[0]
+                + layer.wind_direction_xz[1] * layer.wind_direction_xz[1])
+                .sqrt();
+            let (wdx, wdz) = if w_len > 1e-4 {
+                (
+                    layer.wind_direction_xz[0] / w_len,
+                    layer.wind_direction_xz[1] / w_len,
+                )
+            } else {
+                (1.0, 0.0)
+            };
+
+            for (idx, seed) in seeds.iter().enumerate() {
+                if out.len() >= max_instances {
+                    return;
+                }
+                let rel = seed.position - camera_eye;
+                let d2 = rel.length_sq();
+                if d2 > max_d2 {
+                    continue;
+                }
+                let dist = d2.sqrt();
+                if dist > 3.5 && fwd != Vec3::ZERO && (rel / dist).dot(fwd) < -0.25 {
+                    continue;
+                }
+                if dist > max_d * 0.65 && (idx & 1) == 1 {
+                    continue;
+                }
+
+                let spatial_phase = seed.phase + seed.position.x * 0.17 + seed.position.z * 0.13;
+                let gust_curr =
+                    monorok_core::det_sin(curr_time_sec * layer.wind_speed + spatial_phase);
+                let gust_prev =
+                    monorok_core::det_sin(prev_time_sec * layer.wind_speed + spatial_phase);
+                let bend_curr = (0.45 + 0.55 * gust_curr) * layer.wind_strength * seed.scale;
+                let bend_prev = (0.45 + 0.55 * gust_prev) * layer.wind_strength * seed.scale;
+
+                let sc = seed.scale;
+                let c = seed.yaw_cos * sc;
+                let s = seed.yaw_sin * sc;
+                out.push(DirectGpuInstanceDesc {
+                    mesh_asset_id: layer.mesh_asset_id,
+                    material_slot: layer.material_slot,
+                    custom_id: 0x00FF_1000 + (idx as u32),
+                    cast_shadows: layer.cast_shadows,
+                    transform_3x4: [
+                        [c, wdx * bend_curr, s, seed.position.x],
+                        [0.0, sc, 0.0, seed.position.y],
+                        [-s, wdz * bend_curr, c, seed.position.z],
+                    ],
+                    prev_transform_3x4: [
+                        [c, wdx * bend_prev, s, seed.position.x],
+                        [0.0, sc, 0.0, seed.position.y],
+                        [-s, wdz * bend_prev, c, seed.position.z],
+                    ],
+                });
+            }
+        }
     }
 
     #[cfg(feature = "animation")]

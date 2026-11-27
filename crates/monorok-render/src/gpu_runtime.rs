@@ -164,6 +164,8 @@ pub struct WindowedPersistentGpuCache {
     prev_view_proj: Option<monorok_math::Mat4>,
     prev_camera_eye: Option<monorok_math::Vec3>,
     prev_camera_fwd: Option<monorok_math::Vec3>,
+    prev_time_seconds: Option<f32>,
+    direct_instances_scratch: Vec<monorok_scene::DirectGpuInstanceDesc>,
     built_generation: u64,
     built_extent: (u32, u32),
     built_modern_mode: bool,
@@ -321,6 +323,8 @@ impl WindowedPersistentGpuCache {
             prev_view_proj: None,
             prev_camera_eye: None,
             prev_camera_fwd: None,
+            prev_time_seconds: None,
+            direct_instances_scratch: Vec::with_capacity(256),
             built_generation: 0,
             built_extent: (0, 0),
             built_modern_mode: false,
@@ -825,6 +829,32 @@ impl WindowedPersistentGpuCache {
             }
         }
 
+        let prev_time = self.prev_time_seconds.unwrap_or(time_seconds);
+        self.prev_time_seconds = Some(time_seconds);
+        let cam_fwd_cull = (env.camera_target - env.camera_eye).normalize_or_zero();
+        store.emit_terrain_and_foliage_instances(
+            env.camera_eye,
+            cam_fwd_cull,
+            time_seconds,
+            prev_time,
+            8_192usize.saturating_sub(self.instances_scratch.len()),
+            &mut self.direct_instances_scratch,
+        );
+        for d in &self.direct_instances_scratch {
+            if let Some(&mesh_slot) = self.mesh_id_to_slot.get(&d.mesh_asset_id) {
+                let mat_idx = d.material_slot.min(max_mat);
+                self.instances_scratch.push(monorok_rhi::GpuRtMeshInstance {
+                    mesh_index: mesh_slot,
+                    material_index: mat_idx,
+                    custom_id: d.custom_id,
+                    cast_shadows: d.cast_shadows,
+                    force_opaque: true,
+                    transform_3x4: d.transform_3x4,
+                    prev_transform_3x4: d.prev_transform_3x4,
+                });
+            }
+        }
+
         let (ui_quad_count, ui_glyph_count) = {
             self.ui_quads_scratch.clear();
             self.ui_glyphs_scratch.clear();
@@ -1128,6 +1158,8 @@ pub struct Dx12PersistentGpuCache {
     ui_quads_scratch: Vec<monorok_2d::GpuUiQuadCmd>,
     ui_glyphs_scratch: Vec<monorok_2d::GpuMsdfGlyphCmd>,
     prev_view_proj: Option<monorok_math::Mat4>,
+    prev_time_seconds: Option<f32>,
+    direct_instances_scratch: Vec<monorok_scene::DirectGpuInstanceDesc>,
     built_generation: u64,
     built_extent: (u32, u32),
 }
@@ -1180,6 +1212,8 @@ impl Dx12PersistentGpuCache {
             ui_quads_scratch: Vec::with_capacity(256),
             ui_glyphs_scratch: Vec::with_capacity(1024),
             prev_view_proj: None,
+            prev_time_seconds: None,
+            direct_instances_scratch: Vec::with_capacity(256),
             built_generation: 0,
             built_extent: (0, 0),
         }
@@ -1309,6 +1343,32 @@ impl Dx12PersistentGpuCache {
                             ],
                         });
                 }
+            }
+        }
+
+        let prev_time = self.prev_time_seconds.unwrap_or(time_seconds);
+        self.prev_time_seconds = Some(time_seconds);
+        let cam_fwd_cull = (env.camera_target - env.camera_eye).normalize_or_zero();
+        store.emit_terrain_and_foliage_instances(
+            env.camera_eye,
+            cam_fwd_cull,
+            time_seconds,
+            prev_time,
+            8_192usize.saturating_sub(self.instances_scratch.len()),
+            &mut self.direct_instances_scratch,
+        );
+        for d in &self.direct_instances_scratch {
+            if let Some(&mesh_slot) = self.mesh_id_to_slot.get(&d.mesh_asset_id) {
+                let mat_idx = d.material_slot.min(max_mat);
+                self.instances_scratch.push(monorok_rhi::GpuRtMeshInstance {
+                    mesh_index: mesh_slot,
+                    material_index: mat_idx,
+                    custom_id: d.custom_id,
+                    cast_shadows: d.cast_shadows,
+                    force_opaque: true,
+                    transform_3x4: d.transform_3x4,
+                    prev_transform_3x4: d.prev_transform_3x4,
+                });
             }
         }
 
