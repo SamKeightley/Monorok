@@ -821,6 +821,11 @@ mod imp {
             }
 
             let title_wide = encode_wide_nul(&config.title);
+            let (init_x, init_y) = if config.borderless_fullscreen {
+                (0, 0)
+            } else {
+                (CW_USEDEFAULT, CW_USEDEFAULT)
+            };
             // SAFETY: Class is registered, strings are NUL-terminated UTF-16, parent/menu are null.
             let hwnd = unsafe {
                 CreateWindowExW(
@@ -828,8 +833,8 @@ mod imp {
                     class_name.as_ptr(),
                     title_wide.as_ptr(),
                     style,
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
+                    init_x,
+                    init_y,
                     rect.right - rect.left,
                     rect.bottom - rect.top,
                     0,
@@ -879,9 +884,34 @@ mod imp {
                 right: 100 + (rect.right - rect.left),
                 bottom: 100 + (rect.bottom - rect.top),
             };
-            // SAFETY: Queries initial window bounds for `hwnd`.
-            unsafe {
-                let _ = GetWindowRect(hwnd, addr_of_mut!(windowed_rect));
+            if config.borderless_fullscreen {
+                let mut wr = Rect {
+                    left: 0,
+                    top: 0,
+                    right: config.width.max(64) as i32,
+                    bottom: config.height.max(64) as i32,
+                };
+                // SAFETY: Computes centered `WS_OVERLAPPEDWINDOW` restore rect when starting fullscreen.
+                unsafe {
+                    let _ = AdjustWindowRectEx(addr_of_mut!(wr), WS_OVERLAPPEDWINDOW, 0, 0);
+                    let sw = GetSystemMetrics(SM_CXSCREEN).max(64);
+                    let sh = GetSystemMetrics(SM_CYSCREEN).max(64);
+                    let ww = wr.right - wr.left;
+                    let wh = wr.bottom - wr.top;
+                    let ox = (sw - ww).max(0) / 2;
+                    let oy = (sh - wh).max(0) / 2;
+                    windowed_rect = Rect {
+                        left: ox,
+                        top: oy,
+                        right: ox + ww,
+                        bottom: oy + wh,
+                    };
+                }
+            } else {
+                // SAFETY: Queries initial window bounds for `hwnd`.
+                unsafe {
+                    let _ = GetWindowRect(hwnd, addr_of_mut!(windowed_rect));
+                }
             }
 
             if visible {
