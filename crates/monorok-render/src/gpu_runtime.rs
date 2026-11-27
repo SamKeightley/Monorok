@@ -18,6 +18,125 @@ pub fn engine_shaders_dir() -> std::path::PathBuf {
         .map_or_else(|| local.to_path_buf(), |root| root.join("shaders"))
 }
 
+#[cfg(all(
+    any(feature = "backend-vulkan", feature = "backend-dx12"),
+    feature = "shaders",
+    target_os = "windows"
+))]
+fn transform_local_sphere(
+    tr: &monorok_ecs::Transform,
+    local_c: monorok_math::Vec3,
+    local_r: f32,
+) -> [f32; 4] {
+    let sv = monorok_math::Vec3::new(
+        local_c.x * tr.scale.x,
+        local_c.y * tr.scale.y,
+        local_c.z * tr.scale.z,
+    );
+    let qv = monorok_math::Vec3::new(tr.rotation.x, tr.rotation.y, tr.rotation.z);
+    let t = qv.cross(sv) * 2.0;
+    let wc = tr.position + sv + t * tr.rotation.w + qv.cross(t);
+    let max_sc = tr
+        .scale
+        .x
+        .abs()
+        .max(tr.scale.y.abs())
+        .max(tr.scale.z.abs())
+        .max(0.01);
+    [wc.x, wc.y, wc.z, local_r * max_sc]
+}
+
+/// 4-wide Safe SIMD (`F32x4`) perspective camera-frustum sphere culler (`REN-005`, `GEN-008`).
+///
+/// Tests `centers_and_radii` (`[cx, cy, cz, world_radius]`) against the exact 5-plane infinite
+/// Reverse-Z view frustum `(camera_eye, camera_fwd, camera_right, camera_up, tan_half_fov_y, aspect, near_z)`
+/// in 4-wide `XMM`/`NEON` batches, writing visibility flags into `out_visible` (`0` steady-state
+/// heap allocations) and returning the number of culled spheres.
+#[allow(clippy::too_many_arguments)]
+pub fn cull_spheres_perspective_simd4(
+    centers_and_radii: &[[f32; 4]],
+    camera_eye: monorok_math::Vec3,
+    camera_fwd: monorok_math::Vec3,
+    camera_right: monorok_math::Vec3,
+    camera_up: monorok_math::Vec3,
+    tan_half_fov_y: f32,
+    aspect: f32,
+    near_z: f32,
+    out_visible: &mut Vec<bool>,
+) -> u32 {
+    use monorok_math::F32x4;
+
+    out_visible.clear();
+    out_visible.reserve(centers_and_radii.len());
+    if centers_and_radii.is_empty() {
+        return 0;
+    }
+
+    let tan_y = tan_half_fov_y.max(1e-3);
+    let tan_x = (tan_y * aspect.max(1e-3)).max(1e-3);
+    let sec_x = (1.0 + tan_x * tan_x).sqrt();
+    let sec_y = (1.0 + tan_y * tan_y).sqrt();
+
+    let eye_x = F32x4::splat(camera_eye.x);
+    let eye_y = F32x4::splat(camera_eye.y);
+    let eye_z = F32x4::splat(camera_eye.z);
+    let rx = F32x4::splat(camera_right.x);
+    let ry = F32x4::splat(camera_right.y);
+    let rz = F32x4::splat(camera_right.z);
+    let ux = F32x4::splat(camera_up.x);
+    let uy = F32x4::splat(camera_up.y);
+    let uz = F32x4::splat(camera_up.z);
+    let fx = F32x4::splat(camera_fwd.x);
+    let fy = F32x4::splat(camera_fwd.y);
+    let fz = F32x4::splat(camera_fwd.z);
+    let v_tan_x = F32x4::splat(tan_x);
+    let v_tan_y = F32x4::splat(tan_y);
+    let v_sec_x = F32x4::splat(sec_x);
+    let v_sec_y = F32x4::splat(sec_y);
+
+    let mut culled = 0u32;
+    let chunks = centers_and_radii.chunks_exact(4);
+    let rem = chunks.remainder();
+
+    for c in chunks {
+        let px = F32x4::new(c[0][0], c[1][0], c[2][0], c[3][0]) - eye_x;
+        let py = F32x4::new(c[0][1], c[1][1], c[2][1], c[3][1]) - eye_y;
+        let pz = F32x4::new(c[0][2], c[1][2], c[2][2], c[3][2]) - eye_z;
+        let rad = F32x4::new(c[0][3], c[1][3], c[2][3], c[3][3]);
+
+        let cam_x = (px * rx + py * ry + pz * rz).abs();
+        let cam_y = (px * ux + py * uy + pz * uz).abs();
+        let cam_z = px * fx + py * fy + pz * fz;
+
+        let z_plus_r = (cam_z + rad).to_array();
+        let x_slack = (cam_z * v_tan_x + rad * v_sec_x - cam_x).to_array();
+        let y_slack = (cam_z * v_tan_y + rad * v_sec_y - cam_y).to_array();
+
+        for lane in 0..4 {
+            let vis = z_plus_r[lane] >= near_z && x_slack[lane] >= 0.0 && y_slack[lane] >= 0.0;
+            out_visible.push(vis);
+            if !vis {
+                culled += 1;
+            }
+        }
+    }
+
+    for s in rem {
+        let rel = monorok_math::Vec3::new(s[0], s[1], s[2]) - camera_eye;
+        let r = s[3];
+        let cx = rel.dot(camera_right).abs();
+        let cy = rel.dot(camera_up).abs();
+        let cz = rel.dot(camera_fwd);
+        let vis =
+            (cz + r) >= near_z && cx <= (cz * tan_x + r * sec_x) && cy <= (cz * tan_y + r * sec_y);
+        out_visible.push(vis);
+        if !vis {
+            culled += 1;
+        }
+    }
+    culled
+}
+
 /// Output of [`WindowedPersistentGpuCache::render_aaaa_frame`] and [`Dx12PersistentGpuCache::render_aaaa_frame`].
 #[cfg(all(
     any(feature = "backend-vulkan", feature = "backend-dx12"),
@@ -178,12 +297,16 @@ pub struct WindowedPersistentGpuCache {
     prev_camera_fwd: Option<monorok_math::Vec3>,
     prev_time_seconds: Option<f32>,
     direct_instances_scratch: Vec<monorok_scene::DirectGpuInstanceDesc>,
+    cull_spheres_scratch: Vec<[f32; 4]>,
+    cull_vis_scratch: Vec<bool>,
     built_generation: u64,
     built_extent: (u32, u32),
     built_modern_mode: bool,
     bc7_array_vram_bytes: u64,
     gpu_skin_dispatches: u64,
     modern_frames_rendered: u64,
+    culled_instances_last_frame: u32,
+    lod_switches_last_frame: u32,
 }
 
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
@@ -339,13 +462,27 @@ impl WindowedPersistentGpuCache {
             prev_camera_fwd: None,
             prev_time_seconds: None,
             direct_instances_scratch: Vec::with_capacity(256),
+            cull_spheres_scratch: Vec::with_capacity(256),
+            cull_vis_scratch: Vec::with_capacity(256),
             built_generation: 0,
             built_extent: (0, 0),
             built_modern_mode: false,
             bc7_array_vram_bytes: 0,
             gpu_skin_dispatches: 0,
             modern_frames_rendered: 0,
+            culled_instances_last_frame: 0,
+            lod_switches_last_frame: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn culled_instances_last_frame(&self) -> u32 {
+        self.culled_instances_last_frame
+    }
+
+    #[must_use]
+    pub const fn lod_switches_last_frame(&self) -> u32 {
+        self.lod_switches_last_frame
     }
 
     #[must_use]
@@ -1146,12 +1283,35 @@ impl WindowedPersistentGpuCache {
             }
         }
 
-        // Sub-tick `alpha` transform interpolation (`PreviousTransform -> Transform`, `PHY-003`)
-        // plus true `prev_transform_3x4` for dynamic rigid-body GPU motion vectors!
+        // Sub-tick `alpha` transform interpolation (`PreviousTransform -> Transform`, `PHY-003`),
+        // 4-wide SIMD view-frustum culling (`REN-005`), automatic distance Mesh LOD switching
+        // (`REN-006`), and `prev_transform_3x4` motion vectors!
+        let fov_y = env.fov_y_degrees.clamp(20.0, 140.0).to_radians();
+        let aspect = (width as f32) / (height.max(1) as f32);
+        let fwd = {
+            let f = (env.camera_target - env.camera_eye).normalize_or_zero();
+            if f == monorok_math::Vec3::ZERO {
+                monorok_math::Vec3::NEG_Z
+            } else {
+                f
+            }
+        };
+        let right = {
+            let r = fwd.cross(monorok_math::Vec3::Y).normalize_or_zero();
+            if r == monorok_math::Vec3::ZERO {
+                monorok_math::Vec3::X
+            } else {
+                r
+            }
+        };
+        let up = right.cross(fwd).normalize_or_zero();
+
         let alpha = interpolation_alpha.clamp(0.0, 1.0);
         let mats_slice = store.materials();
         let max_mat = (mats_slice.len().saturating_sub(1)) as u32;
         self.instances_scratch.clear();
+        self.cull_spheres_scratch.clear();
+
         for (e, r) in world.renderables.iter() {
             if r.visible && !r.culled {
                 if let Some(&curr_tr) = world.transforms.get(e) {
@@ -1161,11 +1321,63 @@ impl WindowedPersistentGpuCache {
                     } else {
                         prev_tr.interpolate(&curr_tr, alpha)
                     };
+                    let (local_c, local_r) = store.mesh_bounding_sphere(r.meshlet_asset_id);
+                    self.cull_spheres_scratch
+                        .push(transform_local_sphere(&interp_tr, local_c, local_r));
+                }
+            }
+        }
+        let _ = cull_spheres_perspective_simd4(
+            &self.cull_spheres_scratch,
+            env.camera_eye,
+            fwd,
+            right,
+            up,
+            (fov_y * 0.5).tan(),
+            aspect,
+            0.04,
+            &mut self.cull_vis_scratch,
+        );
+
+        let mut cand_idx = 0usize;
+        let mut culled_cnt = 0u32;
+        let mut lod_switches = 0u32;
+        for (e, r) in world.renderables.iter() {
+            if r.visible && !r.culled {
+                if let Some(&curr_tr) = world.transforms.get(e) {
+                    let in_frustum = self.cull_vis_scratch.get(cand_idx).copied().unwrap_or(true);
+                    let sph = self
+                        .cull_spheres_scratch
+                        .get(cand_idx)
+                        .copied()
+                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                    cand_idx += 1;
+                    let cam_dist =
+                        (monorok_math::Vec3::new(sph[0], sph[1], sph[2]) - env.camera_eye).length();
+                    let keep_rt_shadow =
+                        !want_modern && r.cast_shadows && cam_dist <= 35.0 + sph[3];
+                    if !in_frustum && !keep_rt_shadow {
+                        culled_cnt += 1;
+                        continue;
+                    }
+
+                    let prev_tr = world.previous_transforms.get(e).map_or(curr_tr, |pt| pt.0);
+                    let interp_tr = if alpha >= 0.999_9 {
+                        curr_tr
+                    } else {
+                        prev_tr.interpolate(&curr_tr, alpha)
+                    };
                     let m = interp_tr.to_matrix();
                     let pm = prev_tr.to_matrix();
+                    let resolved_mesh_id =
+                        store.resolve_mesh_lod(r.meshlet_asset_id, (cam_dist - sph[3]).max(0.0));
+                    if resolved_mesh_id != r.meshlet_asset_id {
+                        lod_switches += 1;
+                    }
                     let mesh_slot = self
                         .mesh_id_to_slot
-                        .get(&r.meshlet_asset_id)
+                        .get(&resolved_mesh_id)
+                        .or_else(|| self.mesh_id_to_slot.get(&r.meshlet_asset_id))
                         .copied()
                         .unwrap_or(0);
                     let mat_idx = r.material_slot.min(max_mat);
@@ -1193,13 +1405,14 @@ impl WindowedPersistentGpuCache {
                 }
             }
         }
+        self.culled_instances_last_frame = culled_cnt;
+        self.lod_switches_last_frame = lod_switches;
 
         let prev_time = self.prev_time_seconds.unwrap_or(time_seconds);
         self.prev_time_seconds = Some(time_seconds);
-        let cam_fwd_cull = (env.camera_target - env.camera_eye).normalize_or_zero();
         store.emit_terrain_and_foliage_instances(
             env.camera_eye,
-            cam_fwd_cull,
+            fwd,
             time_seconds,
             prev_time,
             8_192usize.saturating_sub(self.instances_scratch.len()),
@@ -1333,25 +1546,6 @@ impl WindowedPersistentGpuCache {
             }
         }
 
-        let fov_y = env.fov_y_degrees.clamp(20.0, 140.0).to_radians();
-        let aspect = (width as f32) / (height.max(1) as f32);
-        let fwd = {
-            let f = (env.camera_target - env.camera_eye).normalize_or_zero();
-            if f == monorok_math::Vec3::ZERO {
-                monorok_math::Vec3::NEG_Z
-            } else {
-                f
-            }
-        };
-        let right = {
-            let r = fwd.cross(monorok_math::Vec3::Y).normalize_or_zero();
-            if r == monorok_math::Vec3::ZERO {
-                monorok_math::Vec3::X
-            } else {
-                r
-            }
-        };
-        let up = right.cross(fwd).normalize_or_zero();
         let to_sun = (-env.sun_direction).normalize_or_zero();
 
         let curr_vp = crate::build_camera_view_proj_matrix(
@@ -1866,6 +2060,17 @@ impl Dx12PersistentGpuCache {
                 });
         }
 
+        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+        let fov_y = env.fov_y_degrees.to_radians().clamp(0.25, 2.2);
+        let fwd = (env.camera_target - env.camera_eye).normalize_or_zero();
+        let safe_fwd = if fwd == monorok_math::Vec3::ZERO {
+            monorok_math::Vec3::NEG_Z
+        } else {
+            fwd
+        };
+        let right = safe_fwd.cross(monorok_math::Vec3::Y).normalize_or_zero();
+        let up = right.cross(safe_fwd).normalize_or_zero();
+
         let alpha = interpolation_alpha.clamp(0.0, 1.0);
         let max_mat = (self.materials_scratch.len().saturating_sub(1)) as u32;
         self.instances_scratch.clear();
@@ -1878,11 +2083,25 @@ impl Dx12PersistentGpuCache {
                     } else {
                         prev_tr.interpolate(&curr_tr, alpha)
                     };
+                    let (local_c, local_r) = store.mesh_bounding_sphere(r.meshlet_asset_id);
+                    let sph = transform_local_sphere(&interp, local_c, local_r);
+                    let world_r = sph[3];
+                    let world_c = monorok_math::Vec3::new(sph[0], sph[1], sph[2]);
+                    let rel = world_c - env.camera_eye;
+                    let cam_dist = rel.length();
+                    if (!r.cast_shadows || cam_dist > 35.0 + world_r)
+                        && rel.dot(safe_fwd) + world_r < 0.04
+                    {
+                        continue;
+                    }
+                    let resolved_id =
+                        store.resolve_mesh_lod(r.meshlet_asset_id, (cam_dist - world_r).max(0.0));
                     let m = interp.to_matrix();
                     let pm = prev_tr.to_matrix();
                     let slot = self
                         .mesh_id_to_slot
-                        .get(&r.meshlet_asset_id)
+                        .get(&resolved_id)
+                        .or_else(|| self.mesh_id_to_slot.get(&r.meshlet_asset_id))
                         .copied()
                         .unwrap_or(0);
                     self.instances_scratch
@@ -1909,10 +2128,9 @@ impl Dx12PersistentGpuCache {
 
         let prev_time = self.prev_time_seconds.unwrap_or(time_seconds);
         self.prev_time_seconds = Some(time_seconds);
-        let cam_fwd_cull = (env.camera_target - env.camera_eye).normalize_or_zero();
         store.emit_terrain_and_foliage_instances(
             env.camera_eye,
-            cam_fwd_cull,
+            safe_fwd,
             time_seconds,
             prev_time,
             8_192usize.saturating_sub(self.instances_scratch.len()),
@@ -1965,16 +2183,6 @@ impl Dx12PersistentGpuCache {
             }
         }
 
-        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
-        let fov_y = env.fov_y_degrees.to_radians().clamp(0.25, 2.2);
-        let fwd = (env.camera_target - env.camera_eye).normalize_or_zero();
-        let safe_fwd = if fwd == monorok_math::Vec3::ZERO {
-            monorok_math::Vec3::NEG_Z
-        } else {
-            fwd
-        };
-        let right = safe_fwd.cross(monorok_math::Vec3::Y).normalize_or_zero();
-        let up = right.cross(safe_fwd).normalize_or_zero();
         let curr_vp = monorok_math::Mat4::perspective_infinite_reverse_z_rh(fov_y, aspect, 0.1)
             * monorok_math::Mat4::look_at_rh(
                 env.camera_eye,
@@ -2179,5 +2387,37 @@ impl Dx12PersistentGpuCache {
             Ok(None) => AaaaFrameOutcome::PresentedZeroCopy,
             Err(_) => AaaaFrameOutcome::Unavailable,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monorok_math::Vec3;
+
+    #[test]
+    fn simd4_perspective_frustum_culler_accepts_in_view_and_rejects_outside() {
+        let spheres = [
+            [0.0, 0.0, -5.0, 0.5],   // directly in front -> visible
+            [0.0, 0.0, 5.0, 0.5],    // behind camera -> culled
+            [25.0, 0.0, -5.0, 0.5],  // far right of 60 deg FOV -> culled
+            [0.0, 20.0, -5.0, 0.5],  // far above 60 deg FOV -> culled
+            [1.2, -0.8, -6.0, 1.0],  // inside frustum -> visible
+            [-30.0, 0.0, -4.0, 0.4], // remainder lane outside left -> culled
+        ];
+        let mut vis = Vec::new();
+        let culled = cull_spheres_perspective_simd4(
+            &spheres,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            Vec3::X,
+            Vec3::Y,
+            (60.0_f32.to_radians() * 0.5).tan(),
+            16.0 / 9.0,
+            0.04,
+            &mut vis,
+        );
+        assert_eq!(vis, vec![true, false, false, false, true, false]);
+        assert_eq!(culled, 4);
     }
 }

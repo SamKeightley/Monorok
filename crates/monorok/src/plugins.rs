@@ -369,6 +369,7 @@ impl AppBuilder {
         #[cfg(feature = "animation")]
         let _ = self.assets.step_all_skinned_rigs(dt);
         self.assets.step_surface_stamps(dt);
+        self.assets.step_vfx_emitters(dt);
         self.world.tick += 1;
         self.world.swap_event_buffers();
     }

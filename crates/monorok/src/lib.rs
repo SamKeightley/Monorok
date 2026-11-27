@@ -41,9 +41,9 @@ pub mod runtime_store {
     #[cfg(feature = "animation")]
     pub use monorok_scene::RuntimeSkinnedRig;
     pub use monorok_scene::{
-        DirectGpuInstanceDesc, EngineAssetStore, GpuSkinStreamData, OverlayLayerDesc,
+        DirectGpuInstanceDesc, EngineAssetStore, GpuSkinStreamData, MeshLodStep, OverlayLayerDesc,
         RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc,
-        RuntimeTextureAsset, SurfaceInteractionStamp,
+        RuntimeTextureAsset, RuntimeVfxEmitterDesc, SurfaceInteractionStamp,
     };
 }
 
@@ -83,9 +83,9 @@ pub use monorok_scene as scene;
 #[cfg(feature = "animation")]
 pub use monorok_scene::RuntimeSkinnedRig;
 pub use monorok_scene::{
-    DirectGpuInstanceDesc, EngineAssetStore, OverlayLayerDesc, RuntimeFoliageLayerDesc,
-    RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc, RuntimeTextureAsset,
-    SceneEnvironment, SurfaceInteractionStamp,
+    DirectGpuInstanceDesc, EngineAssetStore, MeshLodStep, OverlayLayerDesc,
+    RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc,
+    RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment, SurfaceInteractionStamp,
 };
 pub use plugins::{
     AppBuilder, AppState, Plugin, RunIfInState, State, StateMachine, WindowHostControl,
@@ -181,9 +181,9 @@ use monorok_platform::{
 pub mod prelude {
     pub use crate::{
         AppBuilder, AppState, ArtStyleMode, DisplayTonemap, Engine, EngineContext,
-        EngineRunSummary, Game, Plugin, RunIfInState, RuntimeMaterialDesc, RuntimeMeshAsset,
-        SceneEnvironment, State, StateMachine, SurfaceInteractionStamp, WeatherMode,
-        WindowBackendPreference, WindowHostControl,
+        EngineRunSummary, Game, MeshLodStep, Plugin, RunIfInState, RuntimeMaterialDesc,
+        RuntimeMeshAsset, RuntimeVfxEmitterDesc, SceneEnvironment, State, StateMachine,
+        SurfaceInteractionStamp, WeatherMode, WindowBackendPreference, WindowHostControl,
     };
     #[cfg(feature = "audio")]
     pub use crate::{AudioClipBinding, AudioClipId, AudioHostQueue};
@@ -601,6 +601,41 @@ impl EngineContext {
     /// Scatters a wind-animated GPU foliage layer (`0` ECS entities), returning scattered blade count.
     pub fn add_foliage_layer(&mut self, layer: RuntimeFoliageLayerDesc) -> usize {
         self.assets.add_foliage_layer(layer)
+    }
+
+    /// Registers an explicit distance-threshold LOD chain (`LOD1..LODn`) for `base_mesh_id`.
+    pub fn register_mesh_lod_chain(&mut self, base_mesh_id: u32, lods: Vec<MeshLodStep>) {
+        self.assets.register_mesh_lod_chain(base_mesh_id, lods);
+    }
+
+    /// Automatically decimates `base_mesh_id` into `distances_and_ratios` LOD levels and wires them.
+    pub fn build_auto_lod_chain(
+        &mut self,
+        base_mesh_id: u32,
+        distances_and_ratios: &[(f32, f32)],
+    ) -> Vec<u32> {
+        self.assets
+            .build_auto_lod_chain(base_mesh_id, distances_and_ratios)
+    }
+
+    /// Spawns a live 3D GPU-instanced curl-noise VFX particle emitter (`0` ECS entities).
+    pub fn spawn_vfx_emitter(&mut self, desc: RuntimeVfxEmitterDesc) -> u32 {
+        self.assets.spawn_vfx_emitter(desc)
+    }
+
+    /// Triggers an immediate burst of `count` 3D particles on `emitter_id`.
+    pub fn emit_vfx_burst(&mut self, emitter_id: u32, count: usize) -> usize {
+        self.assets.emit_vfx_burst(emitter_id, count)
+    }
+
+    /// Updates the world-space emission origin of `emitter_id`.
+    pub fn set_vfx_emitter_origin(&mut self, emitter_id: u32, origin: Vec3) -> bool {
+        self.assets.set_vfx_emitter_origin(emitter_id, origin)
+    }
+
+    /// Removes all active 3D VFX emitters.
+    pub fn clear_vfx_emitters(&mut self) {
+        self.assets.clear_vfx_emitters();
     }
 
     /// Spawns a dynamic omnidirectional [`PointLight`] entity consumed by GPU `ReSTIR DI` & volumetrics (`REN-003`, `REN-M04`).
@@ -1322,6 +1357,7 @@ impl Engine {
             #[cfg(feature = "animation")]
             let _ = ctx.assets.step_all_skinned_rigs(fixed_dt);
             ctx.assets.step_surface_stamps(fixed_dt);
+            ctx.assets.step_vfx_emitters(fixed_dt);
 
             #[cfg(feature = "render")]
             extract_packet.extract_from_world(&ctx.world, clock.alpha());
@@ -1963,6 +1999,7 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
             #[cfg(feature = "animation")]
             let _ = self.ctx.assets.step_all_skinned_rigs(frame_dt);
             self.ctx.assets.step_surface_stamps(frame_dt);
+            self.ctx.assets.step_vfx_emitters(frame_dt);
         }
 
         #[cfg(feature = "ui")]

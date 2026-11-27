@@ -32,7 +32,6 @@ pub use aaaa::{
 pub use billboards::{
     build_3d_billboard_quad, select_8way_sprite_angle, Billboard3dVertex, BillboardLockMode,
 };
-pub use gpu_runtime::engine_shaders_dir;
 #[cfg(all(
     any(feature = "backend-vulkan", feature = "backend-dx12"),
     feature = "shaders",
@@ -43,6 +42,7 @@ pub use gpu_runtime::AaaaFrameOutcome;
 pub use gpu_runtime::Dx12PersistentGpuCache;
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
 pub use gpu_runtime::WindowedPersistentGpuCache;
+pub use gpu_runtime::{cull_spheres_perspective_simd4, engine_shaders_dir};
 pub use monorok_scene::{
     EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
     SceneEnvironment, SurfaceInteractionStamp,
