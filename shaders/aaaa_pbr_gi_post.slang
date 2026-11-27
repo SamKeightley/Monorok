@@ -1392,6 +1392,17 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         float3 bitangent = cross(nGeom, tangent);
         float3 dp1 = v1.position - v0.position;
         float3 dp2 = v2.position - v0.position;
+        float3 objFaceN = cross(dp1, dp2);
+        float3 nFace = float3(
+            dot(meta.normalRow0.xyz, objFaceN),
+            dot(meta.normalRow1.xyz, objFaceN),
+            dot(meta.normalRow2.xyz, objFaceN)
+        );
+        nFace = (dot(nFace, nFace) > 1e-12) ? normalize(nFace) : nGeom;
+        if (dot(nFace, nGeom) < 0.0)
+        {
+            nFace = -nFace;
+        }
         float2 duv1 = float2(v1.u - v0.u, v1.v - v0.v);
         float2 duv2 = float2(v2.u - v0.u, v2.v - v0.v);
         float uvDet = duv1.x * duv2.y - duv1.y * duv2.x;
@@ -1481,7 +1492,11 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         // spatial denoiser stays 100% smooth across normal-mapped bricks, terrain, and weapons!
         outNormal = isDielectricGlass(mat) ? nWorld : nGeom;
         outRough = roughness;
-        float3 rayOriginBias = hitPos + nGeom * 0.025;
+        // Offset secondary/shadow/GI rays along the true geometric triangle plane (`nFace`) scaled
+        // by hit distance (`Ray Tracing Gems` Ch. 6) so grazing low-poly terrain & curved meshes
+        // never self-occlude into shadow-terminator stripes!
+        float rayBiasDist = max(0.028, hitDist * 0.0022);
+        float3 rayOriginBias = hitPos + normalize(nFace * 0.78 + nGeom * 0.22) * rayBiasDist;
 
         // ====================================================================
         // Branch A: Dielectric Glass + Simultaneous 3-Channel Cauchy Dispersion
@@ -1662,12 +1677,17 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             float3 directHdr = float3(0.0, 0.0, 0.0);
             if (sunScale > 0.001)
             {
-                float3 sunTrans = traceShadowTransmittance(rayOriginBias, toSun, 220.0, texW, tilePx);
-                float3 sunBsdf = evalDisneyMultiLobeBsdf(
-                    nWorld, -rayDir, toSun, albedo, metallic, roughness,
-                    clearcoat, clearcoatRough, sheenInt, sheenRough, subsurf, iridescenceInt, filmThickNm
-                );
-                directHdr += sunBsdf * sunColor * sunScale * sunTrans;
+                float faceSun = dot(nFace, toSun);
+                float terminatorFade = smoothstep(-0.02, 0.06, faceSun);
+                if (terminatorFade > 0.001)
+                {
+                    float3 sunTrans = traceShadowTransmittance(rayOriginBias, toSun, 220.0, texW, tilePx);
+                    float3 sunBsdf = evalDisneyMultiLobeBsdf(
+                        nWorld, -rayDir, toSun, albedo, metallic, roughness,
+                        clearcoat, clearcoatRough, sheenInt, sheenRough, subsurf, iridescenceInt, filmThickNm
+                    );
+                    directHdr += sunBsdf * sunColor * sunScale * sunTrans * terminatorFade;
+                }
             }
 
             // Add real Snell-refracted & mirror-reflected Light-Space Photon Caustics (`Pass 0`)!
