@@ -6,7 +6,10 @@ import path from 'node:path';
 const REPO_ROOT = process.cwd();
 
 const SAFE_CRATES = [
+  'crates/monorok-math',
   'crates/monorok-core',
+  'crates/monorok-2d',
+  'crates/monorok-codecs',
   'crates/monorok-ecs',
   'crates/monorok-scene',
   'crates/monorok-input',
@@ -25,6 +28,7 @@ const SAFE_CRATES = [
   'crates/monorok',
   'crates/monorok-studio',
   'crates/monorok-cli',
+  'examples',
   'games/game-bastion',
 ];
 
@@ -56,10 +60,10 @@ function assertBalancedDelimiters(src: string, filePath: string): void {
   assert.equal(stack.length, 0, `Unclosed delimiters ${stack.join('')} in ${filePath}`);
 }
 
-test('root Cargo.toml declares all 24 workspace crates and every crate exists on disk', () => {
+test('root Cargo.toml declares all 28 workspace crates and every crate exists on disk with zero external crates', () => {
   const rootToml = fs.readFileSync(path.join(REPO_ROOT, 'Cargo.toml'), 'utf8');
   const allMembers = [...SAFE_CRATES, ...AUDITED_HAL_CRATES];
-  assert.equal(allMembers.length, 24);
+  assert.equal(allMembers.length, 28);
 
   for (const member of allMembers) {
     assert.equal(
@@ -69,6 +73,20 @@ test('root Cargo.toml declares all 24 workspace crates and every crate exists on
     );
     const cargoPath = path.join(REPO_ROOT, member, 'Cargo.toml');
     assert.equal(fs.existsSync(cargoPath), true, `Missing ${cargoPath}`);
+
+    const cargoSrc = fs.readFileSync(cargoPath, 'utf8');
+    const depSection = cargoSrc.split(/\[(?:dev-|build-)?dependencies\]/).slice(1).join('\n');
+    for (const rawLine of depSection.split('\n')) {
+      const line = rawLine.replace(/#.*$/, '').trim();
+      if (!line || line.startsWith('[')) continue;
+      if (line.includes('=')) {
+        assert.equal(
+          line.includes('workspace = true') || line.includes('path ='),
+          true,
+          `External crate dependency detected in ${member}/Cargo.toml: ${line}`,
+        );
+      }
+    }
 
     const entryRs = member.startsWith('games/')
       ? path.join(REPO_ROOT, member, 'src', 'main.rs')

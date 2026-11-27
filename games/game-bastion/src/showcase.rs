@@ -14,12 +14,12 @@ use monorok::{
     prelude::*, ArtStyleMode, AudioClipBinding, AudioClipId, EngineContext, RuntimeMaterialDesc,
     RuntimeMeshAsset, SurfaceInteractionStamp, WeatherMode,
 };
-use monorok_assets::{encode_glb_skinned_scene, ExtractedGlbMesh, GlbPbrMaterial};
 use monorok_audio::{
     evaluate_listener_room_acoustics, extract_portals_from_wall_aabbs, AcousticMaterial,
     AcousticPortal, AcousticPortalGraph, DynamicRoomAcoustics, ListenerRoomProbe, ReverbZone3D,
     DEFAULT_SAMPLE_RATE,
 };
+use monorok_codecs::{encode_glb_skinned_scene, ExtractedGlbMesh, GlbPbrMaterial};
 use monorok_ecs::AudioEmitter;
 use monorok_input::InputEvent;
 use monorok_physics::{

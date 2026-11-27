@@ -16,6 +16,7 @@ default = [
   "animation",
   "ui",
   "assets",
+  "codecs",
   "scripting",
   "replay",
   "net",
@@ -27,20 +28,23 @@ physics = ["dep:monorok-physics"]
 ai = ["physics", "dep:monorok-ai"]
 audio = ["dep:monorok-audio"]
 render = ["dep:monorok-rhi", "dep:monorok-render"]
-shaders = ["dep:monorok-shader"]
-animation = ["dep:monorok-anim"]
+shaders = ["dep:monorok-shader", "monorok-render?/shaders"]
+animation = ["dep:monorok-anim", "monorok-scene/animation"]
 ui = ["dep:monorok-ui"]
-assets = ["dep:monorok-assets"]
+assets = ["dep:monorok-assets", "codecs", "monorok-scene/streaming-pack"]
+codecs = ["dep:monorok-assets", "dep:monorok-codecs"]
 scripting = ["dep:monorok-script"]
 replay = ["dep:monorok-replay"]
 net = ["physics", "replay", "dep:monorok-net"]
 studio = ["render", "ui", "assets", "dep:monorok-studio"]
-backend-dx12 = ["render", "dep:monorok-rhi-dx12"]
-backend-vulkan = ["render", "dep:monorok-rhi-vk"]
+backend-dx12 = ["render", "dep:monorok-rhi-dx12", "monorok-render/backend-dx12"]
+backend-vulkan = ["render", "dep:monorok-rhi-vk", "monorok-render/backend-vulkan"]
 backend-metal = ["render", "dep:monorok-rhi-metal"]
 
 [dependencies]
+monorok-math = { workspace = true }
 monorok-core = { workspace = true }
+monorok-2d = { workspace = true }
 monorok-ecs = { workspace = true }
 monorok-scene = { workspace = true }
 monorok-input = { workspace = true }
@@ -49,6 +53,7 @@ monorok-physics = { workspace = true, optional = true }
 monorok-ai = { workspace = true, optional = true }
 monorok-audio = { workspace = true, optional = true }
 monorok-assets = { workspace = true, optional = true }
+monorok-codecs = { workspace = true, optional = true }
 monorok-shader = { workspace = true, optional = true }
 monorok-anim = { workspace = true, optional = true }
 monorok-ui = { workspace = true, optional = true }

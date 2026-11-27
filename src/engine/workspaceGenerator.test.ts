@@ -39,10 +39,13 @@ test('generateCargoWorkspaceToml outputs selected backends and game crates', () 
     gameCrates: ['game-bastion', 'game-monolith'],
   });
 
+  assert.ok(toml.includes('crates/monorok-math'));
+  assert.ok(toml.includes('crates/monorok-2d'));
+  assert.ok(toml.includes('crates/monorok-codecs'));
   assert.ok(toml.includes('crates/monorok-rhi-dx12'));
   assert.ok(toml.includes('crates/monorok-rhi-vk'));
   assert.ok(!toml.includes('crates/monorok-rhi-metal'));
-  assert.ok(toml.includes('tools/monorok-studio'));
+  assert.ok(toml.includes('crates/monorok-studio'));
   assert.ok(toml.includes('games/game-monolith'));
   assert.ok(toml.includes('unsafe_code = "forbid"'));
 });

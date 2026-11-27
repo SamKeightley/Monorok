@@ -15,6 +15,7 @@ monorok-input = { workspace = true }
 monorok-physics = { workspace = true }
 monorok-audio = { workspace = true }
 monorok-assets = { workspace = true }
+monorok-codecs = { workspace = true }
 monorok-shader = { workspace = true }
 monorok-anim = { workspace = true }
 monorok-ui = { workspace = true }

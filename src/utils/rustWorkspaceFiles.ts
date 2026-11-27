@@ -31,6 +31,8 @@ const rawModules = import.meta.glob<string>(
     '/README.md',
     '/crates/**/*.toml',
     '/crates/**/*.rs',
+    '/examples/**/*.toml',
+    '/examples/**/*.rs',
     '/games/**/*.toml',
     '/games/**/*.rs',
   ],
@@ -41,6 +43,9 @@ function classifyGroup(relPath: string): string {
   const parts = relPath.split('/');
   if (parts.length >= 2 && (parts[0] === 'crates' || parts[0] === 'games')) {
     return parts[1];
+  }
+  if (parts[0] === 'examples') {
+    return 'monorok-examples';
   }
   return 'Workspace Root';
 }
@@ -68,6 +73,7 @@ function sortOrderKey(relPath: string): string {
   if (relPath === 'Cargo.toml') return '00_Cargo.toml';
   if (relPath === 'README.md') return '01_README.md';
   if (relPath.startsWith('crates/')) return `10_${relPath}`;
+  if (relPath.startsWith('examples/')) return `15_${relPath}`;
   if (relPath.startsWith('games/')) return `20_${relPath}`;
   return `30_${relPath}`;
 }

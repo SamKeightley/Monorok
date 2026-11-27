@@ -135,26 +135,26 @@ impl AudioHostQueue {
     ///
     /// # Errors
     /// Returns [`monorok_assets::AssetError`] if `.wav` parsing fails.
-    #[cfg(feature = "assets")]
+    #[cfg(feature = "codecs")]
     pub fn load_wav_bytes(
         &mut self,
         wav_bytes: &[u8],
     ) -> Result<AudioClipId, monorok_assets::AssetError> {
-        let wav = monorok_assets::decode_wav_any(wav_bytes)?;
-        Ok(self.register_pcm_48k(monorok_assets::downmix_and_resample_mono(&wav, 48_000)))
+        let wav = monorok_codecs::decode_wav_any(wav_bytes)?;
+        Ok(self.register_pcm_48k(monorok_codecs::downmix_and_resample_mono(&wav, 48_000)))
     }
 
     /// Decodes an `OggS` audio stream, resamples to 48 kHz mono, and queues it (`AUD-004`).
     ///
     /// # Errors
     /// Returns [`monorok_assets::AssetError`] if `.ogg` decoding or CRC-32 validation fails.
-    #[cfg(feature = "assets")]
+    #[cfg(feature = "codecs")]
     pub fn load_ogg_bytes(
         &mut self,
         ogg_bytes: &[u8],
     ) -> Result<AudioClipId, monorok_assets::AssetError> {
-        let wav = monorok_assets::decode_ogg_audio(ogg_bytes)?;
-        Ok(self.register_pcm_48k(monorok_assets::downmix_and_resample_mono(&wav, 48_000)))
+        let wav = monorok_codecs::decode_ogg_audio(ogg_bytes)?;
+        Ok(self.register_pcm_48k(monorok_codecs::downmix_and_resample_mono(&wav, 48_000)))
     }
 
     pub fn play_sfx_2d(&mut self, clip: AudioClipId, gain_db: f32) {

@@ -5,12 +5,12 @@ import { COMMITTED_RUST_REPO_FILES } from '../utils/rustWorkspaceFiles';
 
 type FileKindFilter = 'all' | 'rs' | 'toml';
 
-const GIT_PUSH_SNIPPET = `# Verify all 14 Safe Rust + HAL crates locally (zero external crates required)
+const GIT_PUSH_SNIPPET = `# Verify all 28 Safe Rust + HAL crates locally (zero external crates required)
 cargo test --workspace
 cargo run -p game-bastion
 
 # Push workspace to github.com/OctoKeights/Monorok
-git init && git add Cargo.toml README.md crates games
+git init && git add Cargo.toml README.md crates examples games shaders
 git commit -m "feat: bootstrap deterministic Monorok Safe Rust engine workspace"
 git branch -M main
 git remote add origin https://github.com/OctoKeights/Monorok.git
@@ -106,8 +106,9 @@ export function RustRepoBrowser() {
             </h3>
           </div>
           <p className="mt-1 text-xs leading-relaxed text-[#9CA3AF]">
-            All 14 Cargo crates (<code className="text-[#E5E7EB]">/Cargo.toml</code>,{' '}
-            <code className="text-[#E5E7EB]">/crates/*</code>, and{' '}
+            All 28 Cargo crates (<code className="text-[#E5E7EB]">/Cargo.toml</code>,{' '}
+            <code className="text-[#E5E7EB]">/crates/*</code>,{' '}
+            <code className="text-[#E5E7EB]">/examples</code>, and{' '}
             <code className="text-[#E5E7EB]">/games/game-bastion</code>) live directly on disk in
             this repository with zero external crate dependencies. Sync straight to{' '}
             <code className="text-[#E5E7EB]">OctoKeights/Monorok</code> or download the complete
