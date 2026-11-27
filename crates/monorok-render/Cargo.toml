@@ -19,6 +19,7 @@ backend-dx12 = ["dep:monorok-rhi-dx12"]
 monorok-math = { workspace = true }
 monorok-core = { workspace = true }
 monorok-2d = { workspace = true }
+monorok-codecs = { workspace = true }
 monorok-ecs = { workspace = true }
 monorok-scene = { workspace = true }
 monorok-rhi = { workspace = true }

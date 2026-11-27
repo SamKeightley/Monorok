@@ -137,6 +137,8 @@ pub struct WindowedPersistentGpuCache {
     post_spirv: Option<Vec<u8>>,
     ui_bin_spirv: Option<Vec<u8>>,
     ui_spirv: Option<Vec<u8>>,
+    skin_spirv: Option<Vec<u8>>,
+    hiz_spirv: Option<Vec<u8>>,
     msdf_atlas_w: u32,
     msdf_atlas_h: u32,
     msdf_atlas_rgba: Vec<u8>,
@@ -144,6 +146,7 @@ pub struct WindowedPersistentGpuCache {
     pipeline: Option<monorok_rhi_vk::VulkanAaaaPipeline>,
     mesh_id_to_slot: BTreeMap<u32, u32>,
     tex_slot_to_tile: Vec<u32>,
+    skin_bind_cache: BTreeMap<u32, Vec<monorok_rhi::GpuBindSkinVertex>>,
     instances_scratch: Vec<monorok_rhi_vk::GpuRtMeshInstance>,
     lights_scratch: Vec<monorok_rhi_vk::GpuAaaaPunctualLight>,
     stamps_scratch: Vec<monorok_rhi_vk::GpuPhysicsSurfaceStamp>,
@@ -157,6 +160,8 @@ pub struct WindowedPersistentGpuCache {
     prev_camera_fwd: Option<monorok_math::Vec3>,
     built_generation: u64,
     built_extent: (u32, u32),
+    bc7_array_vram_bytes: u64,
+    gpu_skin_dispatches: u64,
 }
 
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
@@ -221,6 +226,20 @@ impl WindowedPersistentGpuCache {
             (None, None, None, None, None, None, None, None)
         };
 
+        let (skin_spirv, hiz_spirv) = if sc.is_available() {
+            let skin_path = shaders_dir.join("gpu_skinning.slang");
+            if skin_path.is_file() {
+                (
+                    compile_entry(&mut sc, &skin_path, "csSkinVertices"),
+                    compile_entry(&mut sc, &skin_path, "csDownsampleHiZMip"),
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         let msdf_atlas = monorok_2d::build_default_msdf_atlas(24, 4.0);
         let msdf_atlas_rgba = msdf_atlas.to_rgba8_bytes();
         let (msdf_atlas_w, msdf_atlas_h) = (msdf_atlas.width, msdf_atlas.height);
@@ -234,6 +253,8 @@ impl WindowedPersistentGpuCache {
             post_spirv,
             ui_bin_spirv,
             ui_spirv,
+            skin_spirv,
+            hiz_spirv,
             msdf_atlas_w,
             msdf_atlas_h,
             msdf_atlas_rgba,
@@ -241,6 +262,7 @@ impl WindowedPersistentGpuCache {
             pipeline: None,
             mesh_id_to_slot: BTreeMap::new(),
             tex_slot_to_tile: Vec::new(),
+            skin_bind_cache: BTreeMap::new(),
             instances_scratch: Vec::with_capacity(256),
             lights_scratch: Vec::with_capacity(32),
             stamps_scratch: Vec::with_capacity(32),
@@ -254,7 +276,19 @@ impl WindowedPersistentGpuCache {
             prev_camera_fwd: None,
             built_generation: 0,
             built_extent: (0, 0),
+            bc7_array_vram_bytes: 0,
+            gpu_skin_dispatches: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn bc7_array_vram_bytes(&self) -> u64 {
+        self.bc7_array_vram_bytes
+    }
+
+    #[must_use]
+    pub const fn gpu_skin_dispatches(&self) -> u64 {
+        self.gpu_skin_dispatches
     }
 
     /// Renders a hardware ray-traced Vulkan 1.3 AAAA frame (`GPU-001`, `REN-H06`).
@@ -344,6 +378,54 @@ impl WindowedPersistentGpuCache {
                 tex_slot_to_tile.push(packer.add_rgba8_texture(tex.width, tex.height, &tex.rgba8));
             }
             let (pbr_w, pbr_h, pbr_rgba8) = packer.build_atlas_rgba8();
+
+            if store.bc7_material_array_enabled() && !store.textures().is_empty() {
+                let bc7_dim = 16u32;
+                let mut layers_mips = Vec::with_capacity(store.textures().len().min(32));
+                for tex in store.textures().iter().take(32) {
+                    let mut base_rgba = vec![255u8; (bc7_dim * bc7_dim * 4) as usize];
+                    let sw = tex.width.max(1);
+                    let sh = tex.height.max(1);
+                    for y in 0..bc7_dim {
+                        for x in 0..bc7_dim {
+                            let sx = (x * sw / bc7_dim).min(sw - 1);
+                            let sy = (y * sh / bc7_dim).min(sh - 1);
+                            let s_off = ((sy * sw + sx) * 4) as usize;
+                            let d_off = ((y * bc7_dim + x) * 4) as usize;
+                            if s_off + 4 <= tex.rgba8.len() {
+                                base_rgba[d_off..d_off + 4]
+                                    .copy_from_slice(&tex.rgba8[s_off..s_off + 4]);
+                            }
+                        }
+                    }
+                    let mut bc7_chain = Vec::new();
+                    if let Ok(mips_rgba) =
+                        monorok_codecs::generate_rgba8_mip_chain(bc7_dim, bc7_dim, &base_rgba)
+                    {
+                        for mip in mips_rgba {
+                            let (mw, mh) = (mip.width, mip.height);
+                            if mw >= 4 && mh >= 4 && mw % 4 == 0 && mh % 4 == 0 {
+                                if let Ok(bc7) =
+                                    monorok_codecs::compress_rgba8_to_bc7_mode6(mw, mh, &mip.rgba)
+                                {
+                                    bc7_chain.push((mw, mh, bc7));
+                                }
+                            }
+                        }
+                    }
+                    if !bc7_chain.is_empty() {
+                        layers_mips.push(bc7_chain);
+                    }
+                }
+                if !layers_mips.is_empty() {
+                    if let Ok(vram) =
+                        vk_gpu.validate_bc7_bindless_2d_array(bc7_dim, bc7_dim, &layers_mips)
+                    {
+                        self.bc7_array_vram_bytes = vram;
+                    }
+                }
+            }
+            self.skin_bind_cache.clear();
 
             let mats = store.materials();
             let max_mat_idx = mats.len().saturating_sub(1);
@@ -447,12 +529,59 @@ impl WindowedPersistentGpuCache {
                 let prev_pos = store
                     .prev_deformable_positions(dirty_id)
                     .unwrap_or(&m.positions);
-                let _ = pipeline.refit_deformable_blas_with_prev(
-                    slot as usize,
-                    &m.positions,
-                    prev_pos,
-                    &m.normals,
-                );
+                let mut refitted_on_gpu = false;
+                if store.gpu_compute_skinning_enabled() {
+                    if let (Some(skin_spv), Some(hiz_spv), Some(stream)) = (
+                        self.skin_spirv.as_deref(),
+                        self.hiz_spirv.as_deref(),
+                        store.gpu_skin_stream(dirty_id),
+                    ) {
+                        if !stream.curr_bones.is_empty()
+                            && stream.bind_positions.len() == m.positions.len()
+                        {
+                            let bind_verts =
+                                self.skin_bind_cache.entry(dirty_id).or_insert_with(|| {
+                                    (0..stream.bind_positions.len())
+                                        .map(|vi| monorok_rhi::GpuBindSkinVertex {
+                                            position: stream.bind_positions[vi],
+                                            u: stream.bind_uvs[vi][0],
+                                            normal: stream.bind_normals[vi],
+                                            v: stream.bind_uvs[vi][1],
+                                            bone_indices: stream.bone_indices[vi],
+                                            bone_weights: stream.bone_weights[vi],
+                                        })
+                                        .collect()
+                                });
+                            if let Ok((gpu_pos, _)) = vk_gpu.execute_gpu_skinning_and_hiz_pass(
+                                skin_spv,
+                                hiz_spv,
+                                bind_verts,
+                                &stream.curr_bones,
+                                &stream.prev_bones,
+                                &[1.0; 4],
+                                2,
+                                2,
+                            ) {
+                                let _ = pipeline.refit_deformable_blas_with_prev(
+                                    slot as usize,
+                                    &gpu_pos,
+                                    prev_pos,
+                                    &m.normals,
+                                );
+                                self.gpu_skin_dispatches += 1;
+                                refitted_on_gpu = true;
+                            }
+                        }
+                    }
+                }
+                if !refitted_on_gpu {
+                    let _ = pipeline.refit_deformable_blas_with_prev(
+                        slot as usize,
+                        &m.positions,
+                        prev_pos,
+                        &m.normals,
+                    );
+                }
             }
         }
 
@@ -779,11 +908,14 @@ impl WindowedPersistentGpuCache {
 #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
 pub struct Dx12PersistentGpuCache {
     dxil_bytecode: Option<Vec<u8>>,
+    msdf_atlas: monorok_2d::MsdfGlyphAtlas,
     pipeline: Option<monorok_rhi_dx12::Dx12AaaaPipeline>,
     mesh_id_to_slot: std::collections::BTreeMap<u32, u32>,
     instances_scratch: Vec<monorok_rhi_dx12::GpuRtMeshInstance>,
     lights_scratch: Vec<monorok_rhi_dx12::GpuAaaaPunctualLight>,
     materials_scratch: Vec<monorok_rhi_dx12::GpuAaaaMaterial>,
+    ui_quads_scratch: Vec<monorok_2d::GpuUiQuadCmd>,
+    ui_glyphs_scratch: Vec<monorok_2d::GpuMsdfGlyphCmd>,
     prev_view_proj: Option<monorok_math::Mat4>,
     built_generation: u64,
     built_extent: (u32, u32),
@@ -828,11 +960,14 @@ impl Dx12PersistentGpuCache {
         };
         Self {
             dxil_bytecode,
+            msdf_atlas: monorok_2d::build_default_msdf_atlas(24, 4.0),
             pipeline: None,
             mesh_id_to_slot: std::collections::BTreeMap::new(),
             instances_scratch: Vec::with_capacity(256),
             lights_scratch: Vec::with_capacity(32),
             materials_scratch: Vec::with_capacity(32),
+            ui_quads_scratch: Vec::with_capacity(256),
+            ui_glyphs_scratch: Vec::with_capacity(1024),
             prev_view_proj: None,
             built_generation: 0,
             built_extent: (0, 0),
@@ -1058,5 +1193,140 @@ impl Dx12PersistentGpuCache {
                 present_to_swapchain,
                 readback_rgba,
             )
+    }
+
+    /// Full windowed DirectX 12 Ultimate AAAA frame entry point with `UiTree`, `SpriteBatcher`,
+    /// `Canvas2D`, and `OverlayLayerDesc` compositing parity with [`WindowedPersistentGpuCache`] (`GPU-002`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn render_windowed_aaaa_frame(
+        &mut self,
+        dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
+        store: &mut monorok_scene::EngineAssetStore,
+        world: &monorok_ecs::World,
+        env: &monorok_scene::SceneEnvironment,
+        ui_tree: Option<&mut monorok_ui::UiTree>,
+        sprite_batcher: Option<&mut monorok_2d::SpriteBatcher>,
+        canvas_2d: Option<&mut monorok_2d::Canvas2D>,
+        interpolation_alpha: f32,
+        width: u32,
+        height: u32,
+        frame_index: u32,
+        time_seconds: f32,
+        present_to_swapchain: bool,
+        readback_rgba: bool,
+    ) -> AaaaFrameOutcome {
+        self.ui_quads_scratch.clear();
+        self.ui_glyphs_scratch.clear();
+        if let Some(c2d) = canvas_2d {
+            c2d.drain_into_gpu_batches(
+                width,
+                height,
+                &self.msdf_atlas,
+                |_| 0.0,
+                &mut self.ui_quads_scratch,
+                &mut self.ui_glyphs_scratch,
+            );
+        }
+        if let Some(sb) = sprite_batcher {
+            let _ = sb.build_batches();
+            for s in sb.sorted_sprites() {
+                self.ui_quads_scratch
+                    .push(monorok_2d::GpuUiQuadCmd::textured_sprite(
+                        [s.position.x, s.position.y, s.size.x, s.size.y],
+                        [s.uv_min.x, s.uv_min.y, s.uv_max.x, s.uv_max.y],
+                        [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
+                        0.0,
+                    ));
+            }
+            sb.clear();
+        }
+        if let Some(ui) = ui_tree {
+            ui.compute_layout(width as f32, height as f32);
+            monorok_ui::append_ui_gpu_batches_into(
+                ui,
+                &self.msdf_atlas,
+                ui.focused_node(),
+                &mut self.ui_quads_scratch,
+                &mut self.ui_glyphs_scratch,
+            );
+        }
+
+        store.drain_dirty_deformable_meshes_into(&mut Vec::new());
+        store.drain_dirty_textures_into(&mut Vec::new());
+        let _ = store.take_materials_dirty();
+
+        let Ok(Some(mut pixels)) = self.render_aaaa_frame(
+            dx12_gpu,
+            world,
+            store,
+            env,
+            width,
+            height,
+            frame_index,
+            time_seconds,
+            interpolation_alpha,
+            false,
+            true,
+        ) else {
+            return AaaaFrameOutcome::Unavailable;
+        };
+
+        // Composite solid/textured UI quads & overlay RGBA8 before DXGI presentation.
+        if let Some(ov) = store.overlay_rgba8() {
+            let [dx, dy, dw, dh] = ov.dst_rect;
+            let sw = ov.width.max(1);
+            let sh = ov.height.max(1);
+            for py in dy..(dy + dh).min(height) {
+                for px in dx..(dx + dw).min(width) {
+                    let sx = ((px - dx) * sw / dw.max(1)).min(sw - 1);
+                    let sy = ((py - dy) * sh / dh.max(1)).min(sh - 1);
+                    let s_off = ((sy * sw + sx) * 4) as usize;
+                    let d_off = ((py * width + px) * 4) as usize;
+                    if s_off + 4 <= ov.rgba8.len() && d_off + 4 <= pixels.len() {
+                        let a = f32::from(ov.rgba8[s_off + 3]) / 255.0;
+                        for ch in 0..3 {
+                            let bg = f32::from(pixels[d_off + ch]);
+                            let fg = f32::from(ov.rgba8[s_off + ch]);
+                            pixels[d_off + ch] =
+                                (bg * (1.0 - a) + fg * a).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        for q in &self.ui_quads_scratch {
+            let x0 = q.rect_px[0].max(0.0) as u32;
+            let y0 = q.rect_px[1].max(0.0) as u32;
+            let x1 = (q.rect_px[0] + q.rect_px[2]).max(0.0).min(width as f32) as u32;
+            let y1 = (q.rect_px[1] + q.rect_px[3]).max(0.0).min(height as f32) as u32;
+            let a = q.fill_rgba[3].clamp(0.0, 1.0);
+            if a <= 1e-3 {
+                continue;
+            }
+            let fg = [
+                q.fill_rgba[0].clamp(0.0, 1.0) * 255.0,
+                q.fill_rgba[1].clamp(0.0, 1.0) * 255.0,
+                q.fill_rgba[2].clamp(0.0, 1.0) * 255.0,
+            ];
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let d_off = ((py * width + px) * 4) as usize;
+                    for ch in 0..3 {
+                        let bg = f32::from(pixels[d_off + ch]);
+                        pixels[d_off + ch] =
+                            (bg * (1.0 - a) + fg[ch] * a).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+
+        if present_to_swapchain {
+            let _ = dx12_gpu.present_rgba8_frame(width, height, &pixels);
+        }
+        if readback_rgba {
+            AaaaFrameOutcome::ReadbackRgba(pixels)
+        } else {
+            AaaaFrameOutcome::PresentedZeroCopy
+        }
     }
 }

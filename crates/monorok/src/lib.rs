@@ -27,13 +27,21 @@ pub mod plugins;
 
 /// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
 pub mod runtime_store {
+    #[cfg(all(
+        any(feature = "backend-vulkan", feature = "backend-dx12"),
+        feature = "shaders",
+        target_os = "windows"
+    ))]
+    pub use monorok_render::AaaaFrameOutcome;
+    #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+    pub use monorok_render::Dx12PersistentGpuCache;
     #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
-    pub use monorok_render::{AaaaFrameOutcome, WindowedPersistentGpuCache};
+    pub use monorok_render::WindowedPersistentGpuCache;
     #[cfg(feature = "animation")]
     pub use monorok_scene::RuntimeSkinnedRig;
     pub use monorok_scene::{
-        EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
-        RuntimeTextureAsset, SurfaceInteractionStamp,
+        EngineAssetStore, GpuSkinStreamData, OverlayLayerDesc, RuntimeMaterialDesc,
+        RuntimeMeshAsset, RuntimeTextureAsset, SurfaceInteractionStamp,
     };
 }
 
@@ -57,8 +65,17 @@ pub use monorok_ecs as ecs;
 pub use monorok_input as input;
 pub use monorok_math as math;
 pub use monorok_platform as platform;
+pub use monorok_platform::WindowBackendPreference;
+#[cfg(all(
+    any(feature = "backend-vulkan", feature = "backend-dx12"),
+    feature = "shaders",
+    target_os = "windows"
+))]
+pub use monorok_render::AaaaFrameOutcome;
+#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+pub use monorok_render::Dx12PersistentGpuCache;
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
-pub use monorok_render::{AaaaFrameOutcome, WindowedPersistentGpuCache};
+pub use monorok_render::WindowedPersistentGpuCache;
 pub use monorok_scene as scene;
 #[cfg(feature = "animation")]
 pub use monorok_scene::RuntimeSkinnedRig;
@@ -144,7 +161,7 @@ pub fn save_screenshot_png(
 
 use monorok_core::{FixedClock, Quat, Vec3};
 use monorok_ecs::{
-    CapturePreviousTransformSystem, DeterministicSchedule, DeterministicSystem, Entity,
+    CapturePreviousTransformSystem, DeterministicSystem, Entity, ParallelWaveSchedule,
     PhysicsIntegrationSystem, PointLight, RenderCullAndSortSystem, Renderable, SpotLight,
     Transform, World,
 };
@@ -162,7 +179,7 @@ pub mod prelude {
         AppBuilder, AppState, ArtStyleMode, DisplayTonemap, Engine, EngineContext,
         EngineRunSummary, Game, Plugin, RunIfInState, RuntimeMaterialDesc, RuntimeMeshAsset,
         SceneEnvironment, State, StateMachine, SurfaceInteractionStamp, WeatherMode,
-        WindowHostControl,
+        WindowBackendPreference, WindowHostControl,
     };
     #[cfg(feature = "audio")]
     pub use crate::{AudioClipBinding, AudioClipId, AudioHostQueue};
@@ -209,6 +226,7 @@ pub mod prelude {
 #[derive(Debug)]
 pub struct EngineContext {
     pub world: World,
+    pub job_pool: monorok_core::JobPool,
     pub actions: ActionMap,
     pub environment: SceneEnvironment,
     pub assets: EngineAssetStore,
@@ -230,6 +248,7 @@ pub struct EngineContext {
 
 impl Default for EngineContext {
     fn default() -> Self {
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
         let mut actions = ActionMap::new();
         // Default WASD + Space bindings so minimal games work out of the box (`API-004`).
         actions.register_action(ActionId(1), "MoveHorizontal", ActionKind::Axis, 0.12);
@@ -245,6 +264,7 @@ impl Default for EngineContext {
         let current_input = actions.sample_frame(&raw, 0);
         Self {
             world: World::new(),
+            job_pool: monorok_core::JobPool::new(workers),
             actions,
             environment: SceneEnvironment::default(),
             assets: EngineAssetStore::default(),
@@ -1237,7 +1257,7 @@ impl Engine {
         let mut raw_input = RawInputState::new();
         let mut ctx = EngineContext::default();
 
-        let mut core_schedule = DeterministicSchedule::new();
+        let mut core_schedule = ParallelWaveSchedule::new();
         core_schedule
             .add_system(CapturePreviousTransformSystem)
             .add_system(PhysicsIntegrationSystem)
@@ -1257,7 +1277,7 @@ impl Engine {
             let steps = clock.accumulate(self.fixed_dt_nanos, 4);
             for _ in 0..steps {
                 game.fixed_update(&mut ctx, fixed_dt);
-                core_schedule.step(&mut ctx.world, fixed_dt);
+                core_schedule.step_parallel(&mut ctx.world, &ctx.job_pool, fixed_dt);
                 fixed_ticks_run += 1;
             }
 
@@ -1300,7 +1320,25 @@ impl Engine {
         visible: bool,
         max_frames: Option<u64>,
     ) -> Result<EngineRunSummary, String> {
-        let mut core_schedule = DeterministicSchedule::new();
+        self.run_windowed_with_backend::<G>(
+            visible,
+            max_frames,
+            WindowBackendPreference::from_env(),
+        )
+    }
+
+    /// Runs a [`Game`] inside a live OS desktop window using an explicit [`WindowBackendPreference`]
+    /// (`Auto`, `Vulkan13`, or `Dx12Ultimate`).
+    ///
+    /// # Errors
+    /// Returns an actionable error string if OS window creation fails.
+    pub fn run_windowed_with_backend<G: Game>(
+        &self,
+        visible: bool,
+        max_frames: Option<u64>,
+        backend: WindowBackendPreference,
+    ) -> Result<EngineRunSummary, String> {
+        let mut core_schedule = ParallelWaveSchedule::new();
         core_schedule
             .add_system(CapturePreviousTransformSystem)
             .add_system(PhysicsIntegrationSystem)
@@ -1308,6 +1346,7 @@ impl Engine {
         let mut ctx = EngineContext {
             window_control: WindowHostControl {
                 borderless_fullscreen: self.window.borderless_fullscreen,
+                render_backend: backend,
                 ..WindowHostControl::default()
             },
             window_extent: (self.window.width, self.window.height),
@@ -1315,7 +1354,7 @@ impl Engine {
         };
         let clock = FixedClock::new(self.fixed_dt_nanos);
 
-        self.drive_windowed_session(visible, max_frames, |init_extent| {
+        self.drive_windowed_session(visible, max_frames, backend, |init_extent| {
             ctx.window_extent = init_extent;
             let game = G::setup(&mut ctx);
             GameHostSession {
@@ -1331,7 +1370,7 @@ impl Engine {
 
     /// Runs a plugin-assembled [`AppBuilder`] (`Plugin`s, `State<S>`, `Events<E>`, `Resources`,
     /// `app.assets`, `app.environment`, `app.ui_tree`, `app.sprite_batcher`, `app.canvas_2d`)
-    /// on the exact same unified Win32 + Vulkan 1.3 + WASAPI host loop as [`Self::run_windowed`] (`ENT-009`, `D-014`).
+    /// on the exact same unified Win32 + Vulkan 1.3 / DX12U + WASAPI host loop as [`Self::run_windowed`] (`ENT-009`, `D-014`).
     ///
     /// # Errors
     /// Returns an actionable error string if OS window creation fails.
@@ -1341,13 +1380,35 @@ impl Engine {
         visible: bool,
         max_frames: Option<u64>,
     ) -> Result<EngineRunSummary, String> {
+        let pref = app
+            .world
+            .resource::<WindowHostControl>()
+            .map_or_else(WindowBackendPreference::from_env, |c| c.render_backend);
+        self.run_app_windowed_with_backend(app, visible, max_frames, pref)
+    }
+
+    /// Runs a plugin-assembled [`AppBuilder`] using an explicit [`WindowBackendPreference`]
+    /// (`Auto`, `Vulkan13`, or `Dx12Ultimate`).
+    ///
+    /// # Errors
+    /// Returns an actionable error string if OS window creation fails.
+    pub fn run_app_windowed_with_backend(
+        &self,
+        app: &mut AppBuilder,
+        visible: bool,
+        max_frames: Option<u64>,
+        backend: WindowBackendPreference,
+    ) -> Result<EngineRunSummary, String> {
         app.world.init_resource::<WindowHostControl>();
         #[cfg(feature = "audio")]
         app.world.init_resource::<audio_bridge::AudioHostQueue>();
         if let Some(ctrl) = app.world.resource_mut::<WindowHostControl>() {
             ctrl.borderless_fullscreen = self.window.borderless_fullscreen;
+            ctrl.render_backend = backend;
         }
-        self.drive_windowed_session(visible, max_frames, |_init_extent| AppHostSession { app })
+        self.drive_windowed_session(visible, max_frames, backend, |_init_extent| {
+            AppHostSession { app }
+        })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1355,6 +1416,7 @@ impl Engine {
         &self,
         visible: bool,
         max_frames: Option<u64>,
+        backend_pref: WindowBackendPreference,
         build_session: impl FnOnce((u32, u32)) -> S,
     ) -> Result<EngineRunSummary, String> {
         let mut window = Win32Window::create(&self.window, visible)?;
@@ -1383,11 +1445,40 @@ impl Engine {
             });
             dev
         };
-        #[cfg(not(feature = "backend-vulkan"))]
-        let _ = &mut last_surface_extent;
+        #[cfg(feature = "backend-dx12")]
+        let mut dx12_gpu = if backend_pref == WindowBackendPreference::Dx12Ultimate || {
+            #[cfg(feature = "backend-vulkan")]
+            {
+                backend_pref == WindowBackendPreference::Auto
+                    && !monorok_rhi::GraphicsDevice::capabilities(&vk_gpu).hardware_ray_tracing
+            }
+            #[cfg(not(feature = "backend-vulkan"))]
+            {
+                true
+            }
+        } {
+            let mut dev = monorok_rhi_dx12::Dx12Device::new_hardware_or_headless(false);
+            let _ = dev.attach_surface(&monorok_rhi::SurfaceDesc {
+                hinstance: window.hinstance(),
+                hwnd: window.hwnd(),
+                width: last_surface_extent.0,
+                height: last_surface_extent.1,
+                vsync: true,
+                hdr_scrgb: self.window.hdr_scrgb,
+            });
+            Some(dev)
+        } else {
+            None
+        };
+        #[cfg(not(any(feature = "backend-vulkan", feature = "backend-dx12")))]
+        let _ = (&mut last_surface_extent, backend_pref);
 
         #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
         let mut gpu_cache = runtime_store::WindowedPersistentGpuCache::initialize(&vk_gpu);
+        #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+        let mut dx12_cache = dx12_gpu
+            .as_ref()
+            .map(runtime_store::Dx12PersistentGpuCache::initialize);
 
         let mut session = build_session(window.client_size());
 
@@ -1413,19 +1504,25 @@ impl Engine {
             }
             let (cw, ch) = window.client_size();
 
-            #[cfg(feature = "backend-vulkan")]
+            #[cfg(any(feature = "backend-vulkan", feature = "backend-dx12"))]
             if visible && cw > 0 && ch > 0 && last_surface_extent != (cw, ch) {
-                let _ = vk_gpu.attach_surface(&monorok_rhi::SurfaceDesc {
+                let surf = monorok_rhi::SurfaceDesc {
                     hinstance: window.hinstance(),
                     hwnd: window.hwnd(),
                     width: cw,
                     height: ch,
                     vsync: true,
                     hdr_scrgb: self.window.hdr_scrgb,
-                });
+                };
+                #[cfg(feature = "backend-vulkan")]
+                let _ = vk_gpu.attach_surface(&surf);
+                #[cfg(feature = "backend-dx12")]
+                if let Some(ref mut d12) = dx12_gpu {
+                    let _ = d12.attach_surface(&surf);
+                }
                 last_surface_extent = (cw, ch);
             }
-            #[cfg(not(feature = "backend-vulkan"))]
+            #[cfg(not(any(feature = "backend-vulkan", feature = "backend-dx12")))]
             let _ = (cw, ch);
 
             let now_nanos = hw_clock.elapsed_nanos();
@@ -1473,8 +1570,51 @@ impl Engine {
 
             let pending_shot = session.take_screenshot_request();
 
-            #[cfg(feature = "backend-vulkan")]
+            #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+            let handled_by_dx12 = if let (Some(ref mut d12), Some(ref mut d12_cache)) =
+                (&mut dx12_gpu, &mut dx12_cache)
             {
+                let (rw, rh) = if visible || (cw <= 1600 && ch <= 900) {
+                    (cw.max(64), ch.max(64))
+                } else {
+                    (320, 180)
+                };
+                let want_shot = pending_shot.is_some();
+                match session.render_dx12_aaaa(
+                    d12_cache,
+                    d12,
+                    rw,
+                    rh,
+                    frames_rendered as u32,
+                    elapsed_sec,
+                    visible,
+                    !visible || want_shot,
+                ) {
+                    runtime_store::AaaaFrameOutcome::PresentedZeroCopy => true,
+                    runtime_store::AaaaFrameOutcome::ReadbackRgba(rgba) => {
+                        #[cfg(feature = "assets")]
+                        if let Some(ref shot_path) = pending_shot {
+                            let _ = save_screenshot_png(shot_path, rw, rh, &rgba);
+                        }
+                        if !visible {
+                            let _ = d12.present_rgba8_frame(rw, rh, &rgba);
+                        }
+                        true
+                    }
+                    runtime_store::AaaaFrameOutcome::Unavailable => false,
+                }
+            } else {
+                false
+            };
+            #[cfg(not(all(feature = "backend-dx12", feature = "shaders", target_os = "windows")))]
+            let handled_by_dx12 = {
+                #[cfg(feature = "backend-dx12")]
+                let _ = &mut dx12_gpu;
+                false
+            };
+
+            #[cfg(feature = "backend-vulkan")]
+            if !handled_by_dx12 {
                 let (rw, rh) = if visible {
                     let (sw, sh) = vk_gpu.swapchain_extent().unwrap_or((cw, ch));
                     (sw.max(64), sh.max(64))
@@ -1531,11 +1671,13 @@ impl Engine {
                 }
             }
             #[cfg(all(feature = "assets", not(feature = "backend-vulkan")))]
-            if let Some(shot_path) = pending_shot {
-                let _ = save_screenshot_png(&shot_path, 2, 2, &[0u8; 16]);
+            if !handled_by_dx12 {
+                if let Some(shot_path) = pending_shot {
+                    let _ = save_screenshot_png(&shot_path, 2, 2, &[0u8; 16]);
+                }
             }
             #[cfg(all(not(feature = "assets"), not(feature = "backend-vulkan")))]
-            let _ = pending_shot;
+            let _ = (pending_shot, handled_by_dx12);
 
             frames_rendered += 1;
         }
@@ -1578,6 +1720,19 @@ trait WindowedHostSession {
         present_to_swapchain: bool,
         readback_rgba: bool,
     ) -> runtime_store::AaaaFrameOutcome;
+    #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+    #[allow(clippy::too_many_arguments)]
+    fn render_dx12_aaaa(
+        &mut self,
+        gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
+        dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
+        width: u32,
+        height: u32,
+        frame_index: u32,
+        elapsed_sec: f32,
+        present_to_swapchain: bool,
+        readback_rgba: bool,
+    ) -> runtime_store::AaaaFrameOutcome;
     #[cfg(feature = "backend-vulkan")]
     fn render_software_fallback(&self, width: u32, height: u32) -> Vec<u8>;
     fn into_summary(self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary;
@@ -1587,7 +1742,7 @@ struct GameHostSession<G: Game> {
     ctx: EngineContext,
     game: G,
     clock: FixedClock,
-    core_schedule: DeterministicSchedule,
+    core_schedule: ParallelWaveSchedule,
     #[cfg(feature = "render")]
     extract_packet: monorok_render::RenderExtractPacket,
 }
@@ -1625,9 +1780,10 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
                     .world
                     .remove_resource::<monorok_physics::PhysicsWorld>()
                 {
-                    monorok_physics::sync_physics_world_step(
+                    monorok_physics::sync_physics_world_step_parallel(
                         &mut pw,
                         &mut self.ctx.world,
+                        &self.ctx.job_pool,
                         fixed_dt,
                     );
                     self.ctx.world.insert_resource(pw);
@@ -1644,7 +1800,8 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
                 render_cull.run(&mut self.ctx.world, fixed_dt);
                 self.ctx.world.tick += 1;
             } else {
-                self.core_schedule.step(&mut self.ctx.world, fixed_dt);
+                self.core_schedule
+                    .step_parallel(&mut self.ctx.world, &self.ctx.job_pool, fixed_dt);
             }
             *fixed_ticks_run += 1;
         }
@@ -1718,6 +1875,45 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
             self.clock.alpha(),
             width,
             height,
+            elapsed_sec,
+            present_to_swapchain,
+            readback_rgba,
+        )
+    }
+
+    #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+    fn render_dx12_aaaa(
+        &mut self,
+        gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
+        dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
+        width: u32,
+        height: u32,
+        frame_index: u32,
+        elapsed_sec: f32,
+        present_to_swapchain: bool,
+        readback_rgba: bool,
+    ) -> runtime_store::AaaaFrameOutcome {
+        #[cfg(feature = "ui")]
+        let (ui_opt, sb_opt, c2d_opt) = (
+            Some(&mut self.ctx.ui_tree),
+            Some(&mut self.ctx.sprite_batcher),
+            Some(&mut self.ctx.canvas_2d),
+        );
+        #[cfg(not(feature = "ui"))]
+        let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
+
+        gpu_cache.render_windowed_aaaa_frame(
+            dx12_gpu,
+            &mut self.ctx.assets,
+            &self.ctx.world,
+            &self.ctx.environment,
+            ui_opt,
+            sb_opt,
+            c2d_opt,
+            self.clock.alpha(),
+            width,
+            height,
+            frame_index,
             elapsed_sec,
             present_to_swapchain,
             readback_rgba,
@@ -1861,6 +2057,45 @@ impl WindowedHostSession for AppHostSession<'_> {
             1.0,
             width,
             height,
+            elapsed_sec,
+            present_to_swapchain,
+            readback_rgba,
+        )
+    }
+
+    #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+    fn render_dx12_aaaa(
+        &mut self,
+        gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
+        dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
+        width: u32,
+        height: u32,
+        frame_index: u32,
+        elapsed_sec: f32,
+        present_to_swapchain: bool,
+        readback_rgba: bool,
+    ) -> runtime_store::AaaaFrameOutcome {
+        #[cfg(feature = "ui")]
+        let (ui_opt, sb_opt, c2d_opt) = (
+            Some(&mut self.app.ui_tree),
+            Some(&mut self.app.sprite_batcher),
+            Some(&mut self.app.canvas_2d),
+        );
+        #[cfg(not(feature = "ui"))]
+        let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
+
+        gpu_cache.render_windowed_aaaa_frame(
+            dx12_gpu,
+            &mut self.app.assets,
+            &self.app.world,
+            &self.app.environment,
+            ui_opt,
+            sb_opt,
+            c2d_opt,
+            1.0,
+            width,
+            height,
+            frame_index,
             elapsed_sec,
             present_to_swapchain,
             readback_rgba,
@@ -2268,6 +2503,16 @@ mod tests {
                 .run_app_windowed(&mut app, false, Some(2))
                 .unwrap();
             assert_eq!(win_summary.frames_rendered, 2);
+            // Also verify explicit DirectX 12 Ultimate (`DXR 1.1`) windowed backend parity!
+            let dx12_summary = Engine::default()
+                .run_app_windowed_with_backend(
+                    &mut app,
+                    false,
+                    Some(2),
+                    WindowBackendPreference::Dx12Ultimate,
+                )
+                .unwrap();
+            assert_eq!(dx12_summary.frames_rendered, 2);
             // Verify `run_app_windowed` injected live `RawInputState`, `DeterministicInputFrame`,
             // `WindowHostControl`, and `AudioHostQueue` resources!
             assert!(app.world.resource::<RawInputState>().is_some());

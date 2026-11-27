@@ -27,7 +27,8 @@ pub use dynamics6dof::{
 pub use ecs_sync::{
     apply_ecs_angular_impulse, apply_ecs_linear_impulse, cast_ecs_ray_distance,
     sweep_ecs_sphere_distance, sync_physics_world_step,
-    sync_physics_world_step as sync_jolt_world_step, PhysicsBodyLink, PhysicsSyncBridge, Sensor,
+    sync_physics_world_step as sync_jolt_world_step, sync_physics_world_step_parallel,
+    PhysicsBodyLink, PhysicsSyncBridge, Sensor,
 };
 pub use islands::{evaluate_island_sleep, IslandBuilder, IslandSleepAction, SimulationIsland};
 pub use narrowphase::{

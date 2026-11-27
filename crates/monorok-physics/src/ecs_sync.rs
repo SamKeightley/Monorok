@@ -36,6 +36,20 @@ pub fn sync_physics_world_step(physics: &mut PhysicsWorld, world: &mut World, dt
     pull_physics_results_from(physics, world);
 }
 
+/// Parallel multi-core variant of [`sync_physics_world_step`] solving independent simulation islands
+/// across `pool` worker threads with zero steady-state heap allocations (`DET-004`, `GEN-008`).
+pub fn sync_physics_world_step_parallel(
+    physics: &mut PhysicsWorld,
+    world: &mut World,
+    pool: &monorok_core::JobPool,
+    dt: f32,
+) {
+    ensure_bodies_registered_in(physics, world);
+    push_ecs_kinematics_in(physics, world);
+    let _ = physics.step_deterministic_parallel(pool, dt);
+    pull_physics_results_from(physics, world);
+}
+
 fn ensure_bodies_registered_in(physics: &mut PhysicsWorld, world: &mut World) {
     let pending: Vec<(Entity, RigidBodyMode, f32, f32)> = world
         .physics_bodies
