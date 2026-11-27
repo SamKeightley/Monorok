@@ -179,8 +179,10 @@ float2 aaaaAtlasTileUv(uint tileIndex, float2 rawUv, uint texW, uint tilePx, flo
     float invGrid = 1.0 / float(gridDim);
     float2 wrapped = rawUv - floor(rawUv);
     float clampedMip = clamp(mipLod, 0.0, 3.0);
-    float mipScale = exp2(clampedMip);
-    float pad = min(0.08 * invGrid, (0.60 * mipScale) / max(float(texW), 64.0));
+    // Pad past the half-texel center of `ceil(mipLod)` so trilinear filtering never bleeds
+    // into adjacent PBR atlas tiles along integer UV repeat seams!
+    float ceilScale = exp2(ceil(clampedMip));
+    float pad = min(0.12 * invGrid, (0.55 * ceilScale + 0.5) / max(float(texW), 64.0));
     float2 inset = float2(pad, pad) + wrapped * max(invGrid - 2.0 * pad, 1e-4);
     uint tx = tileIndex % gridDim;
     uint ty = tileIndex / gridDim;
@@ -1532,13 +1534,14 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             gReflRay.Origin = rayOriginBias;
             gReflRay.Direction = reflDir;
             gReflRay.TMin = 0.02;
-            gReflRay.TMax = 140.0;
+            gReflRay.TMax = 450.0;
             RayQuery<RAY_FLAG_FORCE_OPAQUE> rqGRefl;
             rqGRefl.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, gReflRay);
             while (rqGRefl.Proceed()) {}
+            float reflDist = (rqGRefl.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? rqGRefl.CommittedRayT() : 450.0;
             float3 reflRadiance = (rqGRefl.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                 ? shadeSecondaryOrGlassHit(
-                    rayOriginBias + reflDir * rqGRefl.CommittedRayT(),
+                    rayOriginBias + reflDir * reflDist,
                     reflDir,
                     rqGRefl.CommittedInstanceID(),
                     rqGRefl.CommittedPrimitiveIndex(),
@@ -1546,6 +1549,16 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                     camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 1.0
                 )
                 : evalPhysicalSky(reflDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+            if (u.colorGradeParams.x > 0.0)
+            {
+                float rFogStart = max(0.0, u.fogColorStart.w);
+                float rFogSpan = max(u.colorGradeParams.x - rFogStart, 1.0);
+                float rTFog = clamp(((hitDist + reflDist) - rFogStart) / rFogSpan, 0.0, 1.0);
+                float rFogAmt = clamp(1.0 - exp(-2.5 * rTFog * (0.45 + 0.55 * rTFog)), 0.0, 0.97);
+                float3 rHoriz = evalPhysicalSky(normalize(float3(reflDir.x, max(0.03, reflDir.y * 0.25 + 0.04), reflDir.z)), toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+                float3 rFogCol = (u.fogColorStart.x >= 0.0) ? lerp(u.fogColorStart.xyz, rHoriz, 0.28) : rHoriz;
+                reflRadiance = lerp(reflRadiance, rFogCol, rFogAmt);
+            }
 
             float2 roughJit = (roughness > 0.055)
                 ? float2(rand01(rngSeed) - 0.5, rand01(rngSeed) - 0.5) * (roughness * roughness * 0.35)
@@ -1621,7 +1634,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             transRay.Origin = exitOrigin;
             transRay.Direction = exitDirG;
             transRay.TMin = 0.015;
-            transRay.TMax = 220.0;
+            transRay.TMax = 450.0;
             RayQuery<RAY_FLAG_FORCE_OPAQUE> rqTrans;
             rqTrans.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, transRay);
             while (rqTrans.Proceed()) {}
