@@ -87,6 +87,7 @@ monorok = { path = "crates/monorok" }
 monorok-studio = { path = "crates/monorok-studio" }
 
 [profile.release]
-lto = "thin"
+lto = true
 codegen-units = 1
 panic = "abort"
+strip = "symbols"
