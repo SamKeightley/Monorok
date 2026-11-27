@@ -921,6 +921,7 @@ pub struct EngineAssetStore {
     prev_deformable_positions: BTreeMap<u32, Vec<[f32; 3]>>,
     materials: Vec<RuntimeMaterialDesc>,
     textures: Vec<RuntimeTextureAsset>,
+    ui_textures: Vec<RuntimeTextureAsset>,
     surface_stamps: Vec<SurfaceInteractionStamp>,
     overlay_layer: Option<OverlayLayerDesc>,
     gpu_skin_streams: BTreeMap<u32, GpuSkinStreamData>,
@@ -939,6 +940,7 @@ pub struct EngineAssetStore {
     skin_palette_scratch: Vec<monorok_math::Mat4>,
     dirty_deformable_meshes: Vec<u32>,
     dirty_textures: Vec<u32>,
+    dirty_ui_textures: Vec<u32>,
     materials_dirty: bool,
     topology_generation: u64,
 }
@@ -966,6 +968,7 @@ impl Default for EngineAssetStore {
             prev_deformable_positions: BTreeMap::new(),
             materials,
             textures: Vec::new(),
+            ui_textures: Vec::new(),
             surface_stamps: Vec::new(),
             overlay_layer: None,
             gpu_skin_streams: BTreeMap::new(),
@@ -984,6 +987,7 @@ impl Default for EngineAssetStore {
             skin_palette_scratch: Vec::new(),
             dirty_deformable_meshes: Vec::new(),
             dirty_textures: Vec::new(),
+            dirty_ui_textures: Vec::new(),
             materials_dirty: false,
             topology_generation: 1,
         }
@@ -995,6 +999,9 @@ impl EngineAssetStore {
     pub const TERRAIN_MESH_ID: u32 = 0x7FFF_0000;
     /// Reserved mesh slot ID for the built-in crossed-blade grass tuft mesh.
     pub const FOLIAGE_TUFT_MESH_ID: u32 = 0x7FFF_0001;
+    /// High bit tagging a 2D UI sprite/font sheet stored in the dedicated high-resolution
+    /// `1024×1024`-per-tile `gUiHiResAtlas` rather than the 3D `gPbrAtlas`.
+    pub const UI_TEXTURE_ID_FLAG: u32 = 0x4000_0000;
 
     #[must_use]
     pub const fn topology_generation(&self) -> u64 {
@@ -1014,6 +1021,16 @@ impl EngineAssetStore {
     #[must_use]
     pub fn texture_count(&self) -> usize {
         self.textures.len()
+    }
+
+    #[must_use]
+    pub fn ui_texture_count(&self) -> usize {
+        self.ui_textures.len()
+    }
+
+    #[must_use]
+    pub fn ui_textures(&self) -> &[RuntimeTextureAsset] {
+        &self.ui_textures
     }
 
     #[must_use]
@@ -1136,6 +1153,45 @@ impl EngineAssetStore {
 
     pub fn take_dirty_textures(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.dirty_textures)
+    }
+
+    /// Registers a high-resolution (`<= 1024×1024`) 2D UI sprite or bitmap font sheet into the
+    /// dedicated `gUiHiResAtlas` without perturbing `topology_generation` or 3D `gPbrAtlas` tiles.
+    pub fn register_ui_rgba8_texture(&mut self, width: u32, height: u32, rgba8: Vec<u8>) -> u32 {
+        let id = self.ui_textures.len() as u32;
+        self.ui_textures.push(RuntimeTextureAsset {
+            width: width.max(1),
+            height: height.max(1),
+            rgba8,
+        });
+        Self::UI_TEXTURE_ID_FLAG | id
+    }
+
+    /// Updates an existing `gUiHiResAtlas` texture (e.g. `.ogm` FMV video playback) in place.
+    pub fn update_ui_rgba8_texture(
+        &mut self,
+        texture_id: u32,
+        width: u32,
+        height: u32,
+        rgba8: Vec<u8>,
+    ) -> bool {
+        let slot = texture_id & !Self::UI_TEXTURE_ID_FLAG;
+        let Some(entry) = self.ui_textures.get_mut(slot as usize) else {
+            return false;
+        };
+        entry.width = width.max(1);
+        entry.height = height.max(1);
+        entry.rgba8 = rgba8;
+        if !self.dirty_ui_textures.contains(&slot) {
+            self.dirty_ui_textures.push(slot);
+        }
+        true
+    }
+
+    /// Drains dirty UI texture slot indices into `out` while retaining capacity.
+    pub fn drain_dirty_ui_textures_into(&mut self, out: &mut Vec<u32>) {
+        out.clear();
+        out.append(&mut self.dirty_ui_textures);
     }
 
     pub fn set_overlay_rgba8(

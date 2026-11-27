@@ -1458,15 +1458,30 @@ impl Engine {
         backend_pref: WindowBackendPreference,
         build_session: impl FnOnce((u32, u32)) -> S,
     ) -> Result<EngineRunSummary, String> {
+        #[cfg(feature = "audio")]
+        struct AudioFeederGuard {
+            stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            join: Option<std::thread::JoinHandle<()>>,
+        }
+        #[cfg(feature = "audio")]
+        impl Drop for AudioFeederGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(h) = self.join.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
         let mut window = Win32Window::create(&self.window, visible)?;
         let audio_ring = std::sync::Arc::new(
             monorok_platform::SpscSampleRing::with_power_of_two_capacity(65_536),
         );
         #[cfg(feature = "audio")]
-        let mut live_audio = {
+        let live_audio = {
             let mut bridge = audio_bridge::LiveAudioBridge::default();
             bridge.maintain_ring_cushion = visible;
-            bridge
+            std::sync::Arc::new(std::sync::Mutex::new(bridge))
         };
         let mut raw_input = RawInputState::new();
 
@@ -1528,10 +1543,37 @@ impl Engine {
             .collect();
         let mut pending_reload_events: Vec<FileChangeEvent> = Vec::new();
 
-        // Pre-fill an 80 ms (`7,680`-sample stereo) cushion and start WASAPI *after* Vulkan, shader
-        // compilation, and initial session setup complete so Frame 0 starts with a full cushion!
-        let _ = audio_ring.push_samples(&[0.0_f32; 3_840]);
-        let _ = audio_ring.push_samples(&[0.0_f32; 3_840]);
+        // Pre-fill a 96 ms (`9,216`-sample stereo) cushion, launch the dedicated 5 ms background
+        // audio mixer thread when `visible` so WASAPI never starves across multi-second level loads
+        // or GPU pipeline builds, and start WASAPI!
+        for _ in 0..9 {
+            let _ = audio_ring.push_samples(&[0.0_f32; 1_024]);
+        }
+        #[cfg(feature = "audio")]
+        let _audio_feeder = if visible {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_worker = std::sync::Arc::clone(&stop);
+            let bridge_worker = std::sync::Arc::clone(&live_audio);
+            let ring_worker = std::sync::Arc::clone(&audio_ring);
+            let join = std::thread::Builder::new()
+                .name("monorok-audio-mixer".to_owned())
+                .spawn(move || {
+                    const TARGET_CUSHION_FRAMES: usize = 4_800; // 100 ms @ 48 kHz
+                    while !stop_worker.load(std::sync::atomic::Ordering::Relaxed) {
+                        if ring_worker.available() / 2 < TARGET_CUSHION_FRAMES {
+                            if let Ok(mut guard) = bridge_worker.lock() {
+                                let _ =
+                                    guard.mix_cushion_to_ring(&ring_worker, TARGET_CUSHION_FRAMES);
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                })
+                .ok();
+            Some(AudioFeederGuard { stop, join })
+        } else {
+            None
+        };
         let _wasapi = monorok_platform::WasapiAudioStream::start(
             AudioStreamConfig::default(),
             std::sync::Arc::clone(&audio_ring),
@@ -1578,7 +1620,12 @@ impl Engine {
                 self.fixed_dt_nanos
             };
             last_nanos = now_nanos;
-            let frame_dt = (frame_nanos as f32) / 1_000_000_000.0;
+            let capped_nanos = if visible {
+                frame_nanos.min(100_000_000)
+            } else {
+                frame_nanos
+            };
+            let frame_dt = (capped_nanos as f32) / 1_000_000_000.0;
             elapsed_sec += frame_dt;
 
             let alt_held =
@@ -1637,7 +1684,9 @@ impl Engine {
             session.sync_window(&mut window, alt_enter);
 
             #[cfg(feature = "audio")]
-            session.step_audio(&mut live_audio, frame_dt, &audio_ring);
+            if let Ok(mut guard) = live_audio.lock() {
+                session.step_audio(&mut guard, frame_dt, visible, &audio_ring);
+            }
             #[cfg(not(feature = "audio"))]
             let _ = (&audio_ring, elapsed_sec);
 
@@ -1780,6 +1829,7 @@ trait WindowedHostSession {
         &mut self,
         live_audio: &mut audio_bridge::LiveAudioBridge,
         frame_dt: f32,
+        background_fed: bool,
         audio_ring: &monorok_platform::SpscSampleRing,
     );
     fn take_screenshot_request(&mut self) -> Option<std::path::PathBuf>;
@@ -1846,7 +1896,7 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
         frames_rendered: u64,
         frame_nanos: u64,
         frame_dt: f32,
-        _visible: bool,
+        visible: bool,
         fixed_ticks_run: &mut u64,
     ) {
         self.ctx.window_extent = window_extent;
@@ -1866,7 +1916,12 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
 
         if !pie_paused {
             let fixed_dt = self.clock.dt_seconds();
-            let steps = self.clock.accumulate(frame_nanos, 4);
+            let accum_nanos = if visible {
+                frame_nanos.min(100_000_000)
+            } else {
+                frame_nanos
+            };
+            let steps = self.clock.accumulate(accum_nanos, 4);
             for _ in 0..steps {
                 self.game.fixed_update(&mut self.ctx, fixed_dt);
                 #[cfg(feature = "physics")]
@@ -1936,16 +1991,26 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
         &mut self,
         live_audio: &mut audio_bridge::LiveAudioBridge,
         frame_dt: f32,
+        background_fed: bool,
         audio_ring: &monorok_platform::SpscSampleRing,
     ) {
         self.ctx.audio.flush_into(live_audio);
-        let _ = live_audio.step_and_push_to_ring(
-            &mut self.ctx.world,
-            self.ctx.environment.camera_eye,
-            self.ctx.environment.camera_target,
-            frame_dt,
-            audio_ring,
-        );
+        if background_fed {
+            live_audio.sync_world_state(
+                &mut self.ctx.world,
+                self.ctx.environment.camera_eye,
+                self.ctx.environment.camera_target,
+                frame_dt.min(0.05),
+            );
+        } else {
+            let _ = live_audio.step_and_push_to_ring(
+                &mut self.ctx.world,
+                self.ctx.environment.camera_eye,
+                self.ctx.environment.camera_target,
+                frame_dt,
+                audio_ring,
+            );
+        }
     }
 
     fn take_screenshot_request(&mut self) -> Option<std::path::PathBuf> {
@@ -2142,6 +2207,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         &mut self,
         live_audio: &mut audio_bridge::LiveAudioBridge,
         frame_dt: f32,
+        background_fed: bool,
         audio_ring: &monorok_platform::SpscSampleRing,
     ) {
         if let Some(queue) = self
@@ -2151,13 +2217,22 @@ impl WindowedHostSession for AppHostSession<'_> {
         {
             queue.flush_into(live_audio);
         }
-        let _ = live_audio.step_and_push_to_ring(
-            &mut self.app.world,
-            self.app.environment.camera_eye,
-            self.app.environment.camera_target,
-            frame_dt,
-            audio_ring,
-        );
+        if background_fed {
+            live_audio.sync_world_state(
+                &mut self.app.world,
+                self.app.environment.camera_eye,
+                self.app.environment.camera_target,
+                frame_dt.min(0.05),
+            );
+        } else {
+            let _ = live_audio.step_and_push_to_ring(
+                &mut self.app.world,
+                self.app.environment.camera_eye,
+                self.app.environment.camera_target,
+                frame_dt,
+                audio_ring,
+            );
+        }
     }
 
     fn take_screenshot_request(&mut self) -> Option<std::path::PathBuf> {

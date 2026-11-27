@@ -151,8 +151,10 @@ pub struct WindowedPersistentGpuCache {
     pipeline: Option<monorok_rhi_vk::VulkanAaaaPipeline>,
     modern_pipeline: Option<monorok_rhi_vk::VulkanModernRasterPipeline>,
     mesh_id_to_slot: BTreeMap<u32, u32>,
+    mesh_id_meta: BTreeMap<u32, (usize, usize, bool)>,
     tex_slot_to_tile: Vec<u32>,
     skin_bind_cache: BTreeMap<u32, Vec<monorok_rhi::GpuBindSkinVertex>>,
+    ui_tex_uploaded_count: usize,
     instances_scratch: Vec<monorok_rhi_vk::GpuRtMeshInstance>,
     lights_scratch: Vec<monorok_rhi_vk::GpuAaaaPunctualLight>,
     stamps_scratch: Vec<monorok_rhi_vk::GpuPhysicsSurfaceStamp>,
@@ -190,9 +192,13 @@ impl WindowedPersistentGpuCache {
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn initialize(vk_gpu: &monorok_rhi_vk::Vulkan13Device) -> Self {
-        let mut sc = monorok_shader::SlangCompiler::discover();
+        let mut sc = monorok_shader::SlangCompiler::discover_fast();
         let shaders_dir = engine_shaders_dir();
         let has_rt = monorok_rhi::GraphicsDevice::capabilities(vk_gpu).hardware_ray_tracing;
+        let (vendor_id, device_id, driver_ver) = vk_gpu.pci_and_driver_ids();
+        let disk_cache_dir = std::env::temp_dir().join("monorok_shader_cache");
+        let _ = sc.load_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
+        let hits_before = sc.cache_hits();
 
         let compile_entry =
             |sc: &mut monorok_shader::SlangCompiler, path: &std::path::Path, entry: &str| {
@@ -214,7 +220,7 @@ impl WindowedPersistentGpuCache {
             hist_resolve_spirv,
             atrous_spirv,
             post_spirv,
-        ) = if has_rt && sc.is_available() {
+        ) = if has_rt {
             let aaaa_path = shaders_dir.join("aaaa_pbr_gi_post.slang");
             if aaaa_path.is_file() {
                 (
@@ -232,58 +238,51 @@ impl WindowedPersistentGpuCache {
             (None, None, None, None, None, None)
         };
 
-        let (ui_bin_spirv, ui_spirv) = if sc.is_available() {
-            let ui_path = shaders_dir.join("ui_msdf_composite.slang");
-            if ui_path.is_file() {
-                (
-                    compile_entry(&mut sc, &ui_path, "csBinUiTiles"),
-                    compile_entry(&mut sc, &ui_path, "csCompositeUiSpritesAndMsdf"),
-                )
-            } else {
-                (None, None)
-            }
+        let ui_path = shaders_dir.join("ui_msdf_composite.slang");
+        let (ui_bin_spirv, ui_spirv) = if ui_path.is_file() {
+            (
+                compile_entry(&mut sc, &ui_path, "csBinUiTiles"),
+                compile_entry(&mut sc, &ui_path, "csCompositeUiSpritesAndMsdf"),
+            )
         } else {
             (None, None)
         };
 
+        let mod_path = shaders_dir.join("modern_vis64_pbr_raster.slang");
         let (
             modern_clear_spirv,
             modern_depth_spirv,
             modern_vis64_spirv,
             modern_hiz_spirv,
             modern_shade_spirv,
-        ) = if sc.is_available() {
-            let mod_path = shaders_dir.join("modern_vis64_pbr_raster.slang");
-            if mod_path.is_file() {
-                (
-                    compile_entry(&mut sc, &mod_path, "csClearModernVisBuffers"),
-                    compile_entry(&mut sc, &mod_path, "csRasterDepthPrepass"),
-                    compile_entry(&mut sc, &mod_path, "csRasterVis64Write"),
-                    compile_entry(&mut sc, &mod_path, "csBuildModernHiZMip"),
-                    compile_entry(&mut sc, &mod_path, "csShadeModernVis64PbrAndPost"),
-                )
-            } else {
-                (None, None, None, None, None)
-            }
+        ) = if mod_path.is_file() {
+            (
+                compile_entry(&mut sc, &mod_path, "csClearModernVisBuffers"),
+                compile_entry(&mut sc, &mod_path, "csRasterDepthPrepass"),
+                compile_entry(&mut sc, &mod_path, "csRasterVis64Write"),
+                compile_entry(&mut sc, &mod_path, "csBuildModernHiZMip"),
+                compile_entry(&mut sc, &mod_path, "csShadeModernVis64PbrAndPost"),
+            )
         } else {
             (None, None, None, None, None)
         };
 
-        let (skin_spirv, hiz_spirv) = if sc.is_available() {
-            let skin_path = shaders_dir.join("gpu_skinning.slang");
-            if skin_path.is_file() {
-                (
-                    compile_entry(&mut sc, &skin_path, "csSkinVertices"),
-                    compile_entry(&mut sc, &skin_path, "csDownsampleHiZMip"),
-                )
-            } else {
-                (None, None)
-            }
+        let skin_path = shaders_dir.join("gpu_skinning.slang");
+        let (skin_spirv, hiz_spirv) = if skin_path.is_file() {
+            (
+                compile_entry(&mut sc, &skin_path, "csSkinVertices"),
+                compile_entry(&mut sc, &skin_path, "csDownsampleHiZMip"),
+            )
         } else {
             (None, None)
         };
 
-        let msdf_atlas = monorok_2d::build_default_msdf_atlas(24, 4.0);
+        let expected_hits = if has_rt { 15 } else { 9 };
+        if ui_bin_spirv.is_some() && sc.cache_hits().saturating_sub(hits_before) < expected_hits {
+            let _ = sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
+        }
+
+        let msdf_atlas = monorok_2d::build_default_msdf_atlas(32, 4.0);
         let msdf_atlas_rgba = msdf_atlas.to_rgba8_bytes();
         let (msdf_atlas_w, msdf_atlas_h) = (msdf_atlas.width, msdf_atlas.height);
 
@@ -310,8 +309,10 @@ impl WindowedPersistentGpuCache {
             pipeline: None,
             modern_pipeline: None,
             mesh_id_to_slot: BTreeMap::new(),
+            mesh_id_meta: BTreeMap::new(),
             tex_slot_to_tile: Vec::new(),
             skin_bind_cache: BTreeMap::new(),
+            ui_tex_uploaded_count: 0,
             instances_scratch: Vec::with_capacity(256),
             lights_scratch: Vec::with_capacity(32),
             stamps_scratch: Vec::with_capacity(32),
@@ -423,14 +424,9 @@ impl WindowedPersistentGpuCache {
         let topology_changed = self.built_generation != store.topology_generation();
         let mode_changed = self.built_modern_mode != want_modern;
 
-        // Fast resize path: if ONLY the viewport dimensions changed (`!topology_changed && !mode_changed`),
-        // resize resolution-dependent GPU attachments in place without rebuilding meshes, textures, or PSOs!
-        if !want_modern
-            && self.pipeline.is_some()
-            && extent_changed
-            && !topology_changed
-            && !mode_changed
-        {
+        // Fast resize path: if ONLY the viewport dimensions changed (`!mode_changed`),
+        // resize resolution-dependent GPU attachments in place without rebuilding BLASes, textures, or PSOs!
+        if !want_modern && self.pipeline.is_some() && extent_changed && !mode_changed {
             if let Some(ref mut pipe) = self.pipeline {
                 if pipe.resize_attachments(width, height).is_ok() {
                     self.built_extent = (width, height);
@@ -455,42 +451,132 @@ impl WindowedPersistentGpuCache {
             }
         }
 
-        let need_rebuild = if want_modern {
+        // Incremental streaming fast-path: when runtime models, materials, or textures are appended
+        // (`topology_changed` while all previously built meshes & 3D textures remain intact), stream
+        // ONLY the newly added BLASes and atlas tiles without tearing down `VulkanAaaaPipeline`!
+        let mut need_full_rebuild = if want_modern {
             self.modern_pipeline.is_none() || topology_changed || mode_changed
         } else {
-            self.pipeline.is_none() || topology_changed || mode_changed
+            self.pipeline.is_none() || mode_changed
         };
+        if !want_modern && !need_full_rebuild && topology_changed {
+            let can_append = if let Some(ref pipe) = self.pipeline {
+                store.textures().len() >= self.tex_slot_to_tile.len()
+                    && (7 + store.textures().len() as u32) <= pipe.pbr_tile_capacity()
+                    && self.mesh_id_meta.iter().all(|(&id, &(vc, ic, def))| {
+                        store.meshes().get(&id).is_some_and(|m| {
+                            m.positions.len() == vc && m.indices.len() == ic && m.deformable == def
+                        })
+                    })
+            } else {
+                false
+            };
 
-        if need_rebuild {
+            if can_append {
+                let mut stream_ok = true;
+                if let Some(ref mut pipe) = self.pipeline {
+                    let old_tex_len = self.tex_slot_to_tile.len();
+                    for (tex_idx, tex) in store.textures().iter().enumerate().skip(old_tex_len) {
+                        let tile_idx = 7 + (tex_idx as u32);
+                        if pipe
+                            .queue_pbr_atlas_tile_update(
+                                tile_idx, tex.width, tex.height, &tex.rgba8,
+                            )
+                            .is_ok()
+                        {
+                            self.tex_slot_to_tile.push(tile_idx);
+                        } else {
+                            stream_ok = false;
+                            break;
+                        }
+                    }
+
+                    if stream_ok {
+                        let mats = store.materials();
+                        let max_mat_idx = mats.len().saturating_sub(1);
+                        let mut cutout_meshes = std::collections::BTreeSet::new();
+                        for (_, r) in world.renderables.iter() {
+                            let m_idx = (r.material_slot as usize).min(max_mat_idx);
+                            if mats.get(m_idx).is_some_and(|m| m.alpha_cutoff > 0.0) {
+                                cutout_meshes.insert(r.meshlet_asset_id);
+                            }
+                        }
+                        let mut new_ids = Vec::new();
+                        let mut new_meshes = Vec::new();
+                        let mut new_deform = Vec::new();
+                        let mut new_opaque = Vec::new();
+                        for (&mesh_id, m) in store.meshes() {
+                            if !self.mesh_id_to_slot.contains_key(&mesh_id) {
+                                new_ids.push((
+                                    mesh_id,
+                                    (m.positions.len(), m.indices.len(), m.deformable),
+                                ));
+                                new_meshes.push(monorok_rhi_vk::GpuRtMeshAsset {
+                                    positions: m.positions.clone(),
+                                    normals: m.normals.clone(),
+                                    uvs: m.uvs.clone(),
+                                    indices: m.indices.clone(),
+                                });
+                                new_deform.push(m.deformable);
+                                new_opaque.push(!cutout_meshes.contains(&mesh_id));
+                            }
+                        }
+                        if !new_meshes.is_empty() {
+                            let base_slot = pipe.mesh_count() as u32;
+                            if pipe
+                                .append_meshes(&new_meshes, &new_deform, &new_opaque)
+                                .is_ok()
+                            {
+                                for (idx, (mesh_id, meta)) in new_ids.into_iter().enumerate() {
+                                    self.mesh_id_to_slot.insert(mesh_id, base_slot + idx as u32);
+                                    self.mesh_id_meta.insert(mesh_id, meta);
+                                }
+                            } else {
+                                stream_ok = false;
+                            }
+                        }
+                    }
+
+                    if stream_ok {
+                        let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile);
+                        if pipe.update_materials(&gpu_mats).is_err() {
+                            stream_ok = false;
+                        }
+                    }
+                }
+                if stream_ok {
+                    self.built_generation = store.topology_generation();
+                    let _ = store.take_materials_dirty();
+                } else {
+                    need_full_rebuild = true;
+                }
+            } else {
+                need_full_rebuild = true;
+            }
+        }
+
+        if need_full_rebuild {
             self.pipeline = None;
             self.modern_pipeline = None;
 
-            let max_tex_dim = store
-                .textures()
-                .iter()
-                .map(|t| t.width.max(t.height))
-                .max()
-                .unwrap_or(256);
-            let total_est_tiles = (store.textures().len() as u32).saturating_add(8);
-            let mut est_grid = 2u32;
-            while est_grid.saturating_mul(est_grid) < total_est_tiles {
-                est_grid = est_grid.saturating_mul(2);
-            }
-            let max_safe_tile_px = (8192 / est_grid).clamp(64, 1024);
-            let tile_px = if present_to_swapchain || width >= 640 {
-                max_tex_dim
-                    .next_power_of_two()
-                    .clamp(256, 1024)
-                    .min(max_safe_tile_px)
+            let interactive = present_to_swapchain || width >= 640;
+            let (pbr_w, pbr_h, tile_px) = if interactive {
+                // Pre-allocate full `32×32 = 1,024`-tile (`256×256` per tile = `8192×8192`) sparse
+                // `DEVICE_LOCAL` atlas so streaming hundreds of runtime textures never reallocates!
+                (8_192u32, 8_192u32, 256u32)
             } else {
-                64
+                let total_est = (store.textures().len() as u32).saturating_add(8);
+                let mut g = 2u32;
+                while g.saturating_mul(g) < total_est {
+                    g = g.saturating_mul(2);
+                }
+                (g * 64, g * 64, 64)
             };
             let mut packer = monorok_rhi_vk::PbrAtlasPacker::with_tile_size(tile_px);
             let mut tex_slot_to_tile = Vec::with_capacity(store.textures().len());
             for tex in store.textures() {
                 tex_slot_to_tile.push(packer.add_rgba8_texture(tex.width, tex.height, &tex.rgba8));
             }
-            let (pbr_w, pbr_h, pbr_rgba8) = packer.build_atlas_rgba8();
 
             if store.bc7_material_array_enabled() && !store.textures().is_empty() {
                 let bc7_dim = 16u32;
@@ -553,9 +639,11 @@ impl WindowedPersistentGpuCache {
             let mut deform_flags = Vec::with_capacity(store.meshes().len());
             let mut opaque_flags = Vec::with_capacity(store.meshes().len());
             let mut id_map = BTreeMap::new();
+            let mut meta_map = BTreeMap::new();
             for (&mesh_id, m) in store.meshes() {
                 let slot = gpu_meshes.len() as u32;
                 id_map.insert(mesh_id, slot);
+                meta_map.insert(mesh_id, (m.positions.len(), m.indices.len(), m.deformable));
                 gpu_meshes.push(monorok_rhi_vk::GpuRtMeshAsset {
                     positions: m.positions.clone(),
                     normals: m.normals.clone(),
@@ -569,6 +657,7 @@ impl WindowedPersistentGpuCache {
             let gpu_mats = encode_store_gpu_materials(store, &tex_slot_to_tile);
 
             if want_modern {
+                let (mod_w, mod_h, pbr_rgba8) = packer.build_atlas_rgba8();
                 if let (Some(mc), Some(md), Some(mv), Some(mh), Some(ms)) = (
                     self.modern_clear_spirv.as_deref(),
                     self.modern_depth_spirv.as_deref(),
@@ -597,8 +686,8 @@ impl WindowedPersistentGpuCache {
                             meshes: &gpu_meshes,
                             deformable_flags: &deform_flags,
                             materials: &gpu_mats,
-                            pbr_atlas_w: pbr_w,
-                            pbr_atlas_h: pbr_h,
+                            pbr_atlas_w: mod_w,
+                            pbr_atlas_h: mod_h,
                             pbr_atlas_tile_px: packer.tile_px(),
                             pbr_atlas_rgba8: &pbr_rgba8,
                             msdf_atlas_w: self.msdf_atlas_w,
@@ -620,7 +709,7 @@ impl WindowedPersistentGpuCache {
                 self.hist_resolve_spirv.as_deref(),
                 self.post_spirv.as_deref(),
             ) {
-                self.pipeline = vk_gpu
+                let mut created = vk_gpu
                     .create_aaaa_pipeline(&monorok_rhi_vk::AaaaPipelineInitDesc {
                         photon_spirv: photon_spv,
                         photon_entry: "csEmitCausticPhotons",
@@ -647,15 +736,21 @@ impl WindowedPersistentGpuCache {
                         pbr_atlas_w: pbr_w,
                         pbr_atlas_h: pbr_h,
                         pbr_atlas_tile_px: packer.tile_px(),
-                        pbr_atlas_rgba8: &pbr_rgba8,
+                        pbr_atlas_rgba8: &[],
                         msdf_atlas_w: self.msdf_atlas_w,
                         msdf_atlas_h: self.msdf_atlas_h,
                         msdf_atlas_rgba8: &self.msdf_atlas_rgba,
                     })
                     .ok();
+                if let Some(ref mut pipe) = created {
+                    let _ = pipe.upload_pbr_tiles_batch(packer.tiles());
+                }
+                self.pipeline = created;
             }
             self.mesh_id_to_slot = id_map;
+            self.mesh_id_meta = meta_map;
             self.tex_slot_to_tile = tex_slot_to_tile;
+            self.ui_tex_uploaded_count = 0;
             self.built_generation = store.topology_generation();
             self.built_extent = (width, height);
             self.built_modern_mode = want_modern;
@@ -672,6 +767,53 @@ impl WindowedPersistentGpuCache {
         }
         if !want_modern && self.pipeline.is_none() {
             return AaaaFrameOutcome::Unavailable;
+        }
+
+        // Stream any newly registered or updated `1024×1024` UI sprite/font sheets inline!
+        let ui_cap = if want_modern {
+            0
+        } else {
+            self.pipeline
+                .as_ref()
+                .map_or(0, |p| p.ui_tile_capacity() as usize)
+        };
+        if let Some(ref mut pipe) = self.pipeline {
+            if store.ui_texture_count() < self.ui_tex_uploaded_count {
+                self.ui_tex_uploaded_count = 0;
+            }
+            if store.ui_texture_count() > self.ui_tex_uploaded_count {
+                let end = store.ui_texture_count().min(ui_cap);
+                for (slot, tex) in store
+                    .ui_textures()
+                    .iter()
+                    .enumerate()
+                    .take(end)
+                    .skip(self.ui_tex_uploaded_count)
+                {
+                    let _ = pipe.queue_ui_atlas_tile_update(
+                        slot as u32,
+                        tex.width,
+                        tex.height,
+                        &tex.rgba8,
+                    );
+                }
+                self.ui_tex_uploaded_count = store.ui_texture_count();
+            }
+        }
+        store.drain_dirty_ui_textures_into(&mut self.dirty_ids_scratch);
+        if let Some(ref mut pipe) = self.pipeline {
+            for &dirty_ui_slot in &self.dirty_ids_scratch {
+                if (dirty_ui_slot as usize) < ui_cap {
+                    if let Some(tex) = store.ui_textures().get(dirty_ui_slot as usize) {
+                        let _ = pipe.queue_ui_atlas_tile_update(
+                            dirty_ui_slot,
+                            tex.width,
+                            tex.height,
+                            &tex.rgba8,
+                        );
+                    }
+                }
+            }
         }
 
         store.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
@@ -855,6 +997,7 @@ impl WindowedPersistentGpuCache {
             }
         }
 
+        let ui_tile_cap = ui_cap as u32;
         let (ui_quad_count, ui_glyph_count) = {
             self.ui_quads_scratch.clear();
             self.ui_glyphs_scratch.clear();
@@ -862,6 +1005,13 @@ impl WindowedPersistentGpuCache {
             let resolve_tile = |tex_id: u32| -> f32 {
                 if tex_id == u32::MAX {
                     monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO as f32
+                } else if (tex_id & monorok_scene::EngineAssetStore::UI_TEXTURE_ID_FLAG) != 0 {
+                    let ui_slot = tex_id & !monorok_scene::EngineAssetStore::UI_TEXTURE_ID_FLAG;
+                    if ui_slot < ui_tile_cap {
+                        (16_384 + ui_slot) as f32
+                    } else {
+                        monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO as f32
+                    }
                 } else {
                     let fallback = if tex_id < 7 {
                         tex_id

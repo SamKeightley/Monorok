@@ -294,6 +294,36 @@ impl SlangCompiler {
         }
     }
 
+    /// Fast discovery path that avoids spawning `slangc -v` when an explicit SDK binary file
+    /// exists on disk (`GPU-011` instant startup when serving warm disk shader caches).
+    #[must_use]
+    pub fn discover_fast() -> Self {
+        let mut file_candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(explicit) = std::env::var("SLANGC") {
+            file_candidates.push(PathBuf::from(explicit));
+        }
+        if let Ok(vk_sdk) = std::env::var("VULKAN_SDK") {
+            file_candidates.push(Path::new(&vk_sdk).join("Bin").join("slangc.exe"));
+            file_candidates.push(Path::new(&vk_sdk).join("bin").join("slangc"));
+        }
+        if let Ok(entries) = std::fs::read_dir("C:\\VulkanSDK") {
+            for entry in entries.flatten() {
+                let bin = entry.path().join("Bin").join("slangc.exe");
+                if bin.is_file() {
+                    file_candidates.push(bin);
+                }
+            }
+        }
+        if let Some(found) = file_candidates.into_iter().find(|p| p.is_file()) {
+            return Self {
+                slangc_path: Some(found),
+                cache: BTreeMap::new(),
+                cache_hits: 0,
+            };
+        }
+        Self::discover()
+    }
+
     #[must_use]
     pub const fn is_available(&self) -> bool {
         self.slangc_path.is_some()
@@ -317,10 +347,6 @@ impl SlangCompiler {
         stage: ShaderStage,
         target: ShaderTarget,
     ) -> Result<CompiledShaderBlob, ShaderError> {
-        let slangc = self
-            .slangc_path
-            .as_ref()
-            .ok_or(ShaderError::CompilerNotFound)?;
         let src_bytes = std::fs::read(shader_file).map_err(|e| ShaderError::IoFailure {
             path: shader_file.display().to_string(),
             detail: e.to_string(),
@@ -328,6 +354,14 @@ impl SlangCompiler {
 
         let mut hasher = Fnv64Hasher::new();
         hasher.write_bytes(&src_bytes);
+        if let Some(inc) = include_dir {
+            let common_path = inc.join("common.slang");
+            if shader_file.file_name() != Some(std::ffi::OsStr::new("common.slang")) {
+                if let Ok(common_bytes) = std::fs::read(&common_path) {
+                    hasher.write_bytes(&common_bytes);
+                }
+            }
+        }
         let source_fnv64 = hasher.finish();
 
         let key = CacheKey {
@@ -339,6 +373,11 @@ impl SlangCompiler {
             self.cache_hits += 1;
             return Ok(cached.clone());
         }
+
+        let slangc = self
+            .slangc_path
+            .as_ref()
+            .ok_or(ShaderError::CompilerNotFound)?;
 
         let temp_out = std::env::temp_dir().join(format!(
             "monorok_shader_{source_fnv64:016x}_{entry_point}.bin"

@@ -617,18 +617,18 @@ impl LiveAudioBridge {
         }
     }
 
-    /// Synchronizes ECS 3D emitters, crossfaded `Music`/`Ambient` loops, 6-ray geometry reverb,
-    /// `ReverbZone3D`s, coupled `PhysicsWorld` modal impacts, one-shot SFX, and `ScriptSfxEvent`s,
-    /// mixes one frame's stereo block, and pushes into `ring` (`AUD-005`, `AUD-010`).
+    /// Synchronizes ECS 3D emitters, listener pose, 6-ray geometry reverb, `ReverbZone3D`s,
+    /// coupled `PhysicsWorld` modal impacts, queued loop commands, one-shot SFX, and
+    /// `ScriptSfxEvent`s into `self.graph` without mixing audio samples (`< 50 µs` on main thread
+    /// when a dedicated background feeder thread drives [`Self::mix_cushion_to_ring`]).
     #[allow(clippy::too_many_lines)]
-    pub fn step_and_push_to_ring(
+    pub fn sync_world_state(
         &mut self,
         world: &mut World,
         camera_eye: Vec3,
         camera_target: Vec3,
         dt_sec: f32,
-        ring: &SpscSampleRing,
-    ) -> usize {
+    ) {
         let fwd = {
             let f = (camera_target - camera_eye).normalize_or_zero();
             if f == Vec3::ZERO {
@@ -721,8 +721,9 @@ impl LiveAudioBridge {
             }
         }
 
-        // 0. Advance crossfaded `Music` and `Ambient` looping channels.
-        self.process_loop_fades(dt_sec);
+        // Spawn/stop any queued `Music` and `Ambient` looping channels immediately; continuous
+        // dB crossfade stepping happens per mixed block (`dt = 0.0` here when background-fed).
+        self.process_loop_fades(0.0);
 
         // Retire voices whose ECS `AudioEmitter` entity was despawned without allocating.
         self.stale_entities_scratch.clear();
@@ -957,6 +958,51 @@ impl LiveAudioBridge {
             }
             sfx_events.clear();
         }
+    }
+
+    /// Background feeder entry point: tops up `ring` to `target_cushion_frames` in steady `512`-frame
+    /// (`10.67 ms`) stereo blocks so WASAPI playback stays 100% glitch-free even across multi-second
+    /// main-thread level loads or GPU pipeline builds.
+    pub fn mix_cushion_to_ring(
+        &mut self,
+        ring: &SpscSampleRing,
+        target_cushion_frames: usize,
+    ) -> usize {
+        const BLOCK_FRAMES: usize = 512;
+        const SAMPLE_LEN: usize = BLOCK_FRAMES * 2;
+        let block_dt = (BLOCK_FRAMES as f32) / self.sample_rate.max(8_000.0);
+        let mut total_pushed = 0usize;
+        for _ in 0..16 {
+            let avail_frames = ring.available() / 2;
+            if avail_frames >= target_cushion_frames {
+                break;
+            }
+            self.process_loop_fades(block_dt);
+            self.graph
+                .render_stereo_block(&self.sfx_bank, &mut self.stereo_scratch[..SAMPLE_LEN]);
+            let pushed = ring.push_samples(&self.stereo_scratch[..SAMPLE_LEN]);
+            self.samples_pushed_total += pushed as u64;
+            total_pushed += pushed;
+            if pushed < SAMPLE_LEN {
+                break;
+            }
+        }
+        total_pushed
+    }
+
+    /// Synchronizes ECS 3D emitters, crossfaded `Music`/`Ambient` loops, 6-ray geometry reverb,
+    /// `ReverbZone3D`s, coupled `PhysicsWorld` modal impacts, one-shot SFX, and `ScriptSfxEvent`s,
+    /// mixes one frame's stereo block, and pushes into `ring` (`AUD-005`, `AUD-010`).
+    pub fn step_and_push_to_ring(
+        &mut self,
+        world: &mut World,
+        camera_eye: Vec3,
+        camera_target: Vec3,
+        dt_sec: f32,
+        ring: &SpscSampleRing,
+    ) -> usize {
+        self.sync_world_state(world, camera_eye, camera_target, dt_sec);
+        self.process_loop_fades(dt_sec);
 
         // 4. Mix stereo render block over all registered clips without allocating `Vec<&[f32]>`.
         let max_frames = self.stereo_scratch.len() / 2;
