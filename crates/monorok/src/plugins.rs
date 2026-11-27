@@ -188,6 +188,7 @@ pub struct WindowHostControl {
     pub cursor_locked: bool,
     pub cursor_visible: bool,
     pub borderless_fullscreen: bool,
+    pub render_backend: monorok_platform::WindowBackendPreference,
     pub pending_window_title: Option<String>,
     pub quit_requested: bool,
     pub pending_screenshot: Option<std::path::PathBuf>,
@@ -199,6 +200,7 @@ impl Default for WindowHostControl {
             cursor_locked: false,
             cursor_visible: true,
             borderless_fullscreen: false,
+            render_backend: monorok_platform::WindowBackendPreference::from_env(),
             pending_window_title: None,
             quit_requested: false,
             pending_screenshot: None,
@@ -207,6 +209,10 @@ impl Default for WindowHostControl {
 }
 
 impl WindowHostControl {
+    pub fn set_render_backend(&mut self, backend: monorok_platform::WindowBackendPreference) {
+        self.render_backend = backend;
+    }
+
     pub fn set_window_title(&mut self, title: impl Into<String>) {
         self.pending_window_title = Some(title.into());
     }
@@ -242,6 +248,7 @@ impl WindowHostControl {
 pub struct AppBuilder {
     pub world: World,
     pub schedule: FrameSchedule,
+    pub job_pool: monorok_core::JobPool,
     pub environment: SceneEnvironment,
     pub assets: EngineAssetStore,
     pub actions: ActionMap,
@@ -263,6 +270,7 @@ impl Default for AppBuilder {
 impl AppBuilder {
     #[must_use]
     pub fn new() -> Self {
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
         let mut world = World::new();
         world.insert_resource(WindowHostControl::default());
         #[cfg(feature = "audio")]
@@ -270,6 +278,7 @@ impl AppBuilder {
         Self {
             world,
             schedule: FrameSchedule::new(),
+            job_pool: monorok_core::JobPool::new(workers),
             environment: SceneEnvironment::default(),
             assets: EngineAssetStore::default(),
             actions: default_app_actions(),

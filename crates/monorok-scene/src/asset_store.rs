@@ -756,6 +756,19 @@ pub struct OverlayLayerDesc {
     pub rgba8: Vec<u8>,
 }
 
+/// Feature-independent GPU skinning bind buffers + dual bone palettes (`curr_bones`, `prev_bones`)
+/// consumed by `csSkinVertices` on the GPU (`ANIM-003`, `REN-008`).
+#[derive(Clone, Debug, Default)]
+pub struct GpuSkinStreamData {
+    pub bind_positions: Vec<[f32; 3]>,
+    pub bind_normals: Vec<[f32; 3]>,
+    pub bind_uvs: Vec<[f32; 2]>,
+    pub bone_indices: Vec<[u32; 4]>,
+    pub bone_weights: Vec<[f32; 4]>,
+    pub curr_bones: Vec<[[f32; 4]; 4]>,
+    pub prev_bones: Vec<[[f32; 4]; 4]>,
+}
+
 /// Retains runtime meshes, Disney PBR materials, decoded `RGBA8` textures, skeletal rigs, and
 /// coupled physics surface interaction stamps.
 #[derive(Clone, Debug)]
@@ -766,6 +779,9 @@ pub struct EngineAssetStore {
     textures: Vec<RuntimeTextureAsset>,
     surface_stamps: Vec<SurfaceInteractionStamp>,
     overlay_layer: Option<OverlayLayerDesc>,
+    gpu_skin_streams: BTreeMap<u32, GpuSkinStreamData>,
+    use_gpu_compute_skinning: bool,
+    use_bc7_material_array: bool,
     #[cfg(feature = "animation")]
     skinned_rigs: BTreeMap<u32, RuntimeSkinnedRig>,
     #[cfg(feature = "animation")]
@@ -805,6 +821,9 @@ impl Default for EngineAssetStore {
             textures: Vec::new(),
             surface_stamps: Vec::new(),
             overlay_layer: None,
+            gpu_skin_streams: BTreeMap::new(),
+            use_gpu_compute_skinning: true,
+            use_bc7_material_array: true,
             #[cfg(feature = "animation")]
             skinned_rigs: BTreeMap::new(),
             #[cfg(feature = "animation")]
@@ -1074,8 +1093,67 @@ impl EngineAssetStore {
         dirty
     }
 
+    #[must_use]
+    pub const fn gpu_compute_skinning_enabled(&self) -> bool {
+        self.use_gpu_compute_skinning
+    }
+
+    pub fn set_gpu_compute_skinning_enabled(&mut self, enabled: bool) {
+        self.use_gpu_compute_skinning = enabled;
+    }
+
+    #[must_use]
+    pub const fn bc7_material_array_enabled(&self) -> bool {
+        self.use_bc7_material_array
+    }
+
+    pub fn set_bc7_material_array_enabled(&mut self, enabled: bool) {
+        self.use_bc7_material_array = enabled;
+    }
+
+    #[must_use]
+    pub fn gpu_skin_stream(&self, mesh_asset_id: u32) -> Option<&GpuSkinStreamData> {
+        self.gpu_skin_streams.get(&mesh_asset_id)
+    }
+
     #[cfg(feature = "animation")]
     pub fn register_skinned_rig(&mut self, rig: RuntimeSkinnedRig) {
+        let v_count = rig.bind_vertices.len();
+        let uvs = self
+            .meshes
+            .get(&rig.mesh_asset_id)
+            .map(|m| m.uvs.clone())
+            .unwrap_or_default();
+        let mut bind_positions = Vec::with_capacity(v_count);
+        let mut bind_normals = Vec::with_capacity(v_count);
+        let mut bind_uvs = Vec::with_capacity(v_count);
+        let mut bone_indices = Vec::with_capacity(v_count);
+        let mut bone_weights = Vec::with_capacity(v_count);
+        for (i, bv) in rig.bind_vertices.iter().enumerate() {
+            bind_positions.push([bv.bind_position.x, bv.bind_position.y, bv.bind_position.z]);
+            let bn = rig.bind_normals.get(i).copied().unwrap_or(Vec3::Y);
+            bind_normals.push([bn.x, bn.y, bn.z]);
+            bind_uvs.push(uvs.get(i).copied().unwrap_or([0.0, 0.0]));
+            bone_indices.push([
+                u32::from(bv.bone_indices[0]),
+                u32::from(bv.bone_indices[1]),
+                u32::from(bv.bone_indices[2]),
+                u32::from(bv.bone_indices[3]),
+            ]);
+            bone_weights.push(bv.bone_weights);
+        }
+        self.gpu_skin_streams.insert(
+            rig.mesh_asset_id,
+            GpuSkinStreamData {
+                bind_positions,
+                bind_normals,
+                bind_uvs,
+                bone_indices,
+                bone_weights,
+                curr_bones: Vec::new(),
+                prev_bones: Vec::new(),
+            },
+        );
         self.skinned_rigs.insert(rig.mesh_asset_id, rig);
     }
 
@@ -1107,6 +1185,7 @@ impl EngineAssetStore {
     }
 
     #[cfg(feature = "animation")]
+    #[allow(clippy::too_many_lines)]
     pub fn step_all_skinned_rigs(&mut self, dt_sec: f32) -> usize {
         if self.skinned_rigs.is_empty() || dt_sec <= 0.0 {
             return 0;
@@ -1114,6 +1193,7 @@ impl EngineAssetStore {
         let Self {
             ref mut meshes,
             ref mut prev_deformable_positions,
+            ref mut gpu_skin_streams,
             ref mut skinned_rigs,
             ref mut skin_local_pose_scratch,
             ref mut skin_model_pose_scratch,
@@ -1149,6 +1229,21 @@ impl EngineAssetStore {
 
             rig.dual_buffer
                 .skin_frame(&rig.bind_vertices, skin_palette_scratch);
+
+            if let Some(stream) = gpu_skin_streams.get_mut(&mesh_id) {
+                if stream.curr_bones.is_empty() {
+                    stream
+                        .prev_bones
+                        .extend(skin_palette_scratch.iter().map(|m| m.cols));
+                } else {
+                    stream.prev_bones.clear();
+                    stream.prev_bones.extend_from_slice(&stream.curr_bones);
+                }
+                stream.curr_bones.clear();
+                stream
+                    .curr_bones
+                    .extend(skin_palette_scratch.iter().map(|m| m.cols));
+            }
 
             let Some(mesh) = meshes.get_mut(&mesh_id) else {
                 continue;

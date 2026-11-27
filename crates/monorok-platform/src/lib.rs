@@ -90,6 +90,34 @@ impl HardwareClock {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowBackendPreference {
+    /// Prefers zero-copy Vulkan 1.3 and automatically falls back to DirectX 12 Ultimate when needed.
+    #[default]
+    Auto,
+    /// Forces the Vulkan 1.3 hardware ray-tracing / compute presentation backend (`GPU-001`).
+    Vulkan13,
+    /// Forces the DirectX 12 Ultimate + `DXR 1.1` presentation backend (`GPU-002`).
+    Dx12Ultimate,
+}
+
+impl WindowBackendPreference {
+    /// Resolves `MONOROK_BACKEND=dx12|vulkan|auto` from the process environment if set.
+    #[must_use]
+    pub fn from_env() -> Self {
+        match std::env::var("MONOROK_BACKEND")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "dx12" | "d3d12" | "directx12" => Self::Dx12Ultimate,
+            "vk" | "vulkan" | "vulkan13" => Self::Vulkan13,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowConfig {
     pub title: String,
