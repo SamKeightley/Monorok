@@ -23,6 +23,7 @@
 
 #[cfg(feature = "audio")]
 pub mod audio_bridge;
+pub mod live_overlay;
 pub mod plugins;
 
 /// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
@@ -58,6 +59,7 @@ pub use audio_bridge::{
     AudioClipBinding, AudioClipId, AudioHostQueue, LiveAudioBridge, LoopStreamCmd, OneShotAudioCmd,
     BUILTIN_AUDIO_CLIP_COUNT,
 };
+pub use live_overlay::{LiveGizmoAxis, LiveGizmoMode, LiveInspectorOverlay};
 pub use monorok_2d as gfx2d;
 pub use monorok_core as core;
 pub use monorok_core::{ArtStyleMode, DisplayTonemap, WeatherMode};
@@ -65,7 +67,7 @@ pub use monorok_ecs as ecs;
 pub use monorok_input as input;
 pub use monorok_math as math;
 pub use monorok_platform as platform;
-pub use monorok_platform::WindowBackendPreference;
+pub use monorok_platform::{FileChangeEvent, WindowBackendPreference};
 #[cfg(all(
     any(feature = "backend-vulkan", feature = "backend-dx12"),
     feature = "shaders",
@@ -239,6 +241,8 @@ pub struct EngineContext {
     #[cfg(feature = "audio")]
     pub audio: audio_bridge::AudioHostQueue,
     pub window_control: WindowHostControl,
+    pub live_overlay: LiveInspectorOverlay,
+    hot_reload_events: Vec<FileChangeEvent>,
     current_input: DeterministicInputFrame,
     raw_input: RawInputState,
     window_extent: (u32, u32),
@@ -277,6 +281,8 @@ impl Default for EngineContext {
             #[cfg(feature = "audio")]
             audio: audio_bridge::AudioHostQueue::default(),
             window_control: WindowHostControl::default(),
+            live_overlay: LiveInspectorOverlay::default(),
+            hot_reload_events: Vec::new(),
             current_input,
             raw_input: raw,
             window_extent: (1280, 720),
@@ -565,6 +571,18 @@ impl EngineContext {
             self.environment.camera_target,
             self.environment.fov_y_degrees,
         )
+    }
+
+    /// Returns filesystem change events (`.luau`, `.slang`, `.mrks`, `.glb`, `.png`, `.wav`)
+    /// detected during the current windowed frame (`BUD-006`, `BUD-007`).
+    #[must_use]
+    pub fn hot_reload_events(&self) -> &[FileChangeEvent] {
+        &self.hot_reload_events
+    }
+
+    /// Registers an additional directory to be watched automatically by `Engine::run_windowed`.
+    pub fn watch_hot_reload_dir(&mut self, dir: impl Into<std::path::PathBuf>) {
+        self.window_control.watch_hot_reload_dir(dir);
     }
 
     /// Spawns a dynamic omnidirectional [`PointLight`] entity consumed by GPU `ReSTIR DI` & volumetrics (`REN-003`, `REN-M04`).
@@ -1407,7 +1425,10 @@ impl Engine {
             ctrl.render_backend = backend;
         }
         self.drive_windowed_session(visible, max_frames, backend, |_init_extent| {
-            AppHostSession { app }
+            AppHostSession {
+                app,
+                overlay: LiveInspectorOverlay::default(),
+            }
         })
     }
 
@@ -1481,6 +1502,13 @@ impl Engine {
             .map(runtime_store::Dx12PersistentGpuCache::initialize);
 
         let mut session = build_session(window.client_size());
+        let mut live_watchers: Vec<DirectoryWatcher> = session
+            .hot_reload_dirs()
+            .into_iter()
+            .filter(|p| p.is_dir())
+            .map(DirectoryWatcher::watch)
+            .collect();
+        let mut pending_reload_events: Vec<FileChangeEvent> = Vec::new();
 
         // Pre-fill an 80 ms (`7,680`-sample stereo) cushion and start WASAPI *after* Vulkan, shader
         // compilation, and initial session setup complete so Frame 0 starts with a full cushion!
@@ -1538,6 +1566,33 @@ impl Engine {
             let alt_held =
                 raw_input.is_key_down(KeyCode::AltLeft) || raw_input.is_key_down(KeyCode::AltRight);
             let alt_enter = alt_held && raw_input.key_just_pressed(KeyCode::Enter);
+
+            pending_reload_events.clear();
+            for watcher in &mut live_watchers {
+                pending_reload_events.extend(watcher.drain_events());
+            }
+            if !pending_reload_events.is_empty() {
+                let slang_modified = pending_reload_events
+                    .iter()
+                    .any(|e| e.kind == WatchedFileKind::SlangShader);
+                #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+                if slang_modified {
+                    let _ = gpu_cache.reload_shaders(&vk_gpu);
+                }
+                #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+                if slang_modified {
+                    if let (Some(ref d12), Some(ref mut d12_c)) = (&dx12_gpu, &mut dx12_cache) {
+                        let _ = d12_c.reload_shaders(d12);
+                    }
+                }
+                #[cfg(not(all(
+                    any(feature = "backend-vulkan", feature = "backend-dx12"),
+                    feature = "shaders",
+                    target_os = "windows"
+                )))]
+                let _ = slang_modified;
+            }
+            session.deliver_hot_reload_events(&pending_reload_events);
 
             #[cfg(feature = "backend-vulkan")]
             let viewport_size = if visible {
@@ -1688,6 +1743,8 @@ impl Engine {
 
 trait WindowedHostSession {
     fn quit_requested(&self) -> bool;
+    fn hot_reload_dirs(&self) -> Vec<std::path::PathBuf>;
+    fn deliver_hot_reload_events(&mut self, events: &[FileChangeEvent]);
     #[allow(clippy::too_many_arguments)]
     fn step_frame(
         &mut self,
@@ -1752,6 +1809,18 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
         self.ctx.window_control.quit_requested
     }
 
+    fn hot_reload_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.ctx.window_control.hot_reload_dirs.clone()
+    }
+
+    fn deliver_hot_reload_events(&mut self, events: &[FileChangeEvent]) {
+        self.ctx.hot_reload_events.clear();
+        if !events.is_empty() {
+            self.ctx.hot_reload_events.extend_from_slice(events);
+            self.ctx.live_overlay.hot_reloads_applied += events.len() as u64;
+        }
+    }
+
     fn step_frame(
         &mut self,
         raw_input: &RawInputState,
@@ -1769,48 +1838,69 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
             .actions
             .sample_frame_stateful(raw_input, frames_rendered);
 
-        let fixed_dt = self.clock.dt_seconds();
-        let steps = self.clock.accumulate(frame_nanos, 4);
-        for _ in 0..steps {
-            self.game.fixed_update(&mut self.ctx, fixed_dt);
-            #[cfg(feature = "physics")]
-            let stepped_full_physics = if self.ctx.auto_step_physics {
-                if let Some(mut pw) = self
-                    .ctx
-                    .world
-                    .remove_resource::<monorok_physics::PhysicsWorld>()
-                {
-                    monorok_physics::sync_physics_world_step_parallel(
-                        &mut pw,
+        let pie_paused = self.ctx.live_overlay.step_input_and_gizmos(
+            raw_input,
+            &mut self.ctx.world,
+            &self.ctx.environment,
+            window_extent,
+            frame_dt,
+        );
+
+        if !pie_paused {
+            let fixed_dt = self.clock.dt_seconds();
+            let steps = self.clock.accumulate(frame_nanos, 4);
+            for _ in 0..steps {
+                self.game.fixed_update(&mut self.ctx, fixed_dt);
+                #[cfg(feature = "physics")]
+                let stepped_full_physics = if self.ctx.auto_step_physics {
+                    if let Some(mut pw) = self
+                        .ctx
+                        .world
+                        .remove_resource::<monorok_physics::PhysicsWorld>()
+                    {
+                        monorok_physics::sync_physics_world_step_parallel(
+                            &mut pw,
+                            &mut self.ctx.world,
+                            &self.ctx.job_pool,
+                            fixed_dt,
+                        );
+                        self.ctx.world.insert_resource(pw);
+                    }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(feature = "physics"))]
+                let stepped_full_physics = false;
+
+                if stepped_full_physics {
+                    let mut render_cull = RenderCullAndSortSystem::default();
+                    render_cull.run(&mut self.ctx.world, fixed_dt);
+                    self.ctx.world.tick += 1;
+                } else {
+                    self.core_schedule.step_parallel(
                         &mut self.ctx.world,
                         &self.ctx.job_pool,
                         fixed_dt,
                     );
-                    self.ctx.world.insert_resource(pw);
                 }
-                true
-            } else {
-                false
-            };
-            #[cfg(not(feature = "physics"))]
-            let stepped_full_physics = false;
-
-            if stepped_full_physics {
-                let mut render_cull = RenderCullAndSortSystem::default();
-                render_cull.run(&mut self.ctx.world, fixed_dt);
-                self.ctx.world.tick += 1;
-            } else {
-                self.core_schedule
-                    .step_parallel(&mut self.ctx.world, &self.ctx.job_pool, fixed_dt);
+                *fixed_ticks_run += 1;
             }
-            *fixed_ticks_run += 1;
+
+            self.game.update(&mut self.ctx, frame_dt);
+            self.game.late_update(&mut self.ctx, frame_dt);
+            #[cfg(feature = "animation")]
+            let _ = self.ctx.assets.step_all_skinned_rigs(frame_dt);
+            self.ctx.assets.step_surface_stamps(frame_dt);
         }
 
-        self.game.update(&mut self.ctx, frame_dt);
-        self.game.late_update(&mut self.ctx, frame_dt);
-        #[cfg(feature = "animation")]
-        let _ = self.ctx.assets.step_all_skinned_rigs(frame_dt);
-        self.ctx.assets.step_surface_stamps(frame_dt);
+        #[cfg(feature = "ui")]
+        self.ctx.live_overlay.draw_hud_and_gizmos(
+            &mut self.ctx.canvas_2d,
+            &self.ctx.world,
+            &self.ctx.environment,
+            window_extent,
+        );
 
         #[cfg(feature = "render")]
         self.extract_packet
@@ -1959,6 +2049,7 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
 
 struct AppHostSession<'a> {
     app: &'a mut AppBuilder,
+    overlay: LiveInspectorOverlay,
 }
 
 impl WindowedHostSession for AppHostSession<'_> {
@@ -1969,10 +2060,26 @@ impl WindowedHostSession for AppHostSession<'_> {
             .is_some_and(|c| c.quit_requested)
     }
 
+    fn hot_reload_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.app
+            .world
+            .resource::<WindowHostControl>()
+            .map_or_else(Vec::new, |c| c.hot_reload_dirs.clone())
+    }
+
+    fn deliver_hot_reload_events(&mut self, events: &[FileChangeEvent]) {
+        if !events.is_empty() {
+            self.overlay.hot_reloads_applied += events.len() as u64;
+            for ev in events {
+                self.app.world.send_event(ev.clone());
+            }
+        }
+    }
+
     fn step_frame(
         &mut self,
         raw_input: &RawInputState,
-        _window_extent: (u32, u32),
+        window_extent: (u32, u32),
         frames_rendered: u64,
         _frame_nanos: u64,
         frame_dt: f32,
@@ -1985,9 +2092,25 @@ impl WindowedHostSession for AppHostSession<'_> {
             .sample_frame_stateful(raw_input, frames_rendered);
         self.app.world.insert_resource(raw_input.clone());
         self.app.world.insert_resource(det_input);
-        let step_dt = if visible { frame_dt } else { 1.0 / 60.0 };
-        self.app.step_frame(step_dt);
-        *fixed_ticks_run += 1;
+        let pie_paused = self.overlay.step_input_and_gizmos(
+            raw_input,
+            &mut self.app.world,
+            &self.app.environment,
+            window_extent,
+            frame_dt,
+        );
+        if !pie_paused {
+            let step_dt = if visible { frame_dt } else { 1.0 / 60.0 };
+            self.app.step_frame(step_dt);
+            *fixed_ticks_run += 1;
+        }
+        #[cfg(feature = "ui")]
+        self.overlay.draw_hud_and_gizmos(
+            &mut self.app.canvas_2d,
+            &self.app.world,
+            &self.app.environment,
+            window_extent,
+        );
     }
 
     fn sync_window(&mut self, window: &mut Win32Window, alt_enter_toggled: bool) {
