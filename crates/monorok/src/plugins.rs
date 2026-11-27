@@ -189,6 +189,7 @@ pub struct WindowHostControl {
     pub cursor_visible: bool,
     pub borderless_fullscreen: bool,
     pub render_backend: monorok_platform::WindowBackendPreference,
+    pub hot_reload_dirs: Vec<std::path::PathBuf>,
     pub pending_window_title: Option<String>,
     pub quit_requested: bool,
     pub pending_screenshot: Option<std::path::PathBuf>,
@@ -196,11 +197,19 @@ pub struct WindowHostControl {
 
 impl Default for WindowHostControl {
     fn default() -> Self {
+        let mut dirs = Vec::new();
+        for cand in ["shaders", "scripts", "scenes"] {
+            let p = std::path::Path::new(cand);
+            if p.is_dir() {
+                dirs.push(p.to_path_buf());
+            }
+        }
         Self {
             cursor_locked: false,
             cursor_visible: true,
             borderless_fullscreen: false,
             render_backend: monorok_platform::WindowBackendPreference::from_env(),
+            hot_reload_dirs: dirs,
             pending_window_title: None,
             quit_requested: false,
             pending_screenshot: None,
@@ -211,6 +220,13 @@ impl Default for WindowHostControl {
 impl WindowHostControl {
     pub fn set_render_backend(&mut self, backend: monorok_platform::WindowBackendPreference) {
         self.render_backend = backend;
+    }
+
+    pub fn watch_hot_reload_dir(&mut self, dir: impl Into<std::path::PathBuf>) {
+        let d = dir.into();
+        if !self.hot_reload_dirs.contains(&d) {
+            self.hot_reload_dirs.push(d);
+        }
     }
 
     pub fn set_window_title(&mut self, title: impl Into<String>) {

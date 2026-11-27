@@ -345,6 +345,33 @@ impl WindowedPersistentGpuCache {
         self.modern_frames_rendered
     }
 
+    /// Recompiles all Vulkan `.slang` compute entry points from [`engine_shaders_dir`] and drops
+    /// cached GPU pipelines so modified `.slang` files hot-reload live without restarting (`SHD-003`).
+    pub fn reload_shaders(&mut self, vk_gpu: &monorok_rhi_vk::Vulkan13Device) -> bool {
+        let fresh = Self::initialize(vk_gpu);
+        if fresh.ui_spirv.is_none() {
+            return false;
+        }
+        self.photon_spirv = fresh.photon_spirv;
+        self.rt_spirv = fresh.rt_spirv;
+        self.hist_build_spirv = fresh.hist_build_spirv;
+        self.hist_resolve_spirv = fresh.hist_resolve_spirv;
+        self.atrous_spirv = fresh.atrous_spirv;
+        self.post_spirv = fresh.post_spirv;
+        self.modern_clear_spirv = fresh.modern_clear_spirv;
+        self.modern_depth_spirv = fresh.modern_depth_spirv;
+        self.modern_vis64_spirv = fresh.modern_vis64_spirv;
+        self.modern_hiz_spirv = fresh.modern_hiz_spirv;
+        self.modern_shade_spirv = fresh.modern_shade_spirv;
+        self.ui_bin_spirv = fresh.ui_bin_spirv;
+        self.ui_spirv = fresh.ui_spirv;
+        self.skin_spirv = fresh.skin_spirv;
+        self.hiz_spirv = fresh.hiz_spirv;
+        self.pipeline = None;
+        self.modern_pipeline = None;
+        true
+    }
+
     /// Renders a hardware ray-traced Vulkan 1.3 AAAA frame (`GPU-001`, `REN-H06`), or automatically
     /// dispatches the zero-RT-extension GPU `Visibility64` + `Hi-Z` + GGX PBR `Modern` rasterizer
     /// on non-RT GPUs or when [`monorok_scene::EngineAssetStore::force_modern_raster_tier`] is enabled.
@@ -1156,6 +1183,18 @@ impl Dx12PersistentGpuCache {
             built_generation: 0,
             built_extent: (0, 0),
         }
+    }
+
+    /// Recompiles `shaders/dx12_aaaa_rt.slang` to SM 6.6 `DXIL` and resets the cached DXR pipeline
+    /// for live `.slang` shader hot-reloading (`SHD-003`).
+    pub fn reload_shaders(&mut self, dx12_gpu: &monorok_rhi_dx12::Dx12Device) -> bool {
+        let fresh = Self::initialize(dx12_gpu);
+        if fresh.dxil_bytecode.is_none() {
+            return false;
+        }
+        self.dxil_bytecode = fresh.dxil_bytecode;
+        self.pipeline = None;
+        true
     }
 
     /// Renders a hardware ray-traced DirectX 12 Ultimate (`DXR 1.1`) AAAA frame (`GPU-002`).
