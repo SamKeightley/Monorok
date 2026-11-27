@@ -6,9 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+animation = ["dep:monorok-anim"]
+streaming-pack = ["dep:monorok-assets"]
+
 [dependencies]
+monorok-math = { workspace = true }
 monorok-core = { workspace = true }
 monorok-ecs = { workspace = true }
+monorok-anim = { workspace = true, optional = true }
+monorok-assets = { workspace = true, optional = true }
 
 [lints]
 workspace = true

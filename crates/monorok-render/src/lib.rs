@@ -13,6 +13,7 @@
 
 pub mod aaaa;
 pub mod billboards;
+pub mod gpu_runtime;
 pub mod high_end;
 pub mod large_world;
 pub mod lighting;
@@ -30,6 +31,21 @@ pub use aaaa::{
 };
 pub use billboards::{
     build_3d_billboard_quad, select_8way_sprite_angle, Billboard3dVertex, BillboardLockMode,
+};
+pub use gpu_runtime::engine_shaders_dir;
+#[cfg(all(
+    any(feature = "backend-vulkan", feature = "backend-dx12"),
+    feature = "shaders",
+    target_os = "windows"
+))]
+pub use gpu_runtime::AaaaFrameOutcome;
+#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+pub use gpu_runtime::Dx12PersistentGpuCache;
+#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+pub use gpu_runtime::WindowedPersistentGpuCache;
+pub use monorok_scene::{
+    EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
+    SceneEnvironment, SurfaceInteractionStamp,
 };
 pub use terrain::{
     evaluate_terrain_splat_weights, ClipmapRingVertex, ClipmapTerrain, FoliageScatterField,
@@ -1255,5 +1271,40 @@ mod tests {
         let step_bright = adapt_exposure_ev100_temporal(4.0, 14.0, 4.0, 1.0, 0.25);
         let step_dark = adapt_exposure_ev100_temporal(14.0, 4.0, 4.0, 1.0, 0.25);
         assert!((step_bright - 4.0) > (14.0 - step_dark));
+    }
+
+    #[test]
+    fn render_extract_interpolates_subtick_transforms_and_resolves_shaders_dir() {
+        use monorok_ecs::{PreviousTransform, Renderable, Transform};
+
+        let mut world = World::new();
+        let e = world.spawn();
+        world
+            .previous_transforms
+            .insert(e, PreviousTransform(Transform::from_xyz(0.0, 2.0, 0.0)));
+        world
+            .transforms
+            .insert(e, Transform::from_xyz(10.0, 4.0, -6.0));
+        world.renderables.insert(
+            e,
+            Renderable {
+                meshlet_asset_id: 3,
+                material_slot: 1,
+                visible: true,
+                culled: false,
+                cast_shadows: true,
+            },
+        );
+
+        let mut packet = RenderExtractPacket::default();
+        packet.extract_from_world(&world, 0.5);
+        assert_eq!(packet.instances.len(), 1);
+        let inst = &packet.instances[0];
+        assert!((inst.world_from_local.cols[3][0] - 5.0).abs() < 1e-4);
+        assert!((inst.world_from_local.cols[3][1] - 3.0).abs() < 1e-4);
+        assert!((inst.prev_world_from_local.cols[3][0] - 0.0).abs() < 1e-4);
+        assert!(engine_shaders_dir()
+            .join("aaaa_pbr_gi_post.slang")
+            .is_file());
     }
 }

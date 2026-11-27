@@ -800,27 +800,18 @@ impl VulkanHardwareRuntime {
         ];
         let mut scene_instances = Vec::with_capacity(1 + instance_transforms_and_ids.len());
         // Instance 0: checkerboard ground slab (`80m x 0.2m x 80m` centered at `y = -0.1`).
-        scene_instances.push(crate::GpuRtMeshInstance {
-            mesh_index: 0,
-            material_index: 0,
-            custom_id: 0,
-            cast_shadows: true,
-            force_opaque: true,
-            transform_3x4: [
+        scene_instances.push(crate::GpuRtMeshInstance::stationary(
+            0,
+            0,
+            0,
+            [
                 [80.0, 0.0, 0.0, 0.0],
                 [0.0, 0.2, 0.0, -0.1],
                 [0.0, 0.0, 80.0, 0.0],
             ],
-        });
+        ));
         for &(tr3x4, custom_id) in instance_transforms_and_ids {
-            scene_instances.push(crate::GpuRtMeshInstance {
-                mesh_index: 0,
-                material_index: 1,
-                custom_id,
-                cast_shadows: true,
-                force_opaque: true,
-                transform_3x4: tr3x4,
-            });
+            scene_instances.push(crate::GpuRtMeshInstance::stationary(0, 1, custom_id, tr3x4));
         }
         self.render_hardware_rt_scene(
             spirv_bytes,

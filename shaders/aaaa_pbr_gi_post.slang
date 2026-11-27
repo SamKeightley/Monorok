@@ -1,6 +1,7 @@
-// Monorok Engine v6.0 — Signature Real-Time Path/Hybrid Ray-Tracing, Photon Caustics,
+// Monorok Engine v7.0 — Signature Real-Time Path/Hybrid Ray-Tracing, Photon Caustics,
 // Spatiotemporal ReSTIR GI, Cascaded Jittered SHARC, ReBLUR Specular, Spectral Dispersion,
-// Belcour-Barla Airy Thin-Film Iridescence, Coupled Physics Surface Stamps & Art-Direction Pipeline
+// Belcour-Barla Airy Thin-Film Iridescence, Per-Instance & Dual-Skinned Motion Vectors,
+// Multi-Pass Temporal-First À-Trous Wavelet SVGF & Signature Art-Direction Pipeline
 //
 // Entry points:
 //   0. `csEmitCausticPhotons`               : `4,096`-ray Light-Space Snell Refractive & Specular
@@ -9,16 +10,19 @@
 //                                             Mip-LOD + Belcour-Barla Airy Thin-Film Iridescence +
 //                                             Hero-Wavelength Cauchy Spectral Dispersion + ReSTIR DI +
 //                                             Spatiotemporal ReSTIR GI Reservoirs + `65,536`-slot
-//                                             Camera-Cascaded Jittered SHARC + Coupled Physics Ripples/Snow.
+//                                             Camera-Cascaded Jittered SHARC + Exact Object/Skinned Motion.
 //   2. `csBuildLuminanceHistogram`          : `[numthreads(16, 16, 1)]` 256-bin `groupshared` -> atomic
 //                                             HDR log-luminance histogram builder.
 //   3. `csResolveLuminanceHistogram`        : `[numthreads(256, 1, 1)]` outlier-trimmed (10% shadow /
 //                                             4% specular glint rejection) temporal eye-adaptation.
-//   4. `csAaaaSvgfTemporalAndCinematicPost` : `[numthreads(8, 8, 1)]` `12×12` `groupshared` LDS
-//                                             variance-guided denoiser + `ReBLUR` virtual-point specular
-//                                             reprojection + Cinematic Post + Signature Monorok Art Modes
-//                                             (`Physical`, `Anisotropic Kuwahara Painterly`, `Physical Cel + Ink`,
-//                                             `16-Bit Blue-Noise Retro Dither`).
+//   4. `csAaaaSvgfAtrousWavelet`            : `[numthreads(8, 8, 1)]` `16×16` `groupshared` LDS
+//                                             Temporal-First YCoCg accumulation (`gHistoryOut`) +
+//                                             Stride-2 (`9×9`) variance-guided B3-spline À-Trous wavelet.
+//   5. `csAaaaSvgfTemporalAndCinematicPost` : `[numthreads(8, 8, 1)]` `12×12` `groupshared` LDS
+//                                             Stride-1 (`5×5`, total `13×13`) À-Trous refinement +
+//                                             Multi-Ring Karis Bloom + 5-Tap Velocity Motion Blur +
+//                                             Signature Monorok Art Modes (`Physical`, `Painterly`,
+//                                             `Physical Cel + Ink`, `16-Bit Retro Dither`).
 
 struct GpuAaaaFrameUniforms
 {
@@ -35,7 +39,7 @@ struct GpuAaaaFrameUniforms
     float4 postParams1;           // x = focusDistanceM, y = apertureCocScale, z = motionBlurStrength, w = tonemapMode + artStyle*4
     float4 fogColorStart;         // xyz = linearFogColor (< 0 on x = auto sky horizon), w = fogStartM
     float4 colorGradeParams;      // x = fogEndM (0 = disabled), y = contrast, z = saturation, w = ambientGiBoost
-    uint4 countsAndFlags;         // x = width, y = height, z = lightCount10 | (stampCount6 << 10) | (frameIdx << 16), w = flags16 | (atlasTilePx << 16)
+    uint4 countsAndFlags;         // x = width, y = height, z = lightCount10 | (stampCount6 << 10) | (frameIdx << 16), w = flags16 | (atlasTilePx15 << 16) | (atrousActive1 << 31)
 };
 
 struct GpuRtPackedVertex
@@ -44,6 +48,8 @@ struct GpuRtPackedVertex
     float u;
     float3 normal;
     float v;
+    float3 prevPosition;
+    float pad0;
 };
 
 struct GpuRtInstanceMeta
@@ -51,6 +57,9 @@ struct GpuRtInstanceMeta
     float4 normalRow0;
     float4 normalRow1;
     float4 normalRow2;
+    float4 prevRow0;
+    float4 prevRow1;
+    float4 prevRow2;
     uint firstTriangle;
     uint materialIndex;
     uint selectionId;
@@ -1258,7 +1267,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     uint flags = u.countsAndFlags.w & 0xFFFFu;
     uint weatherMode = (flags >> 6u) & 7u;
     float weatherInt = float((flags >> 9u) & 0x7Fu) / 127.0;
-    uint tilePx = max(32u, (u.countsAndFlags.w >> 16u) & 0xFFFFu);
+    uint tilePx = max(32u, (u.countsAndFlags.w >> 16u) & 0x7FFFu);
     float timeSec = u.cameraUpTime.w;
 
     uint texW = 64u;
@@ -1332,7 +1341,6 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         hitMask = 1.0;
         hitDist = rqPrimary.CommittedRayT();
         float3 hitPos = camEye + rayDir * hitDist;
-        reprojectionWorldPos = hitPos;
 
         uint instIdx = rqPrimary.CommittedInstanceID();
         uint primIdx = rqPrimary.CommittedPrimitiveIndex();
@@ -1344,6 +1352,15 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         GpuRtPackedVertex v0 = gVertices[tri.x];
         GpuRtPackedVertex v1 = gVertices[tri.y];
         GpuRtPackedVertex v2 = gVertices[tri.z];
+
+        // Exact rigid-body (`meta.prevRow0..2`) + dual-skinned (`v.prevPosition`) previous-frame world position!
+        float3 localPrevPos = v0.prevPosition * b0 + v1.prevPosition * bary.x + v2.prevPosition * bary.y;
+        float3 prevSurfaceWorldPos = float3(
+            dot(meta.prevRow0.xyz, localPrevPos) + meta.prevRow0.w,
+            dot(meta.prevRow1.xyz, localPrevPos) + meta.prevRow1.w,
+            dot(meta.prevRow2.xyz, localPrevPos) + meta.prevRow2.w
+        );
+        reprojectionWorldPos = prevSurfaceWorldPos;
 
         float3 nGeom = interpolateWorldNormal(instIdx, primIdx, bary);
         bool frontFace = dot(nGeom, -rayDir) >= 0.0;
@@ -1856,12 +1873,12 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             float4 prevCache = gRadianceCache[primaryCell];
             float3 sharcIrr = (prevCache.w > 0.5) ? lerp(giSampleIrr, prevCache.xyz, 0.68) : giSampleIrr;
 
-            // Spatiotemporal ReSTIR GI Reservoir reuse (`prevViewProj`, Ouyang et al. HPG 2021, M <= 12 cap for instant GI response!)
+            // Spatiotemporal ReSTIR GI Reservoir reuse (`prevViewProj` + `prevSurfaceWorldPos`, Ouyang et al. HPG 2021, M <= 12 cap!)
             float3 resolvedGiIrr = sharcIrr;
             float nextM = 1.0;
             if ((flags & 1u) == 0u)
             {
-                float4 prevClip = mul(u.prevViewProj, float4(hitPos, 1.0));
+                float4 prevClip = mul(u.prevViewProj, float4(prevSurfaceWorldPos, 1.0));
                 if (prevClip.w > 1e-4)
                 {
                     float2 prevNdc = prevClip.xy / prevClip.w;
@@ -2017,7 +2034,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                     {
                         float virtualFactor = (1.0 - effSpecRough / 0.16) * (metallic - 0.78) / 0.22;
                         float3 virtualPos = camEye + rayDir * (hitDist + min(specHitDist, 32.0));
-                        reprojectionWorldPos = lerp(hitPos, virtualPos, clamp(virtualFactor, 0.0, 0.92));
+                        reprojectionWorldPos = lerp(prevSurfaceWorldPos, virtualPos, clamp(virtualFactor, 0.0, 0.92));
                     }
 
                     float ndv = max(0.0, dot(nWorld, -rayDir));
@@ -2162,6 +2179,9 @@ RWStructuredBuffer<uint> gFinalRgbaOut;
 
 [[vk::binding(6, 0)]]
 RWStructuredBuffer<uint> gLumHistogram;
+
+[[vk::binding(7, 0)]]
+RWStructuredBuffer<float4> gAtrousBuffer;
 
 static const float HIST_MIN_LOG_LUMA = -8.0;
 static const float HIST_RANGE_LOG_LUMA = 20.0;
@@ -2333,6 +2353,188 @@ float4 sampleHistoryBilinear(float2 prevPx, uint width, uint height, float cente
     return float4(bilRgb, bilDepth);
 }
 
+float b3SplineWeight(int offset)
+{
+    int a = abs(offset);
+    if (a == 0)
+    {
+        return 0.375;   // 6 / 16
+    }
+    if (a == 1)
+    {
+        return 0.25;    // 4 / 16
+    }
+    return 0.0625;      // 1 / 16
+}
+
+// ============================================================================
+// Pass 2A: `[numthreads(8, 8, 1)]` `16×16` LDS Temporal-First Accumulation
+//          (`gHistoryOut`) + Stride-2 (`9×9`) Variance-Guided À-Trous Wavelet!
+// ============================================================================
+groupshared float4 sAtrousRadDepth[256];
+groupshared float4 sAtrousNormRough[256];
+groupshared float4 sAtrousWorldHit[256];
+groupshared float4 sTempRadStd[256];
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csAaaaSvgfAtrousWavelet(
+    uint3 groupId : SV_GroupID,
+    uint3 groupThreadId : SV_GroupThreadID,
+    uint3 dispatchThreadId : SV_DispatchThreadID,
+    uint groupIndex : SV_GroupIndex
+)
+{
+    GpuAaaaFrameUniforms u = gPostUniforms[0];
+    uint width = u.countsAndFlags.x;
+    uint height = u.countsAndFlags.y;
+    uint flags = u.countsAndFlags.w & 0xFFFFu;
+    int baseX = int(groupId.x * 8u) - 4;
+    int baseY = int(groupId.y * 8u) - 4;
+
+    // Step 1: Cooperatively preload `16×16 = 256` raw G-buffer samples (`4` per thread) into LDS!
+    for (uint loadIdx = groupIndex; loadIdx < 256u; loadIdx += 64u)
+    {
+        int lx = int(loadIdx & 15u);
+        int ly = int(loadIdx >> 4u);
+        int gx = clamp(baseX + lx, 0, int(width) - 1);
+        int gy = clamp(baseY + ly, 0, int(height) - 1);
+        GpuAaaaGbufferSample s = gGbufferIn[uint(gy) * width + uint(gx)];
+        sAtrousRadDepth[loadIdx] = s.radianceAndDepth;
+        sAtrousNormRough[loadIdx] = s.normalAndRoughness;
+        sAtrousWorldHit[loadIdx] = s.worldPosAndHit;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Step 2: Temporal-First Reprojection + `3×3` YCoCg Variance Clamping across all `16×16` tile samples!
+    // Writes crisp UNBLURRED temporal radiance to `gHistoryOut` (eliminating recursive spatial blur feedback!).
+    for (uint loadIdx = groupIndex; loadIdx < 256u; loadIdx += 64u)
+    {
+        int lx = int(loadIdx & 15u);
+        int ly = int(loadIdx >> 4u);
+        int gx = baseX + lx;
+        int gy = baseY + ly;
+        int clampedGx = clamp(gx, 0, int(width) - 1);
+        int clampedGy = clamp(gy, 0, int(height) - 1);
+
+        float3 rawRad = sAtrousRadDepth[loadIdx].xyz;
+        float4 worldHit = sAtrousWorldHit[loadIdx];
+
+        float3 m1Ycc = float3(0.0, 0.0, 0.0);
+        float3 m2Ycc = float3(0.0, 0.0, 0.0);
+        [unroll]
+        for (int wy = -1; wy <= 1; ++wy)
+        {
+            int sy = clamp(ly + wy, 0, 15);
+            [unroll]
+            for (int wx = -1; wx <= 1; ++wx)
+            {
+                int sx = clamp(lx + wx, 0, 15);
+                float3 nYcc = rgbToYCoCgPost(sAtrousRadDepth[uint(sy * 16 + sx)].xyz);
+                m1Ycc += nYcc;
+                m2Ycc += nYcc * nYcc;
+            }
+        }
+        float3 mu = m1Ycc * (1.0 / 9.0);
+        float3 var = max(float3(0.0, 0.0, 0.0), m2Ycc * (1.0 / 9.0) - mu * mu);
+        float lumaStd = sqrt(max(1e-6, var.x));
+
+        float3 tempHdr = rawRad;
+        float reprojDepth = length(worldHit.xyz - u.cameraEyeFov.xyz);
+        if ((flags & 1u) == 0u)
+        {
+            float4 prevClip = mul(u.prevViewProj, float4(worldHit.xyz, 1.0));
+            if (prevClip.w > 1e-4)
+            {
+                float2 prevNdc = prevClip.xy / prevClip.w;
+                float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+                float2 prevPx = prevUv * float2(float(width), float(height)) - float2(0.5, 0.5);
+                float2 motionPx = float2(float(clampedGx), float(clampedGy)) - prevPx;
+
+                bool histValid = false;
+                float4 prevSample = sampleHistoryBilinear(prevPx, width, height, reprojDepth, histValid);
+                if (histValid)
+                {
+                    float motionLen = length(motionPx);
+                    float gamma = lerp(1.45, 0.85, clamp(motionLen * 0.15, 0.0, 1.0));
+                    float3 sigma = sqrt(var) * gamma + float3(0.015, 0.015, 0.015);
+                    float3 clampedPrev = ycocgToRgbPost(clamp(rgbToYCoCgPost(prevSample.xyz), mu - sigma, mu + sigma));
+                    float blendAlpha = lerp(0.11, 0.34, clamp(motionLen * 0.1, 0.0, 1.0));
+                    tempHdr = lerp(clampedPrev, rawRad, blendAlpha);
+                    lumaStd *= lerp(0.45, 0.90, blendAlpha);
+                }
+            }
+        }
+
+        sTempRadStd[loadIdx] = float4(tempHdr, lumaStd);
+        if (lx >= 4 && lx < 12 && ly >= 4 && ly < 12 && gx >= 0 && gy >= 0 && uint(gx) < width && uint(gy) < height)
+        {
+            gHistoryOut[uint(gy) * width + uint(gx)] = float4(tempHdr, reprojDepth);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Step 3: Stride-2 (`step = 2`, `9×9` span) Variance-Guided B3-Spline À-Trous Wavelet!
+    uint px = dispatchThreadId.x;
+    uint py = dispatchThreadId.y;
+    if (px >= width || py >= height)
+    {
+        return;
+    }
+    uint idx = py * width + px;
+    int cx = int(groupThreadId.x) + 4;
+    int cy = int(groupThreadId.y) + 4;
+    uint cLds = uint(cy * 16 + cx);
+
+    float4 centerTS = sTempRadStd[cLds];
+    float centerDepth = sAtrousRadDepth[cLds].w;
+    float4 centerNR = sAtrousNormRough[cLds];
+    float hitMask = sAtrousWorldHit[cLds].w;
+
+    float3 centerRad = centerTS.xyz;
+    float centerStd = centerTS.w;
+    float3 centerNorm = centerNR.xyz;
+    float centerRough = centerNR.w;
+    float centerLuma = dot(centerRad, float3(0.2126, 0.7152, 0.0722));
+    float sharpMirrorSuppress = smoothstep(0.032, 0.095, centerRough);
+    float phiL = lerp(1.35, 4.4, centerRough) * max(centerStd, 0.035) + 0.025;
+
+    float sumW = 0.0;
+    float sumVar = 0.0;
+    float3 sumHdr = float3(0.0, 0.0, 0.0);
+
+    for (int ky = -2; ky <= 2; ++ky)
+    {
+        float wy = b3SplineWeight(ky);
+        int sy = cy + ky * 2;
+        for (int kx = -2; kx <= 2; ++kx)
+        {
+            float wx = b3SplineWeight(kx);
+            int sx = cx + kx * 2;
+            uint qLds = uint(sy * 16 + sx);
+            float4 qTS = sTempRadStd[qLds];
+            float qDepth = sAtrousRadDepth[qLds].w;
+            float3 qNorm = sAtrousNormRough[qLds].xyz;
+            float qLuma = dot(qTS.xyz, float3(0.2126, 0.7152, 0.0722));
+
+            float kSpatial = (kx == 0 && ky == 0) ? (wx * wy) : (wx * wy * sharpMirrorSuppress);
+            float wN = (hitMask > 0.5) ? pow(max(0.0, dot(centerNorm, qNorm)), 32.0) : 1.0;
+            float wZ = exp(-abs(centerDepth - qDepth) / max(0.06 * centerDepth, 0.04));
+            float wL = exp(-abs(centerLuma - qLuma) / phiL);
+            float w = kSpatial * wN * wZ * wL;
+
+            sumW += w;
+            sumHdr += qTS.xyz * w;
+            sumVar += (w * w) * (qTS.w * qTS.w);
+        }
+    }
+
+    float invW = 1.0 / max(sumW, 1e-5);
+    float3 atrousHdr = sumHdr * invW;
+    float filteredStd = sqrt(max(0.0, sumVar * invW * invW));
+    gAtrousBuffer[idx] = float4(atrousHdr, filteredStd);
+}
+
 // `12×12` `groupshared` LDS tile preload (`8×8` threads + `2`-pixel halo on all 4 sides = `144` samples!)
 groupshared float4 sTileRadDepth[144];
 groupshared float4 sTileNormRough[144];
@@ -2349,18 +2551,21 @@ void csAaaaSvgfTemporalAndCinematicPost(
     GpuAaaaFrameUniforms u = gPostUniforms[0];
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
+    bool atrousActive = (u.countsAndFlags.w & 0x80000000u) != 0u;
     int baseX = int(groupId.x * 8u) - 2;
     int baseY = int(groupId.y * 8u) - 2;
 
-    // Cooperatively preload all `12×12 = 144` G-buffer texels into on-chip LDS!
+    // Cooperatively preload all `12×12 = 144` texels (`gAtrousBuffer` when multi-pass active, else `gGbufferIn`) into LDS!
     for (uint loadIdx = groupIndex; loadIdx < 144u; loadIdx += 64u)
     {
         int lx = int(loadIdx % 12u);
         int ly = int(loadIdx / 12u);
         int gx = clamp(baseX + lx, 0, int(width) - 1);
         int gy = clamp(baseY + ly, 0, int(height) - 1);
-        GpuAaaaGbufferSample s = gGbufferIn[uint(gy) * width + uint(gx)];
-        sTileRadDepth[loadIdx] = s.radianceAndDepth;
+        uint gIdx = uint(gy) * width + uint(gx);
+        GpuAaaaGbufferSample s = gGbufferIn[gIdx];
+        float3 srcRad = atrousActive ? gAtrousBuffer[gIdx].xyz : s.radianceAndDepth.xyz;
+        sTileRadDepth[loadIdx] = float4(srcRad, s.radianceAndDepth.w);
         sTileNormRough[loadIdx] = s.normalAndRoughness;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -2388,6 +2593,10 @@ void csAaaaSvgfTemporalAndCinematicPost(
     float3 centerNorm = centerNR.xyz;
     float centerRough = centerNR.w;
     float centerLuma = dot(centerRad, float3(0.2126, 0.7152, 0.0722));
+    float centerStd = atrousActive ? gAtrousBuffer[idx].w : 0.25;
+    float phiL = atrousActive
+        ? (lerp(1.25, 3.8, centerRough) * max(centerStd, 0.025) + 0.02)
+        : lerp(1.4, 5.2, centerRough);
 
     float sumW = 0.0;
     float3 sumHdr = float3(0.0, 0.0, 0.0);
@@ -2405,18 +2614,21 @@ void csAaaaSvgfTemporalAndCinematicPost(
     float focusDist = max(0.1, u.postParams1.x);
     float cocScale = max(0.0, u.postParams1.y);
     float centerCoc = clamp(abs(centerDepth - focusDist) / focusDist * cocScale, 0.0, 4.0);
+    float sharpMirrorSuppress = smoothstep(0.032, 0.095, centerRough);
 
     for (int dy = -2; dy <= 2; ++dy)
     {
+        float wy = b3SplineWeight(dy);
         for (int dx = -2; dx <= 2; ++dx)
         {
+            float wx = b3SplineWeight(dx);
             uint qLds = uint((cy + dy) * 12 + (cx + dx));
             float4 qRD = sTileRadDepth[qLds];
             float4 qNR = sTileNormRough[qLds];
             float3 qRad = qRD.xyz;
             float qDepth = qRD.w;
 
-            if (abs(dx) <= 1 && abs(dy) <= 1)
+            if (!atrousActive && abs(dx) <= 1 && abs(dy) <= 1)
             {
                 float3 qYcc = rgbToYCoCgPost(qRad);
                 m1Ycc += qYcc;
@@ -2429,10 +2641,12 @@ void csAaaaSvgfTemporalAndCinematicPost(
             if (dx <= 0 && dy >= 0) { kuwMean[2] += qRad; kuwSq[2] += qRad * qRad; kuwCnt[2] += 1.0; }
             if (dx >= 0 && dy >= 0) { kuwMean[3] += qRad; kuwSq[3] += qRad * qRad; kuwCnt[3] += 1.0; }
 
+            // Karis-weighted soft-knee bloom core (prevents single-pixel specular firefly spikes!)
             float qLuma = dot(qRad, float3(0.2126, 0.7152, 0.0722));
-            if (qLuma > 1.1)
+            if (qLuma > 1.05)
             {
-                bloomAccum += qRad * ((qLuma - 1.1) / qLuma);
+                float karisW = ((qLuma - 1.05) / qLuma) / (1.0 + qLuma * 0.14);
+                bloomAccum += qRad * karisW;
             }
 
             float dist2 = float(dx * dx + dy * dy);
@@ -2442,11 +2656,9 @@ void csAaaaSvgfTemporalAndCinematicPost(
                 dofWeightSum += 1.0;
             }
 
-            float sharpMirrorSuppress = smoothstep(0.032, 0.095, centerRough);
-            float spatialFalloff = lerp(0.55, 0.20, centerRough);
-            float kSpatial = (dx == 0 && dy == 0) ? 1.0 : (exp(-dist2 * spatialFalloff) * sharpMirrorSuppress);
-            float wN = (centerFull.worldPosAndHit.w > 0.5) ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 24.0) : 1.0;
-            float wZ = exp(-abs(centerDepth - qDepth) / max(0.08 * centerDepth, 0.05));
+            float kSpatial = (dx == 0 && dy == 0) ? (wx * wy) : (wx * wy * sharpMirrorSuppress);
+            float wN = (centerFull.worldPosAndHit.w > 0.5) ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 28.0) : 1.0;
+            float wZ = exp(-abs(centerDepth - qDepth) / max(0.07 * centerDepth, 0.04));
             float lumaPhi = max(0.06, centerLuma * lerp(0.40, 1.25, centerRough) + 0.04);
             float wL = exp(-abs(centerLuma - qLuma) / lumaPhi);
             float w = kSpatial * wN * wZ * wL;
@@ -2457,7 +2669,7 @@ void csAaaaSvgfTemporalAndCinematicPost(
 
     float3 denoisedHdr = (sumW > 1e-5) ? (sumHdr / sumW) : centerRad;
 
-    // `ReBLUR` Virtual-Point & Surface Motion-Vector Temporal Reprojection (`gHistoryIn` -> `gHistoryOut`)!
+    // Screen-space object/skeletal/camera motion vector `motionPx` (+ fallback temporal pass if `!atrousActive`)!
     float3 resolvedHdr = denoisedHdr;
     float2 motionPx = float2(0.0, 0.0);
     float reprojectedDepth = length(centerFull.worldPosAndHit.xyz - u.cameraEyeFov.xyz);
@@ -2471,22 +2683,28 @@ void csAaaaSvgfTemporalAndCinematicPost(
             float2 prevPx = prevUv * float2(float(width), float(height)) - float2(0.5, 0.5);
             motionPx = float2(float(px), float(py)) - prevPx;
 
-            bool histValid = false;
-            float4 prevSample = sampleHistoryBilinear(prevPx, width, height, reprojectedDepth, histValid);
-            if (histValid)
+            if (!atrousActive)
             {
-                float3 mu = m1Ycc / 9.0;
-                float3 var = max(float3(0.0, 0.0, 0.0), m2Ycc / 9.0 - mu * mu);
-                float motionLen = length(motionPx);
-                float gamma = lerp(1.65, 1.15, clamp(motionLen * 0.08, 0.0, 1.0));
-                float3 sigma = sqrt(var) * gamma + float3(0.015, 0.015, 0.015);
-                float3 clampedPrev = ycocgToRgbPost(clamp(rgbToYCoCgPost(prevSample.xyz), mu - sigma, mu + sigma));
-                float blendAlpha = lerp(0.08, 0.18, clamp(motionLen * 0.06, 0.0, 1.0));
-                resolvedHdr = lerp(clampedPrev, denoisedHdr, blendAlpha);
+                bool histValid = false;
+                float4 prevSample = sampleHistoryBilinear(prevPx, width, height, reprojectedDepth, histValid);
+                if (histValid)
+                {
+                    float3 mu = m1Ycc / 9.0;
+                    float3 var = max(float3(0.0, 0.0, 0.0), m2Ycc / 9.0 - mu * mu);
+                    float motionLen = length(motionPx);
+                    float gamma = lerp(1.55, 1.00, clamp(motionLen * 0.12, 0.0, 1.0));
+                    float3 sigma = sqrt(var) * gamma + float3(0.015, 0.015, 0.015);
+                    float3 clampedPrev = ycocgToRgbPost(clamp(rgbToYCoCgPost(prevSample.xyz), mu - sigma, mu + sigma));
+                    float blendAlpha = lerp(0.09, 0.24, clamp(motionLen * 0.08, 0.0, 1.0));
+                    resolvedHdr = lerp(clampedPrev, denoisedHdr, blendAlpha);
+                }
             }
         }
     }
-    gHistoryOut[idx] = float4(resolvedHdr, reprojectedDepth);
+    if (!atrousActive)
+    {
+        gHistoryOut[idx] = float4(resolvedHdr, reprojectedDepth);
+    }
 
     int packedMode = int(round(u.postParams1.w));
     float tonemapMode = float(packedMode % 4);
@@ -2531,19 +2749,31 @@ void csAaaaSvgfTemporalAndCinematicPost(
         postHdr = lerp(postHdr, dofAccum / dofWeightSum, clamp(centerCoc * 0.25, 0.0, 0.85));
     }
 
+    // 5-Tap Denoised Object/Skeletal/Camera Velocity-Line Motion Blur!
     float motionBlurStr = u.postParams1.z;
     if (motionBlurStr > 0.01 && dot(motionPx, motionPx) > 0.25)
     {
-        float2 mbDir = clamp(motionPx * motionBlurStr, float2(-8.0, -8.0), float2(8.0, 8.0));
-        int mx0 = clamp(int(px) - int(round(mbDir.x * 0.5)), 0, int(width) - 1);
-        int my0 = clamp(int(py) - int(round(mbDir.y * 0.5)), 0, int(height) - 1);
-        int mx1 = clamp(int(px) + int(round(mbDir.x * 0.5)), 0, int(width) - 1);
-        int my1 = clamp(int(py) + int(round(mbDir.y * 0.5)), 0, int(height) - 1);
-        float3 mbTap = 0.5 * (
-            gGbufferIn[uint(my0) * width + uint(mx0)].radianceAndDepth.xyz +
-            gGbufferIn[uint(my1) * width + uint(mx1)].radianceAndDepth.xyz
-        );
-        postHdr = lerp(postHdr, mbTap, 0.35);
+        float2 mbDir = clamp(motionPx * motionBlurStr, float2(-12.0, -12.0), float2(12.0, 12.0));
+        float3 mbSum = postHdr;
+        float mbW = 1.0;
+        [unroll]
+        for (int ms = -2; ms <= 2; ++ms)
+        {
+            if (ms != 0)
+            {
+                float fracS = float(ms) * 0.25;
+                int mx = clamp(int(round(float(px) + mbDir.x * fracS)), 0, int(width) - 1);
+                int my = clamp(int(round(float(py) + mbDir.y * fracS)), 0, int(height) - 1);
+                uint mIdx = uint(my) * width + uint(mx);
+                float mDepth = gGbufferIn[mIdx].radianceAndDepth.w;
+                // Foreground/same-plane depth gate prevents background bleeding onto stationary foreground!
+                float depthGate = (mDepth <= centerDepth * 1.15 + 0.25) ? 0.65 : 0.15;
+                float3 tapRad = atrousActive ? gAtrousBuffer[mIdx].xyz : gGbufferIn[mIdx].radianceAndDepth.xyz;
+                mbSum += tapRad * depthGate;
+                mbW += depthGate;
+            }
+        }
+        postHdr = lerp(postHdr, mbSum / mbW, 0.55);
     }
 
     float caStrength = u.postParams0.y;
@@ -2555,12 +2785,50 @@ void csAaaaSvgfTemporalAndCinematicPost(
         int ry = clamp(int(round(float(py) + radial.y)), 0, int(height) - 1);
         int bx = clamp(int(round(float(px) - radial.x)), 0, int(width) - 1);
         int by = clamp(int(round(float(py) - radial.y)), 0, int(height) - 1);
-        postHdr.x = lerp(postHdr.x, gGbufferIn[uint(ry) * width + uint(rx)].radianceAndDepth.x, 0.45);
-        postHdr.z = lerp(postHdr.z, gGbufferIn[uint(by) * width + uint(bx)].radianceAndDepth.z, 0.45);
+        uint rIdx = uint(ry) * width + uint(rx);
+        uint bIdx = uint(by) * width + uint(bx);
+        float rCh = atrousActive ? gAtrousBuffer[rIdx].x : gGbufferIn[rIdx].radianceAndDepth.x;
+        float bCh = atrousActive ? gAtrousBuffer[bIdx].z : gGbufferIn[bIdx].radianceAndDepth.z;
+        postHdr.x = lerp(postHdr.x, rCh, 0.45);
+        postHdr.z = lerp(postHdr.z, bCh, 0.45);
     }
 
+    // Multi-Scale Karis-Weighted Cinematic Bloom (inner `5×5` + wide `6 px` & `14 px` octagonal halo rings!)
     float bloomInt = max(0.0, u.postParams0.x);
-    postHdr += (bloomAccum / 25.0) * bloomInt;
+    if (bloomInt > 0.0005)
+    {
+        float3 totalBloom = bloomAccum / 25.0;
+        if (atrousActive)
+        {
+            static const int2 kHaloDirs[8] = {
+                int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+                int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)
+            };
+            float3 wideBloom = float3(0.0, 0.0, 0.0);
+            [unroll]
+            for (int hi = 0; hi < 8; ++hi)
+            {
+                int2 d1 = kHaloDirs[hi] * ((hi < 4) ? 6 : 4);
+                int2 d2 = kHaloDirs[hi] * ((hi < 4) ? 14 : 10);
+                uint idx1 = uint(clamp(int(py) + d1.y, 0, int(height) - 1)) * width + uint(clamp(int(px) + d1.x, 0, int(width) - 1));
+                uint idx2 = uint(clamp(int(py) + d2.y, 0, int(height) - 1)) * width + uint(clamp(int(px) + d2.x, 0, int(width) - 1));
+                float3 b1 = gAtrousBuffer[idx1].xyz;
+                float3 b2 = gAtrousBuffer[idx2].xyz;
+                float l1 = dot(b1, float3(0.2126, 0.7152, 0.0722));
+                float l2 = dot(b2, float3(0.2126, 0.7152, 0.0722));
+                if (l1 > 1.05)
+                {
+                    wideBloom += b1 * (((l1 - 1.05) / l1) / (1.0 + l1 * 0.14)) * 0.70;
+                }
+                if (l2 > 1.05)
+                {
+                    wideBloom += b2 * (((l2 - 1.05) / l2) / (1.0 + l2 * 0.14)) * 0.35;
+                }
+            }
+            totalBloom = totalBloom * 0.55 + (wideBloom / 8.0) * 0.45;
+        }
+        postHdr += totalBloom * bloomInt;
+    }
 
     float4 expState = gExposureState[0];
     float activeEv = ((flags & 16u) != 0u && expState.z > 0.5) ? expState.x : u.cameraRightExposure.w;

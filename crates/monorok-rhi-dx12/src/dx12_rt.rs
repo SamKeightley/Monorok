@@ -132,7 +132,7 @@ const _: () = {
 };
 
 impl Dx12HardwareRuntime {
-    fn create_dxr_buffer(
+    pub(crate) fn create_dxr_buffer(
         &self,
         heap_type: u32,
         size_bytes: u64,

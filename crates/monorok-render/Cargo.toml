@@ -11,12 +11,21 @@ default = ["tier-lite", "tier-modern", "tier-high-end"]
 tier-lite = []
 tier-modern = ["tier-lite"]
 tier-high-end = ["tier-modern"]
+shaders = ["dep:monorok-shader"]
+backend-vulkan = ["dep:monorok-rhi-vk"]
+backend-dx12 = ["dep:monorok-rhi-dx12"]
 
 [dependencies]
+monorok-math = { workspace = true }
 monorok-core = { workspace = true }
+monorok-2d = { workspace = true }
 monorok-ecs = { workspace = true }
+monorok-scene = { workspace = true }
 monorok-rhi = { workspace = true }
 monorok-ui = { workspace = true }
+monorok-shader = { workspace = true, optional = true }
+monorok-rhi-vk = { workspace = true, optional = true }
+monorok-rhi-dx12 = { workspace = true, optional = true }
 
 [lints]
 workspace = true

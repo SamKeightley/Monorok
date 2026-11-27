@@ -6,16 +6,16 @@
 mod vk_aaaa;
 #[cfg(target_os = "windows")]
 mod vk_common;
-mod vk_hal;
 #[cfg(target_os = "windows")]
-mod vk_persistent_rt;
+mod vk_gpu_skin_bc7;
+mod vk_hal;
 #[cfg(target_os = "windows")]
 mod vk_rt;
 
 pub use monorok_rhi::{
     pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp,
-    WeatherMode,
+    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
+    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, Visibility64Sample, WeatherMode,
 };
 #[cfg(target_os = "windows")]
 pub use vk_aaaa::{
@@ -23,8 +23,6 @@ pub use vk_aaaa::{
 };
 #[cfg(target_os = "windows")]
 pub use vk_common::{build_default_pbr_atlas_rgba8, PbrAtlasPacker};
-#[cfg(target_os = "windows")]
-pub use vk_persistent_rt::{GpuRtTexturedMaterial, VulkanPersistentRtScene};
 
 use std::sync::{Arc, Mutex};
 
@@ -66,16 +64,6 @@ pub struct GpuRtInstanceDesc {
     pub custom_index: u32,
 }
 
-/// Arbitrary triangle mesh asset (`POSITION`, smooth `NORMAL`, `TEXCOORD_0`, `INDICES`) uploaded
-/// into a dedicated hardware `VkAccelerationStructureKHR` `BLAS` (`REN-H05`, `REN-H06`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct GpuRtMeshAsset {
-    pub positions: Vec<[f32; 3]>,
-    pub normals: Vec<[f32; 3]>,
-    pub uvs: Vec<[f32; 2]>,
-    pub indices: Vec<u32>,
-}
-
 /// 48-byte `#[repr(C, align(16))]` metallic-roughness PBR material uploaded to RT Core shaders (`REN-H06`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,17 +74,6 @@ pub struct GpuRtMaterial {
     pub roughness: f32,
     pub checker_scale: f32,
     pub pad0: [f32; 2],
-}
-
-/// Multi-mesh hardware `TLAS` instance binding a [`GpuRtMeshAsset`] and [`GpuRtMaterial`] (`REN-H06`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GpuRtMeshInstance {
-    pub mesh_index: u32,
-    pub material_index: u32,
-    pub custom_id: u32,
-    pub cast_shadows: bool,
-    pub force_opaque: bool,
-    pub transform_3x4: [[f32; 4]; 3],
 }
 
 use monorok_core::TypedArena;
@@ -290,6 +267,75 @@ impl Vulkan13Device {
                     .map(|g| (g.vendor_id, g.device_id, g.driver_version))
             })
             .unwrap_or((0, 0, 0))
+    }
+
+    /// Validates uploading a multi-layer, multi-mip `VK_FORMAT_BC7_UNORM_BLOCK` (`4x` VRAM-compressed)
+    /// `2D_ARRAY` bindless PBR texture array into `DEVICE_LOCAL` VRAM (`AST-003`, `GPU-001`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if Vulkan hardware is disconnected or image creation fails.
+    #[cfg(target_os = "windows")]
+    pub fn validate_bc7_bindless_2d_array(
+        &mut self,
+        base_width: u32,
+        base_height: u32,
+        layers_mips: &[Vec<(u32, u32, Vec<u8>)>],
+    ) -> Result<u64, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        let guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let (img, mem, view, samp, bytes) = vk_gpu_skin_bc7::upload_bc7_mipmapped_2d_array(
+            &guard,
+            base_width,
+            base_height,
+            layers_mips,
+        )?;
+        // SAFETY: Destroys newly validated BC7 `2D_ARRAY` image, view, sampler, and device memory.
+        unsafe {
+            (guard.dev_fns.destroy_sampler)(guard.device, samp, std::ptr::null());
+            (guard.dev_fns.destroy_image_view)(guard.device, view, std::ptr::null());
+            (guard.dev_fns.destroy_image)(guard.device, img, std::ptr::null());
+            (guard.dev_fns.free_memory)(guard.device, mem, std::ptr::null());
+        }
+        Ok(bytes)
+    }
+
+    /// Executes `shaders/gpu_skinning.slang` (`csSkinVertices` + `csDownsampleHiZMip`) on live
+    /// Vulkan 1.3 hardware, returning `(skinned_blas_positions, downsampled_reverse_z_hiz)` (`ANIM-003`, `REN-005`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if Vulkan hardware is disconnected or PSO execution fails.
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_gpu_skinning_and_hiz_pass(
+        &mut self,
+        skin_spirv: &[u8],
+        hiz_spirv: &[u8],
+        bind_verts: &[GpuBindSkinVertex],
+        curr_bones: &[[[f32; 4]; 4]],
+        prev_bones: &[[[f32; 4]; 4]],
+        src_depths: &[f32],
+        src_w: u32,
+        src_h: u32,
+    ) -> Result<(Vec<[f32; 3]>, Vec<f32>), RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.timeline_semaphore += 1;
+        let guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        vk_gpu_skin_bc7::execute_gpu_skinning_and_hiz(
+            &guard,
+            skin_spirv,
+            hiz_spirv,
+            bind_verts,
+            curr_bones,
+            prev_bones,
+            src_depths,
+            src_w,
+            src_h,
+            self.timeline_semaphore,
+        )
     }
 
     /// Returns the hardware GPU timestamp tick delta recorded during the most recent compute dispatch (`PROF-002`).
@@ -548,54 +594,6 @@ impl Vulkan13Device {
         }
     }
 
-    /// Creates a [`VulkanPersistentRtScene`] uploading persistent static/deformable `BLAS`es, a
-    /// hardware-sampled `RGBA8` `VkImage` PBR texture atlas, and cached multi-pass compute PSOs (`GPU-011`).
-    ///
-    /// # Errors
-    /// Returns [`RhiError`] if hardware ray tracing is unavailable or shader/buffer creation fails.
-    #[cfg(target_os = "windows")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_persistent_rt_scene(
-        &mut self,
-        rt_spirv: &[u8],
-        rt_entry: &str,
-        post_spirv: &[u8],
-        post_entry: &str,
-        width: u32,
-        height: u32,
-        meshes: &[GpuRtMeshAsset],
-        deformable_flags: &[bool],
-        materials: &[GpuRtTexturedMaterial],
-        atlas_w: u32,
-        atlas_h: u32,
-        atlas_rgba8: &[u8],
-    ) -> Result<VulkanPersistentRtScene, RhiError> {
-        let Some(hw) = &self.hardware else {
-            return Err(RhiError::BackendInitFailed);
-        };
-        self.timeline_semaphore += 1;
-        self.breadcrumbs.record(
-            self.timeline_semaphore,
-            "CreatePersistentRtSceneAndPsoCache",
-            HardwareQueue::AsyncCompute,
-        );
-        VulkanPersistentRtScene::create(
-            Arc::clone(hw),
-            rt_spirv,
-            rt_entry,
-            post_spirv,
-            post_entry,
-            width,
-            height,
-            meshes,
-            deformable_flags,
-            materials,
-            atlas_w,
-            atlas_h,
-            atlas_rgba8,
-        )
-    }
-
     /// Executes `shaders/ui_msdf_composite.slang` on the physical Vulkan 1.3 GPU, compositing
     /// rounded UI quads and 3-channel MSDF vector glyphs directly onto `target_rgba8` (`UI-001`, `TXT-002`).
     ///
@@ -626,7 +624,7 @@ impl Vulkan13Device {
             "GpuUiAndMsdfCompositePass",
             HardwareQueue::Graphics,
         );
-        vk_persistent_rt::execute_gpu_ui_msdf_pass_impl(
+        vk_common::execute_gpu_ui_msdf_pass_impl(
             hw,
             spirv_bytes,
             entry_point,
@@ -1240,182 +1238,23 @@ mod tests {
                     &fs_view,
                     &[pyramid_mesh],
                     &[gold_mat],
-                    &[GpuRtMeshInstance {
-                        mesh_index: 0,
-                        material_index: 0,
-                        custom_id: 1,
-                        cast_shadows: true,
-                        force_opaque: true,
-                        transform_3x4: [
+                    &[GpuRtMeshInstance::stationary(
+                        0,
+                        0,
+                        1,
+                        [
                             [1.0, 0.0, 0.0, 0.0],
                             [0.0, 1.0, 0.0, 0.0],
                             [0.0, 0.0, 1.0, 0.0],
                         ],
-                    }],
+                    )],
                 )
                 .unwrap();
             assert_eq!(multi_rgba.len(), 32 * 18 * 4);
             assert!(multi_rgba[center_off] > multi_rgba[center_off + 2]);
-
-            // Persistent GPU RT Scene (`VulkanPersistentRtScene`): VkImage + VkSampler PBR atlas,
-            // deformable BLAS `ALLOW_UPDATE` refits, cached PSOs, and chained SVGF + YCoCg + AgX!
             if gpu.capabilities().mesh_shaders {
                 assert!(gpu.hardware_mesh_shader_dispatch_ready());
             }
-            let chain_rt_spv = compiler
-                .compile_file(
-                    &shaders_dir.join("solari_pbr_post_chain.slang"),
-                    Some(shaders_dir),
-                    "csSolariPersistentPbrRt",
-                    ShaderStage::Compute,
-                    ShaderTarget::Spirv1_5,
-                )
-                .unwrap();
-            let chain_post_spv = compiler
-                .compile_file(
-                    &shaders_dir.join("solari_pbr_post_chain.slang"),
-                    Some(shaders_dir),
-                    "csChainedSvgfAndAgxPost",
-                    ShaderStage::Compute,
-                    ShaderTarget::Spirv1_5,
-                )
-                .unwrap();
-            let (atlas_w, atlas_h, mut atlas_rgba8) = build_default_pbr_atlas_rgba8();
-            // Carve a transparent alpha-cutout grate window (`alpha = 0`) across the center of Tile 0 `(8..24, 8..24)`.
-            for y in 8..24u32 {
-                for x in 8..24u32 {
-                    atlas_rgba8[((y * atlas_w + x) as usize) * 4 + 3] = 0;
-                }
-            }
-            let deformable_prism = GpuRtMeshAsset {
-                positions: vec![
-                    [-1.3, 0.0, 1.3],
-                    [1.3, 0.0, 1.3],
-                    [1.3, 0.0, -1.3],
-                    [-1.3, 0.0, -1.3],
-                    [0.0, 2.0, 0.0],
-                ],
-                normals: vec![
-                    [-0.5, 0.7, 0.5],
-                    [0.5, 0.7, 0.5],
-                    [0.5, 0.7, -0.5],
-                    [-0.5, 0.7, -0.5],
-                    [0.0, 1.0, 0.0],
-                ],
-                uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.5, 0.5]],
-                indices: vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4],
-            };
-            let cutout_quad = GpuRtMeshAsset {
-                positions: vec![
-                    [-1.2, -0.2, 2.2],
-                    [1.2, -0.2, 2.2],
-                    [1.2, 2.2, 2.2],
-                    [-1.2, 2.2, 2.2],
-                ],
-                normals: vec![[0.0, 0.0, 1.0]; 4],
-                uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
-                indices: vec![0, 1, 2, 0, 2, 3],
-            };
-            let tex_mat = GpuRtTexturedMaterial {
-                base_color: [1.0, 0.84, 0.42, 1.0],
-                emissive: [0.06, 0.04, 0.01],
-                metallic: 0.75,
-                roughness: 0.28,
-                uv_scale: 2.0,
-                albedo_tile: 3,
-                normal_tile: 1,
-                mr_tile: 2,
-                alpha_cutoff: 0.0,
-                pad0: [0; 2],
-            };
-            let cutout_mat = GpuRtTexturedMaterial {
-                base_color: [0.1, 0.2, 1.0, 1.0],
-                emissive: [0.0, 0.0, 0.0],
-                metallic: 0.0,
-                roughness: 0.8,
-                uv_scale: 1.0,
-                albedo_tile: 0,
-                normal_tile: 1,
-                mr_tile: 2,
-                alpha_cutoff: 0.5,
-                pad0: [0; 2],
-            };
-            let mut persistent_scene = gpu
-                .create_persistent_rt_scene(
-                    &chain_rt_spv.bytecode,
-                    "csSolariPersistentPbrRt",
-                    &chain_post_spv.bytecode,
-                    "csChainedSvgfAndAgxPost",
-                    32,
-                    18,
-                    &[deformable_prism, cutout_quad],
-                    &[true, false],
-                    &[tex_mat, cutout_mat],
-                    atlas_w,
-                    atlas_h,
-                    &atlas_rgba8,
-                )
-                .unwrap();
-            assert_eq!(persistent_scene.persistent_blas_count(), 2);
-            let inst_arr = [
-                GpuRtMeshInstance {
-                    mesh_index: 0,
-                    material_index: 0,
-                    custom_id: 1,
-                    cast_shadows: true,
-                    force_opaque: true,
-                    transform_3x4: [
-                        [1.0, 0.0, 0.0, 0.0],
-                        [0.0, 1.0, 0.0, 0.0],
-                        [0.0, 0.0, 1.0, 0.0],
-                    ],
-                },
-                GpuRtMeshInstance {
-                    mesh_index: 1,
-                    material_index: 1,
-                    custom_id: 2,
-                    cast_shadows: true,
-                    force_opaque: false,
-                    transform_3x4: [
-                        [1.0, 0.0, 0.0, 0.0],
-                        [0.0, 1.0, 0.0, 0.0],
-                        [0.0, 0.0, 1.0, 0.0],
-                    ],
-                },
-            ];
-            let frame0 = persistent_scene
-                .render_chained_frame(&fs_view, &inst_arr)
-                .unwrap();
-            assert_eq!(frame0.len(), 32 * 18 * 4);
-            // Center ray passes straight through the blue `alpha = 0` cutout quad (`z = 2.2`) to hit warm gold (`R > B`)!
-            assert!(frame0[center_off] > frame0[center_off + 2]);
-
-            // Refit deformable BLAS in place (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`) & render temporal frame 1!
-            let refits = persistent_scene
-                .refit_deformable_blas(
-                    0,
-                    &[
-                        [-1.4, 0.0, 1.4],
-                        [1.4, 0.0, 1.4],
-                        [1.4, 0.0, -1.4],
-                        [-1.4, 0.0, -1.4],
-                        [0.0, 2.4, 0.0],
-                    ],
-                    &[
-                        [-0.5, 0.7, 0.5],
-                        [0.5, 0.7, 0.5],
-                        [0.5, 0.7, -0.5],
-                        [-0.5, 0.7, -0.5],
-                        [0.0, 1.0, 0.0],
-                    ],
-                )
-                .unwrap();
-            assert_eq!(refits, 1);
-            let frame1 = persistent_scene
-                .render_chained_frame(&fs_view, &inst_arr)
-                .unwrap();
-            assert_eq!(frame1.len(), 32 * 18 * 4);
-            assert_eq!(persistent_scene.frames_rendered(), 2);
         }
     }
 
@@ -1584,6 +1423,15 @@ mod tests {
                         ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
+                let aaaa_atrous = compiler
+                    .compile_file(
+                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        Some(&shaders_dir),
+                        "csAaaaSvgfAtrousWavelet",
+                        ShaderStage::Compute,
+                        ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
                 let aaaa_post = compiler
                     .compile_file(
                         &shaders_dir.join("aaaa_pbr_gi_post.slang"),
@@ -1632,6 +1480,12 @@ mod tests {
                     uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                     indices: vec![0, 1, 2, 0, 2, 3],
                 };
+                let deform_prism = GpuRtMeshAsset {
+                    positions: vec![[-1.0, 0.1, 0.8], [1.0, 0.1, 0.8], [0.0, 1.8, 0.0]],
+                    normals: vec![[0.0, 0.5, 0.866]; 3],
+                    uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+                    indices: vec![0, 1, 2],
+                };
                 let clearcoat_gold = GpuAaaaMaterial {
                     base_color: [0.95, 0.78, 0.32, 1.0],
                     emissive_metallic: [0.02, 0.01, 0.0, 0.85],
@@ -1657,6 +1511,8 @@ mod tests {
                         hist_build_entry: "csBuildLuminanceHistogram",
                         hist_resolve_spirv: &aaaa_hist_resolve.bytecode,
                         hist_resolve_entry: "csResolveLuminanceHistogram",
+                        atrous_spirv: Some(&aaaa_atrous.bytecode),
+                        atrous_entry: "csAaaaSvgfAtrousWavelet",
                         post_spirv: &aaaa_post.bytecode,
                         post_entry: "csAaaaSvgfTemporalAndCinematicPost",
                         ui_bin_spirv: &aaaa_ui_bin.bytecode,
@@ -1665,9 +1521,9 @@ mod tests {
                         ui_entry: "csCompositeUiSpritesAndMsdf",
                         width: sc_w,
                         height: sc_h,
-                        meshes: &[floor_mesh],
-                        deformable_flags: &[false],
-                        opaque_flags: &[true],
+                        meshes: &[floor_mesh, deform_prism],
+                        deformable_flags: &[false, true],
+                        opaque_flags: &[true, true],
                         materials: &[clearcoat_gold],
                         pbr_atlas_w: pbr_w,
                         pbr_atlas_h: pbr_h,
@@ -1754,18 +1610,35 @@ mod tests {
                     1.0,
                     sprite_tile as f32, // mode = 1.0 (textured sprite), tile = sprite_tile
                 ];
-                let aaaa_inst = [GpuRtMeshInstance {
-                    mesh_index: 0,
-                    material_index: 0,
-                    custom_id: 1,
-                    cast_shadows: true,
-                    force_opaque: true,
-                    transform_3x4: [
-                        [1.0, 0.0, 0.0, 0.0],
-                        [0.0, 1.0, 0.0, 0.0],
-                        [0.0, 0.0, 1.0, 0.0],
-                    ],
-                }];
+                let aaaa_inst = [
+                    GpuRtMeshInstance::stationary(
+                        0,
+                        0,
+                        1,
+                        [
+                            [1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                        ],
+                    ),
+                    GpuRtMeshInstance {
+                        mesh_index: 1,
+                        material_index: 0,
+                        custom_id: 2,
+                        cast_shadows: true,
+                        force_opaque: true,
+                        transform_3x4: [
+                            [1.0, 0.0, 0.0, 0.25],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                        ],
+                        prev_transform_3x4: [
+                            [1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                        ],
+                    },
+                ];
 
                 // Frame 0: Zero-copy present (`readback_rgba: false` -> `Ok(None)`, zero CPU pixel copy!).
                 let zero_copy_res = aaaa_pipe
@@ -1786,7 +1659,18 @@ mod tests {
                 assert!(zero_copy_res.is_none());
                 assert_eq!(aaaa_pipe.zero_copy_presents(), 1);
 
-                // Frame 1: Temporal ReSTIR GI + Cascaded SHARC + 16×16 Tiled UI + screenshot readback!
+                // Dual-skinned deformable BLAS refit with previous-frame vertex positions!
+                let refits = aaaa_pipe
+                    .refit_deformable_blas_with_prev(
+                        1,
+                        &[[-1.0, 0.1, 0.8], [1.0, 0.1, 0.8], [0.15, 2.0, 0.0]],
+                        &[[-1.0, 0.1, 0.8], [1.0, 0.1, 0.8], [0.0, 1.8, 0.0]],
+                        &[[0.0, 0.5, 0.866]; 3],
+                    )
+                    .unwrap();
+                assert_eq!(refits, 1);
+
+                // Frame 1: Temporal-First + Multi-Pass À-Trous SVGF + ReSTIR GI + 16×16 Tiled UI + readback!
                 let readback_rgba = aaaa_pipe
                     .render_frame(&AaaaFrameDesc {
                         uniforms: &aaaa_uni,
@@ -1866,6 +1750,105 @@ mod tests {
                 assert!(weather_rgba[ov_off] > 200 && weather_rgba[ov_off + 2] > 180);
                 assert!(weather_rgba[ov_off + 1] < 60);
                 assert_eq!(aaaa_pipe.frames_rendered(), 3);
+
+                // Frame 3: Fast in-place `resize_attachments(96, 54)` without rebuilding BLASes, atlases, or PSOs!
+                aaaa_pipe.resize_attachments(96, 54).unwrap();
+                assert_eq!(aaaa_pipe.extent(), (96, 54));
+                assert_eq!(aaaa_pipe.resizes_executed(), 1);
+                let mut resized_uni = aaaa_uni;
+                resized_uni.counts_and_flags[0] = 96;
+                resized_uni.counts_and_flags[1] = 54;
+                resized_uni.counts_and_flags[3] |= GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
+                let resized_rgba = aaaa_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &resized_uni,
+                        instances: &aaaa_inst,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: true,
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(resized_rgba.len(), 96 * 54 * 4);
+                assert_eq!(aaaa_pipe.frames_rendered(), 4);
+
+                // Frame 4: Validate hardware `BC7_UNORM_BLOCK` `2D_ARRAY` bindless upload + GPU compute skinning & Reverse-Z Hi-Z!
+                let bc7_layers = vec![
+                    vec![(8, 8, vec![0xAAu8; 64]), (4, 4, vec![0x55u8; 16])],
+                    vec![(8, 8, vec![0xCCu8; 64]), (4, 4, vec![0x33u8; 16])],
+                ];
+                let bc7_vram = gpu
+                    .validate_bc7_bindless_2d_array(8, 8, &bc7_layers)
+                    .unwrap();
+                assert!(bc7_vram > 0);
+
+                let skin_slang = shaders_dir.join("gpu_skinning.slang");
+                let skin_spv = compiler
+                    .compile_file(
+                        &skin_slang,
+                        Some(&shaders_dir),
+                        "csSkinVertices",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let hiz_spv = compiler
+                    .compile_file(
+                        &skin_slang,
+                        Some(&shaders_dir),
+                        "csDownsampleHiZMip",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let bind_v = [GpuBindSkinVertex {
+                    position: [1.0, 2.0, 3.0],
+                    u: 0.5,
+                    normal: [0.0, 1.0, 0.0],
+                    v: 0.5,
+                    bone_indices: [0, 0, 0, 0],
+                    bone_weights: [1.0, 0.0, 0.0, 0.0],
+                }];
+                let bone_curr = [[
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [4.0, -1.0, 2.0, 1.0],
+                ]];
+                let bone_prev = [[
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ]];
+                let rev_z_src = [
+                    0.9, 0.7, 0.8, 0.6, 0.5, 0.25, 0.95, 0.4, 0.8, 0.6, 0.3, 0.12, 0.7, 0.5, 0.4,
+                    0.9,
+                ];
+                let (skinned_pos, hiz_mip) = gpu
+                    .execute_gpu_skinning_and_hiz_pass(
+                        &skin_spv.bytecode,
+                        &hiz_spv.bytecode,
+                        &bind_v,
+                        &bone_curr,
+                        &bone_prev,
+                        &rev_z_src,
+                        4,
+                        4,
+                    )
+                    .unwrap();
+                assert!((skinned_pos[0][0] - 5.0).abs() < 1e-4);
+                assert!((skinned_pos[0][1] - 1.0).abs() < 1e-4);
+                assert!((skinned_pos[0][2] - 5.0).abs() < 1e-4);
+                assert_eq!(hiz_mip.len(), 4);
+                assert!((hiz_mip[0] - 0.25).abs() < 1e-5);
+                assert!((hiz_mip[3] - 0.12).abs() < 1e-5);
             }
         }
     }
