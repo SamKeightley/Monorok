@@ -112,6 +112,14 @@ fn cmd_bench() -> ExitCode {
         "  SCR-010 Luau VM tick dispatch    : {:8.2} us",
         rep.luau_tick_call_us
     );
+    println!(
+        "  PHY-002 100-body 6-DOF step CPU  : {:8.2} us  (fat-AABB BVH + flat-slice islands)",
+        rep.physics_100_bodies_step_us
+    );
+    println!(
+        "  PHY-006 1,000 BVH raycasts CPU   : {:8.2} us",
+        rep.bvh_1000_raycasts_us
+    );
     ExitCode::SUCCESS
 }
 

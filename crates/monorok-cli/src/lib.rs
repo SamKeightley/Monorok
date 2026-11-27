@@ -15,10 +15,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use monorok::prelude::*;
-use monorok_assets::{
-    build_meshlets, cook_jpeg_to_mipmapped_bc7_mrk, cook_png_to_mipmapped_bc7_mrk,
-    decode_ogg_audio, decode_wav_pcm16, extract_glb_mesh, pack_meshlet_set_binary,
-    pack_mrk_container, AssetKind, CookManifest, MrkPackBuilder,
+use monorok_assets::{build_meshlets, pack_mrk_container, AssetKind, CookManifest, MrkPackBuilder};
+use monorok_codecs::{
+    cook_jpeg_to_mipmapped_bc7_mrk, cook_png_to_mipmapped_bc7_mrk, decode_ogg_audio,
+    decode_wav_pcm16, extract_glb_mesh, pack_meshlet_set_binary,
 };
 use monorok_input::{
     ActionId, ActionKind, ActionMap, InputSource, KeyCode, MouseButton, RawInputState,
@@ -780,6 +780,10 @@ pub struct BudgetBenchmarkReport {
     pub frame_graph_100_passes_us: f64,
     /// Single Luau `on_fixed_update` call + ECS translation in microseconds (`SCR-010`).
     pub luau_tick_call_us: f64,
+    /// 100-body 6-DOF `PhysicsWorld` step (incremental fat-AABB BVH + flat-slice island solver) in microseconds (`PHY-002`).
+    pub physics_100_bodies_step_us: f64,
+    /// 1,000 `PhysicsWorld` BVH-accelerated oriented raycasts in microseconds (`PHY-006`).
+    pub bvh_1000_raycasts_us: f64,
 }
 
 struct EmptyBenchGame;
@@ -892,11 +896,55 @@ pub fn run_budget_benchmarks() -> BudgetBenchmarkReport {
     }
     let luau_tick_call_us = ((clock.elapsed_nanos() - scr_start) as f64 / 500.0) / 1_000.0;
 
+    let (physics_100_bodies_step_us, bvh_1000_raycasts_us) = bench_physics_and_raycasts(&clock);
+
     BudgetBenchmarkReport {
         empty_frame_us,
         frame_graph_100_passes_us,
         luau_tick_call_us,
+        physics_100_bodies_step_us,
+        bvh_1000_raycasts_us,
     }
+}
+
+fn bench_physics_and_raycasts(clock: &HardwareClock) -> (f64, f64) {
+    let mut phys = monorok::physics::PhysicsWorld::new();
+    phys.add_body(monorok::physics::RigidBodyDesc {
+        position: Vec3::new(0.0, -1.0, 0.0),
+        velocity: Vec3::ZERO,
+        half_extents: Vec3::new(60.0, 1.0, 60.0),
+        inv_mass: 0.0,
+        restitution: 0.15,
+        friction: 0.7,
+    });
+    for i in 0..99u32 {
+        let gx = ((i % 10) as f32) * 1.4 - 6.3;
+        let gz = ((i / 10) as f32) * 1.4 - 6.3;
+        let gy = 0.6 + ((i % 3) as f32) * 1.1;
+        phys.add_body(monorok::physics::RigidBodyDesc {
+            position: Vec3::new(gx, gy, gz),
+            velocity: Vec3::new(0.2, -0.5, -0.1),
+            half_extents: Vec3::splat(0.45),
+            inv_mass: 1.0,
+            restitution: 0.2,
+            friction: 0.6,
+        });
+    }
+    let _ = phys.step_deterministic(1.0 / 60.0);
+    let phy_start = clock.elapsed_nanos();
+    for _ in 0..20 {
+        let _ = std::hint::black_box(phys.step_deterministic(1.0 / 60.0));
+    }
+    let physics_100_bodies_step_us = ((clock.elapsed_nanos() - phy_start) as f64 / 20.0) / 1_000.0;
+
+    let ray_start = clock.elapsed_nanos();
+    for i in 0..1_000u32 {
+        let ox = ((i % 25) as f32) * 0.6 - 7.2;
+        let oz = ((i / 25) as f32) * 0.35 - 7.0;
+        let _ = std::hint::black_box(phys.cast_ray(Vec3::new(ox, 10.0, oz), Vec3::NEG_Y, 20.0));
+    }
+    let bvh_1000_raycasts_us = ((clock.elapsed_nanos() - ray_start) as f64) / 1_000.0;
+    (physics_100_bodies_step_us, bvh_1000_raycasts_us)
 }
 
 #[cfg(test)]
@@ -925,7 +973,7 @@ mod tests {
         // Also verify `.glb` meshlet cooking and `.png` mipmapped BC7 cooking (`AST-001`, `AST-003`).
         let art_src = temp.join("art");
         fs::create_dir_all(&art_src).unwrap();
-        let glb_bytes = monorok_assets::encode_glb_mesh(&monorok_assets::ExtractedGlbMesh {
+        let glb_bytes = monorok_codecs::encode_glb_mesh(&monorok_codecs::ExtractedGlbMesh {
             positions: vec![
                 Vec3::new(0.0, 0.0, 0.0),
                 Vec3::new(1.0, 0.0, 0.0),
@@ -938,7 +986,7 @@ mod tests {
             indices: vec![0, 1, 2],
         });
         fs::write(art_src.join("arch.glb"), &glb_bytes).unwrap();
-        let png_bytes = monorok_assets::encode_rgba8_to_png(8, 8, &[200u8; 8 * 8 * 4]).unwrap();
+        let png_bytes = monorok_codecs::encode_rgba8_to_png(8, 8, &[200u8; 8 * 8 * 4]).unwrap();
         fs::write(art_src.join("albedo.png"), &png_bytes).unwrap();
 
         let c_art = cook_directory(&art_src, &cooked_out, &mut manifest).unwrap();
@@ -950,6 +998,8 @@ mod tests {
         let bench = run_budget_benchmarks();
         assert!(bench.empty_frame_us >= 0.0);
         assert!(bench.frame_graph_100_passes_us >= 0.0);
+        assert!(bench.physics_100_bodies_step_us > 0.0);
+        assert!(bench.bvh_1000_raycasts_us > 0.0);
 
         let studio_frames = run_studio_window(None, false, Some(2)).unwrap();
         assert_eq!(studio_frames, 2);
@@ -975,5 +1025,125 @@ mod tests {
         assert!(mig_out.join("MIGRATION_REPORT.md").is_file());
         assert!(mig_out.join("src/migrated_plugin.rs").is_file());
         let _ = fs::remove_dir_all(&bevy_tmp);
+    }
+
+    fn assert_only_workspace_deps(member: &str, cargo_toml: &str) {
+        let mut in_deps = false;
+        for raw in cargo_toml.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.starts_with('[') {
+                in_deps = line.ends_with("dependencies]");
+                continue;
+            }
+            if in_deps && line.contains('=') {
+                assert!(
+                    line.contains("workspace = true") || line.contains("path ="),
+                    "External dependency in {member}/Cargo.toml: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_enforces_28_crates_safety_boundaries_zero_external_deps_and_ts_sync() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let root_toml = fs::read_to_string(repo_root.join("Cargo.toml")).unwrap();
+
+        let safe_crates = [
+            "crates/monorok-math",
+            "crates/monorok-core",
+            "crates/monorok-2d",
+            "crates/monorok-codecs",
+            "crates/monorok-ecs",
+            "crates/monorok-scene",
+            "crates/monorok-input",
+            "crates/monorok-physics",
+            "crates/monorok-ai",
+            "crates/monorok-audio",
+            "crates/monorok-assets",
+            "crates/monorok-shader",
+            "crates/monorok-anim",
+            "crates/monorok-ui",
+            "crates/monorok-script",
+            "crates/monorok-rhi",
+            "crates/monorok-render",
+            "crates/monorok-replay",
+            "crates/monorok-net",
+            "crates/monorok",
+            "crates/monorok-studio",
+            "crates/monorok-cli",
+            "examples",
+            "games/game-bastion",
+        ];
+        let hal_crates = [
+            "crates/monorok-rhi-dx12",
+            "crates/monorok-rhi-vk",
+            "crates/monorok-rhi-metal",
+            "crates/monorok-platform",
+        ];
+        assert_eq!(safe_crates.len() + hal_crates.len(), 28);
+
+        for member in safe_crates.iter().chain(hal_crates.iter()) {
+            assert!(
+                root_toml.contains(&format!("\"{member}\"")),
+                "Missing {member} in root Cargo.toml"
+            );
+            let cargo_toml = fs::read_to_string(repo_root.join(member).join("Cargo.toml")).unwrap();
+            assert_only_workspace_deps(member, &cargo_toml);
+        }
+
+        for member in safe_crates {
+            let entry = if member.starts_with("games/") {
+                repo_root.join(member).join("src/main.rs")
+            } else {
+                repo_root.join(member).join("src/lib.rs")
+            };
+            let src = fs::read_to_string(&entry).unwrap();
+            assert_eq!(
+                src.lines().next().map(str::trim),
+                Some("#![forbid(unsafe_code)]"),
+                "{member} must start with #![forbid(unsafe_code)]"
+            );
+        }
+
+        for member in hal_crates {
+            let entry = repo_root.join(member).join("src/lib.rs");
+            let src = fs::read_to_string(&entry).unwrap();
+            assert_eq!(
+                src.lines().next().map(str::trim),
+                Some("#![deny(unsafe_op_in_unsafe_fn)]"),
+                "{member} must start with #![deny(unsafe_op_in_unsafe_fn)]"
+            );
+            assert!(
+                src.contains("// SAFETY:"),
+                "{member} must document // SAFETY:"
+            );
+        }
+
+        let ts_repo_test =
+            fs::read_to_string(repo_root.join("src/engine/rustRepo.test.ts")).unwrap();
+        assert!(ts_repo_test.contains("assert.equal(allMembers.length, 28);"));
+        for member in safe_crates.iter().chain(hal_crates.iter()) {
+            assert!(
+                ts_repo_test.contains(&format!("'{member}'")),
+                "Missing '{member}' in src/engine/rustRepo.test.ts"
+            );
+        }
+        let ts_ws_gen =
+            fs::read_to_string(repo_root.join("src/engine/workspaceGenerator.ts")).unwrap();
+        for crate_name in [
+            "monorok-math",
+            "monorok-2d",
+            "monorok-codecs",
+            "monorok-examples",
+        ] {
+            assert!(
+                ts_ws_gen.contains(&format!("name: '{crate_name}'")),
+                "Missing '{crate_name}' in src/engine/workspaceGenerator.ts"
+            );
+        }
     }
 }

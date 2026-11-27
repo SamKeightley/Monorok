@@ -24,39 +24,60 @@
 #[cfg(feature = "audio")]
 pub mod audio_bridge;
 pub mod plugins;
-pub mod runtime_store;
+
+/// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
+pub mod runtime_store {
+    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    pub use monorok_render::{AaaaFrameOutcome, WindowedPersistentGpuCache};
+    #[cfg(feature = "animation")]
+    pub use monorok_scene::RuntimeSkinnedRig;
+    pub use monorok_scene::{
+        EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
+        RuntimeTextureAsset, SurfaceInteractionStamp,
+    };
+}
+
+/// Unified runtime `.mrk`/`.mrkpak` container and source codec re-exports (`AST-001`..`AST-009`).
+#[cfg(feature = "assets")]
+pub mod assets {
+    pub use monorok_assets::*;
+    #[cfg(feature = "codecs")]
+    pub use monorok_codecs::*;
+}
 
 #[cfg(feature = "audio")]
 pub use audio_bridge::{
     AudioClipBinding, AudioClipId, AudioHostQueue, LiveAudioBridge, LoopStreamCmd, OneShotAudioCmd,
     BUILTIN_AUDIO_CLIP_COUNT,
 };
+pub use monorok_2d as gfx2d;
 pub use monorok_core as core;
 pub use monorok_core::{ArtStyleMode, DisplayTonemap, WeatherMode};
 pub use monorok_ecs as ecs;
 pub use monorok_input as input;
+pub use monorok_math as math;
 pub use monorok_platform as platform;
+#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+pub use monorok_render::{AaaaFrameOutcome, WindowedPersistentGpuCache};
 pub use monorok_scene as scene;
+#[cfg(feature = "animation")]
+pub use monorok_scene::RuntimeSkinnedRig;
+pub use monorok_scene::{
+    EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
+    SceneEnvironment, SurfaceInteractionStamp,
+};
 pub use plugins::{
     AppBuilder, AppState, Plugin, RunIfInState, State, StateMachine, WindowHostControl,
-};
-#[cfg(feature = "animation")]
-pub use runtime_store::RuntimeSkinnedRig;
-#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
-pub use runtime_store::{AaaaFrameOutcome, WindowedPersistentGpuCache};
-pub use runtime_store::{
-    EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
-    SurfaceInteractionStamp,
 };
 
 #[cfg(feature = "ai")]
 pub use monorok_ai as ai;
 #[cfg(feature = "animation")]
 pub use monorok_anim as anim;
-#[cfg(feature = "assets")]
-pub use monorok_assets as assets;
 #[cfg(feature = "audio")]
 pub use monorok_audio as audio;
+#[cfg(feature = "codecs")]
+pub use monorok_codecs as codecs;
 #[cfg(feature = "net")]
 pub use monorok_net as net;
 #[cfg(feature = "physics")]
@@ -101,14 +122,14 @@ pub fn engine_shaders_dir() -> std::path::PathBuf {
 ///
 /// # Errors
 /// Returns an actionable error string if PNG encoding or disk creation fails.
-#[cfg(feature = "assets")]
+#[cfg(feature = "codecs")]
 pub fn save_screenshot_png(
     path: &std::path::Path,
     width: u32,
     height: u32,
     rgba8: &[u8],
 ) -> Result<(), String> {
-    let png = monorok_assets::encode_rgba8_to_png(width, height, rgba8)
+    let png = monorok_codecs::encode_rgba8_to_png(width, height, rgba8)
         .map_err(|e| format!("PNG encode failed: {e}"))?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -145,28 +166,32 @@ pub mod prelude {
     };
     #[cfg(feature = "audio")]
     pub use crate::{AudioClipBinding, AudioClipId, AudioHostQueue};
+    pub use monorok_2d::{
+        CameraCanvas2D, Canvas2D, Sprite, SpriteBatcher, TileFlipbook, TilemapLayer,
+        TilemapProjection,
+    };
     #[cfg(feature = "ai")]
     pub use monorok_ai::{
         AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, NavMesh,
         NavMeshBuildConfig,
     };
-    #[cfg(feature = "assets")]
-    pub use monorok_assets::ProceduralImage;
     #[cfg(feature = "audio")]
     pub use monorok_audio::{
         extract_portals_from_wall_aabbs, AcousticMaterial, AcousticPortal, AcousticPortalGraph,
         ReverbZone3D,
     };
-    pub use monorok_core::{
-        point_in_triangle_2d, segment_intersection_2d, world_to_screen_px, Camera2D, CameraRig3D,
-        CameraRigMode3D, Circle, Color, Ease, FixedClock, Handle, Mat4, Quat, Rect, StableId, Vec2,
-        Vec3, Vec4, ViewportRay,
-    };
+    #[cfg(feature = "codecs")]
+    pub use monorok_codecs::ProceduralImage;
+    pub use monorok_core::{FixedClock, Handle, StableId};
     pub use monorok_ecs::{
         ArchetypeFilter, ArchetypeMask, Entity, Event, Events, PointLight, Renderable, Resource,
         RigidBodyMode, ScheduleStage, SpotLight, Transform, Velocity, World,
     };
     pub use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, MouseButton};
+    pub use monorok_math::{
+        point_in_triangle_2d, segment_intersection_2d, world_to_screen_px, Camera2D, CameraRig3D,
+        CameraRigMode3D, Circle, Color, Ease, Mat4, Quat, Rect, Vec2, Vec3, Vec4, ViewportRay,
+    };
     #[cfg(feature = "physics")]
     pub use monorok_physics::{
         BodyHandle, ColliderShape, CollisionEvent, CollisionLayers, JointConstraint, LockedAxes,
@@ -174,86 +199,6 @@ pub mod prelude {
         Sensor, SpatialQueryFilter,
     };
     pub use monorok_scene::{Prefab, Scene, SceneId, SceneManager};
-    #[cfg(feature = "ui")]
-    pub use monorok_ui::{CameraCanvas2D, Canvas2D};
-}
-
-/// Complete AAAA camera, sunlight, physical volumetric atmosphere, live GPU weather, and cinematic
-/// post-processing environment applied automatically to `Engine::run_windowed` and `Engine::run_app_windowed` (`API-004`, `REN-M07`, `REN-M08`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct SceneEnvironment {
-    pub sun_direction: Vec3,
-    pub sun_color: Vec3,
-    pub sun_illuminance_lux: f32,
-    pub sky_intensity: f32,
-    pub camera_eye: Vec3,
-    pub camera_target: Vec3,
-    pub fov_y_degrees: f32,
-    pub volumetric_fog_density: f32,
-    pub fog_height_falloff: f32,
-    pub god_ray_intensity: f32,
-    pub weather_mode: WeatherMode,
-    pub weather_intensity: f32,
-    pub exposure_ev100: f32,
-    pub auto_exposure: bool,
-    pub enable_taa_jitter: bool,
-    pub enable_rt_reflections: bool,
-    pub enable_volumetric_god_rays: bool,
-    pub bloom_intensity: f32,
-    pub chromatic_aberration: f32,
-    pub vignette_intensity: f32,
-    pub film_grain: f32,
-    pub focus_distance_m: f32,
-    pub aperture_coc_scale: f32,
-    pub motion_blur_strength: f32,
-    pub fog_color: Option<Vec3>,
-    pub fog_start_m: f32,
-    pub fog_end_m: f32,
-    pub ambient_gi_boost: f32,
-    pub contrast: f32,
-    pub saturation: f32,
-    pub tonemap_mode: DisplayTonemap,
-    pub art_style: ArtStyleMode,
-}
-
-impl Default for SceneEnvironment {
-    fn default() -> Self {
-        Self {
-            sun_direction: Vec3::new(-0.4, -0.8, -0.4).normalize_or_zero(),
-            sun_color: Vec3::new(1.0, 0.95, 0.88),
-            sun_illuminance_lux: 100_000.0,
-            sky_intensity: 1.0,
-            camera_eye: Vec3::new(0.0, 2.0, 5.0),
-            camera_target: Vec3::ZERO,
-            fov_y_degrees: 60.0,
-            volumetric_fog_density: 0.0035,
-            fog_height_falloff: 0.08,
-            god_ray_intensity: 0.80,
-            weather_mode: WeatherMode::Clear,
-            weather_intensity: 0.0,
-            exposure_ev100: 0.35,
-            auto_exposure: true,
-            enable_taa_jitter: true,
-            enable_rt_reflections: true,
-            enable_volumetric_god_rays: true,
-            bloom_intensity: 0.22,
-            chromatic_aberration: 0.0012,
-            vignette_intensity: 0.24,
-            film_grain: 0.006,
-            focus_distance_m: 6.0,
-            aperture_coc_scale: 0.0,
-            motion_blur_strength: 0.30,
-            fog_color: None,
-            fog_start_m: 0.0,
-            fog_end_m: 0.0,
-            ambient_gi_boost: 0.0,
-            contrast: 1.0,
-            saturation: 1.0,
-            tonemap_mode: DisplayTonemap::AgxPunchy,
-            art_style: ArtStyleMode::Physical,
-        }
-    }
 }
 
 /// Borrow-free gameplay context passed to [`Game`] callbacks (`API-002`, `API-003`).
@@ -347,7 +292,7 @@ pub struct SpawnedGlbSceneHierarchy {
 #[cfg(all(feature = "assets", feature = "animation"))]
 #[must_use]
 pub fn convert_glb_skin_and_animations(
-    glb_scene: &monorok_assets::ExtractedGlbScene,
+    glb_scene: &crate::assets::ExtractedGlbScene,
 ) -> Option<(monorok_anim::Skeleton, Vec<monorok_anim::AnimationClip>)> {
     let skin = glb_scene.skins.first()?;
     let mut skel = monorok_anim::Skeleton::new();
@@ -397,7 +342,7 @@ pub fn convert_glb_skin_and_animations(
                     rotations: Vec::new(),
                 });
             match ch.path {
-                monorok_assets::GlbAnimPath::Translation => {
+                crate::assets::GlbAnimPath::Translation => {
                     for (&t, &v) in ch.timestamps.iter().zip(&ch.translations) {
                         track.translations.push(monorok_anim::Keyframe {
                             time_sec: t,
@@ -405,7 +350,7 @@ pub fn convert_glb_skin_and_animations(
                         });
                     }
                 }
-                monorok_assets::GlbAnimPath::Rotation => {
+                crate::assets::GlbAnimPath::Rotation => {
                     for (&t, &q) in ch.timestamps.iter().zip(&ch.rotations) {
                         track.rotations.push(monorok_anim::Keyframe {
                             time_sec: t,
@@ -413,7 +358,7 @@ pub fn convert_glb_skin_and_animations(
                         });
                     }
                 }
-                monorok_assets::GlbAnimPath::Scale => {}
+                crate::assets::GlbAnimPath::Scale => {}
             }
         }
         clip.tracks.extend(by_bone.into_values());
@@ -503,9 +448,9 @@ impl EngineContext {
         self.spawn_mesh_with_material(position, scale, mesh_id, mat_slot)
     }
 
-    /// Uploads a [`monorok_assets::ProceduralImage`] into the runtime texture atlas and returns its ID.
-    #[cfg(feature = "assets")]
-    pub fn register_image(&mut self, img: &monorok_assets::ProceduralImage) -> u32 {
+    /// Uploads a [`crate::assets::ProceduralImage`] into the runtime texture atlas and returns its ID.
+    #[cfg(feature = "codecs")]
+    pub fn register_image(&mut self, img: &monorok_codecs::ProceduralImage) -> u32 {
         self.assets
             .register_rgba8_texture(img.width, img.height, img.rgba8.clone())
     }
@@ -649,7 +594,7 @@ impl EngineContext {
         meshlet_asset_id: u32,
         scene: Option<&mut monorok_scene::Scene>,
     ) -> Result<SpawnedGlbBundle, monorok_assets::AssetError> {
-        let mesh = monorok_assets::extract_glb_mesh(glb_bytes)?;
+        let mesh = crate::assets::extract_glb_mesh(glb_bytes)?;
         let clusters = monorok_assets::build_meshlets(&mesh.positions, &mesh.indices)?;
         self.assets.insert_mesh(
             meshlet_asset_id,
@@ -710,7 +655,7 @@ impl EngineContext {
         base_meshlet_asset_id: u32,
         mut scene: Option<&mut monorok_scene::Scene>,
     ) -> Result<SpawnedGlbSceneHierarchy, monorok_assets::AssetError> {
-        let extracted = monorok_assets::extract_glb_scene(glb_bytes)?;
+        let extracted = crate::assets::extract_glb_scene(glb_bytes)?;
         let has_skin = !extracted.skins.is_empty();
         #[cfg(feature = "animation")]
         let converted_anim = convert_glb_skin_and_animations(&extracted);
@@ -1095,7 +1040,7 @@ impl EngineContext {
         &mut self,
         png_bytes: &[u8],
     ) -> Result<u32, monorok_assets::AssetError> {
-        let img = monorok_assets::decode_png_to_rgba8(png_bytes)?;
+        let img = crate::assets::decode_png_to_rgba8(png_bytes)?;
         Ok(self
             .assets
             .register_rgba8_texture(img.width, img.height, img.rgba))
@@ -1110,7 +1055,7 @@ impl EngineContext {
         &mut self,
         jpg_bytes: &[u8],
     ) -> Result<u32, monorok_assets::AssetError> {
-        let img = monorok_assets::decode_jpeg_to_rgba8(jpg_bytes)?;
+        let img = crate::assets::decode_jpeg_to_rgba8(jpg_bytes)?;
         Ok(self
             .assets
             .register_rgba8_texture(img.width, img.height, img.rgba))
@@ -1753,17 +1698,24 @@ impl<G: Game> WindowedHostSession for GameHostSession<G> {
         present_to_swapchain: bool,
         readback_rgba: bool,
     ) -> runtime_store::AaaaFrameOutcome {
+        #[cfg(feature = "ui")]
+        let (ui_opt, sb_opt, c2d_opt) = (
+            Some(&mut self.ctx.ui_tree),
+            Some(&mut self.ctx.sprite_batcher),
+            Some(&mut self.ctx.canvas_2d),
+        );
+        #[cfg(not(feature = "ui"))]
+        let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
+
         gpu_cache.render_aaaa_frame(
             vk_gpu,
             &mut self.ctx.assets,
             &self.ctx.world,
             &self.ctx.environment,
-            #[cfg(feature = "ui")]
-            Some(&mut self.ctx.ui_tree),
-            #[cfg(feature = "ui")]
-            Some(&mut self.ctx.sprite_batcher),
-            #[cfg(feature = "ui")]
-            Some(&mut self.ctx.canvas_2d),
+            ui_opt,
+            sb_opt,
+            c2d_opt,
+            self.clock.alpha(),
             width,
             height,
             elapsed_sec,
@@ -1889,17 +1841,24 @@ impl WindowedHostSession for AppHostSession<'_> {
         present_to_swapchain: bool,
         readback_rgba: bool,
     ) -> runtime_store::AaaaFrameOutcome {
+        #[cfg(feature = "ui")]
+        let (ui_opt, sb_opt, c2d_opt) = (
+            Some(&mut self.app.ui_tree),
+            Some(&mut self.app.sprite_batcher),
+            Some(&mut self.app.canvas_2d),
+        );
+        #[cfg(not(feature = "ui"))]
+        let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
+
         gpu_cache.render_aaaa_frame(
             vk_gpu,
             &mut self.app.assets,
             &self.app.world,
             &self.app.environment,
-            #[cfg(feature = "ui")]
-            Some(&mut self.app.ui_tree),
-            #[cfg(feature = "ui")]
-            Some(&mut self.app.sprite_batcher),
-            #[cfg(feature = "ui")]
-            Some(&mut self.app.canvas_2d),
+            ui_opt,
+            sb_opt,
+            c2d_opt,
+            1.0,
             width,
             height,
             elapsed_sec,
@@ -2203,7 +2162,7 @@ mod tests {
 
         #[cfg(feature = "assets")]
         {
-            let glb = monorok_assets::encode_glb_mesh(&monorok_assets::ExtractedGlbMesh {
+            let glb = crate::assets::encode_glb_mesh(&crate::assets::ExtractedGlbMesh {
                 positions: vec![
                     Vec3::new(0.0, 0.0, 0.0),
                     Vec3::new(1.0, 0.0, 0.0),
@@ -2233,8 +2192,8 @@ mod tests {
 
             #[cfg(feature = "animation")]
             {
-                let skinned_glb = monorok_assets::encode_glb_skinned_scene(
-                    &monorok_assets::ExtractedGlbMesh {
+                let skinned_glb = crate::assets::encode_glb_skinned_scene(
+                    &crate::assets::ExtractedGlbMesh {
                         positions: vec![
                             Vec3::new(0.0, 0.0, 0.0),
                             Vec3::new(1.0, 0.0, 0.0),
@@ -2246,7 +2205,7 @@ mod tests {
                         joint_weights: Vec::new(),
                         indices: vec![0, 1, 2],
                     },
-                    &monorok_assets::GlbPbrMaterial::default(),
+                    &crate::assets::GlbPbrMaterial::default(),
                 );
                 let hier = ctx
                     .spawn_glb_scene_hierarchy(
@@ -2259,15 +2218,13 @@ mod tests {
                 assert_eq!(hier.entities.len(), 3);
                 assert_eq!(hier.skeleton_joint_count, 2);
                 assert_eq!(hier.animation_clip_count, 1);
-                // Verify `spawn_glb_scene_hierarchy` automatically registered a live `RuntimeSkinnedRig`
-                // and stepping animations deforms the mesh and flags GPU `BLAS` refit!
                 assert_eq!(ctx.assets.skinned_rig_count(), 1);
                 assert_eq!(ctx.assets.step_all_skinned_rigs(0.25), 1);
             }
 
             #[cfg(feature = "ui")]
             {
-                let png = monorok_assets::encode_rgba8_to_png(4, 4, &[255u8; 64]).unwrap();
+                let png = crate::assets::encode_rgba8_to_png(4, 4, &[255u8; 64]).unwrap();
                 let tex_id = ctx.load_png_texture(&png).unwrap();
                 let mut tmap = monorok_ui::TilemapLayer::new(4, 4, 0, tex_id);
                 tmap.set_tile(1, 1, 1, 50);

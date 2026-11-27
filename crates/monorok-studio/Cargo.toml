@@ -12,8 +12,10 @@ workspace = true
 
 [dependencies]
 monorok-core.workspace = true
+monorok-2d.workspace = true
 monorok-ecs.workspace = true
 monorok-scene.workspace = true
 monorok-assets.workspace = true
+monorok-rhi.workspace = true
 monorok-render.workspace = true
 monorok-ui.workspace = true

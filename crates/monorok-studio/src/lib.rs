@@ -14,10 +14,12 @@ pub use viewport::{
 
 use std::path::Path;
 
+use monorok_2d::Canvas2D;
 use monorok_assets::{map_mrk_slice, AssetKind};
-use monorok_core::{MemoryBudgetTracker, Profiler, Quat, StableId, Vec2, Vec3};
+use monorok_core::{Color, MemoryBudgetTracker, Profiler, Quat, Rect, StableId, Vec2, Vec3};
 use monorok_ecs::{Entity, ReflectedFieldKind, World, WorldSnapshot};
 use monorok_render::FrameGraphReport;
+use monorok_rhi::Visibility64Sample;
 use monorok_scene::{serialize_scene_to_mrks, Scene, SceneError};
 use monorok_ui::{AccessRole, FlexDirection, UiNodeId, UiStyle, UiTree};
 
@@ -152,6 +154,188 @@ impl StudioEditor {
         let picked = self.camera.pick_scene_node(scene, uv, aspect_ratio, 0.75);
         self.sync_single_selection(picked);
         picked
+    }
+
+    /// Resolves `O(1)` GPU cursor selection directly from a `64`-bit [`Visibility64Sample`] ID buffer
+    /// (`instance_id -> Entity -> Scene node`), bypassing CPU scene raycasts (`REN-002`, `TOOL-003`).
+    pub fn select_by_gpu_visibility64(
+        &mut self,
+        scene: &Scene,
+        vis_buffer: &[Visibility64Sample],
+        buf_width: u32,
+        buf_height: u32,
+        cursor_px: (u32, u32),
+        instance_entities: &[Entity],
+    ) -> Option<u32> {
+        if buf_width == 0
+            || buf_height == 0
+            || cursor_px.0 >= buf_width
+            || cursor_px.1 >= buf_height
+        {
+            self.sync_single_selection(None);
+            return None;
+        }
+        let sample = vis_buffer
+            .get((cursor_px.1 * buf_width + cursor_px.0) as usize)
+            .copied()
+            .unwrap_or(Visibility64Sample::SKY_SENTINEL);
+        let Some((inst_id, _prim_id, _u, _v)) = sample.unpack() else {
+            self.sync_single_selection(None);
+            return None;
+        };
+        let Some(&entity) = instance_entities.get(inst_id as usize) else {
+            self.sync_single_selection(None);
+            return None;
+        };
+        let node_id = scene
+            .nodes()
+            .iter()
+            .skip(1)
+            .find(|n| n.active && n.entity == Some(entity))
+            .map(|n| n.id);
+        self.sync_single_selection(node_id);
+        node_id
+    }
+
+    /// Emits projected 3D viewport transform gizmos (`Translate` X/Y/Z arrows + XZ plane, `Rotate`
+    /// orbit ring, `Scale` stalks + handles) and a real-time `FrameGraph` / CPU flamebar profiler
+    /// HUD onto `canvas` (`TOOL-003`, `TOOL-005`).
+    #[allow(clippy::too_many_lines)]
+    pub fn emit_viewport_gizmo_and_profiler_hud(
+        &self,
+        scene: &Scene,
+        profiler: &Profiler,
+        fg_report: Option<&FrameGraphReport>,
+        viewport_w: f32,
+        viewport_h: f32,
+        canvas: &mut Canvas2D,
+    ) -> usize {
+        let vw = viewport_w.max(64.0);
+        let vh = viewport_h.max(64.0);
+        let aspect = vw / vh;
+        let mut primitives_drawn = 0usize;
+
+        if let Some(node_id) = self.selected_node {
+            if let Some(node) = scene.nodes().get(node_id as usize).filter(|n| n.active) {
+                let origin_w = node.world_transform.position;
+                if let Some(o_uv) = self.camera.project_world_to_uv(origin_w, aspect) {
+                    let o_px = Vec2::new(o_uv.x * vw, o_uv.y * vh);
+                    let handle_len = (self.camera.eye.distance(origin_w) * 0.14).clamp(0.5, 4.0);
+                    let axes = [
+                        (GizmoAxis::AxisX, Vec3::X, Color::RED),
+                        (GizmoAxis::AxisY, Vec3::Y, Color::GREEN),
+                        (GizmoAxis::AxisZ, Vec3::Z, Color::BLUE),
+                    ];
+                    for (ax_id, dir, base_col) in axes {
+                        if let Some(end_uv) = self
+                            .camera
+                            .project_world_to_uv(origin_w + dir * handle_len, aspect)
+                        {
+                            let end_px = Vec2::new(end_uv.x * vw, end_uv.y * vh);
+                            let col = if self.active_gizmo_axis == ax_id {
+                                Color::GOLD
+                            } else {
+                                base_col
+                            };
+                            let thick = if self.active_gizmo_axis == ax_id {
+                                4.0
+                            } else {
+                                2.5
+                            };
+                            canvas.line(o_px, end_px, thick, col);
+                            if self.gizmo_mode == GizmoMode::Scale {
+                                canvas
+                                    .rect(Rect::new(end_px.x - 4.0, end_px.y - 4.0, 8.0, 8.0), col);
+                            } else {
+                                canvas.circle(end_px, 4.0, col);
+                            }
+                            primitives_drawn += 2;
+                        }
+                    }
+                    if self.gizmo_mode == GizmoMode::Rotate {
+                        canvas.circle_stroke(o_px, 34.0, 2.0, Color::GOLD);
+                        primitives_drawn += 1;
+                    } else if self.gizmo_mode == GizmoMode::Translate {
+                        let plane_col = if self.active_gizmo_axis == GizmoAxis::PlaneXZ {
+                            Color::GOLD
+                        } else {
+                            Color::rgba8(255, 203, 0, 140)
+                        };
+                        canvas.rect_stroke(
+                            Rect::new(o_px.x + 6.0, o_px.y - 18.0, 12.0, 12.0),
+                            1.5,
+                            plane_col,
+                        );
+                        primitives_drawn += 1;
+                    }
+                }
+            }
+        }
+
+        // Top-right Live FrameGraph & CPU Frame-Budget Flamebar HUD (`16.67 ms` 60 Hz budget).
+        let panel_w = 248.0_f32;
+        let panel_x = (vw - panel_w - 14.0).max(8.0);
+        let panel_y = 48.0_f32;
+        canvas.rounded_rect(
+            Rect::new(panel_x, panel_y, panel_w, 86.0),
+            6.0,
+            Color::rgba8(14, 18, 26, 215),
+        );
+        let summary = profiler.summary();
+        let budget_ratio = (summary.avg_frame_ms / 16.666_7).clamp(0.02, 1.0);
+        let bar_col = if summary.avg_frame_ms <= 8.33 {
+            Color::GREEN
+        } else if summary.avg_frame_ms <= 16.67 {
+            Color::GOLD
+        } else {
+            Color::RED
+        };
+        canvas.text(
+            format!("CPU {:.2} MS", summary.avg_frame_ms),
+            Vec2::new(panel_x + 10.0, panel_y + 8.0),
+            12.0,
+            Color::WHITE,
+        );
+        canvas.rect(
+            Rect::new(
+                panel_x + 10.0,
+                panel_y + 26.0,
+                (panel_w - 20.0) * budget_ratio,
+                8.0,
+            ),
+            bar_col,
+        );
+        primitives_drawn += 3;
+
+        if let Some(fg) = fg_report {
+            let exec_n = fg.active_passes;
+            let saved_kb = fg
+                .unaliased_transient_bytes
+                .saturating_sub(fg.aliased_transient_bytes)
+                / 1024;
+            canvas.text(
+                format!("FG PASSES {exec_n} ALIASED {saved_kb} KB"),
+                Vec2::new(panel_x + 10.0, panel_y + 42.0),
+                11.0,
+                Color::SKYBLUE,
+            );
+            let slot_w = ((panel_w - 20.0) / (exec_n.max(1) as f32)).max(4.0);
+            for i in 0..exec_n.min(16) {
+                canvas.rect(
+                    Rect::new(
+                        panel_x + 10.0 + (i as f32) * slot_w,
+                        panel_y + 60.0,
+                        (slot_w - 2.0).max(2.0),
+                        14.0,
+                    ),
+                    Color::CYAN,
+                );
+                primitives_drawn += 1;
+            }
+            primitives_drawn += 1;
+        }
+
+        primitives_drawn
     }
 
     /// Cycles the active 3D viewport gizmo (`Select -> Translate -> Rotate -> Scale`) (`TOOL-003`).
@@ -1035,5 +1219,24 @@ mod tests {
             12.5,
         );
         assert!(drag_res.dragged_gizmo);
+
+        // 8. GPU `Visibility64Sample` cursor ID picking + `Canvas2D` 3D gizmos & profiler flamebars!
+        let mut vis_buf = vec![Visibility64Sample::SKY_SENTINEL; 16 * 9];
+        vis_buf[4 * 16 + 8] = Visibility64Sample::pack(0, 12, 0.25, 0.5);
+        assert_eq!(
+            studio.select_by_gpu_visibility64(&scene, &vis_buf, 16, 9, (8, 4), &[ent]),
+            Some(shrine)
+        );
+        let mut gizmo_canvas = Canvas2D::new();
+        let drawn = studio.emit_viewport_gizmo_and_profiler_hud(
+            &scene,
+            &prof,
+            None,
+            1280.0,
+            720.0,
+            &mut gizmo_canvas,
+        );
+        assert!(drawn >= 8);
+        assert!(!gizmo_canvas.is_empty());
     }
 }

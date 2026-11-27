@@ -17,6 +17,7 @@ monorok-ecs = { workspace = true }
 monorok-scene = { workspace = true }
 monorok-input = { workspace = true }
 monorok-assets = { workspace = true }
+monorok-codecs = { workspace = true }
 monorok-shader = { workspace = true }
 monorok-script = { workspace = true }
 monorok-rhi = { workspace = true }

@@ -29,14 +29,32 @@ export interface WorkspaceConfig {
 
 export const MONOROK_CRATES: MonorokCrate[] = [
   {
+    name: 'monorok-math',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 2400,
+    unsafeLines: 0,
+    deps: [],
+    responsibility:
+      'Zero-dependency SIMD-aligned linear algebra (Vec2/3/4, Quat, Mat4), Reverse-Z projections, Fix32 Q16.16 fixed-point, WorldPos64, and CameraRig2D/3D.',
+    invariantNote: '100% Safe Rust leaf crate with zero external or internal crate dependencies.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct Transform {
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}`,
+  },
+  {
     name: 'monorok-core',
     layer: 'safe_core',
     safetyPolicy: '#![forbid(unsafe_code)]',
     estimatedLoc: 6400,
     unsafeLines: 0,
-    deps: [],
+    deps: ['monorok-math'],
     responsibility:
-      'Deterministic fixed-step clock, generational arena handles, work-stealing job graph, and zero-dependency math primitives.',
+      'Deterministic fixed-step clock, generational arena handles, work-stealing job graph, frame bump arena, and FNV-1a state hashing.',
     invariantNote: '100% Safe Rust. Zero external runtime dependencies.',
     sampleCode: `#![forbid(unsafe_code)]
 
@@ -49,6 +67,37 @@ pub struct FixedClock {
     pub tick: u64,
     pub fixed_dt_ns: u64,
 }`,
+  },
+  {
+    name: 'monorok-2d',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 2100,
+    unsafeLines: 0,
+    deps: ['monorok-math', 'monorok-core'],
+    responsibility:
+      'Pure 2D Canvas2D immediate-mode vector primitives, SDF/MSDF glyph & shape batching, Tilemap2D (orthogonal & isometric), and zero-alloc RGBA8 raster encoding.',
+    invariantNote: '100% Safe Rust. Zero-allocation scratch-reused Canvas2D command encoder.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct Canvas2D {
+    pub clear_color: Color2D,
+    pub camera: Option<CameraRig2D>,
+}`,
+  },
+  {
+    name: 'monorok-codecs',
+    layer: 'tooling',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 4800,
+    unsafeLines: 0,
+    deps: ['monorok-math', 'monorok-core', 'monorok-assets'],
+    responsibility:
+      'Clean-room PNG, glTF 2.0 / GLB (meshes, PBR materials, skins, animations), Wavefront OBJ, and RIFF PCM WAV importers & exporters.',
+    invariantNote: '100% Safe Rust clean-room parsers rejecting malformed buffers without panics.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub fn parse_glb(bytes: &[u8]) -> Result<GltfDocument, String> { /* ... */ }`,
   },
   {
     name: 'monorok-ecs',
@@ -420,15 +469,62 @@ pub struct StudioEditor {
 // monorok-cli new | run | cook | package | verify-replay | verify-schemas | bench`,
   },
   {
+    name: 'monorok-ai',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 3600,
+    unsafeLines: 0,
+    deps: ['monorok-core', 'monorok-ecs'],
+    responsibility:
+      'NavMesh A* pathfinding + funnel string-pulling, Behavior Trees, Utility AI scorers, GOAP planner, spatial blackboards, and RVO crowd steering.',
+    invariantNote: '100% Safe Rust deterministic AI decision & navigation tick.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct GoapPlanner {
+    pub actions: Vec<GoapAction>,
+}`,
+  },
+  {
+    name: 'monorok-net',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 3100,
+    unsafeLines: 0,
+    deps: ['monorok-core', 'monorok-replay'],
+    responsibility:
+      'Deterministic GGPO-style rollback netcode, UDP packet framing, state snapshot ring buffers, and quantized delta compression.',
+    invariantNote: '100% Safe Rust rollback session verified bit-exact with monorok-replay.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct RollbackSession<S: Clone> {
+    pub max_prediction_frames: u32,
+    snapshots: Vec<S>,
+}`,
+  },
+  {
+    name: 'monorok-examples',
+    layer: 'tooling',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 4400,
+    unsafeLines: 0,
+    deps: ['monorok', 'monorok-2d', 'monorok-codecs'],
+    responsibility:
+      '14 runnable 2D & 3D engine examples covering Canvas2D splines, procedural meshgen, PBR optics, terrain, spatial Doppler audio, and 6-DOF physics.',
+    invariantNote: '100% Safe Rust runnable gallery verified in headless and windowed modes.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+// cargo run -p monorok-examples --bin 12_collision_physics_3d`,
+  },
+  {
     name: 'game-bastion',
     layer: 'safe_core',
     safetyPolicy: '#![forbid(unsafe_code)]',
     estimatedLoc: 2200,
     unsafeLines: 0,
-    deps: ['monorok', 'monorok-studio'],
+    deps: ['monorok', 'monorok-codecs', 'monorok-studio'],
     responsibility:
-      'M0–M4 reference vertical slice exercising Studio PIE, Luau director, Jolt physics, spatial audio, MeshletLodDag, ReSTIR, and live Vulkan 1.3 + DX12 GPUs.',
-    invariantNote: '100% Safe Rust gameplay binary (640 KB release executable) verified bit-exact over 60 ticks.',
+      'M0–M4 + v7.0 reference vertical slice exercising Studio PIE, Luau director, 6-DOF physics, spatial audio, MeshletLodDag, SVGF GI, and live Vulkan 1.3 + DX12 GPUs.',
+    invariantNote: '100% Safe Rust gameplay binary (< 2.0 MiB release budget) verified bit-exact over 60 ticks.',
     sampleCode: `#![forbid(unsafe_code)]
 
 pub fn run_bastion_vertical_slice(ticks: u64) -> BastionRunSummary { /* ... */ }`,
@@ -504,7 +600,10 @@ export function validateCrateName(
 
 export function generateCargoWorkspaceToml(config: WorkspaceConfig): string {
   const engineMembers: string[] = [
+    'crates/monorok-math',
     'crates/monorok-core',
+    'crates/monorok-2d',
+    'crates/monorok-codecs',
     'crates/monorok-ecs',
     'crates/monorok-scene',
     'crates/monorok-input',
@@ -555,7 +654,10 @@ unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
 
 [workspace.dependencies]
+monorok-math = { path = "crates/monorok-math" }
 monorok-core = { path = "crates/monorok-core" }
+monorok-2d = { path = "crates/monorok-2d" }
+monorok-codecs = { path = "crates/monorok-codecs" }
 monorok-ecs = { path = "crates/monorok-ecs" }
 monorok-scene = { path = "crates/monorok-scene" }
 monorok-input = { path = "crates/monorok-input" }
