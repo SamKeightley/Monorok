@@ -14,7 +14,7 @@ pub use state_machine::{
 use std::error::Error;
 use std::fmt;
 
-use monorok_core::{Mat4, Quat, Vec3};
+use monorok_core::{F32x4, Mat4, Quat, Quatx4, Vec3, Vec3x4};
 use monorok_ecs::Transform;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -259,7 +259,8 @@ impl AnimationClip {
     }
 }
 
-/// Blends `pose_a` and `pose_b` by `weight` in `[0.0, 1.0]` (`ANIM-002`).
+/// Blends `pose_a` and `pose_b` by `weight` in `[0.0, 1.0]` (`ANIM-002`), using 4-wide `SoA`
+/// `Vec3x4` + `Quatx4` SIMD batches for chunks of 4 joints and exact scalar tail fallback.
 pub fn blend_local_poses(
     pose_a: &[Transform],
     pose_b: &[Transform],
@@ -267,10 +268,65 @@ pub fn blend_local_poses(
     out_blended: &mut Vec<Transform>,
 ) {
     let count = pose_a.len().min(pose_b.len());
+    let w_clamped = weight.clamp(0.0, 1.0);
+    let w4 = F32x4::splat(w_clamped);
     out_blended.clear();
     out_blended.reserve(count);
-    for i in 0..count {
-        out_blended.push(pose_a[i].interpolate(&pose_b[i], weight));
+
+    let mut i = 0usize;
+    while i + 4 <= count {
+        let pa = Vec3x4::from_aos([
+            pose_a[i].position,
+            pose_a[i + 1].position,
+            pose_a[i + 2].position,
+            pose_a[i + 3].position,
+        ]);
+        let pb = Vec3x4::from_aos([
+            pose_b[i].position,
+            pose_b[i + 1].position,
+            pose_b[i + 2].position,
+            pose_b[i + 3].position,
+        ]);
+        let sa = Vec3x4::from_aos([
+            pose_a[i].scale,
+            pose_a[i + 1].scale,
+            pose_a[i + 2].scale,
+            pose_a[i + 3].scale,
+        ]);
+        let sb = Vec3x4::from_aos([
+            pose_b[i].scale,
+            pose_b[i + 1].scale,
+            pose_b[i + 2].scale,
+            pose_b[i + 3].scale,
+        ]);
+        let qa = Quatx4::from_aos([
+            pose_a[i].rotation,
+            pose_a[i + 1].rotation,
+            pose_a[i + 2].rotation,
+            pose_a[i + 3].rotation,
+        ]);
+        let qb = Quatx4::from_aos([
+            pose_b[i].rotation,
+            pose_b[i + 1].rotation,
+            pose_b[i + 2].rotation,
+            pose_b[i + 3].rotation,
+        ]);
+
+        let pos = pa.lerp(pb, w4).to_aos();
+        let scl = sa.lerp(sb, w4).to_aos();
+        let rot = qa.nlerp_shortest(qb, w4).to_aos();
+        for lane in 0..4 {
+            out_blended.push(Transform {
+                position: pos[lane],
+                rotation: rot[lane],
+                scale: scl[lane],
+            });
+        }
+        i += 4;
+    }
+    while i < count {
+        out_blended.push(pose_a[i].interpolate(&pose_b[i], w_clamped));
+        i += 1;
     }
 }
 

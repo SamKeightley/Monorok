@@ -1,0 +1,11 @@
+[package]
+name = "monorok-math"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency deterministic 2D/3D linear algebra, spatial geometry, color, cameras, easing, and Q16.16 fixed-point math"
+
+[lints]
+workspace = true

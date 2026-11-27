@@ -6,7 +6,7 @@
 
 use std::f32::consts::TAU;
 
-use monorok_core::{Camera2D, Color, Rect, Vec2};
+use monorok_math::{Camera2D, Color, Rect, Vec2};
 
 use crate::{
     GpuMsdfGlyphCmd, GpuUiQuadCmd, MsdfGlyphAtlas, SpriteBatcher, TilemapLayer, TilemapProjection,

@@ -25,7 +25,7 @@ pub use voices::{AudioCommand, AudioCommandQueue, PlayVoiceDesc, VoicePool, MAX_
 
 use std::f32::consts::PI;
 
-use monorok_core::Vec3;
+use monorok_core::{F32x4, Vec3};
 
 pub const DEFAULT_SAMPLE_RATE: f32 = 48_000.0;
 const MAX_ITD_DELAY_SAMPLES: usize = 64;
@@ -119,6 +119,71 @@ impl BiquadLowpass {
         self.z1[1] = self.b1 * right - self.a1 * out_r + self.z2[1];
         self.z2[1] = self.b2 * right - self.a2 * out_r;
 
+        (out_l, out_r)
+    }
+}
+
+/// 4-voice Structure-of-Arrays (`F32x4`) stereo Butterworth occlusion filter bank (`AUD-003`, `AUD-005`).
+///
+/// Processes 4 spatial emitters simultaneously in 128-bit SIMD lanes without heap allocations.
+#[derive(Clone, Copy, Debug)]
+pub struct BiquadLowpassBank4 {
+    b0: F32x4,
+    b1: F32x4,
+    b2: F32x4,
+    a1: F32x4,
+    a2: F32x4,
+    z1_l: F32x4,
+    z2_l: F32x4,
+    z1_r: F32x4,
+    z2_r: F32x4,
+}
+
+impl BiquadLowpassBank4 {
+    #[must_use]
+    pub fn new(sample_rate: f32, cutoffs_hz: [f32; 4]) -> Self {
+        let mut bank = Self {
+            b0: F32x4::ONE,
+            b1: F32x4::ZERO,
+            b2: F32x4::ZERO,
+            a1: F32x4::ZERO,
+            a2: F32x4::ZERO,
+            z1_l: F32x4::ZERO,
+            z2_l: F32x4::ZERO,
+            z1_r: F32x4::ZERO,
+            z2_r: F32x4::ZERO,
+        };
+        bank.set_cutoffs(sample_rate, cutoffs_hz);
+        bank
+    }
+
+    pub fn set_cutoffs(&mut self, sample_rate: f32, cutoffs_hz: [f32; 4]) {
+        let sr = sample_rate.max(8_000.0);
+        for lane in 0..4 {
+            let fc = cutoffs_hz[lane].clamp(80.0, sr * 0.45);
+            let omega = 2.0 * PI * fc / sr;
+            let cos_w = omega.cos();
+            let alpha = omega.sin() / std::f32::consts::SQRT_2;
+            let a0_inv = 1.0 / (1.0 + alpha);
+            let b0 = ((1.0 - cos_w) * 0.5) * a0_inv;
+            self.b0.0[lane] = b0;
+            self.b1.0[lane] = (1.0 - cos_w) * a0_inv;
+            self.b2.0[lane] = b0;
+            self.a1.0[lane] = (-2.0 * cos_w) * a0_inv;
+            self.a2.0[lane] = (1.0 - alpha) * a0_inv;
+        }
+    }
+
+    /// Filters 4 left-ear and 4 right-ear samples simultaneously and returns `(out_left_x4, out_right_x4)`.
+    #[inline]
+    pub fn process_stereo_x4(&mut self, left: F32x4, right: F32x4) -> (F32x4, F32x4) {
+        let out_l = self.b0.mul_add(left, self.z1_l);
+        self.z1_l = self.b1.mul_add(left, self.z2_l) - (self.a1 * out_l);
+        self.z2_l = (self.b2 * left) - (self.a2 * out_l);
+
+        let out_r = self.b0.mul_add(right, self.z1_r);
+        self.z1_r = self.b1.mul_add(right, self.z2_r) - (self.a1 * out_r);
+        self.z2_r = (self.b2 * right) - (self.a2 * out_r);
         (out_l, out_r)
     }
 }

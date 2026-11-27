@@ -1,0 +1,16 @@
+[package]
+name = "monorok-codecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room source asset importers, ProceduralImage generators, and GPU BC1/BC6H/BC7 block compressors"
+
+[dependencies]
+monorok-math = { workspace = true }
+monorok-core = { workspace = true }
+monorok-assets = { workspace = true }
+
+[lints]
+workspace = true

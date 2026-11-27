@@ -10,6 +10,7 @@ dependencies = [
  "monorok-anim",
  "monorok-assets",
  "monorok-audio",
+ "monorok-codecs",
  "monorok-core",
  "monorok-ecs",
  "monorok-input",
@@ -31,13 +32,16 @@ dependencies = [
 name = "monorok"
 version = "0.2.0"
 dependencies = [
+ "monorok-2d",
  "monorok-ai",
  "monorok-anim",
  "monorok-assets",
  "monorok-audio",
+ "monorok-codecs",
  "monorok-core",
  "monorok-ecs",
  "monorok-input",
+ "monorok-math",
  "monorok-net",
  "monorok-physics",
  "monorok-platform",
@@ -52,6 +56,13 @@ dependencies = [
  "monorok-shader",
  "monorok-studio",
  "monorok-ui",
+]
+
+[[package]]
+name = "monorok-2d"
+version = "0.2.0"
+dependencies = [
+ "monorok-math",
 ]
 
 [[package]]
@@ -92,6 +103,7 @@ version = "0.2.0"
 dependencies = [
  "monorok",
  "monorok-assets",
+ "monorok-codecs",
  "monorok-core",
  "monorok-ecs",
  "monorok-input",
@@ -107,8 +119,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "monorok-codecs"
+version = "0.2.0"
+dependencies = [
+ "monorok-assets",
+ "monorok-core",
+ "monorok-math",
+]
+
+[[package]]
 name = "monorok-core"
 version = "0.2.0"
+dependencies = [
+ "monorok-math",
+]
 
 [[package]]
 name = "monorok-ecs"
@@ -130,6 +154,10 @@ version = "0.2.0"
 dependencies = [
  "monorok-core",
 ]
+
+[[package]]
+name = "monorok-math"
+version = "0.2.0"
 
 [[package]]
 name = "monorok-net"
@@ -162,9 +190,15 @@ dependencies = [
 name = "monorok-render"
 version = "0.2.0"
 dependencies = [
+ "monorok-2d",
  "monorok-core",
  "monorok-ecs",
+ "monorok-math",
  "monorok-rhi",
+ "monorok-rhi-dx12",
+ "monorok-rhi-vk",
+ "monorok-scene",
+ "monorok-shader",
  "monorok-ui",
 ]
 
@@ -217,8 +251,11 @@ dependencies = [
 name = "monorok-scene"
 version = "0.2.0"
 dependencies = [
+ "monorok-anim",
+ "monorok-assets",
  "monorok-core",
  "monorok-ecs",
+ "monorok-math",
 ]
 
 [[package]]
@@ -243,10 +280,12 @@ dependencies = [
 name = "monorok-studio"
 version = "0.2.0"
 dependencies = [
+ "monorok-2d",
  "monorok-assets",
  "monorok-core",
  "monorok-ecs",
  "monorok-render",
+ "monorok-rhi",
  "monorok-scene",
  "monorok-ui",
 ]
@@ -255,5 +294,7 @@ dependencies = [
 name = "monorok-ui"
 version = "0.2.0"
 dependencies = [
+ "monorok-2d",
  "monorok-core",
+ "monorok-math",
 ]

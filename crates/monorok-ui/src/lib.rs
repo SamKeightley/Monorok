@@ -3,117 +3,28 @@
 //! (`TXT-002`), hot-reloadable localization `StringTable` (`A11Y-001`), and resolution-independent
 //! retained Flexbox UI layout + `AccessRole` semantic accessibility tree (`UI-001`, `A11Y-002`).
 
-pub mod canvas2d;
 pub mod gpu_batch;
-pub mod msdf;
 pub mod text_bidi;
-pub mod tilemap;
 
-pub use canvas2d::{CameraCanvas2D, Canvas2D};
 pub use gpu_batch::{
     append_ui_gpu_batches_into, build_ui_gpu_batches, encode_msdf_glyphs_bytes,
     encode_msdf_glyphs_bytes_into, encode_ui_quads_bytes, encode_ui_quads_bytes_into,
     GpuMsdfGlyphCmd, GpuUiPassUniforms, GpuUiQuadCmd,
 };
-pub use msdf::{
-    build_default_msdf_atlas, color_contour_edges, sample_msdf_median, MsdfContour, MsdfGlyphAtlas,
-    MsdfSegment,
+pub use monorok_2d::{
+    build_default_msdf_atlas, canvas2d, color_contour_edges, layout_sdf_text_line, msdf,
+    sample_msdf_median, tilemap, CameraCanvas2D, Canvas2D, MsdfContour, MsdfGlyphAtlas,
+    MsdfSegment, PositionedGlyph, SdfGlyphMetric, Sprite, SpriteBatcher, SpriteDrawBatch,
+    TileFlipbook, TilemapLayer, TilemapProjection,
 };
 pub use text_bidi::{
     expand_nine_slice_sprites, shape_bidi_runs, FontFallbackChain, PluralCategory, ShapedTextRun,
     TextDirection,
 };
-pub use tilemap::{TileFlipbook, TilemapLayer, TilemapProjection};
 
 use std::collections::BTreeMap;
 
-use monorok_core::{Vec2, Vec4};
-
-// ============================================================================
-// Lite-Tier 2D Instanced Sprite Batcher (`REN-L01`)
-// ============================================================================
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Sprite {
-    pub position: Vec2,
-    pub size: Vec2,
-    pub uv_min: Vec2,
-    pub uv_max: Vec2,
-    pub tint: Vec4,
-    pub layer: i16,
-    pub z_order: i32,
-    pub atlas_texture_id: u32,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SpriteDrawBatch {
-    pub layer: i16,
-    pub atlas_texture_id: u32,
-    pub instance_offset: u32,
-    pub instance_count: u32,
-}
-
-/// Deterministic 2D sprite sorter and instanced batch builder (`REN-L01`).
-#[derive(Clone, Debug, Default)]
-pub struct SpriteBatcher {
-    sprites: Vec<Sprite>,
-    batches: Vec<SpriteDrawBatch>,
-}
-
-impl SpriteBatcher {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            sprites: Vec::new(),
-            batches: Vec::new(),
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.sprites.clear();
-        self.batches.clear();
-    }
-
-    pub fn push(&mut self, sprite: Sprite) {
-        self.sprites.push(sprite);
-    }
-
-    /// Sorts sprites by `(layer, atlas_texture_id, z_order)` and coalesces contiguous runs into
-    /// minimal GPU instanced draw calls (`REN-L01`).
-    pub fn build_batches(&mut self) -> &[SpriteDrawBatch] {
-        self.batches.clear();
-        if self.sprites.is_empty() {
-            return &self.batches;
-        }
-        self.sprites
-            .sort_by_key(|s| (s.layer, s.atlas_texture_id, s.z_order));
-
-        let mut start = 0usize;
-        while start < self.sprites.len() {
-            let first = &self.sprites[start];
-            let mut end = start + 1;
-            while end < self.sprites.len()
-                && self.sprites[end].layer == first.layer
-                && self.sprites[end].atlas_texture_id == first.atlas_texture_id
-            {
-                end += 1;
-            }
-            self.batches.push(SpriteDrawBatch {
-                layer: first.layer,
-                atlas_texture_id: first.atlas_texture_id,
-                instance_offset: start as u32,
-                instance_count: (end - start) as u32,
-            });
-            start = end;
-        }
-        &self.batches
-    }
-
-    #[must_use]
-    pub fn sorted_sprites(&self) -> &[Sprite] {
-        &self.sprites
-    }
-}
+use monorok_math::{Vec2, Vec4};
 
 // ============================================================================
 // Localization String Table & SDF Text Layout (`TXT-002`, `A11Y-001`)
@@ -180,60 +91,6 @@ impl StringTable {
         }
         result
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SdfGlyphMetric {
-    pub advance_em: f32,
-    pub width_em: f32,
-    pub height_em: f32,
-    pub uv_min: Vec2,
-    pub uv_max: Vec2,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PositionedGlyph {
-    pub codepoint: char,
-    pub rect_min: Vec2,
-    pub rect_size: Vec2,
-    pub uv_min: Vec2,
-    pub uv_max: Vec2,
-}
-
-/// Lays out Unicode scalar glyphs from an SDF atlas at arbitrary `font_size_px * ui_scale` (`TXT-002`).
-#[must_use]
-pub fn layout_sdf_text_line(
-    text: &str,
-    origin: Vec2,
-    font_size_px: f32,
-    metrics: &BTreeMap<char, SdfGlyphMetric>,
-) -> (Vec<PositionedGlyph>, f32) {
-    let mut cursor_x = origin.x;
-    let mut out = Vec::with_capacity(text.chars().count());
-    let default_metric = SdfGlyphMetric {
-        advance_em: 0.55,
-        width_em: 0.50,
-        height_em: 0.75,
-        uv_min: Vec2::ZERO,
-        uv_max: Vec2::ONE,
-    };
-
-    for ch in text.chars() {
-        if ch == ' ' {
-            cursor_x += 0.30 * font_size_px;
-            continue;
-        }
-        let m = metrics.get(&ch).copied().unwrap_or(default_metric);
-        out.push(PositionedGlyph {
-            codepoint: ch,
-            rect_min: Vec2::new(cursor_x, origin.y),
-            rect_size: Vec2::new(m.width_em * font_size_px, m.height_em * font_size_px),
-            uv_min: m.uv_min,
-            uv_max: m.uv_max,
-        });
-        cursor_x += m.advance_em * font_size_px;
-    }
-    (out, cursor_x - origin.x)
 }
 
 // ============================================================================
