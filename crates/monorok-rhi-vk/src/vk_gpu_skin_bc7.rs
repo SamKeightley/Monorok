@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
+use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{GpuBindSkinVertex, RhiError};
 
@@ -34,6 +35,414 @@ use crate::vk_rt::{
 
 const VK_FORMAT_BC7_UNORM_BLOCK: u32 = 145;
 const VK_IMAGE_VIEW_TYPE_2D_ARRAY: u32 = 5;
+
+/// Persistent `DEVICE_LOCAL` `VK_FORMAT_BC7_UNORM_BLOCK` (`4x` VRAM-compressed) mipmapped
+/// `2D_ARRAY` material texture array supporting incremental per-layer streaming (`AST-003`, `GPU-001`).
+pub struct VulkanBc7MaterialArray {
+    hw: Arc<Mutex<VulkanHardwareRuntime>>,
+    base_width: u32,
+    base_height: u32,
+    mip_levels: u32,
+    max_layers: u32,
+    uploaded_layers: u32,
+    vram_bytes: u64,
+    img: VkImage,
+    mem: VkDeviceMemory,
+    view: VkImageView,
+    sampler: VkSampler,
+}
+
+impl std::fmt::Debug for VulkanBc7MaterialArray {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VulkanBc7MaterialArray")
+            .field("base_width", &self.base_width)
+            .field("base_height", &self.base_height)
+            .field("mip_levels", &self.mip_levels)
+            .field("max_layers", &self.max_layers)
+            .field("uploaded_layers", &self.uploaded_layers)
+            .field("vram_bytes", &self.vram_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VulkanBc7MaterialArray {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn create(
+        hw: Arc<Mutex<VulkanHardwareRuntime>>,
+        base_width: u32,
+        base_height: u32,
+        mip_levels: u32,
+        max_layers: u32,
+    ) -> Result<Self, RhiError> {
+        if base_width < 4 || base_height < 4 || mip_levels == 0 || max_layers == 0 {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        let guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let img_ci = VkImageCreateInfo {
+            s_type: STYPE_IMAGE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            image_type: 1,
+            format: VK_FORMAT_BC7_UNORM_BLOCK,
+            extent: VkExtent3D {
+                width: base_width,
+                height: base_height,
+                depth: 1,
+            },
+            mip_levels,
+            array_layers: max_layers,
+            samples: 1,
+            tiling: 0,
+            usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            sharing_mode: 0,
+            queue_family_index_count: 0,
+            p_queue_family_indices: null(),
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        let mut img: VkImage = 0;
+        let mut mem: VkDeviceMemory = 0;
+        let mut view: VkImageView = 0;
+        let mut sampler: VkSampler = 0;
+        let vram_bytes: u64;
+
+        // SAFETY: Allocates persistent `DEVICE_LOCAL` `BC7` `2D_ARRAY` image, transitions all layers to
+        // `SHADER_READ_ONLY_OPTIMAL`, and creates `VkImageView` + trilinear `VkSampler`.
+        unsafe {
+            if (guard.dev_fns.create_image)(
+                guard.device,
+                addr_of!(img_ci),
+                null(),
+                addr_of_mut!(img),
+            ) != VK_SUCCESS
+            {
+                return Err(RhiError::OutOfDeviceMemory);
+            }
+            let mut reqs = VkMemoryRequirements::default();
+            (guard.dev_fns.get_image_memory_requirements)(guard.device, img, addr_of_mut!(reqs));
+            vram_bytes = reqs.size;
+            let Some(mem_ty) = guard.find_device_or_host_mem_type(reqs.memory_type_bits) else {
+                (guard.dev_fns.destroy_image)(guard.device, img, null());
+                return Err(RhiError::OutOfDeviceMemory);
+            };
+            let alloc_ci = VkMemoryAllocateInfo {
+                s_type: STYPE_MEMORY_ALLOCATE_INFO,
+                p_next: null(),
+                allocation_size: reqs.size,
+                memory_type_index: mem_ty,
+            };
+            if (guard.dev_fns.allocate_memory)(
+                guard.device,
+                addr_of!(alloc_ci),
+                null(),
+                addr_of_mut!(mem),
+            ) != VK_SUCCESS
+            {
+                (guard.dev_fns.destroy_image)(guard.device, img, null());
+                return Err(RhiError::OutOfDeviceMemory);
+            }
+            let _ = (guard.dev_fns.bind_image_memory)(guard.device, img, mem, 0);
+
+            let range = VkImageSubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                base_mip_level: 0,
+                level_count: mip_levels,
+                base_array_layer: 0,
+                layer_count: max_layers,
+            };
+            let to_shader = VkImageMemoryBarrier {
+                s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                p_next: null(),
+                src_access_mask: 0,
+                dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                src_queue_family_index: u32::MAX,
+                dst_queue_family_index: u32::MAX,
+                image: img,
+                subresource_range: range,
+            };
+            let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+            let begin = VkCommandBufferBeginInfo {
+                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+            (guard.dev_fns.cmd_pipeline_barrier)(
+                guard.command_buffer,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                0,
+                null(),
+                0,
+                null(),
+                1,
+                addr_of!(to_shader),
+            );
+            let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+            let submit = VkSubmitInfo {
+                s_type: STYPE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: addr_of!(guard.command_buffer),
+                signal_semaphore_count: 0,
+                p_signal_semaphores: null(),
+            };
+            let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+            let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+
+            let view_ci = VkImageViewCreateInfo {
+                s_type: STYPE_IMAGE_VIEW_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                image: img,
+                view_type: VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                format: VK_FORMAT_BC7_UNORM_BLOCK,
+                components: [0; 4],
+                subresource_range: range,
+            };
+            let _ = (guard.dev_fns.create_image_view)(
+                guard.device,
+                addr_of!(view_ci),
+                null(),
+                addr_of_mut!(view),
+            );
+            let samp_ci = VkSamplerCreateInfo {
+                s_type: STYPE_SAMPLER_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                mag_filter: 1,
+                min_filter: 1,
+                mipmap_mode: 1,
+                address_mode_u: 0,
+                address_mode_v: 0,
+                address_mode_w: 0,
+                mip_lod_bias: 0.0,
+                anisotropy_enable: 0,
+                max_anisotropy: 1.0,
+                compare_enable: 0,
+                compare_op: 0,
+                min_lod: 0.0,
+                max_lod: mip_levels as f32,
+                border_color: 0,
+                unnormalized_coordinates: 0,
+            };
+            let _ = (guard.dev_fns.create_sampler)(
+                guard.device,
+                addr_of!(samp_ci),
+                null(),
+                addr_of_mut!(sampler),
+            );
+        }
+        drop(guard);
+
+        Ok(Self {
+            hw,
+            base_width,
+            base_height,
+            mip_levels,
+            max_layers,
+            uploaded_layers: 0,
+            vram_bytes,
+            img,
+            mem,
+            view,
+            sampler,
+        })
+    }
+
+    #[must_use]
+    pub const fn vram_bytes(&self) -> u64 {
+        self.vram_bytes
+    }
+
+    #[must_use]
+    pub const fn uploaded_layers(&self) -> u32 {
+        self.uploaded_layers
+    }
+
+    #[must_use]
+    pub const fn max_layers(&self) -> u32 {
+        self.max_layers
+    }
+
+    /// Streams a single `BC7_UNORM_BLOCK` mip chain into `layer_index` of this persistent `2D_ARRAY`
+    /// without reallocating the `VkImage` or disturbing other resident layers (`AST-003`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if `layer_index` or mip dimensions are invalid.
+    #[allow(clippy::too_many_lines)]
+    pub fn upload_layer_mips(
+        &mut self,
+        layer_index: u32,
+        mips: &[(u32, u32, Vec<u8>)],
+    ) -> Result<(), RhiError> {
+        if layer_index >= self.max_layers || mips.len() as u32 != self.mip_levels {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        let mut stage_bytes = Vec::new();
+        let mut regions = Vec::with_capacity(mips.len());
+        for (mip_idx, (mw, mh, bc7_blocks)) in mips.iter().enumerate() {
+            let bw = (*mw).max(4).div_ceil(4);
+            let bh = (*mh).max(4).div_ceil(4);
+            let expected = (bw * bh * 16) as usize;
+            if bc7_blocks.len() < expected {
+                return Err(RhiError::InvalidDescriptorSlot);
+            }
+            while stage_bytes.len() % 16 != 0 {
+                stage_bytes.push(0);
+            }
+            let offset = stage_bytes.len() as u64;
+            stage_bytes.extend_from_slice(&bc7_blocks[..expected]);
+            regions.push(VkBufferImageCopy {
+                buffer_offset: offset,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: VkImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    mip_level: mip_idx as u32,
+                    base_array_layer: layer_index,
+                    layer_count: 1,
+                },
+                image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+                image_extent: VkExtent3D {
+                    width: (*mw).max(4),
+                    height: (*mh).max(4),
+                    depth: 1,
+                },
+            });
+        }
+
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let (stage_buf, stage_mem) = guard.create_host_buffer(
+            stage_bytes.len().max(16) as u64,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            Some(&stage_bytes),
+        )?;
+        let range = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: self.mip_levels,
+            base_array_layer: layer_index,
+            layer_count: 1,
+        };
+        let to_dst = VkImageMemoryBarrier {
+            s_type: STYPE_IMAGE_MEMORY_BARRIER,
+            p_next: null(),
+            src_access_mask: VK_ACCESS_SHADER_READ_BIT,
+            dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            src_queue_family_index: u32::MAX,
+            dst_queue_family_index: u32::MAX,
+            image: self.img,
+            subresource_range: range,
+        };
+        let to_shader = VkImageMemoryBarrier {
+            s_type: STYPE_IMAGE_MEMORY_BARRIER,
+            p_next: null(),
+            src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+            old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            src_queue_family_index: u32::MAX,
+            dst_queue_family_index: u32::MAX,
+            image: self.img,
+            subresource_range: range,
+        };
+        // SAFETY: Uploads `layer_index` BC7 blocks into `self.img` and restores `SHADER_READ_ONLY_OPTIMAL`.
+        unsafe {
+            let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+            let begin = VkCommandBufferBeginInfo {
+                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+            (guard.dev_fns.cmd_pipeline_barrier)(
+                guard.command_buffer,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0,
+                null(),
+                0,
+                null(),
+                1,
+                addr_of!(to_dst),
+            );
+            (guard.dev_fns.cmd_copy_buffer_to_image)(
+                guard.command_buffer,
+                stage_buf,
+                self.img,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                regions.len() as u32,
+                regions.as_ptr(),
+            );
+            (guard.dev_fns.cmd_pipeline_barrier)(
+                guard.command_buffer,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                0,
+                null(),
+                0,
+                null(),
+                1,
+                addr_of!(to_shader),
+            );
+            let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+            let submit = VkSubmitInfo {
+                s_type: STYPE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: addr_of!(guard.command_buffer),
+                signal_semaphore_count: 0,
+                p_signal_semaphores: null(),
+            };
+            let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+            let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+            (guard.dev_fns.destroy_buffer)(guard.device, stage_buf, null());
+            (guard.dev_fns.free_memory)(guard.device, stage_mem, null());
+        }
+        drop(guard);
+        self.uploaded_layers = self.uploaded_layers.max(layer_index + 1);
+        Ok(())
+    }
+}
+
+impl Drop for VulkanBc7MaterialArray {
+    fn drop(&mut self) {
+        let Ok(guard) = self.hw.lock() else {
+            return;
+        };
+        // SAFETY: Waits idle and destroys owned `VkSampler`, `VkImageView`, `VkImage`, and `VkDeviceMemory`.
+        unsafe {
+            let _ = (guard.dev_fns.device_wait_idle)(guard.device);
+            if self.sampler != 0 {
+                (guard.dev_fns.destroy_sampler)(guard.device, self.sampler, null());
+            }
+            if self.view != 0 {
+                (guard.dev_fns.destroy_image_view)(guard.device, self.view, null());
+            }
+            if self.img != 0 {
+                (guard.dev_fns.destroy_image)(guard.device, self.img, null());
+            }
+            if self.mem != 0 {
+                (guard.dev_fns.free_memory)(guard.device, self.mem, null());
+            }
+        }
+    }
+}
 
 fn sbo_binding(binding: u32) -> VkDescriptorSetLayoutBinding {
     VkDescriptorSetLayoutBinding {

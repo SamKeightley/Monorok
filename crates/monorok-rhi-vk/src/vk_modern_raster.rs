@@ -255,6 +255,7 @@ struct ModernRingSlot {
     skin_jobs_upload: PersistentUploadBuf,
     skin_bones_upload: PersistentUploadBuf,
     deform_vtx_upload: Option<PersistentUploadBuf>,
+    retired_stream_buffers: Vec<(VkBuffer, VkDeviceMemory)>,
     query_pool: VkQueryPool,
     query_ready: bool,
     in_flight_timeline: u64,
@@ -265,6 +266,14 @@ struct QueuedTileUpdate {
     src_w: u32,
     src_h: u32,
     rgba8: Vec<u8>,
+}
+
+struct QueuedModernMeshStream {
+    stage_buf: VkBuffer,
+    stage_mem: VkDeviceMemory,
+    c_vtx: VkBufferCopy,
+    c_idx: VkBufferCopy,
+    c_ml: VkBufferCopy,
 }
 
 /// Creation parameters for [`VulkanModernRasterPipeline`].
@@ -316,6 +325,7 @@ pub struct VulkanModernRasterPipeline {
     total_packed_meshlets: u32,
     mesh_slices: Vec<ModernMeshSlice>,
     pending_deform_updates: Vec<(u32, Vec<u8>)>,
+    queued_mesh_streams: Vec<QueuedModernMeshStream>,
     queued_tile_updates: Vec<QueuedTileUpdate>,
     queued_ui_tile_updates: Vec<QueuedTileUpdate>,
     meshlet_jobs_scratch: Vec<[u32; 2]>,
@@ -395,6 +405,7 @@ pub struct VulkanModernRasterPipeline {
     prev_hiz_ready: bool,
     ring_slots: Vec<ModernRingSlot>,
     frames_rendered: u64,
+    mesh_streams_executed: u64,
     resizes_executed: u64,
     last_submitted_timeline: u64,
     timeline_seq: u64,
@@ -990,6 +1001,7 @@ impl VulkanModernRasterPipeline {
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 )?,
                 deform_vtx_upload,
+                retired_stream_buffers: Vec::new(),
                 query_pool,
                 query_ready: false,
                 in_flight_timeline: 0,
@@ -1013,6 +1025,7 @@ impl VulkanModernRasterPipeline {
             total_packed_meshlets,
             mesh_slices,
             pending_deform_updates: Vec::new(),
+            queued_mesh_streams: Vec::new(),
             queued_tile_updates: Vec::new(),
             queued_ui_tile_updates: Vec::new(),
             meshlet_jobs_scratch: Vec::with_capacity(512),
@@ -1092,6 +1105,7 @@ impl VulkanModernRasterPipeline {
             prev_hiz_ready: false,
             ring_slots,
             frames_rendered: 0,
+            mesh_streams_executed: 0,
             resizes_executed: 0,
             last_submitted_timeline: 0,
             timeline_seq: base_timeline,
@@ -1411,6 +1425,11 @@ impl VulkanModernRasterPipeline {
     }
 
     #[must_use]
+    pub const fn mesh_streams_executed(&self) -> u64 {
+        self.mesh_streams_executed
+    }
+
+    #[must_use]
     pub const fn last_gpu_timings(&self) -> GpuFrameTimings {
         self.last_gpu_timings
     }
@@ -1671,96 +1690,32 @@ impl VulkanModernRasterPipeline {
         combined_stage.extend_from_slice(ml_bytes);
 
         let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
-        if self.last_submitted_timeline > 0 {
-            let wait = VkSemaphoreWaitInfo {
-                s_type: STYPE_SEMAPHORE_WAIT_INFO,
-                p_next: null(),
-                flags: 0,
-                semaphore_count: 1,
-                p_semaphores: addr_of!(guard.timeline_semaphore),
-                p_values: addr_of!(self.last_submitted_timeline),
-            };
-            // SAFETY: Synchronizes with any in-flight queue submission before copying appended geometry.
-            unsafe {
-                let _ =
-                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
-            }
-        }
         let (stage_buf, stage_mem) = guard.create_host_buffer(
             (combined_stage.len() as u64).max(16),
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             Some(&combined_stage),
         )?;
-        let c_vtx = VkBufferCopy {
-            src_offset: 0,
-            dst_offset: vtx_dst_off,
-            size: vtx_byte_len,
-        };
-        let c_idx = VkBufferCopy {
-            src_offset: idx_src_off,
-            dst_offset: idx_dst_off,
-            size: idx_byte_len,
-        };
-        let c_ml = VkBufferCopy {
-            src_offset: ml_src_off,
-            dst_offset: ml_dst_off,
-            size: ml_byte_len,
-        };
-        // SAFETY: Uploads appended vertices, pre-biased indices, and 64-tri meshlets into `DEVICE_LOCAL` slack.
-        unsafe {
-            let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
-            let begin = VkCommandBufferBeginInfo {
-                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-                p_next: null(),
-                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                p_inheritance_info: null(),
-            };
-            let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
-            if vtx_byte_len > 0 {
-                (guard.dev_fns.cmd_copy_buffer)(
-                    guard.command_buffer,
-                    stage_buf,
-                    self.verts_buf,
-                    1,
-                    addr_of!(c_vtx),
-                );
-            }
-            if idx_byte_len > 0 {
-                (guard.dev_fns.cmd_copy_buffer)(
-                    guard.command_buffer,
-                    stage_buf,
-                    self.indices_buf,
-                    1,
-                    addr_of!(c_idx),
-                );
-            }
-            if ml_byte_len > 0 {
-                (guard.dev_fns.cmd_copy_buffer)(
-                    guard.command_buffer,
-                    stage_buf,
-                    self.meshlets_buf,
-                    1,
-                    addr_of!(c_ml),
-                );
-            }
-            let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
-            let submit = VkSubmitInfo {
-                s_type: STYPE_SUBMIT_INFO,
-                p_next: null(),
-                wait_semaphore_count: 0,
-                p_wait_semaphores: null(),
-                p_wait_dst_stage_mask: null(),
-                command_buffer_count: 1,
-                p_command_buffers: addr_of!(guard.command_buffer),
-                signal_semaphore_count: 0,
-                p_signal_semaphores: null(),
-            };
-            let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
-            let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
-            (guard.dev_fns.destroy_buffer)(guard.device, stage_buf, null());
-            (guard.dev_fns.free_memory)(guard.device, stage_mem, null());
-        }
         drop(guard);
+
+        self.queued_mesh_streams.push(QueuedModernMeshStream {
+            stage_buf,
+            stage_mem,
+            c_vtx: VkBufferCopy {
+                src_offset: 0,
+                dst_offset: vtx_dst_off,
+                size: vtx_byte_len,
+            },
+            c_idx: VkBufferCopy {
+                src_offset: idx_src_off,
+                dst_offset: idx_dst_off,
+                size: idx_byte_len,
+            },
+            c_ml: VkBufferCopy {
+                src_offset: ml_src_off,
+                dst_offset: ml_dst_off,
+                size: ml_byte_len,
+            },
+        });
 
         self.total_packed_verts = base_vtx + (new_verts.len() as u32);
         self.total_packed_indices = base_idx + (new_indices.len() as u32);
@@ -2121,6 +2076,17 @@ impl VulkanModernRasterPipeline {
         for slot in &mut self.ring_slots {
             slot.in_flight_timeline = 0;
             slot.query_ready = false;
+            for (rb, rm) in slot.retired_stream_buffers.drain(..) {
+                // SAFETY: `device_wait_idle` completed above; frees retired streaming staging buffers.
+                unsafe {
+                    if rb != 0 {
+                        (guard.dev_fns.destroy_buffer)(guard.device, rb, null());
+                    }
+                    if rm != 0 {
+                        (guard.dev_fns.free_memory)(guard.device, rm, null());
+                    }
+                }
+            }
         }
         self.width = new_width;
         self.height = new_height;
@@ -2266,6 +2232,14 @@ impl VulkanModernRasterPipeline {
                         self.last_gpu_timings = timings;
                     }
                     self.ring_slots[slot_idx].query_ready = false;
+                }
+                for (rb, rm) in self.ring_slots[slot_idx].retired_stream_buffers.drain(..) {
+                    if rb != 0 {
+                        (guard.dev_fns.destroy_buffer)(guard.device, rb, null());
+                    }
+                    if rm != 0 {
+                        (guard.dev_fns.free_memory)(guard.device, rm, null());
+                    }
                 }
             }
         }
@@ -2625,6 +2599,59 @@ impl VulkanModernRasterPipeline {
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                     slot.query_pool,
                     0,
+                );
+            }
+
+            if !self.queued_mesh_streams.is_empty() {
+                for ms in self.queued_mesh_streams.drain(..) {
+                    if ms.c_vtx.size > 0 {
+                        (guard.dev_fns.cmd_copy_buffer)(
+                            slot.cmd_buf,
+                            ms.stage_buf,
+                            self.verts_buf,
+                            1,
+                            addr_of!(ms.c_vtx),
+                        );
+                    }
+                    if ms.c_idx.size > 0 {
+                        (guard.dev_fns.cmd_copy_buffer)(
+                            slot.cmd_buf,
+                            ms.stage_buf,
+                            self.indices_buf,
+                            1,
+                            addr_of!(ms.c_idx),
+                        );
+                    }
+                    if ms.c_ml.size > 0 {
+                        (guard.dev_fns.cmd_copy_buffer)(
+                            slot.cmd_buf,
+                            ms.stage_buf,
+                            self.meshlets_buf,
+                            1,
+                            addr_of!(ms.c_ml),
+                        );
+                    }
+                    slot.retired_stream_buffers
+                        .push((ms.stage_buf, ms.stage_mem));
+                    self.mesh_streams_executed += 1;
+                }
+                let stream_b = VkMemoryBarrier {
+                    s_type: STYPE_MEMORY_BARRIER,
+                    p_next: null(),
+                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                };
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    1,
+                    addr_of!(stream_b).cast::<c_void>(),
+                    0,
+                    null(),
+                    0,
+                    null(),
                 );
             }
 
@@ -3262,6 +3289,22 @@ impl Drop for VulkanModernRasterPipeline {
                 }
                 if slot.cmd_pool != 0 {
                     (guard.dev_fns.destroy_command_pool)(guard.device, slot.cmd_pool, null());
+                }
+                for &(rb, rm) in &slot.retired_stream_buffers {
+                    if rb != 0 {
+                        (guard.dev_fns.destroy_buffer)(guard.device, rb, null());
+                    }
+                    if rm != 0 {
+                        (guard.dev_fns.free_memory)(guard.device, rm, null());
+                    }
+                }
+            }
+            for ms in &self.queued_mesh_streams {
+                if ms.stage_buf != 0 {
+                    (guard.dev_fns.destroy_buffer)(guard.device, ms.stage_buf, null());
+                }
+                if ms.stage_mem != 0 {
+                    (guard.dev_fns.free_memory)(guard.device, ms.stage_mem, null());
                 }
             }
             for up in [&self.mats_upload, &self.skin_bind_upload] {

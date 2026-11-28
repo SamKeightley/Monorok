@@ -1247,6 +1247,7 @@ pub struct EngineAssetStore {
     force_modern_raster_tier: bool,
     render_scale: f32,
     fsr_sharpness: f32,
+    streaming_upload_budget_bytes: usize,
     #[cfg(feature = "animation")]
     skinned_rigs: BTreeMap<u32, RuntimeSkinnedRig>,
     #[cfg(feature = "animation")]
@@ -1309,6 +1310,7 @@ impl Default for EngineAssetStore {
             force_modern_raster_tier: false,
             render_scale: 1.0,
             fsr_sharpness: 0.25,
+            streaming_upload_budget_bytes: 8 * 1024 * 1024,
             #[cfg(feature = "animation")]
             skinned_rigs: BTreeMap::new(),
             #[cfg(feature = "animation")]
@@ -1369,6 +1371,17 @@ impl EngineAssetStore {
     #[must_use]
     pub const fn fsr_sharpness(&self) -> f32 {
         self.fsr_sharpness
+    }
+
+    /// Sets the per-frame GPU texture/material streaming upload byte budget (default `8 MiB`, min `64 KiB`).
+    pub fn set_streaming_upload_budget_bytes(&mut self, bytes_per_frame: usize) {
+        self.streaming_upload_budget_bytes = bytes_per_frame.max(64 * 1024);
+    }
+
+    /// Returns the active per-frame GPU streaming upload byte budget (`AST-009`).
+    #[must_use]
+    pub const fn streaming_upload_budget_bytes(&self) -> usize {
+        self.streaming_upload_budget_bytes
     }
 
     #[must_use]
