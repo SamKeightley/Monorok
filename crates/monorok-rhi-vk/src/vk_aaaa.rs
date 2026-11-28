@@ -856,7 +856,7 @@ impl VulkanAaaaPipeline {
         )?;
         let (gbuffer_buf, gbuffer_mem) = guard.create_device_local_buffer(
             gbuffer_size,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             None,
             false,
         )?;
@@ -1889,7 +1889,7 @@ impl VulkanAaaaPipeline {
         )?;
         let (gbuffer_buf, gbuffer_mem) = guard.create_device_local_buffer(
             gbuffer_size,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             None,
             false,
         )?;
@@ -2353,6 +2353,101 @@ impl VulkanAaaaPipeline {
         };
         let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         pool.readback_counters(&guard)
+    }
+
+    /// Reads back ONLY the single `48`-byte `G-Buffer` sample at `(px_x, px_y)` and returns
+    /// `Some([world_x, world_y, world_z, hit_dist])` on primary surface hits (`None` on sky) (`TOOL-003`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if staging allocation or synchronization fails.
+    pub fn read_gbuffer_hit_at_px(
+        &self,
+        px_x: u32,
+        px_y: u32,
+    ) -> Result<Option<[f32; 4]>, RhiError> {
+        if self.width == 0 || self.height == 0 || self.gbuffer_buf == 0 {
+            return Ok(None);
+        }
+        let scale = if self.fsr_pso.is_some() && self.render_scale < 0.999 {
+            self.render_scale
+        } else {
+            1.0
+        };
+        let rw = (((self.width as f32) * scale).round() as u32).clamp(1, self.width);
+        let rh = (((self.height as f32) * scale).round() as u32).clamp(1, self.height);
+        let sx = ((px_x.min(self.width - 1) * rw) / self.width).min(rw - 1);
+        let sy = ((px_y.min(self.height - 1) * rh) / self.height).min(rh - 1);
+        let byte_off = u64::from(sy * rw + sx) * 48;
+        if byte_off + 48 > self.gbuffer_size {
+            return Ok(None);
+        }
+
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let (stage_b, stage_m) =
+            guard.create_host_buffer(48, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
+        // SAFETY: Copies 48 bytes (`1` `GpuAaaaGbufferSample` pixel) from `gbuffer_buf` to `stage_b`.
+        let raw_floats = unsafe {
+            let _ = (guard.dev_fns.device_wait_idle)(guard.device);
+            let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+            let begin = VkCommandBufferBeginInfo {
+                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+            let c0 = VkBufferCopy {
+                src_offset: byte_off,
+                dst_offset: 0,
+                size: 48,
+            };
+            (guard.dev_fns.cmd_copy_buffer)(
+                guard.command_buffer,
+                self.gbuffer_buf,
+                stage_b,
+                1,
+                addr_of!(c0),
+            );
+            let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+            let submit = VkSubmitInfo {
+                s_type: STYPE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: addr_of!(guard.command_buffer),
+                signal_semaphore_count: 0,
+                p_signal_semaphores: null(),
+            };
+            let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+            let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+            let mut vals = [0.0_f32; 12];
+            let mut ptr: *mut c_void = null_mut();
+            if (guard.dev_fns.map_memory)(guard.device, stage_m, 0, 48, 0, addr_of_mut!(ptr))
+                == VK_SUCCESS
+                && !ptr.is_null()
+            {
+                copy_nonoverlapping(ptr.cast::<f32>(), vals.as_mut_ptr(), 12);
+                (guard.dev_fns.unmap_memory)(guard.device, stage_m);
+            }
+            (guard.dev_fns.destroy_buffer)(guard.device, stage_b, null());
+            (guard.dev_fns.free_memory)(guard.device, stage_m, null());
+            vals
+        };
+        drop(guard);
+
+        let hit_tag = raw_floats[11].to_bits() >> 28;
+        if hit_tag < 2 || raw_floats[3] <= 0.001 {
+            Ok(None)
+        } else {
+            Ok(Some([
+                raw_floats[8],
+                raw_floats[9],
+                raw_floats[10],
+                raw_floats[3],
+            ]))
+        }
     }
 
     /// Queues a `512×512` mipmapped `2D_ARRAY` 3D material layer update (`gHiResPbrArray`).

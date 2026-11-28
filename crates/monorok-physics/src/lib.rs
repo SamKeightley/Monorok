@@ -432,6 +432,35 @@ pub struct PhysicsWorld {
     events: Vec<CollisionEvent>,
 }
 
+/// Compact deterministic rollback snapshot of [`PhysicsWorld`] omitting static mesh/heightfield
+/// colliders, broadphase BVH trees, and all 18 transient per-step solver scratch `Vec`s (`DET-004`).
+#[derive(Clone, Debug)]
+pub struct PhysicsSnapshot {
+    frame: u64,
+    gravity: Vec3,
+    solver_iterations: usize,
+    position_iterations: usize,
+    substeps: usize,
+    sleep_frames_threshold: u16,
+    bodies: Arena<RigidBodyState>,
+    constraints: Vec<JointConstraint>,
+    warm_cache: Vec<((BodyHandle, BodyHandle), CachedManifold)>,
+    prev_contacts: Vec<(BodyHandle, BodyHandle)>,
+    persistent_manifold_hits: u64,
+}
+
+impl PhysicsSnapshot {
+    /// Approximate dynamic heap payload in bytes retained by this compact snapshot.
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> usize {
+        self.bodies.len() * std::mem::size_of::<RigidBodyState>()
+            + self.constraints.len() * std::mem::size_of::<JointConstraint>()
+            + self.warm_cache.len()
+                * std::mem::size_of::<((BodyHandle, BodyHandle), CachedManifold)>()
+            + self.prev_contacts.len() * std::mem::size_of::<(BodyHandle, BodyHandle)>()
+    }
+}
+
 /// Compatibility type alias preserving `JoltWorld` for downstream crates migrating onto [`PhysicsWorld`].
 pub type JoltWorld = PhysicsWorld;
 
@@ -520,6 +549,61 @@ impl PhysicsWorld {
     #[must_use]
     pub const fn persistent_manifold_hits(&self) -> u64 {
         self.persistent_manifold_hits
+    }
+
+    /// Captures a compact [`PhysicsSnapshot`] without cloning static colliders, broadphase BVHs,
+    /// or the 18 solver/island scratch `Vec` buffers (`DET-004`, `NET-003`).
+    #[must_use]
+    pub fn capture_compact_snapshot(&self) -> PhysicsSnapshot {
+        PhysicsSnapshot {
+            frame: self.frame,
+            gravity: self.gravity,
+            solver_iterations: self.solver_iterations,
+            position_iterations: self.position_iterations,
+            substeps: self.substeps,
+            sleep_frames_threshold: self.sleep_frames_threshold,
+            bodies: self.bodies.clone(),
+            constraints: self.constraints.clone(),
+            warm_cache: self.warm_cache.clone(),
+            prev_contacts: self.prev_contacts.clone(),
+            persistent_manifold_hits: self.persistent_manifold_hits,
+        }
+    }
+
+    /// Restores a compact [`PhysicsSnapshot`] in place while preserving static `TriMesh` /
+    /// `HeightField` / `ConvexHull` colliders and pre-allocated solver scratch capacities (`GEN-008`).
+    pub fn restore_compact_snapshot(&mut self, snap: PhysicsSnapshot) {
+        self.frame = snap.frame;
+        self.gravity = snap.gravity;
+        self.solver_iterations = snap.solver_iterations;
+        self.position_iterations = snap.position_iterations;
+        self.substeps = snap.substeps;
+        self.sleep_frames_threshold = snap.sleep_frames_threshold;
+        self.bodies = snap.bodies;
+        self.constraints = snap.constraints;
+        self.warm_cache = snap.warm_cache;
+        self.prev_contacts = snap.prev_contacts;
+        self.persistent_manifold_hits = snap.persistent_manifold_hits;
+        self.moving_dirty = true;
+        self.non_moving_dirty = true;
+        self.events.clear();
+    }
+
+    /// Approximate total heap capacity in bytes that a naive full `PhysicsWorld::clone()` would duplicate.
+    #[must_use]
+    pub fn approx_full_clone_bytes(&self) -> usize {
+        self.bodies.len() * std::mem::size_of::<RigidBodyState>()
+            + self.bvh_entries_scratch.capacity() * std::mem::size_of::<(BodyHandle, Aabb)>()
+            + self.dynamic_handles_scratch.capacity() * std::mem::size_of::<BodyHandle>()
+            + self.pairs_scratch.capacity() * std::mem::size_of::<(BodyHandle, BodyHandle)>()
+            + self.warm_cache.capacity()
+                * std::mem::size_of::<((BodyHandle, BodyHandle), CachedManifold)>()
+            + self.warm_cache_next.capacity()
+                * std::mem::size_of::<((BodyHandle, BodyHandle), CachedManifold)>()
+            + self.manifolds_scratch.capacity() * std::mem::size_of::<ContactManifold>()
+            + self.solver_bodies_scratch.capacity() * std::mem::size_of::<RigidBodyState>()
+            + self.narrowphase_hits_scratch.capacity()
+                * std::mem::size_of::<Option<NarrowphaseManifold>>()
     }
 
     /// Registers a multi-part Jolt [`CompoundCollider`] (`StaticCompoundShape`) (`PHY-001`).
@@ -3355,5 +3439,37 @@ mod tests {
             sled_a.step_deterministic(1.0 / 60.0).state_hash,
             sled_b.step_deterministic(1.0 / 60.0).state_hash
         );
+
+        // 5. Compact `PhysicsSnapshot` is >4x smaller than full `PhysicsWorld` clone and restores bit-identically,
+        //    plus powered active `Ragdoll::drive_toward_world_targets`!
+        let snap = sled_a.capture_compact_snapshot();
+        assert!(snap.approx_heap_bytes() * 4 < sled_a.approx_full_clone_bytes());
+        let expected_after = sled_a.step_deterministic(1.0 / 60.0).state_hash;
+        sled_a.restore_compact_snapshot(snap);
+        assert_eq!(
+            sled_a.step_deterministic(1.0 / 60.0).state_hash,
+            expected_after
+        );
+
+        let mut rag_world = PhysicsWorld::new();
+        rag_world.gravity = Vec3::ZERO;
+        let parts = Ragdoll::humanoid_preset();
+        let rag = Ragdoll::spawn(
+            &mut rag_world,
+            &parts,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+        );
+        let mut targets: Vec<(Vec3, Quat)> = rag.sample_limb_poses(&rag_world);
+        for (pos, _) in &mut targets {
+            pos.x += 1.0;
+        }
+        assert_eq!(
+            rag.drive_toward_world_targets(&mut rag_world, &targets, 45.0, 6.0, 1.0 / 60.0),
+            parts.len()
+        );
+        let _ = rag_world.step_deterministic(1.0 / 60.0);
+        assert!(rag.sample_limb_poses(&rag_world)[0].0.x > 0.005);
     }
 }

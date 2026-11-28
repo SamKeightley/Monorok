@@ -232,3 +232,164 @@ impl VoicePool {
         }
     }
 }
+
+/// Fixed ring-buffer sample capacity (`8,192` `f32` samples = `32 KiB < 64 KiB` budget) for
+/// zero-full-decode long-form music/dialogue streaming (`AUD-006`).
+pub const STREAMING_RING_SAMPLES: usize = 8_192;
+
+/// Bounded `< 64 KiB` ring-window streaming audio track supporting mono or interleaved stereo
+/// chunk feeding, seamless loop wrap, and 4-point Hermite fractional resampling (`AUD-006`).
+#[derive(Clone, Debug)]
+pub struct StreamingAudioTrack {
+    ring: Box<[f32]>,
+    channels: u8,
+    pub bus: AudioBus,
+    pub gain_db: f32,
+    pub pitch_ratio: f32,
+    pub looping: bool,
+    write_frames: u64,
+    read_cursor_frames: f64,
+    eof_reached: bool,
+}
+
+impl StreamingAudioTrack {
+    #[must_use]
+    pub fn new(channels: u8, bus: AudioBus, gain_db: f32, looping: bool) -> Self {
+        Self {
+            ring: vec![0.0; STREAMING_RING_SAMPLES].into_boxed_slice(),
+            channels: channels.clamp(1, 2),
+            bus,
+            gain_db,
+            pitch_ratio: 1.0,
+            looping,
+            write_frames: 0,
+            read_cursor_frames: 0.0,
+            eof_reached: false,
+        }
+    }
+
+    /// Exact heap footprint of the internal sample ring (`32,768` bytes `< 64 KiB`).
+    #[must_use]
+    pub const fn ring_footprint_bytes(&self) -> usize {
+        STREAMING_RING_SAMPLES * std::mem::size_of::<f32>()
+    }
+
+    #[must_use]
+    pub const fn ring_frame_capacity(&self) -> usize {
+        STREAMING_RING_SAMPLES / (self.channels as usize)
+    }
+
+    #[must_use]
+    pub fn buffered_frames(&self) -> usize {
+        let rd = self.read_cursor_frames.floor().max(0.0) as u64;
+        self.write_frames.saturating_sub(rd) as usize
+    }
+
+    #[must_use]
+    pub fn free_frames(&self) -> usize {
+        // Reserve 4 history frames behind `read_cursor_frames` for 4-point Hermite cubic taps.
+        self.ring_frame_capacity()
+            .saturating_sub(4)
+            .saturating_sub(self.buffered_frames())
+    }
+
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.eof_reached && self.buffered_frames() == 0
+    }
+
+    pub fn mark_end_of_stream(&mut self) {
+        self.eof_reached = true;
+    }
+
+    pub fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.write_frames = 0;
+        self.read_cursor_frames = 0.0;
+        self.eof_reached = false;
+    }
+
+    /// Pushes interleaved PCM samples (`1` or `2` channels) into the bounded `32 KiB` ring,
+    /// returning the number of frames accepted without overwriting unread audio.
+    pub fn push_interleaved_samples(&mut self, samples: &[f32]) -> usize {
+        let ch = self.channels as usize;
+        let in_frames = (samples.len() / ch).min(self.free_frames());
+        let cap_frames = self.ring_frame_capacity();
+        for f in 0..in_frames {
+            let dst_f = ((self.write_frames + f as u64) as usize) % cap_frames;
+            for c in 0..ch {
+                self.ring[dst_f * ch + c] = samples[f * ch + c];
+            }
+        }
+        self.write_frames += in_frames as u64;
+        in_frames
+    }
+
+    #[inline]
+    fn sample_channel_hermite(&self, abs_frame: f64, ch_idx: usize) -> f32 {
+        let ch = self.channels as usize;
+        let cap_frames = self.ring_frame_capacity() as i64;
+        let base = abs_frame.floor() as i64;
+        let frac = (abs_frame - (base as f64)) as f32;
+        let max_valid = (self.write_frames as i64).saturating_sub(1).max(0);
+
+        let tap = |off: i64| -> f32 {
+            let idx = (base + off).clamp(0, max_valid);
+            let slot = idx.rem_euclid(cap_frames) as usize;
+            self.ring[slot * ch + ch_idx]
+        };
+        let ym1 = tap(-1);
+        let y0 = tap(0);
+        let y1 = tap(1);
+        let y2 = tap(2);
+        let c0 = y0;
+        let c1 = 0.5 * (y1 - ym1);
+        let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+        let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+        ((c3 * frac + c2) * frac + c1) * frac + c0
+    }
+
+    /// Top-ups the `32 KiB` ring via `refill_samples(chunk_buf) -> samples_written` on demand and
+    /// mixes Hermite-resampled stereo audio into `stereo_out` with zero heap allocations (`AUD-005`, `AUD-006`).
+    pub fn mix_streaming_block<F>(&mut self, stereo_out: &mut [f32], mut refill_samples: F) -> usize
+    where
+        F: FnMut(&mut [f32]) -> usize,
+    {
+        let ch = self.channels as usize;
+        let out_frames = stereo_out.len() / 2;
+        let step = f64::from(self.pitch_ratio.clamp(0.25, 4.0));
+        let gain = db_to_linear(self.gain_db);
+        let mut scratch = [0.0_f32; 512];
+        let mut mixed_frames = 0usize;
+
+        for fi in 0..out_frames {
+            while !self.eof_reached && self.buffered_frames() < 16 && self.free_frames() >= 64 {
+                let max_samples = (self.free_frames() * ch).min(scratch.len());
+                let got_samples = refill_samples(&mut scratch[..max_samples]);
+                let got_frames = got_samples / ch;
+                if got_frames == 0 {
+                    if !self.looping {
+                        self.eof_reached = true;
+                    }
+                    break;
+                }
+                let _ = self.push_interleaved_samples(&scratch[..got_frames * ch]);
+            }
+
+            if (self.read_cursor_frames + 1.0) > (self.write_frames as f64) {
+                break;
+            }
+            let l = self.sample_channel_hermite(self.read_cursor_frames, 0) * gain;
+            let r = if ch == 2 {
+                self.sample_channel_hermite(self.read_cursor_frames, 1) * gain
+            } else {
+                l
+            };
+            stereo_out[fi * 2] = (stereo_out[fi * 2] + l).clamp(-0.99, 0.99);
+            stereo_out[fi * 2 + 1] = (stereo_out[fi * 2 + 1] + r).clamp(-0.99, 0.99);
+            self.read_cursor_frames += step;
+            mixed_frames += 1;
+        }
+        mixed_frames
+    }
+}

@@ -196,4 +196,56 @@ impl Ragdoll {
             .filter_map(|&h| world.body(h).map(|b| (b.position, b.orientation)))
             .collect()
     }
+
+    /// Drives articulated ragdoll limbs toward animated `(target_world_pos, target_world_rot)`
+    /// via PD spring-damper linear & angular velocity impulses (`stiffness`, `damping`) for
+    /// powered active ragdolls and physical hit reactions (`PHY-007`).
+    pub fn drive_toward_world_targets(
+        &self,
+        world: &mut PhysicsWorld,
+        targets: &[(Vec3, Quat)],
+        stiffness: f32,
+        damping: f32,
+        dt_sec: f32,
+    ) -> usize {
+        let dt = dt_sec.clamp(0.0, 0.1);
+        if dt <= 0.0 || stiffness <= 0.0 {
+            return 0;
+        }
+        let kp = stiffness.max(0.0);
+        let kd = damping.max(0.0);
+        let mut driven = 0usize;
+        for (&handle, &(tgt_pos, tgt_rot)) in self.bodies.iter().zip(targets.iter()) {
+            if let Some(body) = world.body_mut(handle) {
+                if body.inv_mass <= 0.0 {
+                    continue;
+                }
+                let pos_err = tgt_pos - body.position;
+                let lin_accel = pos_err * kp - body.velocity * kd;
+                body.velocity = body
+                    .locked_axes
+                    .filter_linear(body.velocity + lin_accel * dt);
+
+                let mut dq = tgt_rot.normalize() * body.orientation.conjugate();
+                if dq.w < 0.0 {
+                    dq = Quat::new(-dq.x, -dq.y, -dq.z, -dq.w);
+                }
+                let sin_half = Vec3::new(dq.x, dq.y, dq.z);
+                let sin_len = sin_half.length();
+                let ang_err = if sin_len > 1e-5 {
+                    let angle = 2.0 * sin_len.atan2(dq.w.max(1e-6));
+                    (sin_half / sin_len) * angle
+                } else {
+                    sin_half * 2.0
+                };
+                let ang_accel = ang_err * kp - body.angular_velocity * kd;
+                body.angular_velocity = body
+                    .locked_axes
+                    .filter_angular(body.angular_velocity + ang_accel * dt);
+                body.sleeping = false;
+                driven += 1;
+            }
+        }
+        driven
+    }
 }
