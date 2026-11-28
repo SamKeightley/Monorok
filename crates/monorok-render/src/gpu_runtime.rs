@@ -1791,6 +1791,8 @@ pub struct Dx12PersistentGpuCache {
     pipeline: Option<monorok_rhi_dx12::Dx12AaaaPipeline>,
     mesh_id_to_slot: std::collections::BTreeMap<u32, u32>,
     mesh_id_meta: std::collections::BTreeMap<u32, (usize, usize)>,
+    tex_uploaded_count: usize,
+    ui_tex_uploaded_count: usize,
     instances_scratch: Vec<monorok_rhi_dx12::GpuRtMeshInstance>,
     lights_scratch: Vec<monorok_rhi_dx12::GpuAaaaPunctualLight>,
     materials_scratch: Vec<monorok_rhi_dx12::GpuAaaaMaterial>,
@@ -1886,6 +1888,8 @@ impl Dx12PersistentGpuCache {
             pipeline: None,
             mesh_id_to_slot: std::collections::BTreeMap::new(),
             mesh_id_meta: std::collections::BTreeMap::new(),
+            tex_uploaded_count: 0,
+            ui_tex_uploaded_count: 0,
             instances_scratch: Vec::with_capacity(256),
             lights_scratch: Vec::with_capacity(32),
             materials_scratch: Vec::with_capacity(32),
@@ -2050,11 +2054,120 @@ impl Dx12PersistentGpuCache {
             )?);
             self.built_generation = store.topology_generation();
             self.built_extent = (width, height);
+            self.tex_uploaded_count = 0;
+            self.ui_tex_uploaded_count = 0;
             self.prev_view_proj = None;
         }
 
+        if let Some(ref mut pipe) = self.pipeline {
+            if store.textures().len() < self.tex_uploaded_count {
+                self.tex_uploaded_count = 0;
+            }
+            let pbr_cap = pipe.pbr_tile_capacity() as usize;
+            for (tex_idx, tex) in store
+                .textures()
+                .iter()
+                .enumerate()
+                .skip(self.tex_uploaded_count)
+            {
+                let tile_idx = 7 + tex_idx;
+                if tile_idx >= pbr_cap {
+                    break;
+                }
+                let _ =
+                    pipe.upload_pbr_atlas_tile(tile_idx as u32, tex.width, tex.height, &tex.rgba8);
+            }
+            self.tex_uploaded_count = store.textures().len();
+
+            store.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
+            for &dirty_tex in &self.dirty_ids_scratch {
+                let tile_idx = 7 + (dirty_tex as usize);
+                if tile_idx < pbr_cap {
+                    if let Some(tex) = store.textures().get(dirty_tex as usize) {
+                        let _ = pipe.upload_pbr_atlas_tile(
+                            tile_idx as u32,
+                            tex.width,
+                            tex.height,
+                            &tex.rgba8,
+                        );
+                    }
+                }
+            }
+
+            if store.ui_texture_count() < self.ui_tex_uploaded_count {
+                self.ui_tex_uploaded_count = 0;
+            }
+            let ui_cap = pipe.ui_tile_capacity() as usize;
+            for (slot, tex) in store
+                .ui_textures()
+                .iter()
+                .enumerate()
+                .take(ui_cap)
+                .skip(self.ui_tex_uploaded_count)
+            {
+                let _ = pipe.upload_ui_atlas_tile(slot as u32, tex.width, tex.height, &tex.rgba8);
+            }
+            self.ui_tex_uploaded_count = store.ui_texture_count();
+
+            store.drain_dirty_ui_textures_into(&mut self.dirty_ids_scratch);
+            for &dirty_ui in &self.dirty_ids_scratch {
+                if (dirty_ui as usize) < ui_cap {
+                    if let Some(tex) = store.ui_textures().get(dirty_ui as usize) {
+                        let _ =
+                            pipe.upload_ui_atlas_tile(dirty_ui, tex.width, tex.height, &tex.rgba8);
+                    }
+                }
+            }
+
+            store.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
+            for &dirty_id in &self.dirty_ids_scratch {
+                if let (Some(&slot), Some(m)) = (
+                    self.mesh_id_to_slot.get(&dirty_id),
+                    store.meshes().get(&dirty_id),
+                ) {
+                    let prev_pos = store
+                        .prev_deformable_positions(dirty_id)
+                        .unwrap_or(&m.positions);
+                    let _ = pipe.update_deformable_mesh(
+                        slot as usize,
+                        &m.positions,
+                        prev_pos,
+                        &m.normals,
+                    );
+                }
+            }
+        }
+        let _ = store.take_materials_dirty();
+
+        let pbr_tile_cap = self
+            .pipeline
+            .as_ref()
+            .map_or(256, monorok_rhi_dx12::Dx12AaaaPipeline::pbr_tile_capacity);
+        let resolve_dx12_mat_tex = |id: u32| -> Option<u32> {
+            let clean = id
+                & !(monorok_scene::EngineAssetStore::UI_TEXTURE_ID_FLAG
+                    | monorok_scene::EngineAssetStore::HIRES_3D_TEXTURE_ID_FLAG);
+            let tile = 7u32.saturating_add(clean);
+            (tile < pbr_tile_cap).then_some(tile)
+        };
         self.materials_scratch.clear();
         for mat in store.materials() {
+            let albedo_tile = mat
+                .albedo_texture
+                .and_then(resolve_dx12_mat_tex)
+                .unwrap_or(0);
+            let normal_tile = mat
+                .normal_texture
+                .and_then(resolve_dx12_mat_tex)
+                .unwrap_or(1);
+            let mr_tile = mat
+                .metallic_roughness_texture
+                .and_then(resolve_dx12_mat_tex)
+                .unwrap_or(2);
+            let mask_plus_1 = mat
+                .splat_mask_texture
+                .and_then(resolve_dx12_mat_tex)
+                .map_or(0.0, |t| (t + 1) as f32);
             self.materials_scratch
                 .push(monorok_rhi_dx12::GpuAaaaMaterial {
                     base_color: mat.base_color,
@@ -2076,9 +2189,27 @@ impl Dx12PersistentGpuCache {
                         mat.sheen_intensity,
                         mat.subsurface,
                     ],
-                    tiles: [0, 1, 2, 0],
-                    splat_detail_tiles: [0; 4],
-                    splat_params: [0.0; 4],
+                    tiles: [albedo_tile, normal_tile, mr_tile, 0],
+                    splat_detail_tiles: [
+                        mat.splat_detail_textures[0]
+                            .and_then(resolve_dx12_mat_tex)
+                            .unwrap_or(0),
+                        mat.splat_detail_textures[1]
+                            .and_then(resolve_dx12_mat_tex)
+                            .unwrap_or(0),
+                        mat.splat_detail_textures[2]
+                            .and_then(resolve_dx12_mat_tex)
+                            .unwrap_or(0),
+                        mat.splat_detail_textures[3]
+                            .and_then(resolve_dx12_mat_tex)
+                            .unwrap_or(0),
+                    ],
+                    splat_params: [
+                        mask_plus_1,
+                        mat.splat_detail_scale.max(0.05),
+                        mat.splat_uv_per_metre.max(0.0),
+                        0.0,
+                    ],
                 });
         }
 
@@ -2270,8 +2401,50 @@ impl Dx12PersistentGpuCache {
                 env.saturation.clamp(0.0, 3.0),
                 env.ambient_gi_boost.clamp(0.0, 4.0),
             ],
+            sky_params0: [
+                env.sky_blend.clamp(0.0, 1.0),
+                env.sky_rotation_rad[0],
+                env.sky_rotation_rad[1],
+                0.0,
+            ],
+            sky_tint_clouds_rot: [
+                env.sky_tint.x.max(0.0),
+                env.sky_tint.y.max(0.0),
+                env.sky_tint.z.max(0.0),
+                env.clouds_rotation_rad,
+            ],
+            clouds_color_alpha: [
+                env.clouds_color.x.max(0.0),
+                env.clouds_color.y.max(0.0),
+                env.clouds_color.z.max(0.0),
+                env.clouds_alpha.clamp(0.0, 1.0),
+            ],
+            clouds_offset_pad: [env.clouds_offset[0], env.clouds_offset[1], 0.0, 0.0],
+            ppe_color_base_gray: [
+                env.ppe_color_base.x.max(0.0),
+                env.ppe_color_base.y.max(0.0),
+                env.ppe_color_base.z.max(0.0),
+                env.ppe_gray.clamp(0.0, 1.0),
+            ],
+            ppe_color_gray_duality_h: [
+                env.ppe_color_gray.x,
+                env.ppe_color_gray.y,
+                env.ppe_color_gray.z,
+                env.ppe_duality[0].clamp(-0.25, 0.25),
+            ],
+            ppe_color_add_duality_v: [
+                env.ppe_color_add.x,
+                env.ppe_color_add.y,
+                env.ppe_color_add.z,
+                env.ppe_duality[1].clamp(-0.25, 0.25),
+            ],
+            ppe_noise_blur: [
+                env.ppe_noise[0].clamp(0.0, 1.0),
+                env.ppe_noise[1].max(1.0),
+                env.ppe_noise[2].max(1.0),
+                env.ppe_blur.clamp(0.0, 1.0),
+            ],
             counts_and_flags: [width, height, packed_counts, 0],
-            ..monorok_rhi_dx12::GpuAaaaFrameUniforms::default()
         };
 
         self.pipeline
@@ -2309,6 +2482,34 @@ impl Dx12PersistentGpuCache {
         present_to_swapchain: bool,
         readback_rgba: bool,
     ) -> AaaaFrameOutcome {
+        let dx12_ui_cap = self
+            .pipeline
+            .as_ref()
+            .map_or(16, monorok_rhi_dx12::Dx12AaaaPipeline::ui_tile_capacity);
+        let dx12_pbr_cap = self
+            .pipeline
+            .as_ref()
+            .map_or(256, monorok_rhi_dx12::Dx12AaaaPipeline::pbr_tile_capacity);
+        let resolve_dx12_sprite_tile = |tex_id: u32| -> f32 {
+            if tex_id == u32::MAX {
+                0.0
+            } else if (tex_id & monorok_scene::EngineAssetStore::UI_TEXTURE_ID_FLAG) != 0 {
+                let ui_slot = tex_id & !monorok_scene::EngineAssetStore::UI_TEXTURE_ID_FLAG;
+                if ui_slot < dx12_ui_cap {
+                    (16_384 + ui_slot) as f32
+                } else {
+                    0.0
+                }
+            } else {
+                let tile = 7u32.saturating_add(tex_id);
+                if tile < dx12_pbr_cap {
+                    tile as f32
+                } else {
+                    0.0
+                }
+            }
+        };
+
         self.ui_quads_scratch.clear();
         self.ui_glyphs_scratch.clear();
         if let Some(c2d) = canvas_2d {
@@ -2316,7 +2517,7 @@ impl Dx12PersistentGpuCache {
                 width,
                 height,
                 &self.msdf_atlas,
-                |_| 0.0,
+                resolve_dx12_sprite_tile,
                 &mut self.ui_quads_scratch,
                 &mut self.ui_glyphs_scratch,
             );
@@ -2325,11 +2526,14 @@ impl Dx12PersistentGpuCache {
             let _ = sb.build_batches();
             for s in sb.sorted_sprites() {
                 self.ui_quads_scratch
-                    .push(monorok_2d::GpuUiQuadCmd::textured_sprite(
+                    .push(monorok_2d::GpuUiQuadCmd::textured_sprite_ex(
                         [s.position.x, s.position.y, s.size.x, s.size.y],
                         [s.uv_min.x, s.uv_min.y, s.uv_max.x, s.uv_max.y],
                         [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
-                        0.0,
+                        resolve_dx12_sprite_tile(s.atlas_texture_id),
+                        s.rotation_rad,
+                        s.uv_turn,
+                        s.additive,
                     ));
             }
             sb.clear();
@@ -2355,11 +2559,6 @@ impl Dx12PersistentGpuCache {
             &self.ui_glyphs_scratch,
             &mut self.ui_glyphs_bytes_scratch,
         );
-
-        store.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
-        store.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
-        store.drain_dirty_ui_textures_into(&mut self.dirty_ids_scratch);
-        let _ = store.take_materials_dirty();
 
         let (ov_w, ov_h, ov_dst, ov_lb, ov_bytes): (u32, u32, [u32; 4], bool, &[u8]) =
             if let Some(ov) = store.overlay_rgba8() {

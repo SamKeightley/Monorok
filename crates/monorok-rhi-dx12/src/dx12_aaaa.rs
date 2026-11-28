@@ -24,6 +24,8 @@ use crate::dx12_hal::imp::{
 
 const DX12_FRAMES_IN_FLIGHT: usize = 2;
 const MAX_DX12_INSTANCES: usize = 8_192;
+const DX12_PBR_GRID_DIM: u32 = 16;
+const DX12_UI_GRID_DIM: u32 = 4;
 const DXGI_FORMAT_R32G32B32_FLOAT: u32 = 6;
 const DXGI_FORMAT_R32_UINT: u32 = 42;
 const D3D12_HEAP_TYPE_DEFAULT: u32 = 1;
@@ -220,8 +222,14 @@ struct PersistentDx12Blas {
     blas_res: usize,
     blas_va: u64,
     vtx_res: usize,
+    vtx_va: u64,
     idx_res: usize,
+    idx_va: u64,
+    first_vertex: u32,
+    vertex_count: u32,
+    index_count: u32,
     first_triangle: u32,
+    uvs: Vec<[f32; 2]>,
 }
 
 struct Dx12RingSlot {
@@ -315,6 +323,51 @@ fn inverse_transpose_3x3(m: &[[f32; 4]; 3]) -> [[f32; 4]; 3] {
     ]
 }
 
+fn write_dx12_atlas_tile(
+    mapped_addr: usize,
+    grid_dim: u32,
+    tile_px: u32,
+    tile_index: u32,
+    src_w: u32,
+    src_h: u32,
+    rgba8: &[u8],
+) {
+    if mapped_addr == 0
+        || tile_px == 0
+        || src_w == 0
+        || src_h == 0
+        || tile_index >= grid_dim * grid_dim
+        || rgba8.len() < (src_w as usize) * (src_h as usize) * 4
+    {
+        return;
+    }
+    let atlas_w = (grid_dim * tile_px) as usize;
+    let tx = (tile_index % grid_dim) as usize;
+    let ty = (tile_index / grid_dim) as usize;
+    let tp = tile_px as usize;
+    let base_x = tx * tp;
+    let base_y = ty * tp;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+
+    // SAFETY: `mapped_addr` points to a persistently mapped `D3D12_HEAP_TYPE_UPLOAD` RGBA8 buffer of
+    // `(grid_dim * tile_px)^2 * 4` bytes, and `(base_y + py) * atlas_w + (base_x + px)` is strictly in bounds.
+    unsafe {
+        let dst_u32 = mapped_addr as *mut u32;
+        for py in 0..tp {
+            let sy = (py * sh / tp).min(sh - 1);
+            let row_off = (base_y + py) * atlas_w + base_x;
+            for px in 0..tp {
+                let sx = (px * sw / tp).min(sw - 1);
+                let si = (sy * sw + sx) * 4;
+                let packed =
+                    u32::from_le_bytes([rgba8[si], rgba8[si + 1], rgba8[si + 2], rgba8[si + 3]]);
+                *dst_u32.add(row_off + px) = packed;
+            }
+        }
+    }
+}
+
 /// Persistent DirectX 12 Ultimate + DXR 1.1 AAAA ray-traced renderer with a zero-alloc
 /// `FRAMES_IN_FLIGHT = 2` mapped `UPLOAD` + `DEFAULT` `TLAS` ring, in-place `resize_attachments`,
 /// incremental `append_meshes`, GPU UI/MSDF compositing, and direct VRAM swapchain presentation (`GPU-002`).
@@ -329,7 +382,16 @@ pub struct Dx12AaaaPipeline {
     msdf_atlas_h: u32,
     msdf_srv_res: usize,
     msdf_srv_va: u64,
+    pbr_tile_px: u32,
+    pbr_atlas_srv_res: usize,
+    pbr_atlas_srv_va: u64,
+    pbr_atlas_mapped: usize,
+    ui_tile_px: u32,
+    ui_atlas_srv_res: usize,
+    ui_atlas_srv_va: u64,
+    ui_atlas_mapped: usize,
     blas_entries: Vec<PersistentDx12Blas>,
+    pending_deform_updates: Vec<(usize, Vec<[f32; 3]>, Vec<Dx12PackedVertex>)>,
     total_packed_verts: u32,
     total_packed_tris: u32,
     verts_srv_res: usize,
@@ -348,6 +410,7 @@ pub struct Dx12AaaaPipeline {
     fence_seq: u64,
     frames_rendered: u64,
     resizes_executed: u64,
+    blas_refits_executed: u64,
     zero_copy_presents: u64,
 }
 
@@ -494,6 +557,16 @@ impl Dx12AaaaPipeline {
                 u: root_descriptor(0),
                 shader_visibility: 0,
             },
+            RootParameter {
+                parameter_type: 3,
+                u: root_descriptor(6),
+                shader_visibility: 0,
+            },
+            RootParameter {
+                parameter_type: 3,
+                u: root_descriptor(7),
+                shader_visibility: 0,
+            },
         ];
         let rs_desc = RootSignatureDesc {
             num_parameters: params.len() as u32,
@@ -609,7 +682,7 @@ impl Dx12AaaaPipeline {
             }
         }
 
-        let interactive = width >= 640 || ui_dxil_bytes.is_some();
+        let interactive = width >= 640;
         let max_tlas_insts = if interactive {
             MAX_DX12_INSTANCES as u32
         } else {
@@ -623,6 +696,7 @@ impl Dx12AaaaPipeline {
         let mut scratch_objs = Vec::with_capacity(meshes.len());
         let mut ring_slots = Vec::with_capacity(DX12_FRAMES_IN_FLIGHT);
         let mut fence_seq = base_fence + 100;
+        let mut max_blas_scratch = 65_536u64;
 
         // SAFETY: Builds all initial mesh BLASes, allocates persistent 2-frame-in-flight mapped upload
         // and TLAS ring resources, transitions TLAS scratch buffers to `UNORDERED_ACCESS`, and waits idle once.
@@ -698,6 +772,7 @@ impl Dx12AaaaPipeline {
                 };
                 let mut pb = RtPrebuildInfo::default();
                 get_pb(dev5, addr_of!(blas_in), addr_of_mut!(pb));
+                max_blas_scratch = max_blas_scratch.max(pb.build_scratch);
 
                 let (blas_res, blas_va) = guard.create_dxr_buffer(
                     D3D12_HEAP_TYPE_DEFAULT,
@@ -749,8 +824,14 @@ impl Dx12AaaaPipeline {
                     blas_res: blas_res as usize,
                     blas_va,
                     vtx_res: vtx_res as usize,
+                    vtx_va,
                     idx_res: idx_res as usize,
+                    idx_va,
+                    first_vertex: first_vtx,
+                    vertex_count: m.positions.len() as u32,
+                    index_count: m.indices.len() as u32,
                     first_triangle: first_tri,
+                    uvs: m.uvs.clone(),
                 });
             }
 
@@ -808,7 +889,7 @@ impl Dx12AaaaPipeline {
                 )?;
                 let (tlas_scr_res, tlas_scr_va) = guard.create_dxr_buffer(
                     D3D12_HEAP_TYPE_DEFAULT,
-                    tlas_pb.build_scratch.max(4096),
+                    tlas_pb.build_scratch.max(max_blas_scratch).max(4096),
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -894,6 +975,60 @@ impl Dx12AaaaPipeline {
             Some(safe_msdf),
         )?;
 
+        let pbr_tile_px = if interactive { 128u32 } else { 16u32 };
+        let pbr_atlas_bytes = u64::from(pbr_tile_px * DX12_PBR_GRID_DIM).pow(2) * 4;
+        let (pbr_atlas_srv_res, pbr_atlas_srv_va) = guard.create_dxr_buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            pbr_atlas_bytes,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+        )?;
+        let ui_tile_px = if interactive { 512u32 } else { 16u32 };
+        let ui_atlas_bytes = u64::from(ui_tile_px * DX12_UI_GRID_DIM).pow(2) * 4;
+        let (ui_atlas_srv_res, ui_atlas_srv_va) = guard.create_dxr_buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            ui_atlas_bytes,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+        )?;
+        let mut pbr_atlas_mapped = 0usize;
+        let mut ui_atlas_mapped = 0usize;
+        // SAFETY: Persistently maps PBR and UI sprite upload atlases and seeds neutral default tiles.
+        unsafe {
+            let map_pbr: MapFn = vtbl_fn(pbr_atlas_srv_res, 8);
+            let mut p0: *mut c_void = null_mut();
+            if map_pbr(pbr_atlas_srv_res, 0, null(), addr_of_mut!(p0)) >= 0 && !p0.is_null() {
+                std::ptr::write_bytes(p0.cast::<u8>(), 0xFF, pbr_atlas_bytes as usize);
+                pbr_atlas_mapped = p0 as usize;
+            }
+            let map_ui: MapFn = vtbl_fn(ui_atlas_srv_res, 8);
+            let mut p1: *mut c_void = null_mut();
+            if map_ui(ui_atlas_srv_res, 0, null(), addr_of_mut!(p1)) >= 0 && !p1.is_null() {
+                std::ptr::write_bytes(p1.cast::<u8>(), 0xFF, ui_atlas_bytes as usize);
+                ui_atlas_mapped = p1 as usize;
+            }
+        }
+        write_dx12_atlas_tile(
+            pbr_atlas_mapped,
+            DX12_PBR_GRID_DIM,
+            pbr_tile_px,
+            1,
+            1,
+            1,
+            &[128, 128, 255, 255],
+        );
+        write_dx12_atlas_tile(
+            pbr_atlas_mapped,
+            DX12_PBR_GRID_DIM,
+            pbr_tile_px,
+            2,
+            1,
+            1,
+            &[255, 128, 128, 255],
+        );
+
         let out_bytes = u64::from(width) * u64::from(height) * 4;
         let (out_uav_res, out_uav_va) = guard.create_dxr_buffer(
             D3D12_HEAP_TYPE_DEFAULT,
@@ -922,7 +1057,16 @@ impl Dx12AaaaPipeline {
             msdf_atlas_h,
             msdf_srv_res: msdf_srv_res as usize,
             msdf_srv_va,
+            pbr_tile_px,
+            pbr_atlas_srv_res: pbr_atlas_srv_res as usize,
+            pbr_atlas_srv_va,
+            pbr_atlas_mapped,
+            ui_tile_px,
+            ui_atlas_srv_res: ui_atlas_srv_res as usize,
+            ui_atlas_srv_va,
+            ui_atlas_mapped,
             blas_entries,
+            pending_deform_updates: Vec::new(),
             total_packed_verts,
             total_packed_tris,
             verts_srv_res: verts_srv_res as usize,
@@ -941,6 +1085,7 @@ impl Dx12AaaaPipeline {
             fence_seq,
             frames_rendered: 0,
             resizes_executed: 0,
+            blas_refits_executed: 0,
             zero_copy_presents: 0,
         })
     }
@@ -973,6 +1118,129 @@ impl Dx12AaaaPipeline {
     #[must_use]
     pub const fn zero_copy_presents(&self) -> u64 {
         self.zero_copy_presents
+    }
+
+    #[must_use]
+    pub const fn blas_refits_executed(&self) -> u64 {
+        self.blas_refits_executed
+    }
+
+    #[must_use]
+    pub const fn pbr_tile_capacity(&self) -> u32 {
+        DX12_PBR_GRID_DIM * DX12_PBR_GRID_DIM
+    }
+
+    #[must_use]
+    pub const fn ui_tile_capacity(&self) -> u32 {
+        DX12_UI_GRID_DIM * DX12_UI_GRID_DIM
+    }
+
+    /// Uploads a PBR material or 2D sprite `RGBA8` tile into `pbr_atlas_srv_res` (`t6`) in place.
+    ///
+    /// # Errors
+    /// Returns [`RhiError::InvalidDescriptorSlot`] if dimensions or `tile_index` are out of bounds.
+    pub fn upload_pbr_atlas_tile(
+        &mut self,
+        tile_index: u32,
+        src_w: u32,
+        src_h: u32,
+        rgba8: &[u8],
+    ) -> Result<(), RhiError> {
+        if src_w == 0
+            || src_h == 0
+            || tile_index >= self.pbr_tile_capacity()
+            || rgba8.len() < (src_w as usize) * (src_h as usize) * 4
+        {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        write_dx12_atlas_tile(
+            self.pbr_atlas_mapped,
+            DX12_PBR_GRID_DIM,
+            self.pbr_tile_px,
+            tile_index,
+            src_w,
+            src_h,
+            rgba8,
+        );
+        Ok(())
+    }
+
+    /// Uploads a high-resolution UI sprite or font-sheet `RGBA8` tile into `ui_atlas_srv_res` (`t7`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError::InvalidDescriptorSlot`] if dimensions or `tile_index` are out of bounds.
+    pub fn upload_ui_atlas_tile(
+        &mut self,
+        tile_index: u32,
+        src_w: u32,
+        src_h: u32,
+        rgba8: &[u8],
+    ) -> Result<(), RhiError> {
+        if src_w == 0
+            || src_h == 0
+            || tile_index >= self.ui_tile_capacity()
+            || rgba8.len() < (src_w as usize) * (src_h as usize) * 4
+        {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        write_dx12_atlas_tile(
+            self.ui_atlas_mapped,
+            DX12_UI_GRID_DIM,
+            self.ui_tile_px,
+            tile_index,
+            src_w,
+            src_h,
+            rgba8,
+        );
+        Ok(())
+    }
+
+    /// Queues an in-place deformable/skinned mesh vertex update + DXR 1.1 `BLAS` rebuild inside
+    /// the next [`Self::render_frame_with_ui`] command list (`ANIM-003`, `REN-H05`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError::InvalidDescriptorSlot`] if `mesh_index` or vertex count mismatches.
+    pub fn update_deformable_mesh(
+        &mut self,
+        mesh_index: usize,
+        new_positions: &[[f32; 3]],
+        prev_positions: &[[f32; 3]],
+        new_normals: &[[f32; 3]],
+    ) -> Result<u64, RhiError> {
+        let Some(entry) = self.blas_entries.get(mesh_index) else {
+            return Err(RhiError::InvalidDescriptorSlot);
+        };
+        if new_positions.len() != entry.vertex_count as usize {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        let mut packed = Vec::with_capacity(new_positions.len());
+        for (vi, &pos) in new_positions.iter().enumerate() {
+            let prev_p = prev_positions.get(vi).copied().unwrap_or(pos);
+            let nrm = new_normals.get(vi).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let uv = entry.uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
+            packed.push(Dx12PackedVertex {
+                position: pos,
+                u: uv[0],
+                normal: nrm,
+                v: uv[1],
+                prev_position: prev_p,
+                pad0: 0.0,
+            });
+        }
+        if let Some(existing) = self
+            .pending_deform_updates
+            .iter_mut()
+            .find(|(idx, _, _)| *idx == mesh_index)
+        {
+            existing.1.clear();
+            existing.1.extend_from_slice(new_positions);
+            existing.2 = packed;
+        } else {
+            self.pending_deform_updates
+                .push((mesh_index, new_positions.to_vec(), packed));
+        }
+        self.blas_refits_executed += 1;
+        Ok(self.blas_refits_executed)
     }
 
     /// Resizes resolution-dependent `out_uav_res` and `out_rb_res` buffers in place without
@@ -1116,7 +1384,10 @@ impl Dx12AaaaPipeline {
             let build_as: BuildRtAsFn = vtbl_fn(list4, 72);
             let get_pb: GetPrebuildFn = vtbl_fn(dev5, 63);
 
+            let mut cur_vtx = base_vtx;
             for m in meshes {
+                let first_vtx = cur_vtx;
+                cur_vtx += m.positions.len() as u32;
                 let first_tri = cur_tri;
                 cur_tri += (m.indices.len() / 3) as u32;
                 let vtx_bytes = as_pod_bytes(&m.positions);
@@ -1204,8 +1475,14 @@ impl Dx12AaaaPipeline {
                     blas_res: blas_res as usize,
                     blas_va,
                     vtx_res: vtx_res as usize,
+                    vtx_va,
                     idx_res: idx_res as usize,
+                    idx_va,
+                    first_vertex: first_vtx,
+                    vertex_count: m.positions.len() as u32,
+                    index_count: m.indices.len() as u32,
                     first_triangle: first_tri,
+                    uvs: m.uvs.clone(),
                 });
             }
 
@@ -1382,13 +1659,63 @@ impl Dx12AaaaPipeline {
         let mut guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         guard.wait_fence_value(self.ring_slots[slot_idx].in_flight_fence)?;
 
+        let deform_batch = std::mem::take(&mut self.pending_deform_updates);
+        if !deform_batch.is_empty() {
+            guard.wait_fence_value(self.fence_seq)?;
+            // SAFETY: Queue is idle; updates mesh `vtx_res` and global `verts_srv_res` slices in place.
+            unsafe {
+                let srv_res = self.verts_srv_res as *mut ComObj;
+                let map_srv: MapFn = vtbl_fn(srv_res, 8);
+                let unmap_srv: UnmapFn = vtbl_fn(srv_res, 9);
+                let mut srv_ptr: *mut c_void = null_mut();
+                let srv_mapped =
+                    map_srv(srv_res, 0, null(), addr_of_mut!(srv_ptr)) >= 0 && !srv_ptr.is_null();
+                for &(mesh_idx, ref raw_pos, ref packed_v) in &deform_batch {
+                    if let Some(blas) = self.blas_entries.get(mesh_idx) {
+                        let v_res = blas.vtx_res as *mut ComObj;
+                        let map_v: MapFn = vtbl_fn(v_res, 8);
+                        let unmap_v: UnmapFn = vtbl_fn(v_res, 9);
+                        let mut vp: *mut c_void = null_mut();
+                        if map_v(v_res, 0, null(), addr_of_mut!(vp)) >= 0 && !vp.is_null() {
+                            let pos_bytes = as_pod_bytes(raw_pos);
+                            copy_nonoverlapping(
+                                pos_bytes.as_ptr(),
+                                vp.cast::<u8>(),
+                                pos_bytes.len(),
+                            );
+                            unmap_v(v_res, 0, null());
+                        }
+                        if srv_mapped {
+                            let dst_off =
+                                (blas.first_vertex as usize) * size_of::<Dx12PackedVertex>();
+                            let pv_bytes = as_pod_bytes(packed_v);
+                            if dst_off + pv_bytes.len() <= self.verts_srv_cap as usize {
+                                copy_nonoverlapping(
+                                    pv_bytes.as_ptr(),
+                                    srv_ptr.cast::<u8>().add(dst_off),
+                                    pv_bytes.len(),
+                                );
+                            }
+                        }
+                    }
+                }
+                if srv_mapped {
+                    unmap_srv(srv_res, 0, null());
+                }
+            }
+        }
+
+        let mut local_uni = *uniforms;
+        local_uni.counts_and_flags[3] =
+            (uniforms.counts_and_flags[3] & 0xFFFF) | ((self.pbr_tile_px & 0x7FFF) << 16);
+
         let mut bump = UploadBump {
             base_ptr: self.ring_slots[slot_idx].mapped_addr,
             base_va: self.ring_slots[slot_idx].upload_va,
             cap: self.ring_slots[slot_idx].upload_cap,
             cursor: 0,
         };
-        let cbv_va = bump.push_256(as_pod_bytes(std::slice::from_ref(uniforms)))?;
+        let cbv_va = bump.push_256(as_pod_bytes(std::slice::from_ref(&local_uni)))?;
         let inst_va = bump.push_256(as_pod_bytes(&self.rt_insts_scratch))?;
         let meta_va = bump.push_256(as_pod_bytes(&self.metas_scratch))?;
         let mat_va = bump.push_256(as_pod_bytes(materials))?;
@@ -1429,7 +1756,7 @@ impl Dx12AaaaPipeline {
                             if ov_ok { ui_desc.overlay_height } else { 0 },
                         ],
                         ov_dst_rect: ui_desc.overlay_dst_rect,
-                        ov_flags_pad: [ov_flags, 0, 0, 0],
+                        ov_flags_pad: [ov_flags, self.pbr_tile_px, self.ui_tile_px, 0],
                     };
                     ui_cbv_va = bump.push_256(as_pod_bytes(std::slice::from_ref(&ui_uni)))?;
                     ui_q_va = bump.push_256(if ui_desc.ui_quads_bytes.is_empty() {
@@ -1526,6 +1853,60 @@ impl Dx12AaaaPipeline {
             };
             barrier_fn(list4, 1, addr_of!(out_to_uav));
 
+            for &(mesh_idx, _, _) in &deform_batch {
+                if let Some(blas) = self.blas_entries.get(mesh_idx) {
+                    let geom = RtGeomDesc {
+                        ty: D3D12_RT_GEOMETRY_TYPE_TRIANGLES,
+                        flags: D3D12_RT_GEOMETRY_FLAG_OPAQUE,
+                        triangles: RtGeomTriangles {
+                            transform_3x4: 0,
+                            index_format: DXGI_FORMAT_R32_UINT,
+                            vertex_format: DXGI_FORMAT_R32G32B32_FLOAT,
+                            index_count: blas.index_count,
+                            vertex_count: blas.vertex_count,
+                            index_buffer: blas.idx_va,
+                            vertex_buffer_start_address: blas.vtx_va,
+                            vertex_buffer_stride_in_bytes: 12,
+                        },
+                    };
+                    let blas_in = BuildRtAsInputs {
+                        ty: D3D12_RT_AS_TYPE_BOTTOM_LEVEL,
+                        flags: D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE,
+                        num_descs: 1,
+                        descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                        descs_ptr_or_gpu_va: addr_of!(geom) as u64,
+                    };
+                    let blas_rebuild = BuildRtAsDesc {
+                        dest_as_data: blas.blas_va,
+                        inputs: blas_in,
+                        source_as_data: 0,
+                        scratch_as_data: tlas_scr_va,
+                    };
+                    build_as(list4, addr_of!(blas_rebuild), 0, null());
+                    let blas_uav = [
+                        D3d12ResourceBarrier {
+                            ty: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            flags: 0,
+                            p_resource: blas.blas_res as *mut ComObj,
+                            subresource: 0,
+                            state_before: 0,
+                            state_after: 0,
+                            _pad: 0,
+                        },
+                        D3d12ResourceBarrier {
+                            ty: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            flags: 0,
+                            p_resource: self.ring_slots[slot_idx].tlas_scr_res as *mut ComObj,
+                            subresource: 0,
+                            state_before: 0,
+                            state_after: 0,
+                            _pad: 0,
+                        },
+                    ];
+                    barrier_fn(list4, 2, blas_uav.as_ptr());
+                }
+            }
+
             let tlas_build = BuildRtAsDesc {
                 dest_as_data: tlas_va,
                 inputs: tlas_in,
@@ -1554,6 +1935,8 @@ impl Dx12AaaaPipeline {
             set_srv(list4, 5, mat_va);
             set_srv(list4, 6, lgt_va);
             set_uav(list4, 7, self.out_uav_va);
+            set_srv(list4, 8, self.pbr_atlas_srv_va);
+            set_srv(list4, 9, self.ui_atlas_srv_va);
             dispatch(list4, self.width.div_ceil(8), self.height.div_ceil(8), 1);
 
             if run_gpu_ui {
@@ -1739,6 +2122,16 @@ impl Drop for Dx12AaaaPipeline {
                 com_release(b.blas_res as *mut ComObj);
                 com_release(b.vtx_res as *mut ComObj);
                 com_release(b.idx_res as *mut ComObj);
+            }
+            for (mapped, res) in [
+                (self.pbr_atlas_mapped, self.pbr_atlas_srv_res),
+                (self.ui_atlas_mapped, self.ui_atlas_srv_res),
+            ] {
+                if mapped != 0 && res != 0 {
+                    let unmap_f: UnmapFn = vtbl_fn(res as *mut ComObj, 9);
+                    unmap_f(res as *mut ComObj, 0, null());
+                }
+                com_release(res as *mut ComObj);
             }
             com_release(self.msdf_srv_res as *mut ComObj);
             com_release(self.verts_srv_res as *mut ComObj);
