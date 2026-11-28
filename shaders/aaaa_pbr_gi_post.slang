@@ -57,7 +57,7 @@ struct GpuRtPackedVertex
     float3 normal;
     float v;
     float3 prevPosition;
-    float pad0;
+    uint packedColor;
 };
 
 struct GpuRtInstanceMeta
@@ -106,38 +106,59 @@ struct GpuAaaaGbufferSample
     float4 worldPosAndHit;          // xyz = reprojectionWorldPos (`ReBLUR` virtual pos on smooth reflectors!), w = packedHitAndDemod
 };
 
-float packGbufferHitAndDemod(bool hit, bool isDemod, float3 demodFactor)
+float4 unpackVertexColorLinear(uint packed)
+{
+    if (packed == 0u)
+    {
+        return float4(1.0, 1.0, 1.0, 1.0);
+    }
+    float sr = float(packed & 0xFFu) * (1.0 / 255.0);
+    float sg = float((packed >> 8u) & 0xFFu) * (1.0 / 255.0);
+    float sb = float((packed >> 16u) & 0xFFu) * (1.0 / 255.0);
+    float sa = float((packed >> 24u) & 0xFFu) * (1.0 / 255.0);
+    return float4(sr * sr, sg * sg, sb * sb, sa);
+}
+
+float packGbufferHitAndDemod(bool hit, bool isDemod, bool hasVfx, float3 demodFactor)
 {
     if (!hit)
     {
-        return 0.0;
+        return hasVfx ? asfloat(0x10000000u) : 0.0;
     }
     if (!isDemod)
     {
-        return 1.0;
+        return asfloat(hasVfx ? 0x50000000u : 0x30000000u);
     }
     float3 enc = sqrt(clamp(demodFactor, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)));
     uint r9 = uint(round(enc.x * 511.0)) & 511u;
     uint g10 = uint(round(enc.y * 1023.0)) & 1023u;
     uint b9 = uint(round(enc.z * 511.0)) & 511u;
-    return asfloat(0x20000000u | r9 | (g10 << 9u) | (b9 << 19u));
+    uint tagBits = hasVfx ? 0x40000000u : 0x20000000u;
+    return asfloat(tagBits | r9 | (g10 << 9u) | (b9 << 19u));
 }
 
 bool isGbufferHit(float packedW)
 {
-    return asuint(packedW) != 0u;
+    return (asuint(packedW) >> 28u) >= 2u;
+}
+
+bool hasGbufferVfx(float packedW)
+{
+    uint tag = asuint(packedW) >> 28u;
+    return (tag == 1u) || (tag >= 4u);
 }
 
 float3 unpackGbufferDemodFactor(float packedW)
 {
     uint bits = asuint(packedW);
-    if ((bits >> 28u) != 2u)
+    uint tag = bits >> 28u;
+    if (tag != 2u && tag != 4u)
     {
         return float3(1.0, 1.0, 1.0);
     }
-    float rx = float(bits & 511u) / 511.0;
-    float gy = float((bits >> 9u) & 1023u) / 1023.0;
-    float bz = float((bits >> 19u) & 511u) / 511.0;
+    float rx = float(bits & 511u) * (1.0 / 511.0);
+    float gy = float((bits >> 9u) & 1023u) * (1.0 / 1023.0);
+    float bz = float((bits >> 19u) & 511u) * (1.0 / 511.0);
     return float3(rx * rx, gy * gy, bz * bz);
 }
 
@@ -1398,7 +1419,7 @@ float3 shadeSecondaryOrGlassHit(
     rRay.TMin = 0.02;
     rRay.TMax = 100.0;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> rqR;
-    rqR.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, rRay);
+    rqR.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, rRay);
     while (rqR.Proceed()) {}
     float3 reflCol = (rqR.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         ? shadeSecondaryHit(
@@ -1417,7 +1438,7 @@ float3 shadeSecondaryOrGlassHit(
     inRay.TMin = 0.015;
     inRay.TMax = 24.0;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> rqIn;
-    rqIn.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, inRay);
+    rqIn.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, inRay);
     while (rqIn.Proceed()) {}
 
     float3 outOrig = inRay.Origin;
@@ -1464,7 +1485,7 @@ float3 shadeSecondaryOrGlassHit(
         tRay.TMin = 0.015;
         tRay.TMax = 140.0;
         RayQuery<RAY_FLAG_FORCE_OPAQUE> rqT;
-        rqT.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, tRay);
+        rqT.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, tRay);
         while (rqT.Proceed()) {}
         if (rqT.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         {
@@ -1891,7 +1912,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             gReflRay.TMin = 0.02;
             gReflRay.TMax = 450.0;
             RayQuery<RAY_FLAG_FORCE_OPAQUE> rqGRefl;
-            rqGRefl.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, gReflRay);
+            rqGRefl.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, gReflRay);
             while (rqGRefl.Proceed()) {}
             float reflDist = (rqGRefl.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? rqGRefl.CommittedRayT() : 450.0;
             float3 reflRadiance = (rqGRefl.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -1928,7 +1949,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             insideRay.TMin = 0.015;
             insideRay.TMax = 30.0;
             RayQuery<RAY_FLAG_FORCE_OPAQUE> rqInside;
-            rqInside.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, insideRay);
+            rqInside.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, insideRay);
             while (rqInside.Proceed()) {}
 
             float3 exitOrigin = insideRay.Origin;
@@ -1991,7 +2012,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             transRay.TMin = 0.015;
             transRay.TMax = 450.0;
             RayQuery<RAY_FLAG_FORCE_OPAQUE> rqTrans;
-            rqTrans.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, transRay);
+            rqTrans.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, transRay);
             while (rqTrans.Proceed()) {}
             transRadiance = (rqTrans.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                 ? shadeSecondaryOrGlassHit(
@@ -2012,7 +2033,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 rayR.TMin = 0.015;
                 rayR.TMax = 220.0;
                 RayQuery<RAY_FLAG_FORCE_OPAQUE> rqR;
-                rqR.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, rayR);
+                rqR.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, rayR);
                 while (rqR.Proceed()) {}
                 float3 radR = (rqR.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                     ? shadeSecondaryOrGlassHit(
@@ -2028,7 +2049,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 rayB.TMin = 0.015;
                 rayB.TMax = 220.0;
                 RayQuery<RAY_FLAG_FORCE_OPAQUE> rqB;
-                rqB.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, rayB);
+                rqB.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, rayB);
                 while (rqB.Proceed()) {}
                 float3 radB = (rqB.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                     ? shadeSecondaryOrGlassHit(
@@ -2430,7 +2451,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                                 mRay.TMin = 0.02;
                                 mRay.TMax = 100.0;
                                 RayQuery<RAY_FLAG_FORCE_OPAQUE> rqM;
-                                rqM.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, mRay);
+                                rqM.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, mRay);
                                 while (rqM.Proceed()) {}
                                 if (rqM.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
                                 {
@@ -2609,11 +2630,173 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     float3 weatherLightTint = float3(0.55, 0.64, 0.78) * skyIntensity + sunColor * (sunScale * 0.18);
     finalRadiance += evalWeatherParticles(camEye, rayDir, hitDist, timeSec, weatherMode, weatherInt, weatherLightTint);
 
+    // Multi-Layer Depth-Sorted Volumetric Particle & Tracer Ray-Through Pass (`vis_mask = 0x04u`)!
+    // Visits all overlapping flame tongues, muzzle flashes, sparks, smoke clouds, anomalies, and
+    // bullet tracers along `[0.004 .. hitDist]` in a single hardware `RayQuery` traversal without
+    // perturbing G-buffer normals, motion vectors, or SVGF surface albedo behind the particles!
+    float particleTransmittance = 1.0;
+    float3 particleAccumRgb = float3(0.0, 0.0, 0.0);
+    bool hasForegroundVfx = false;
+    if (hitDist > 0.005)
+    {
+        RayDesc pRay;
+        pRay.Origin = camEye;
+        pRay.Direction = rayDir;
+        pRay.TMin = 0.004;
+        pRay.TMax = hitDist;
+        RayQuery<RAY_FLAG_NONE> rqParticles;
+        rqParticles.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x04u, pRay);
+
+        uint pCount = 0u;
+        float pDists[8];
+        float4 pLayers[8];
+
+        while (rqParticles.Proceed())
+        {
+            if (rqParticles.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                float tCand = rqParticles.CandidateTriangleRayT();
+                uint pInst = rqParticles.CandidateInstanceID();
+                uint pPrim = rqParticles.CandidatePrimitiveIndex();
+                float2 pBary = rqParticles.CandidateTriangleBarycentrics();
+                float pb0 = 1.0 - pBary.x - pBary.y;
+
+                GpuRtInstanceMeta pMeta = gInstances[pInst];
+                GpuAaaaMaterial pMat = gMaterials[pMeta.materialIndex];
+                uint pMode = uint(round(max(0.0, pMat.splatParams.w)));
+                if (pMode == 0u)
+                {
+                    continue;
+                }
+
+                uint4 pTri = gTriangles[pMeta.firstTriangle + pPrim];
+                GpuRtPackedVertex pv0 = gVertices[pTri.x];
+                GpuRtPackedVertex pv1 = gVertices[pTri.y];
+                GpuRtPackedVertex pv2 = gVertices[pTri.z];
+
+                float2 pUv = (float2(pv0.u, pv0.v) * pb0
+                    + float2(pv1.u, pv1.v) * pBary.x
+                    + float2(pv2.u, pv2.v) * pBary.y) * max(0.05, pMat.roughUvCutoffCoat.y);
+                float4 vc0 = unpackVertexColorLinear(pv0.packedColor);
+                float4 vc1 = unpackVertexColorLinear(pv1.packedColor);
+                float4 vc2 = unpackVertexColorLinear(pv2.packedColor);
+                float4 vertCol = vc0 * pb0 + vc1 * pBary.x + vc2 * pBary.y;
+
+                float conePx = (tCand * fovTan * 2.0 / max(float(height), 64.0)) * float(tilePx) * 0.45;
+                float pMip = clamp(log2(max(1.0, conePx)), 0.0, 2.5);
+                float4 pTex = sampleMaterialTex(pMat.tiles.x, pUv, texW, tilePx, pMip);
+
+                float pScale = max(0.05, pMat.emissiveMetallic.x);
+                float3 layerRgb = float3(0.0, 0.0, 0.0);
+                float layerAlpha = 0.0;
+
+                if (pMode == 2u)
+                {
+                    // `particles\add`: pure additive glow (`tex.rgb * vert.rgb`), black corners = 0!
+                    layerRgb = pTex.xyz * vertCol.xyz * pMat.baseColor.xyz * pScale;
+                    layerAlpha = 0.0;
+                }
+                else if (pMode == 3u)
+                {
+                    // `particles\alpha_add`: additive glow weighted by `tex.a * vert.a`!
+                    float w = clamp(pTex.w * vertCol.w * pMat.baseColor.w, 0.0, 1.0);
+                    layerRgb = pTex.xyz * vertCol.xyz * pMat.baseColor.xyz * (w * pScale);
+                    layerAlpha = 0.0;
+                }
+                else
+                {
+                    // `particles\blend`: premultiplied alpha smoke/dust/mist lit by local ambient & nearby lamps!
+                    float a = clamp(pTex.w * vertCol.w * pMat.baseColor.w, 0.0, 1.0);
+                    if (a > 0.004)
+                    {
+                        float3 pWorld = camEye + rayDir * tCand;
+                        float3 smokeLight = float3(1.0, 1.0, 1.0) * clamp(skyIntensity * 0.85 + sunScale * 0.24, 0.14, 1.25);
+                        uint smokeLightCap = min(lightCount, 12u);
+                        for (uint sli = 0u; sli < smokeLightCap; ++sli)
+                        {
+                            GpuAaaaPunctualLight slt = gLights[sli];
+                            float3 sTo = slt.posRange.xyz - pWorld;
+                            float sRange = max(0.05, slt.posRange.w);
+                            if (dot(sTo, sTo) < sRange * sRange)
+                            {
+                                float3 slDir;
+                                float slDist;
+                                smokeLight += min(evaluateLightAttenuation(slt, pWorld, slDir, slDist) * (1.0 / PI), float3(2.2, 2.2, 2.2));
+                            }
+                        }
+                        layerRgb = pTex.xyz * vertCol.xyz * pMat.baseColor.xyz * smokeLight * (a * pScale);
+                        layerAlpha = a;
+                    }
+                }
+
+                if (fogEndM > 0.0 && (layerAlpha > 0.004 || dot(layerRgb, float3(1.0, 1.0, 1.0)) > 5e-4))
+                {
+                    float pfStart = max(0.0, u.fogColorStart.w);
+                    float pfSpan = max(fogEndM - pfStart, 1.0);
+                    float pfT = clamp((tCand - pfStart) / pfSpan, 0.0, 1.0);
+                    float pfAmt = clamp(1.0 - exp(-2.5 * pfT * (0.45 + 0.55 * pfT)), 0.0, 0.97);
+                    if (layerAlpha > 0.004)
+                    {
+                        float3 pHoriz = evalPhysicalSky(normalize(float3(rayDir.x, max(0.03, rayDir.y * 0.25 + 0.04), rayDir.z)), toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+                        float3 pFogCol = (u.fogColorStart.x >= 0.0) ? lerp(u.fogColorStart.xyz, pHoriz, 0.28) : pHoriz;
+                        layerRgb = lerp(layerRgb, pFogCol * layerAlpha, pfAmt);
+                    }
+                    else
+                    {
+                        layerRgb *= (1.0 - pfAmt);
+                    }
+                }
+
+                if (dot(layerRgb, float3(1.0, 1.0, 1.0)) > 5e-4 || layerAlpha > 0.004)
+                {
+                    if (pCount < 8u)
+                    {
+                        uint ins = pCount;
+                        while (ins > 0u && tCand < pDists[ins - 1u])
+                        {
+                            pDists[ins] = pDists[ins - 1u];
+                            pLayers[ins] = pLayers[ins - 1u];
+                            ins -= 1u;
+                        }
+                        pDists[ins] = tCand;
+                        pLayers[ins] = float4(layerRgb, layerAlpha);
+                        pCount += 1u;
+                    }
+                    else if (tCand < pDists[7u])
+                    {
+                        uint ins = 7u;
+                        while (ins > 0u && tCand < pDists[ins - 1u])
+                        {
+                            pDists[ins] = pDists[ins - 1u];
+                            pLayers[ins] = pLayers[ins - 1u];
+                            ins -= 1u;
+                        }
+                        pDists[ins] = tCand;
+                        pLayers[ins] = float4(layerRgb, layerAlpha);
+                    }
+                }
+            }
+        }
+
+        if (pCount > 0u)
+        {
+            for (uint pi = 0u; pi < pCount; ++pi)
+            {
+                particleAccumRgb += particleTransmittance * pLayers[pi].xyz;
+                particleTransmittance *= (1.0 - pLayers[pi].w);
+            }
+            finalRadiance = finalRadiance * particleTransmittance + particleAccumRgb;
+            float pLuma = dot(particleAccumRgb, float3(0.2126, 0.7152, 0.0722));
+            hasForegroundVfx = ((1.0 - particleTransmittance) > 0.025) || (pLuma > 0.025);
+        }
+    }
+
     // SVGF Albedo Demodulation (`Schied et al. HPG 2017`): store demodulated irradiance in `gGbufferOut`
     // and pack `9+10+9` perceptual `sqrt(demodFactor)` in `worldPosAndHit.w` so temporal accumulation
     // and `9×9` + `5×5` À-Trous spatial denoising never blur 1K/2K primary-hit surface textures!
+    float vfxDemodAtten = particleTransmittance * (1.0 - clamp(dot(particleAccumRgb, float3(0.2126, 0.7152, 0.0722)) * 1.8, 0.0, 1.0));
     float modShare = (hitMask > 0.5)
-        ? clamp(opaqueRoughMod * fogTransmittance * (1.0 - aerialFogAmount), 0.0, 1.0)
+        ? clamp(opaqueRoughMod * fogTransmittance * (1.0 - aerialFogAmount) * vfxDemodAtten, 0.0, 1.0)
         : 0.0;
     float packedHitDemod;
     float3 storedRadiance = finalRadiance;
@@ -2621,13 +2804,13 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     {
         float3 safeAlb = clamp(surfaceAlbedo, float3(0.04, 0.04, 0.04), float3(1.0, 1.0, 1.0));
         float3 targetDemod = lerp(float3(1.0, 1.0, 1.0), safeAlb, modShare);
-        packedHitDemod = packGbufferHitAndDemod(true, true, targetDemod);
+        packedHitDemod = packGbufferHitAndDemod(true, true, hasForegroundVfx, targetDemod);
         float3 exactDemod = max(unpackGbufferDemodFactor(packedHitDemod), float3(0.02, 0.02, 0.02));
         storedRadiance = finalRadiance / exactDemod;
     }
     else
     {
-        packedHitDemod = packGbufferHitAndDemod(hitMask > 0.5, false, float3(1.0, 1.0, 1.0));
+        packedHitDemod = packGbufferHitAndDemod(hitMask > 0.5, false, hasForegroundVfx, float3(1.0, 1.0, 1.0));
     }
 
     gReservoirOut[idx] = nextReservoir;
@@ -2959,6 +3142,10 @@ void csAaaaSvgfAtrousWavelet(
                     float3 sigma = sqrt(var) * gamma + float3(0.015, 0.015, 0.015);
                     float3 clampedPrev = ycocgToRgbPost(clamp(rgbToYCoCgPost(prevSample.xyz), mu - sigma, mu + sigma));
                     float blendAlpha = lerp(0.11, 0.34, clamp(motionLen * 0.1, 0.0, 1.0));
+                    if (hasGbufferVfx(worldHit.w))
+                    {
+                        blendAlpha = max(blendAlpha, 0.75);
+                    }
                     tempHdr = lerp(clampedPrev, rawRad, blendAlpha);
                     lumaStd *= lerp(0.45, 0.90, blendAlpha);
                 }
@@ -2989,13 +3176,14 @@ void csAaaaSvgfAtrousWavelet(
     float centerDepth = sAtrousRadDepth[cLds].w;
     float4 centerNR = sAtrousNormRough[cLds];
     bool hit = isGbufferHit(sAtrousWorldHit[cLds].w);
+    bool centerVfx = hasGbufferVfx(sAtrousWorldHit[cLds].w);
 
     float3 centerRad = centerTS.xyz;
     float centerStd = centerTS.w;
     float3 centerNorm = centerNR.xyz;
     float centerRough = centerNR.w;
     float centerLuma = dot(centerRad, float3(0.2126, 0.7152, 0.0722));
-    float sharpMirrorSuppress = smoothstep(0.032, 0.095, centerRough);
+    float sharpMirrorSuppress = smoothstep(0.032, 0.095, centerRough) * (centerVfx ? 0.10 : 1.0);
     // Demodulated irradiance on diffuse walls has zero texture detail to blur, so allow wide,
     // silky-smooth GI filtering across coplanar surfaces while `wN` + `wZ` protect crisp corners!
     float phiL = lerp(1.6, 9.0, centerRough) * max(centerStd, 0.08) + lerp(0.04, 0.28, centerRough);
@@ -3126,7 +3314,8 @@ void csAaaaSvgfTemporalAndCinematicPost(
     float focusDist = max(0.1, u.postParams1.x);
     float cocScale = max(0.0, u.postParams1.y);
     float centerCoc = clamp(abs(centerDepth - focusDist) / focusDist * cocScale, 0.0, 4.0);
-    float sharpMirrorSuppress = smoothstep(0.032, 0.095, centerRough);
+    bool postVfx = hasGbufferVfx(centerFull.worldPosAndHit.w);
+    float sharpMirrorSuppress = smoothstep(0.032, 0.095, centerRough) * (postVfx ? 0.12 : 1.0);
 
     for (int dy = -2; dy <= 2; ++dy)
     {

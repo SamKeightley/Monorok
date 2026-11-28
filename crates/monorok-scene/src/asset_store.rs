@@ -759,6 +759,9 @@ pub struct RuntimeMaterialDesc {
     pub splat_detail_scale: f32,
     /// World-space metres-to-UV scale (`> 0.0` enables triplanar X/Y/Z detail projection on steep cliffs).
     pub splat_uv_per_metre: f32,
+    /// Unlit volumetric sprite blend mode (`0` = standard PBR/glass/cutout, `1` = premultiplied
+    /// alpha-blended sprite, `2` = pure additive sprite, `3` = alpha-weighted additive sprite).
+    pub particle_blend_mode: u8,
 }
 
 impl Default for RuntimeMaterialDesc {
@@ -786,6 +789,7 @@ impl Default for RuntimeMaterialDesc {
             splat_detail_textures: [None; 4],
             splat_detail_scale: 60.0,
             splat_uv_per_metre: 0.0,
+            particle_blend_mode: 0,
         }
     }
 }
@@ -852,6 +856,43 @@ impl RuntimeMaterialDesc {
             subsurface: subsurface.clamp(0.0, 1.0),
             sheen_intensity: 0.18,
             sheen_roughness: 0.55,
+            ..Self::default()
+        }
+    }
+
+    /// Creates an unlit premultiplied alpha-blended volumetric particle sprite material
+    /// (`particle_blend_mode = 1`, e.g. smoke, dust, steam, blood mist).
+    #[must_use]
+    pub fn particle_alpha(albedo_texture: Option<u32>, tint: [f32; 4], intensity: f32) -> Self {
+        Self {
+            base_color: tint,
+            emissive: [intensity.max(0.05), 0.0, 0.0],
+            metallic: 0.0,
+            roughness: 1.0,
+            alpha_cutoff: 0.0,
+            albedo_texture,
+            particle_blend_mode: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Creates an unlit additive volumetric particle sprite material (`particle_blend_mode = 2`
+    /// when `!use_alpha`, or `3` when `use_alpha` weights glow by `tex.a * vert.a`).
+    #[must_use]
+    pub fn particle_additive(
+        albedo_texture: Option<u32>,
+        tint: [f32; 4],
+        intensity: f32,
+        use_alpha: bool,
+    ) -> Self {
+        Self {
+            base_color: tint,
+            emissive: [intensity.max(0.05), 0.0, 0.0],
+            metallic: 0.0,
+            roughness: 1.0,
+            alpha_cutoff: 0.0,
+            albedo_texture,
+            particle_blend_mode: if use_alpha { 3 } else { 2 },
             ..Self::default()
         }
     }
@@ -1230,6 +1271,7 @@ pub struct EngineAssetStore {
     mesh_bounding_spheres: BTreeMap<u32, (Vec3, f32)>,
     mesh_lod_chains: BTreeMap<u32, Vec<MeshLodStep>>,
     prev_deformable_positions: BTreeMap<u32, Vec<[f32; 3]>>,
+    deformable_vertex_colors: BTreeMap<u32, Vec<u32>>,
     materials: Vec<RuntimeMaterialDesc>,
     textures: Vec<RuntimeTextureAsset>,
     ui_textures: Vec<RuntimeTextureAsset>,
@@ -1293,6 +1335,7 @@ impl Default for EngineAssetStore {
             mesh_bounding_spheres,
             mesh_lod_chains: BTreeMap::new(),
             prev_deformable_positions: BTreeMap::new(),
+            deformable_vertex_colors: BTreeMap::new(),
             materials,
             textures: Vec::new(),
             ui_textures: Vec::new(),
@@ -1518,6 +1561,7 @@ impl EngineAssetStore {
     /// Unloads a streamed or dynamic mesh from [`EngineAssetStore`] and advances `topology_generation`.
     pub fn remove_mesh(&mut self, mesh_asset_id: u32) -> bool {
         self.prev_deformable_positions.remove(&mesh_asset_id);
+        self.deformable_vertex_colors.remove(&mesh_asset_id);
         self.mesh_bounding_spheres.remove(&mesh_asset_id);
         self.mesh_lod_chains.remove(&mesh_asset_id);
         self.dirty_deformable_meshes
@@ -1550,6 +1594,72 @@ impl EngineAssetStore {
             self.dirty_deformable_meshes.push(mesh_asset_id);
         }
         true
+    }
+
+    /// Packs a linear-light `[r, g, b, a]` vertex color (`0.0..=1.0`) into a non-zero `u32`
+    /// (`sqrt` gamma-2.0 `R8G8B8` + linear `A8`, reserving `0` for default `[1, 1, 1, 1]`).
+    #[must_use]
+    pub fn pack_linear_rgba_vertex_color(rgba: [f32; 4]) -> u32 {
+        let enc_rgb = |v: f32| (v.clamp(0.0, 1.0).sqrt() * 255.0).round() as u32;
+        let r8 = enc_rgb(rgba[0]) & 0xFF;
+        let g8 = enc_rgb(rgba[1]) & 0xFF;
+        let b8 = enc_rgb(rgba[2]) & 0xFF;
+        let a8 = ((rgba[3].clamp(0.0, 1.0) * 255.0).round() as u32) & 0xFF;
+        let packed = r8 | (g8 << 8) | (b8 << 16) | (a8 << 24);
+        if packed == 0 {
+            1
+        } else {
+            packed
+        }
+    }
+
+    /// Updates positions, normals, dynamic flipbook UVs, and packed per-vertex colors on a
+    /// deformable sprite/ribbon pool mesh without bumping `topology_generation`.
+    pub fn update_deformable_mesh_with_uvs_and_colors(
+        &mut self,
+        mesh_asset_id: u32,
+        new_positions: Vec<[f32; 3]>,
+        new_normals: Vec<[f32; 3]>,
+        new_uvs: Vec<[f32; 2]>,
+        packed_colors: Vec<u32>,
+    ) -> bool {
+        let Some(entry) = self.meshes.get_mut(&mesh_asset_id) else {
+            return false;
+        };
+        let v_len = new_positions.len();
+        if !entry.deformable
+            || entry.positions.len() != v_len
+            || new_uvs.len() != v_len
+            || (!packed_colors.is_empty() && packed_colors.len() != v_len)
+        {
+            return false;
+        }
+        // Snap previous positions to current on pooled dynamic sprites so recycled particle quads
+        // never synthesize giant cross-map velocity vectors!
+        self.prev_deformable_positions
+            .insert(mesh_asset_id, new_positions.clone());
+        entry.positions = new_positions;
+        entry.normals = new_normals;
+        entry.uvs = new_uvs;
+        if packed_colors.is_empty() {
+            self.deformable_vertex_colors.remove(&mesh_asset_id);
+        } else {
+            self.deformable_vertex_colors
+                .insert(mesh_asset_id, packed_colors);
+        }
+        let bs = entry.compute_bounding_sphere();
+        self.mesh_bounding_spheres.insert(mesh_asset_id, bs);
+        if !self.dirty_deformable_meshes.contains(&mesh_asset_id) {
+            self.dirty_deformable_meshes.push(mesh_asset_id);
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn deformable_vertex_colors(&self, mesh_id: u32) -> Option<&[u32]> {
+        self.deformable_vertex_colors
+            .get(&mesh_id)
+            .map(Vec::as_slice)
     }
 
     pub fn take_dirty_deformable_meshes(&mut self) -> Vec<u32> {
