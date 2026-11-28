@@ -191,6 +191,181 @@ impl WeatherMode {
 }
 
 // ============================================================================
+// Native Bindless Compressed Texture & GPU Particle Contracts (`AST-003`)
+// ============================================================================
+
+/// Hardware-sampled 2D texture pixel or block-compressed format (`BC1`–`BC7`, `RGBA8`, `BGRA8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompressedTextureFormat {
+    Rgba8Unorm,
+    Rgba8Srgb,
+    Bgra8Unorm,
+    Bgra8Srgb,
+    Bc1RgbaUnorm,
+    Bc1RgbaSrgb,
+    Bc2Unorm,
+    Bc2Srgb,
+    Bc3Unorm,
+    Bc3Srgb,
+    Bc4Unorm,
+    Bc5Unorm,
+    Bc7Unorm,
+    Bc7Srgb,
+}
+
+impl CompressedTextureFormat {
+    #[must_use]
+    pub const fn is_block_compressed(self) -> bool {
+        matches!(
+            self,
+            Self::Bc1RgbaUnorm
+                | Self::Bc1RgbaSrgb
+                | Self::Bc2Unorm
+                | Self::Bc2Srgb
+                | Self::Bc3Unorm
+                | Self::Bc3Srgb
+                | Self::Bc4Unorm
+                | Self::Bc5Unorm
+                | Self::Bc7Unorm
+                | Self::Bc7Srgb
+        )
+    }
+
+    #[must_use]
+    pub const fn block_bytes(self) -> u32 {
+        match self {
+            Self::Rgba8Unorm | Self::Rgba8Srgb | Self::Bgra8Unorm | Self::Bgra8Srgb => 4,
+            Self::Bc1RgbaUnorm | Self::Bc1RgbaSrgb | Self::Bc4Unorm => 8,
+            Self::Bc2Unorm
+            | Self::Bc2Srgb
+            | Self::Bc3Unorm
+            | Self::Bc3Srgb
+            | Self::Bc5Unorm
+            | Self::Bc7Unorm
+            | Self::Bc7Srgb => 16,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_srgb(self) -> bool {
+        matches!(
+            self,
+            Self::Rgba8Srgb
+                | Self::Bgra8Srgb
+                | Self::Bc1RgbaSrgb
+                | Self::Bc2Srgb
+                | Self::Bc3Srgb
+                | Self::Bc7Srgb
+        )
+    }
+
+    #[must_use]
+    pub const fn expected_mip_bytes(self, width: u32, height: u32) -> usize {
+        let w = if width == 0 { 1 } else { width };
+        let h = if height == 0 { 1 } else { height };
+        if self.is_block_compressed() {
+            (w.div_ceil(4) as usize) * (h.div_ceil(4) as usize) * (self.block_bytes() as usize)
+        } else {
+            (w as usize) * (h as usize) * 4
+        }
+    }
+}
+
+/// Single mip level slice of a [`CompressedTextureAsset`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompressedTextureMip {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// Variable-resolution (`up to 4096×4096`), multi-mip (`1..=13`) hardware block-compressed or
+/// uncompressed 2D texture asset uploaded directly into `gBindlessTextures`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompressedTextureAsset {
+    pub format: CompressedTextureFormat,
+    pub width: u32,
+    pub height: u32,
+    pub mips: Vec<CompressedTextureMip>,
+}
+
+impl CompressedTextureAsset {
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.mips.iter().map(|m| m.bytes.len()).sum()
+    }
+}
+
+/// Immutable packed effect-definition, action, and Perlin noise lookup tables for GPU particle compute.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuXrayParticleStaticTables {
+    pub epoch: u64,
+    pub actions_offset: u32,
+    pub noise_perm_offset: u32,
+    pub noise_grad_offset: u32,
+    pub words: Vec<u32>,
+}
+
+/// Packed spatial grid collision regions, cells, and triangles for GPU particle ray-picks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuXrayParticleCollisionTables {
+    pub epoch: u64,
+    pub cells_offset: u32,
+    pub cell_tris_offset: u32,
+    pub tris_offset: u32,
+    pub words: Vec<u32>,
+}
+
+/// Maps simulated GPU particle `slot_first..slot_first + slot_count` into a deformable quad pool mesh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuXrayParticleQuadSpan {
+    pub mesh_id_or_slot: u32,
+    pub quad_offset: u32,
+    pub slot_first: u32,
+    pub slot_count: u32,
+    pub total_quads: u32,
+}
+
+/// Collapses unused tail quads `active_quads..total_quads` in a deformable quad pool mesh on GPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuXrayParticlePoolClear {
+    pub mesh_id_or_slot: u32,
+    pub active_quads: u32,
+    pub total_quads: u32,
+}
+
+/// Complete single-frame GPU compute particle simulation + deformable `BLAS` quad-expansion command packet.
+#[derive(Clone, Debug, Default)]
+pub struct GpuXrayParticleDispatch {
+    pub epoch: u64,
+    pub reset_state: bool,
+    pub emitter_capacity: u32,
+    pub action_state_dwords: u32,
+    pub particle_capacity: u32,
+    pub player_capacity: u32,
+    pub item_capacity: u32,
+    pub pool_capacity: u32,
+    pub static_tables: Option<GpuXrayParticleStaticTables>,
+    pub collision_tables: Option<GpuXrayParticleCollisionTables>,
+    pub write_count: u32,
+    pub commands_offset: u32,
+    pub command_count: u32,
+    pub effects_offset: u32,
+    pub effect_count: u32,
+    pub children_offset: u32,
+    pub child_count: u32,
+    pub players_offset: u32,
+    pub player_list_count: u32,
+    pub force_render: u32,
+    pub frame_input_words: Vec<u32>,
+    pub cam_right_xray: [f32; 3],
+    pub cam_up_xray: [f32; 3],
+    pub cam_fwd_xray: [f32; 3],
+    pub quad_spans: Vec<GpuXrayParticleQuadSpan>,
+    pub pool_clears: Vec<GpuXrayParticlePoolClear>,
+}
+
+// ============================================================================
 // Fixed-Timestep Clock (`PLAT-005`, `PHY-003`)
 // ============================================================================
 

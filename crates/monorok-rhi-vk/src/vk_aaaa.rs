@@ -15,17 +15,17 @@ use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
-    GpuFrameTimings, GpuPhysicsSurfaceStamp, RhiError,
+    CompressedTextureAsset, GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight,
+    GpuBindSkinVertex, GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuXrayParticleDispatch, RhiError,
 };
 
 use crate::vk_common::{
     build_persistent_blas_ex, compile_cached_pso, create_sparse_rgba8_2d_array,
     pack_mipmapped_array_layer_stage, pack_mipmapped_atlas_tile_stage,
     prepare_unbuilt_persistent_blas_ex, update_mipmapped_rgba8_atlas_tile,
-    update_rgba8_2d_image_in_place, upload_mipmapped_rgba8_sampled_atlas,
-    upload_rgba8_sampled_atlas, upload_sparse_tiled_rgba8_atlas, CachedComputePso,
-    PersistentBlasEntry, UnbuiltBlasBuildDesc,
+    update_rgba8_2d_image_in_place, upload_bindless_2d_images_batch,
+    upload_mipmapped_rgba8_sampled_atlas, upload_rgba8_sampled_atlas,
+    upload_sparse_tiled_rgba8_atlas, CachedComputePso, PersistentBlasEntry, UnbuiltBlasBuildDesc,
 };
 use crate::vk_hal::imp::{
     VkBuffer, VkBufferCopy, VkCommandBuffer, VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo,
@@ -156,6 +156,8 @@ pub(crate) unsafe fn resolve_slot_gpu_timings(
 }
 pub const HIRES_3D_TILE_OFFSET: u32 = 32_768;
 pub const HIRES_3D_INTERACTIVE_LAYERS: u32 = 224;
+pub const BINDLESS_3D_TILE_OFFSET: u32 = 65_536;
+pub const MAX_BINDLESS_3D_TEXTURES: u32 = 2_048;
 const SHARC_CACHE_CELLS: usize = 65_536;
 const CAUSTIC_GRID_UINT_COUNT: usize = 16_384 * 4;
 const MAX_RING_INSTANCES: usize = 8_192;
@@ -185,6 +187,81 @@ struct QueuedGpuSkinJob {
     mesh_index: usize,
     curr_bones: Vec<[[f32; 4]; 4]>,
     prev_bones: Vec<[[f32; 4]; 4]>,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct GpuXrayParticleExpandUniforms {
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    cam_fwd: [f32; 4],
+    span_count: u32,
+    clear_count: u32,
+    total_slots: u32,
+    pad0: u32,
+}
+const _: () = assert!(size_of::<GpuXrayParticleExpandUniforms>() == 64);
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct GpuXrayParticleSpanGpu {
+    first_packed_vert: u32,
+    first_deform_vert: u32,
+    quad_offset: u32,
+    slot_first: u32,
+    slot_count: u32,
+    active_quads: u32,
+    total_quads: u32,
+    pad0: u32,
+}
+const _: () = assert!(size_of::<GpuXrayParticleSpanGpu>() == 32);
+
+struct XrayGpuParticleSimState {
+    write_pso: CachedComputePso,
+    player_pso: CachedComputePso,
+    main_pso: CachedComputePso,
+    child_pso: CachedComputePso,
+    finish_pso: CachedComputePso,
+    expand_pso: CachedComputePso,
+    clear_tail_pso: CachedComputePso,
+    static_epoch: u64,
+    static_actions_off: u32,
+    static_perm_off: u32,
+    static_grad_off: u32,
+    static_buf: VkBuffer,
+    static_mem: VkDeviceMemory,
+    static_size: u64,
+    collision_epoch: u64,
+    collision_cells_off: u32,
+    collision_cell_tris_off: u32,
+    collision_tris_off: u32,
+    collision_buf: VkBuffer,
+    collision_mem: VkDeviceMemory,
+    collision_size: u64,
+    emitters_buf: VkBuffer,
+    emitters_mem: VkDeviceMemory,
+    emitters_size: u64,
+    action_states_buf: VkBuffer,
+    action_states_mem: VkDeviceMemory,
+    action_states_size: u64,
+    particles_buf: VkBuffer,
+    particles_mem: VkDeviceMemory,
+    particles_size: u64,
+    players_buf: VkBuffer,
+    players_mem: VkDeviceMemory,
+    players_size: u64,
+    items_buf: VkBuffer,
+    items_mem: VkDeviceMemory,
+    items_size: u64,
+    pools_buf: VkBuffer,
+    pools_mem: VkDeviceMemory,
+    pools_size: u64,
+    status_buf: VkBuffer,
+    status_mem: VkDeviceMemory,
+    status_size: u64,
+    render_data_buf: VkBuffer,
+    render_data_mem: VkDeviceMemory,
+    render_data_size: u64,
 }
 
 /// Creation parameters for [`VulkanAaaaPipeline`].
@@ -275,6 +352,25 @@ impl PersistentUploadBuf {
             }
         }
     }
+
+    fn read_u32_words(&self, word_count: usize) -> Vec<u32> {
+        let max_words = self.cap_bytes / 4;
+        let count = word_count.min(max_words);
+        if count == 0 || self.mapped_addr == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0u32; count];
+        // SAFETY: `mapped_addr` points to a `HOST_COHERENT` region synchronized by timeline semaphore,
+        // and `count * 4 <= self.cap_bytes`.
+        unsafe {
+            copy_nonoverlapping(
+                self.mapped_addr as *const u8,
+                out.as_mut_ptr().cast::<u8>(),
+                count * 4,
+            );
+        }
+        out
+    }
 }
 
 struct QueuedTileUpdate {
@@ -296,7 +392,7 @@ struct FrameInFlightSlot {
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     desc_pool: VkDescriptorPool,
-    desc_sets: [VkDescriptorSet; 5],
+    desc_sets: [VkDescriptorSet; 7],
     tlas: VkAccelerationStructureKHR,
     tlas_buf: VkBuffer,
     tlas_mem: VkDeviceMemory,
@@ -319,6 +415,15 @@ struct FrameInFlightSlot {
     skin_jobs_upload: Option<PersistentUploadBuf>,
     skin_curr_bones_upload: Option<PersistentUploadBuf>,
     skin_prev_bones_upload: Option<PersistentUploadBuf>,
+    xray_uni_upload: Option<PersistentUploadBuf>,
+    xray_inputs_upload: Option<PersistentUploadBuf>,
+    xray_exp_uni_upload: Option<PersistentUploadBuf>,
+    xray_spans_upload: Option<PersistentUploadBuf>,
+    xray_clears_upload: Option<PersistentUploadBuf>,
+    xray_status_readback: Option<PersistentUploadBuf>,
+    xray_status_epoch: u64,
+    xray_status_count: u32,
+    dirty_bindless_slots: Vec<u32>,
     retired_stream_buffers: Vec<(VkBuffer, VkDeviceMemory)>,
     query_pool: VkQueryPool,
     query_ready: bool,
@@ -369,6 +474,13 @@ pub struct VulkanAaaaPipeline {
     skin_pso: Option<CachedComputePso>,
     fsr_dsl: VkDescriptorSetLayout,
     fsr_pso: Option<CachedComputePso>,
+    xray_sim_dsl: VkDescriptorSetLayout,
+    xray_exp_dsl: VkDescriptorSetLayout,
+    xray_sim: Option<XrayGpuParticleSimState>,
+    queued_xray_dispatches: Vec<GpuXrayParticleDispatch>,
+    latest_xray_status: Option<(u64, Vec<u32>)>,
+    bindless_textures: Vec<Option<(VkImage, VkDeviceMemory, VkImageView)>>,
+    retired_bindless_images: Vec<(u64, VkImage, VkDeviceMemory, VkImageView)>,
     render_scale: f32,
     prev_applied_scale: f32,
     fsr_sharpness: f32,
@@ -916,6 +1028,13 @@ impl VulkanAaaaPipeline {
                 stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
                 p_immutable_samplers: null(),
             },
+            VkDescriptorSetLayoutBinding {
+                binding: 19,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: MAX_BINDLESS_3D_TEXTURES,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
         ];
         let post_bindings = [
             sbo_binding(0),
@@ -1005,7 +1124,31 @@ impl VulkanAaaaPipeline {
         let mut skin_dsl: VkDescriptorSetLayout = 0;
         let fsr_bindings = [sbo_binding(0), sbo_binding(1), sbo_binding(2)];
         let mut fsr_dsl: VkDescriptorSetLayout = 0;
-        // SAFETY: Creates 6-SBO descriptor set layout for `csSkinVerticesBatch` and 3-SBO layout for `csFsrEasuRcasUpscale`.
+        let xray_sim_bindings = [
+            sbo_binding(0),
+            sbo_binding(1),
+            sbo_binding(2),
+            sbo_binding(3),
+            sbo_binding(4),
+            sbo_binding(5),
+            sbo_binding(6),
+            sbo_binding(7),
+            sbo_binding(8),
+            sbo_binding(9),
+            sbo_binding(10),
+            sbo_binding(11),
+        ];
+        let mut xray_sim_dsl: VkDescriptorSetLayout = 0;
+        let xray_exp_bindings = [
+            sbo_binding(0),
+            sbo_binding(1),
+            sbo_binding(2),
+            sbo_binding(3),
+            sbo_binding(4),
+            sbo_binding(5),
+        ];
+        let mut xray_exp_dsl: VkDescriptorSetLayout = 0;
+        // SAFETY: Creates descriptor set layouts for `csSkinVerticesBatch`, `csFsrEasuRcasUpscale`, and `xray_particles_gpu.slang`.
         unsafe {
             let dsl_ci = VkDescriptorSetLayoutCreateInfo {
                 s_type: STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -1032,6 +1175,32 @@ impl VulkanAaaaPipeline {
                 addr_of!(fsr_dsl_ci),
                 null(),
                 addr_of_mut!(fsr_dsl),
+            );
+            let xsim_dsl_ci = VkDescriptorSetLayoutCreateInfo {
+                s_type: STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                binding_count: xray_sim_bindings.len() as u32,
+                p_bindings: xray_sim_bindings.as_ptr(),
+            };
+            let _ = (guard.dev_fns.create_descriptor_set_layout)(
+                guard.device,
+                addr_of!(xsim_dsl_ci),
+                null(),
+                addr_of_mut!(xray_sim_dsl),
+            );
+            let xexp_dsl_ci = VkDescriptorSetLayoutCreateInfo {
+                s_type: STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                binding_count: xray_exp_bindings.len() as u32,
+                p_bindings: xray_exp_bindings.as_ptr(),
+            };
+            let _ = (guard.dev_fns.create_descriptor_set_layout)(
+                guard.device,
+                addr_of!(xexp_dsl_ci),
+                null(),
+                addr_of_mut!(xray_exp_dsl),
             );
         }
 
@@ -1203,7 +1372,7 @@ impl VulkanAaaaPipeline {
             let mut cmd_pool: VkCommandPool = 0;
             let mut cmd_buf: VkCommandBuffer = 0;
             let mut desc_pool: VkDescriptorPool = 0;
-            let mut desc_sets = [0u64; 5];
+            let mut desc_sets = [0u64; 7];
             let mut tlas: VkAccelerationStructureKHR = 0;
             let mut query_pool: VkQueryPool = 0;
 
@@ -1272,11 +1441,11 @@ impl VulkanAaaaPipeline {
                     },
                     VkDescriptorPoolSize {
                         ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        descriptor_count: 48,
+                        descriptor_count: 72,
                     },
                     VkDescriptorPoolSize {
                         ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                        descriptor_count: 12,
+                        descriptor_count: 12 + MAX_BINDLESS_3D_TEXTURES,
                     },
                     VkDescriptorPoolSize {
                         ty: VK_DESCRIPTOR_TYPE_SAMPLER,
@@ -1287,7 +1456,7 @@ impl VulkanAaaaPipeline {
                     s_type: STYPE_DESCRIPTOR_POOL_CREATE_INFO,
                     p_next: null(),
                     flags: 0,
-                    max_sets: 5,
+                    max_sets: 7,
                     pool_size_count: pool_sizes.len() as u32,
                     p_pool_sizes: pool_sizes.as_ptr(),
                 };
@@ -1297,18 +1466,53 @@ impl VulkanAaaaPipeline {
                     null(),
                     addr_of_mut!(desc_pool),
                 );
-                let set_layouts = [rt_pso.dsl, post_pso.dsl, ui_pso.dsl, skin_dsl, fsr_dsl];
+                let set_layouts = [
+                    rt_pso.dsl,
+                    post_pso.dsl,
+                    ui_pso.dsl,
+                    skin_dsl,
+                    fsr_dsl,
+                    xray_sim_dsl,
+                    xray_exp_dsl,
+                ];
                 let ds_ai = VkDescriptorSetAllocateInfo {
                     s_type: STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                     p_next: null(),
                     descriptor_pool: desc_pool,
-                    descriptor_set_count: 5,
+                    descriptor_set_count: 7,
                     p_set_layouts: set_layouts.as_ptr(),
                 };
                 let _ = (guard.dev_fns.allocate_descriptor_sets)(
                     guard.device,
                     addr_of!(ds_ai),
                     desc_sets.as_mut_ptr(),
+                );
+                let init_bindless_iis = vec![
+                    VkDescriptorImageInfo {
+                        sampler: 0,
+                        image_view: pbr_atlas_view,
+                        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    };
+                    MAX_BINDLESS_3D_TEXTURES as usize
+                ];
+                let init_bindless_write = VkWriteDescriptorSet {
+                    s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: null(),
+                    dst_set: desc_sets[0],
+                    dst_binding: 19,
+                    dst_array_element: 0,
+                    descriptor_count: MAX_BINDLESS_3D_TEXTURES,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    p_image_info: init_bindless_iis.as_ptr().cast::<c_void>(),
+                    p_buffer_info: null(),
+                    p_texel_buffer_view: null(),
+                };
+                (guard.dev_fns.update_descriptor_sets)(
+                    guard.device,
+                    1,
+                    addr_of!(init_bindless_write),
+                    0,
+                    null(),
                 );
             }
 
@@ -1387,6 +1591,15 @@ impl VulkanAaaaPipeline {
                 skin_jobs_upload,
                 skin_curr_bones_upload,
                 skin_prev_bones_upload,
+                xray_uni_upload: None,
+                xray_inputs_upload: None,
+                xray_exp_uni_upload: None,
+                xray_spans_upload: None,
+                xray_clears_upload: None,
+                xray_status_readback: None,
+                xray_status_epoch: 0,
+                xray_status_count: 0,
+                dirty_bindless_slots: Vec::new(),
                 retired_stream_buffers: Vec::new(),
                 query_pool,
                 query_ready: false,
@@ -1441,6 +1654,13 @@ impl VulkanAaaaPipeline {
             skin_pso: None,
             fsr_dsl,
             fsr_pso: None,
+            xray_sim_dsl,
+            xray_exp_dsl,
+            xray_sim: None,
+            queued_xray_dispatches: Vec::new(),
+            latest_xray_status: None,
+            bindless_textures: vec![None; MAX_BINDLESS_3D_TEXTURES as usize],
+            retired_bindless_images: Vec::new(),
             render_scale: 1.0,
             prev_applied_scale: 1.0,
             fsr_sharpness: 0.25,
@@ -1594,9 +1814,24 @@ impl VulkanAaaaPipeline {
                 (guard.dev_fns.free_memory)(guard.device, self.present_blit_mem, null());
             }
         }
+        for (_, img, mem, view) in self.retired_bindless_images.drain(..) {
+            // SAFETY: `device_wait_idle` completed above; safe to destroy retired bindless images.
+            unsafe {
+                if view != 0 {
+                    (guard.dev_fns.destroy_image_view)(guard.device, view, null());
+                }
+                if img != 0 {
+                    (guard.dev_fns.destroy_image)(guard.device, img, null());
+                }
+                if mem != 0 {
+                    (guard.dev_fns.free_memory)(guard.device, mem, null());
+                }
+            }
+        }
         for slot in &mut self.ring_slots {
             slot.in_flight_timeline = 0;
             slot.query_ready = false;
+            slot.xray_status_count = 0;
             for (rb, rm) in slot.retired_stream_buffers.drain(..) {
                 // SAFETY: `device_wait_idle` completed above; frees retired streaming staging/scratch buffers.
                 unsafe {
@@ -1763,6 +1998,276 @@ impl VulkanAaaaPipeline {
     #[must_use]
     pub const fn hires_3d_layer_capacity(&self) -> u32 {
         self.hires_array_layers
+    }
+
+    #[must_use]
+    pub const fn bindless_3d_texture_capacity(&self) -> u32 {
+        MAX_BINDLESS_3D_TEXTURES
+    }
+
+    /// Uploads a batch of native `BC1`–`BC7` / `RGBA8` / `BGRA8` variable-resolution (`up to 4K`)
+    /// multi-mip 2D textures into `gBindlessTextures[start_slot..]` (`0` `vkDeviceWaitIdle`!).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if `start_slot` is out of range or VRAM upload fails.
+    pub fn upload_bindless_textures_batch(
+        &mut self,
+        start_slot: u32,
+        assets: &[&CompressedTextureAsset],
+    ) -> Result<(), RhiError> {
+        if start_slot >= MAX_BINDLESS_3D_TEXTURES {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        let max_count = (MAX_BINDLESS_3D_TEXTURES - start_slot) as usize;
+        let capped = &assets[..assets.len().min(max_count)];
+        if capped.is_empty() {
+            return Ok(());
+        }
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let uploaded = upload_bindless_2d_images_batch(&guard, capped)?;
+        drop(guard);
+
+        let retire_tl = self.last_submitted_timeline;
+        for (idx, (img, mem, view)) in uploaded.into_iter().enumerate() {
+            let slot_u32 = start_slot + idx as u32;
+            if let Some((old_img, old_mem, old_view)) =
+                self.bindless_textures[slot_u32 as usize].replace((img, mem, view))
+            {
+                self.retired_bindless_images
+                    .push((retire_tl, old_img, old_mem, old_view));
+            }
+            for rs in &mut self.ring_slots {
+                if !rs.dirty_bindless_slots.contains(&slot_u32) {
+                    rs.dirty_bindless_slots.push(slot_u32);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces a single bindless 2D texture slot (`0..2048`) in `gBindlessTextures`.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if `slot_index` is out of range or VRAM upload fails.
+    pub fn update_bindless_texture(
+        &mut self,
+        slot_index: u32,
+        asset: &CompressedTextureAsset,
+    ) -> Result<(), RhiError> {
+        self.upload_bindless_textures_batch(slot_index, &[asset])
+    }
+
+    /// Compiles and attaches all 7 compute kernels from `shaders/xray_particles_gpu.slang` for
+    /// zero-readback GPU X-Ray particle simulation + deformable `BLAS` quad expansion.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if SPIR-V PSO compilation or initial VRAM buffer allocation fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn enable_xray_gpu_particles(&mut self, spirvs: &[&[u8]; 7]) -> Result<(), RhiError> {
+        if self.xray_sim.is_some() {
+            return Ok(());
+        }
+        let sim_bindings = [
+            sbo_binding(0),
+            sbo_binding(1),
+            sbo_binding(2),
+            sbo_binding(3),
+            sbo_binding(4),
+            sbo_binding(5),
+            sbo_binding(6),
+            sbo_binding(7),
+            sbo_binding(8),
+            sbo_binding(9),
+            sbo_binding(10),
+            sbo_binding(11),
+        ];
+        let exp_bindings = [
+            sbo_binding(0),
+            sbo_binding(1),
+            sbo_binding(2),
+            sbo_binding(3),
+            sbo_binding(4),
+            sbo_binding(5),
+        ];
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let rt = guard.load_rt_fns().ok_or(RhiError::BackendInitFailed)?;
+        let write_pso = compile_cached_pso(&guard, spirvs[0], "csParticleWrite", &sim_bindings)?;
+        let player_pso = compile_cached_pso(&guard, spirvs[1], "csParticlePlayer", &sim_bindings)?;
+        let main_pso =
+            compile_cached_pso(&guard, spirvs[2], "csParticleEffectMain", &sim_bindings)?;
+        let child_pso =
+            compile_cached_pso(&guard, spirvs[3], "csParticleEffectChild", &sim_bindings)?;
+        let finish_pso = compile_cached_pso(&guard, spirvs[4], "csParticleFinish", &sim_bindings)?;
+        let expand_pso =
+            compile_cached_pso(&guard, spirvs[5], "csParticleExpandQuads", &exp_bindings)?;
+        let clear_tail_pso =
+            compile_cached_pso(&guard, spirvs[6], "csParticleClearTailQuads", &exp_bindings)?;
+
+        if self.deform_gpu_pos_buf == 0 {
+            let cap = 4 * 1024 * 1024u64;
+            let (buf, mem) = guard.create_device_local_buffer(
+                cap,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                None,
+                false,
+            )?;
+            self.deform_gpu_pos_buf = buf;
+            self.deform_gpu_pos_mem = mem;
+            self.deform_gpu_pos_cap = cap;
+        }
+        if self.deform_scratch_buf == 0 {
+            let cap = 1024 * 1024u64;
+            let (sb, sm, sr) = guard.create_bda_buffer(
+                &rt,
+                cap + 256,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?;
+            self.deform_scratch_buf = sb;
+            self.deform_scratch_mem = sm;
+            self.deform_scratch_addr = (sr + 255) & !255;
+            self.deform_scratch_cap = cap;
+        }
+
+        let sbo_rw = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        let (static_buf, static_mem) = guard.create_device_local_buffer(64, sbo_rw, None, true)?;
+        let (collision_buf, collision_mem) =
+            guard.create_device_local_buffer(64, sbo_rw, None, true)?;
+        let (emitters_buf, emitters_mem) =
+            guard.create_device_local_buffer(4_096, sbo_rw, None, true)?;
+        let (action_states_buf, action_states_mem) =
+            guard.create_device_local_buffer(4_096, sbo_rw, None, true)?;
+        let (particles_buf, particles_mem) =
+            guard.create_device_local_buffer(16_384, sbo_rw, None, true)?;
+        let (players_buf, players_mem) =
+            guard.create_device_local_buffer(4_096, sbo_rw, None, true)?;
+        let (items_buf, items_mem) = guard.create_device_local_buffer(4_096, sbo_rw, None, true)?;
+        let (pools_buf, pools_mem) = guard.create_device_local_buffer(4_096, sbo_rw, None, true)?;
+        let (status_buf, status_mem) = guard.create_device_local_buffer(
+            4_096,
+            sbo_rw | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            None,
+            true,
+        )?;
+        let (render_data_buf, render_data_mem) =
+            guard.create_device_local_buffer(16_384, sbo_rw, None, true)?;
+
+        for slot in &mut self.ring_slots {
+            if slot.xray_uni_upload.is_none() {
+                slot.xray_uni_upload = Some(alloc_persistent_upload(
+                    &guard,
+                    64,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    None,
+                )?);
+            }
+            if slot.xray_inputs_upload.is_none() {
+                slot.xray_inputs_upload = Some(alloc_persistent_upload(
+                    &guard,
+                    256 * 1024,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    None,
+                )?);
+            }
+            if slot.xray_exp_uni_upload.is_none() {
+                slot.xray_exp_uni_upload = Some(alloc_persistent_upload(
+                    &guard,
+                    64,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    None,
+                )?);
+            }
+            if slot.xray_spans_upload.is_none() {
+                slot.xray_spans_upload = Some(alloc_persistent_upload(
+                    &guard,
+                    4_096 * size_of::<GpuXrayParticleSpanGpu>(),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    None,
+                )?);
+            }
+            if slot.xray_clears_upload.is_none() {
+                slot.xray_clears_upload = Some(alloc_persistent_upload(
+                    &guard,
+                    1_024 * size_of::<GpuXrayParticleSpanGpu>(),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    None,
+                )?);
+            }
+            if slot.xray_status_readback.is_none() {
+                slot.xray_status_readback = Some(alloc_persistent_upload(
+                    &guard,
+                    16 * 1024,
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    None,
+                )?);
+            }
+        }
+        drop(guard);
+
+        self.xray_sim = Some(XrayGpuParticleSimState {
+            write_pso,
+            player_pso,
+            main_pso,
+            child_pso,
+            finish_pso,
+            expand_pso,
+            clear_tail_pso,
+            static_epoch: 0,
+            static_actions_off: 0,
+            static_perm_off: 0,
+            static_grad_off: 0,
+            static_buf,
+            static_mem,
+            static_size: 64,
+            collision_epoch: 0,
+            collision_cells_off: 0,
+            collision_cell_tris_off: 0,
+            collision_tris_off: 0,
+            collision_buf,
+            collision_mem,
+            collision_size: 64,
+            emitters_buf,
+            emitters_mem,
+            emitters_size: 4_096,
+            action_states_buf,
+            action_states_mem,
+            action_states_size: 4_096,
+            particles_buf,
+            particles_mem,
+            particles_size: 16_384,
+            players_buf,
+            players_mem,
+            players_size: 4_096,
+            items_buf,
+            items_mem,
+            items_size: 4_096,
+            pools_buf,
+            pools_mem,
+            pools_size: 4_096,
+            status_buf,
+            status_mem,
+            status_size: 4_096,
+            render_data_buf,
+            render_data_mem,
+            render_data_size: 16_384,
+        });
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn has_xray_gpu_particles(&self) -> bool {
+        self.xray_sim.is_some()
+    }
+
+    pub fn queue_xray_particle_dispatch(&mut self, dispatch: GpuXrayParticleDispatch) {
+        self.queued_xray_dispatches.push(dispatch);
+    }
+
+    #[must_use]
+    pub fn latest_xray_particle_status(&self) -> Option<(u64, &[u32])> {
+        self.latest_xray_status
+            .as_ref()
+            .map(|(ep, words)| (*ep, words.as_slice()))
     }
 
     /// Queues a `512×512` mipmapped `2D_ARRAY` 3D material layer update (`gHiResPbrArray`).
@@ -2413,6 +2918,9 @@ impl VulkanAaaaPipeline {
         if extra_deform_ssbo > 0 {
             let need_pos = self.pending_deform_pos_bytes.len() + extra_deform_pos;
             let need_ssbo = self.pending_deform_ssbo_bytes.len() + extra_deform_ssbo;
+            if (need_pos as u64) > self.deform_gpu_pos_cap {
+                return Err(RhiError::OutOfDeviceMemory);
+            }
             for slot in &self.ring_slots {
                 let pos_cap = slot.deform_pos_upload.as_ref().map_or(0, |u| u.cap_bytes);
                 let ssbo_cap = slot.deform_ssbo_upload.as_ref().map_or(0, |u| u.cap_bytes);
@@ -2889,6 +3397,422 @@ impl VulkanAaaaPipeline {
                     if rm != 0 {
                         (guard.dev_fns.free_memory)(guard.device, rm, null());
                     }
+                }
+            }
+            let mut keep_retired = Vec::new();
+            for (tl, img, mem, view) in self.retired_bindless_images.drain(..) {
+                if tl <= prev_slot_tl {
+                    // SAFETY: `prev_slot_tl >= tl` has signaled on GPU; safe to destroy retired image.
+                    unsafe {
+                        if view != 0 {
+                            (guard.dev_fns.destroy_image_view)(guard.device, view, null());
+                        }
+                        if img != 0 {
+                            (guard.dev_fns.destroy_image)(guard.device, img, null());
+                        }
+                        if mem != 0 {
+                            (guard.dev_fns.free_memory)(guard.device, mem, null());
+                        }
+                    }
+                } else {
+                    keep_retired.push((tl, img, mem, view));
+                }
+            }
+            self.retired_bindless_images = keep_retired;
+
+            if self.ring_slots[slot_idx].xray_status_count > 0 {
+                let count = self.ring_slots[slot_idx].xray_status_count as usize;
+                let ep = self.ring_slots[slot_idx].xray_status_epoch;
+                if let Some(ref rb) = self.ring_slots[slot_idx].xray_status_readback {
+                    self.latest_xray_status = Some((ep, rb.read_u32_words(count)));
+                }
+                self.ring_slots[slot_idx].xray_status_count = 0;
+            }
+        }
+
+        if !self.ring_slots[slot_idx].dirty_bindless_slots.is_empty() {
+            let dirty_slots = std::mem::take(&mut self.ring_slots[slot_idx].dirty_bindless_slots);
+            let dst_set = self.ring_slots[slot_idx].desc_sets[0];
+            let iis: Vec<VkDescriptorImageInfo> = dirty_slots
+                .iter()
+                .map(|&s| {
+                    let view = self
+                        .bindless_textures
+                        .get(s as usize)
+                        .and_then(|opt| opt.as_ref().map(|t| t.2))
+                        .unwrap_or(self.pbr_atlas_view);
+                    VkDescriptorImageInfo {
+                        sampler: 0,
+                        image_view: view,
+                        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    }
+                })
+                .collect();
+            let b_writes: Vec<VkWriteDescriptorSet> = dirty_slots
+                .iter()
+                .enumerate()
+                .map(|(idx, &s)| VkWriteDescriptorSet {
+                    s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: null(),
+                    dst_set,
+                    dst_binding: 19,
+                    dst_array_element: s,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    p_image_info: addr_of!(iis[idx]).cast::<c_void>(),
+                    p_buffer_info: null(),
+                    p_texel_buffer_view: null(),
+                })
+                .collect();
+            // SAFETY: `iis` outlives `update_descriptor_sets` and `slot_idx` was waited on above.
+            unsafe {
+                (guard.dev_fns.update_descriptor_sets)(
+                    guard.device,
+                    b_writes.len() as u32,
+                    b_writes.as_ptr(),
+                    0,
+                    null(),
+                );
+            }
+        }
+
+        let mut pending_xray_opt: Option<(GpuXrayParticleDispatch, bool)> = None;
+        if !self.queued_xray_dispatches.is_empty() {
+            let mut drained = std::mem::take(&mut self.queued_xray_dispatches);
+            let mut any_reset = false;
+            let mut latest_static = None;
+            let mut latest_collision = None;
+            for d in &mut drained {
+                any_reset |= d.reset_state;
+                if let Some(st) = d.static_tables.take() {
+                    latest_static = Some(st);
+                }
+                if let Some(ct) = d.collision_tables.take() {
+                    latest_collision = Some(ct);
+                }
+            }
+            if let Some(mut last_disp) = drained.pop() {
+                last_disp.static_tables = latest_static;
+                last_disp.collision_tables = latest_collision;
+                if let Some(ref mut sim) = self.xray_sim {
+                    let need_static = last_disp
+                        .static_tables
+                        .as_ref()
+                        .is_some_and(|t| !t.words.is_empty() && t.epoch != sim.static_epoch);
+                    let need_coll = last_disp
+                        .collision_tables
+                        .as_ref()
+                        .is_some_and(|t| !t.words.is_empty() && t.epoch != sim.collision_epoch);
+                    let req_emit = u64::from(last_disp.emitter_capacity.max(1)) * 128;
+                    let req_act = u64::from(last_disp.action_state_dwords.max(4)) * 4;
+                    let req_part = u64::from(last_disp.particle_capacity.max(1)) * 80;
+                    let req_play = u64::from(last_disp.player_capacity.max(1)) * 64;
+                    let req_item = u64::from(last_disp.item_capacity.max(1)) * 64;
+                    let req_pool = u64::from(last_disp.pool_capacity.max(1)) * 32;
+                    let req_stat = u64::from(last_disp.player_capacity.max(4)) * 4;
+                    let req_rend = u64::from(last_disp.particle_capacity.max(1)) * 96;
+                    let need_state_grow = req_emit > sim.emitters_size
+                        || req_act > sim.action_states_size
+                        || req_part > sim.particles_size
+                        || req_play > sim.players_size
+                        || req_item > sim.items_size
+                        || req_pool > sim.pools_size
+                        || req_stat > sim.status_size
+                        || req_rend > sim.render_data_size;
+
+                    let req_inp = (last_disp.frame_input_words.len().max(16)) * 4;
+                    let req_spn =
+                        last_disp.quad_spans.len().max(16) * size_of::<GpuXrayParticleSpanGpu>();
+                    let req_clr =
+                        last_disp.pool_clears.len().max(16) * size_of::<GpuXrayParticleSpanGpu>();
+                    let req_rb = (last_disp.player_capacity.max(16) as usize) * 4;
+                    if req_inp
+                        > self.ring_slots[slot_idx]
+                            .xray_inputs_upload
+                            .as_ref()
+                            .map_or(0, |u| u.cap_bytes)
+                    {
+                        if let Some(old) = self.ring_slots[slot_idx].xray_inputs_upload.take() {
+                            // SAFETY: `slot_idx` finished on GPU above; safe to unmap & grow upload buffer.
+                            unsafe {
+                                if old.mapped_addr != 0 {
+                                    (guard.dev_fns.unmap_memory)(guard.device, old.mem);
+                                }
+                                (guard.dev_fns.destroy_buffer)(guard.device, old.buf, null());
+                                (guard.dev_fns.free_memory)(guard.device, old.mem, null());
+                            }
+                        }
+                        self.ring_slots[slot_idx].xray_inputs_upload =
+                            Some(alloc_persistent_upload(
+                                &guard,
+                                (req_inp * 2).max(256 * 1024),
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                None,
+                            )?);
+                    }
+                    if req_spn
+                        > self.ring_slots[slot_idx]
+                            .xray_spans_upload
+                            .as_ref()
+                            .map_or(0, |u| u.cap_bytes)
+                    {
+                        if let Some(old) = self.ring_slots[slot_idx].xray_spans_upload.take() {
+                            // SAFETY: `slot_idx` finished on GPU above; safe to unmap & grow upload buffer.
+                            unsafe {
+                                if old.mapped_addr != 0 {
+                                    (guard.dev_fns.unmap_memory)(guard.device, old.mem);
+                                }
+                                (guard.dev_fns.destroy_buffer)(guard.device, old.buf, null());
+                                (guard.dev_fns.free_memory)(guard.device, old.mem, null());
+                            }
+                        }
+                        self.ring_slots[slot_idx].xray_spans_upload =
+                            Some(alloc_persistent_upload(
+                                &guard,
+                                (req_spn * 2).max(128 * 1024),
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                None,
+                            )?);
+                    }
+                    if req_clr
+                        > self.ring_slots[slot_idx]
+                            .xray_clears_upload
+                            .as_ref()
+                            .map_or(0, |u| u.cap_bytes)
+                    {
+                        if let Some(old) = self.ring_slots[slot_idx].xray_clears_upload.take() {
+                            // SAFETY: `slot_idx` finished on GPU above; safe to unmap & grow upload buffer.
+                            unsafe {
+                                if old.mapped_addr != 0 {
+                                    (guard.dev_fns.unmap_memory)(guard.device, old.mem);
+                                }
+                                (guard.dev_fns.destroy_buffer)(guard.device, old.buf, null());
+                                (guard.dev_fns.free_memory)(guard.device, old.mem, null());
+                            }
+                        }
+                        self.ring_slots[slot_idx].xray_clears_upload =
+                            Some(alloc_persistent_upload(
+                                &guard,
+                                (req_clr * 2).max(32 * 1024),
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                None,
+                            )?);
+                    }
+                    if req_rb
+                        > self.ring_slots[slot_idx]
+                            .xray_status_readback
+                            .as_ref()
+                            .map_or(0, |u| u.cap_bytes)
+                    {
+                        if let Some(old) = self.ring_slots[slot_idx].xray_status_readback.take() {
+                            // SAFETY: `slot_idx` finished on GPU above; safe to unmap & grow readback buffer.
+                            unsafe {
+                                if old.mapped_addr != 0 {
+                                    (guard.dev_fns.unmap_memory)(guard.device, old.mem);
+                                }
+                                (guard.dev_fns.destroy_buffer)(guard.device, old.buf, null());
+                                (guard.dev_fns.free_memory)(guard.device, old.mem, null());
+                            }
+                        }
+                        self.ring_slots[slot_idx].xray_status_readback =
+                            Some(alloc_persistent_upload(
+                                &guard,
+                                (req_rb * 2).max(16 * 1024),
+                                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                None,
+                            )?);
+                    }
+
+                    if need_static || need_coll || need_state_grow {
+                        if self.last_submitted_timeline > 0 {
+                            let wait = VkSemaphoreWaitInfo {
+                                s_type: STYPE_SEMAPHORE_WAIT_INFO,
+                                p_next: null(),
+                                flags: 0,
+                                semaphore_count: 1,
+                                p_semaphores: addr_of!(guard.timeline_semaphore),
+                                p_values: addr_of!(self.last_submitted_timeline),
+                            };
+                            // SAFETY: Synchronizes in-flight particle dispatches once on level load / capacity growth.
+                            unsafe {
+                                let _ = (guard.dev_fns.wait_semaphores)(
+                                    guard.device,
+                                    addr_of!(wait),
+                                    2_000_000_000,
+                                );
+                            }
+                        }
+                        let sbo_rw =
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                        if need_static {
+                            if let Some(ref st) = last_disp.static_tables {
+                                // SAFETY: `st.words` is a contiguous `u32` slice; destroys old static table buffer.
+                                let bytes = unsafe {
+                                    if sim.static_buf != 0 {
+                                        (guard.dev_fns.destroy_buffer)(
+                                            guard.device,
+                                            sim.static_buf,
+                                            null(),
+                                        );
+                                    }
+                                    if sim.static_mem != 0 {
+                                        (guard.dev_fns.free_memory)(
+                                            guard.device,
+                                            sim.static_mem,
+                                            null(),
+                                        );
+                                    }
+                                    std::slice::from_raw_parts(
+                                        st.words.as_ptr().cast::<u8>(),
+                                        st.words.len() * 4,
+                                    )
+                                };
+                                let sz = (bytes.len() as u64).max(64);
+                                let (nb, nm) = guard.create_device_local_buffer(
+                                    sz,
+                                    sbo_rw,
+                                    Some(bytes),
+                                    false,
+                                )?;
+                                sim.static_buf = nb;
+                                sim.static_mem = nm;
+                                sim.static_size = sz;
+                                sim.static_epoch = st.epoch;
+                                sim.static_actions_off = st.actions_offset;
+                                sim.static_perm_off = st.noise_perm_offset;
+                                sim.static_grad_off = st.noise_grad_offset;
+                            }
+                        }
+                        if need_coll {
+                            if let Some(ref ct) = last_disp.collision_tables {
+                                // SAFETY: `ct.words` is a contiguous `u32` slice; destroys old collision buffer.
+                                let bytes = unsafe {
+                                    if sim.collision_buf != 0 {
+                                        (guard.dev_fns.destroy_buffer)(
+                                            guard.device,
+                                            sim.collision_buf,
+                                            null(),
+                                        );
+                                    }
+                                    if sim.collision_mem != 0 {
+                                        (guard.dev_fns.free_memory)(
+                                            guard.device,
+                                            sim.collision_mem,
+                                            null(),
+                                        );
+                                    }
+                                    std::slice::from_raw_parts(
+                                        ct.words.as_ptr().cast::<u8>(),
+                                        ct.words.len() * 4,
+                                    )
+                                };
+                                let sz = (bytes.len() as u64).max(64);
+                                let (nb, nm) = guard.create_device_local_buffer(
+                                    sz,
+                                    sbo_rw,
+                                    Some(bytes),
+                                    false,
+                                )?;
+                                sim.collision_buf = nb;
+                                sim.collision_mem = nm;
+                                sim.collision_size = sz;
+                                sim.collision_epoch = ct.epoch;
+                                sim.collision_cells_off = ct.cells_offset;
+                                sim.collision_cell_tris_off = ct.cell_tris_offset;
+                                sim.collision_tris_off = ct.tris_offset;
+                            }
+                        }
+                        let realloc_state_buf = |cur_buf: &mut VkBuffer,
+                                                 cur_mem: &mut VkDeviceMemory,
+                                                 cur_sz: &mut u64,
+                                                 req: u64,
+                                                 extra_usage: u32|
+                         -> Result<(), RhiError> {
+                            if req > *cur_sz {
+                                // SAFETY: GPU idle above; destroys undersized particle state buffer.
+                                unsafe {
+                                    if *cur_buf != 0 {
+                                        (guard.dev_fns.destroy_buffer)(
+                                            guard.device,
+                                            *cur_buf,
+                                            null(),
+                                        );
+                                    }
+                                    if *cur_mem != 0 {
+                                        (guard.dev_fns.free_memory)(guard.device, *cur_mem, null());
+                                    }
+                                }
+                                let new_sz = (req * 2).max(4_096);
+                                let (nb, nm) = guard.create_device_local_buffer(
+                                    new_sz,
+                                    sbo_rw | extra_usage,
+                                    None,
+                                    true,
+                                )?;
+                                *cur_buf = nb;
+                                *cur_mem = nm;
+                                *cur_sz = new_sz;
+                            }
+                            Ok(())
+                        };
+                        realloc_state_buf(
+                            &mut sim.emitters_buf,
+                            &mut sim.emitters_mem,
+                            &mut sim.emitters_size,
+                            req_emit,
+                            0,
+                        )?;
+                        realloc_state_buf(
+                            &mut sim.action_states_buf,
+                            &mut sim.action_states_mem,
+                            &mut sim.action_states_size,
+                            req_act,
+                            0,
+                        )?;
+                        realloc_state_buf(
+                            &mut sim.particles_buf,
+                            &mut sim.particles_mem,
+                            &mut sim.particles_size,
+                            req_part,
+                            0,
+                        )?;
+                        realloc_state_buf(
+                            &mut sim.players_buf,
+                            &mut sim.players_mem,
+                            &mut sim.players_size,
+                            req_play,
+                            0,
+                        )?;
+                        realloc_state_buf(
+                            &mut sim.items_buf,
+                            &mut sim.items_mem,
+                            &mut sim.items_size,
+                            req_item,
+                            0,
+                        )?;
+                        realloc_state_buf(
+                            &mut sim.pools_buf,
+                            &mut sim.pools_mem,
+                            &mut sim.pools_size,
+                            req_pool,
+                            0,
+                        )?;
+                        realloc_state_buf(
+                            &mut sim.status_buf,
+                            &mut sim.status_mem,
+                            &mut sim.status_size,
+                            req_stat,
+                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                        )?;
+                        realloc_state_buf(
+                            &mut sim.render_data_buf,
+                            &mut sim.render_data_mem,
+                            &mut sim.render_data_size,
+                            req_rend,
+                            0,
+                        )?;
+                    }
+                    pending_xray_opt = Some((last_disp, any_reset));
                 }
             }
         }
@@ -4378,6 +5302,648 @@ impl VulkanAaaaPipeline {
                     }
                 }
 
+                // Step A0-PARTICLES: Zero-Readback GPU X-Ray Particle Simulation + Deformable BLAS Quad Expansion!
+                if let (Some((disp, do_reset)), Some(ref sim)) = (pending_xray_opt, &self.xray_sim)
+                {
+                    if let (
+                        Some(ref uni_up),
+                        Some(ref inp_up),
+                        Some(ref exp_uni_up),
+                        Some(ref spn_up),
+                        Some(ref clr_up),
+                        Some(ref stat_rb),
+                    ) = (
+                        &slot.xray_uni_upload,
+                        &slot.xray_inputs_upload,
+                        &slot.xray_exp_uni_upload,
+                        &slot.xray_spans_upload,
+                        &slot.xray_clears_upload,
+                        &slot.xray_status_readback,
+                    ) {
+                        if do_reset {
+                            for (buf, sz, pat) in [
+                                (sim.emitters_buf, sim.emitters_size, 0u32),
+                                (sim.action_states_buf, sim.action_states_size, 0u32),
+                                (sim.particles_buf, sim.particles_size, 0u32),
+                                (sim.players_buf, sim.players_size, 0u32),
+                                (sim.items_buf, sim.items_size, 0u32),
+                                (sim.pools_buf, sim.pools_size, 0u32),
+                                (sim.status_buf, sim.status_size, 0u32),
+                                (sim.render_data_buf, sim.render_data_size, 0xBF80_0000u32),
+                            ] {
+                                (guard.dev_fns.cmd_fill_buffer)(slot.cmd_buf, buf, 0, sz, pat);
+                            }
+                            let rst_bar = VkMemoryBarrier {
+                                s_type: STYPE_MEMORY_BARRIER,
+                                p_next: null(),
+                                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                                dst_access_mask: VK_ACCESS_SHADER_READ_BIT
+                                    | VK_ACCESS_SHADER_WRITE_BIT,
+                            };
+                            (guard.dev_fns.cmd_pipeline_barrier)(
+                                slot.cmd_buf,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0,
+                                1,
+                                addr_of!(rst_bar).cast::<c_void>(),
+                                0,
+                                null(),
+                                0,
+                                null(),
+                            );
+                        }
+
+                        let part_uni_words: [u32; 16] = [
+                            sim.static_actions_off,
+                            sim.static_perm_off,
+                            sim.static_grad_off,
+                            sim.collision_cells_off,
+                            sim.collision_cell_tris_off,
+                            sim.collision_tris_off,
+                            disp.write_count,
+                            disp.commands_offset,
+                            disp.command_count,
+                            disp.effects_offset,
+                            disp.effect_count,
+                            disp.children_offset,
+                            disp.child_count,
+                            disp.players_offset,
+                            disp.player_list_count,
+                            disp.force_render,
+                        ];
+                        uni_up.write_bytes(std::slice::from_raw_parts(
+                            part_uni_words.as_ptr().cast::<u8>(),
+                            64,
+                        ));
+                        let inp_bytes_len = if disp.frame_input_words.is_empty() {
+                            inp_up.write_bytes(&[0u8; 16]);
+                            16u64
+                        } else {
+                            let bytes = std::slice::from_raw_parts(
+                                disp.frame_input_words.as_ptr().cast::<u8>(),
+                                disp.frame_input_words.len() * 4,
+                            );
+                            inp_up.write_bytes(bytes);
+                            bytes.len() as u64
+                        };
+
+                        let puni_bi = VkDescriptorBufferInfo {
+                            buffer: uni_up.buf,
+                            offset: 0,
+                            range: 64,
+                        };
+                        let pstat_bi = VkDescriptorBufferInfo {
+                            buffer: sim.static_buf,
+                            offset: 0,
+                            range: sim.static_size,
+                        };
+                        let pcoll_bi = VkDescriptorBufferInfo {
+                            buffer: sim.collision_buf,
+                            offset: 0,
+                            range: sim.collision_size,
+                        };
+                        let pinp_bi = VkDescriptorBufferInfo {
+                            buffer: inp_up.buf,
+                            offset: 0,
+                            range: inp_bytes_len.min(inp_up.cap_bytes as u64),
+                        };
+                        let pemit_bi = VkDescriptorBufferInfo {
+                            buffer: sim.emitters_buf,
+                            offset: 0,
+                            range: sim.emitters_size,
+                        };
+                        let pact_bi = VkDescriptorBufferInfo {
+                            buffer: sim.action_states_buf,
+                            offset: 0,
+                            range: sim.action_states_size,
+                        };
+                        let ppart_bi = VkDescriptorBufferInfo {
+                            buffer: sim.particles_buf,
+                            offset: 0,
+                            range: sim.particles_size,
+                        };
+                        let pplay_bi = VkDescriptorBufferInfo {
+                            buffer: sim.players_buf,
+                            offset: 0,
+                            range: sim.players_size,
+                        };
+                        let pitem_bi = VkDescriptorBufferInfo {
+                            buffer: sim.items_buf,
+                            offset: 0,
+                            range: sim.items_size,
+                        };
+                        let ppool_bi = VkDescriptorBufferInfo {
+                            buffer: sim.pools_buf,
+                            offset: 0,
+                            range: sim.pools_size,
+                        };
+                        let psts_bi = VkDescriptorBufferInfo {
+                            buffer: sim.status_buf,
+                            offset: 0,
+                            range: sim.status_size,
+                        };
+                        let prend_bi = VkDescriptorBufferInfo {
+                            buffer: sim.render_data_buf,
+                            offset: 0,
+                            range: sim.render_data_size,
+                        };
+                        let sim_writes = [
+                            sbo_write(slot.desc_sets[5], 0, addr_of!(puni_bi)),
+                            sbo_write(slot.desc_sets[5], 1, addr_of!(pstat_bi)),
+                            sbo_write(slot.desc_sets[5], 2, addr_of!(pcoll_bi)),
+                            sbo_write(slot.desc_sets[5], 3, addr_of!(pinp_bi)),
+                            sbo_write(slot.desc_sets[5], 4, addr_of!(pemit_bi)),
+                            sbo_write(slot.desc_sets[5], 5, addr_of!(pact_bi)),
+                            sbo_write(slot.desc_sets[5], 6, addr_of!(ppart_bi)),
+                            sbo_write(slot.desc_sets[5], 7, addr_of!(pplay_bi)),
+                            sbo_write(slot.desc_sets[5], 8, addr_of!(pitem_bi)),
+                            sbo_write(slot.desc_sets[5], 9, addr_of!(ppool_bi)),
+                            sbo_write(slot.desc_sets[5], 10, addr_of!(psts_bi)),
+                            sbo_write(slot.desc_sets[5], 11, addr_of!(prend_bi)),
+                        ];
+                        (guard.dev_fns.update_descriptor_sets)(
+                            guard.device,
+                            sim_writes.len() as u32,
+                            sim_writes.as_ptr(),
+                            0,
+                            null(),
+                        );
+
+                        let pre_part_bar = VkMemoryBarrier {
+                            s_type: STYPE_MEMORY_BARRIER,
+                            p_next: null(),
+                            src_access_mask: VK_ACCESS_SHADER_READ_BIT
+                                | VK_ACCESS_SHADER_WRITE_BIT
+                                | VK_ACCESS_TRANSFER_READ_BIT,
+                            dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                        };
+                        (guard.dev_fns.cmd_pipeline_barrier)(
+                            slot.cmd_buf,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0,
+                            1,
+                            addr_of!(pre_part_bar).cast::<c_void>(),
+                            0,
+                            null(),
+                            0,
+                            null(),
+                        );
+
+                        let run_sim_pass = |pso: &CachedComputePso, gx: u32, gy: u32| {
+                            if gx > 0 && gy > 0 {
+                                (guard.dev_fns.cmd_bind_pipeline)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    pso.pipeline,
+                                );
+                                (guard.dev_fns.cmd_bind_descriptor_sets)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    pso.pipe_layout,
+                                    0,
+                                    1,
+                                    addr_of!(slot.desc_sets[5]),
+                                    0,
+                                    null(),
+                                );
+                                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, gx, gy, 1);
+                                (guard.dev_fns.cmd_pipeline_barrier)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    0,
+                                    1,
+                                    addr_of!(compute_barrier).cast::<c_void>(),
+                                    0,
+                                    null(),
+                                    0,
+                                    null(),
+                                );
+                            }
+                        };
+
+                        if disp.write_count > 0 {
+                            run_sim_pass(&sim.write_pso, disp.write_count.div_ceil(64), 1);
+                        }
+                        if disp.command_count > 0 {
+                            run_sim_pass(&sim.player_pso, disp.command_count.div_ceil(64), 1);
+                        }
+                        if disp.effect_count > 0 {
+                            run_sim_pass(
+                                &sim.main_pso,
+                                disp.effect_count.min(65_535),
+                                disp.effect_count.div_ceil(65_535),
+                            );
+                        }
+                        if disp.child_count > 0 {
+                            run_sim_pass(
+                                &sim.child_pso,
+                                disp.child_count.min(65_535),
+                                disp.child_count.div_ceil(65_535),
+                            );
+                        }
+                        if disp.player_list_count > 0 {
+                            run_sim_pass(&sim.finish_pso, disp.player_list_count.div_ceil(64), 1);
+                        }
+
+                        if disp.player_capacity > 0 {
+                            let st_copy_bytes = (u64::from(disp.player_capacity) * 4)
+                                .min(sim.status_size)
+                                .min(stat_rb.cap_bytes as u64);
+                            if st_copy_bytes >= 4 {
+                                let to_tx = VkMemoryBarrier {
+                                    s_type: STYPE_MEMORY_BARRIER,
+                                    p_next: null(),
+                                    src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                                    dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT
+                                        | VK_ACCESS_SHADER_READ_BIT,
+                                };
+                                (guard.dev_fns.cmd_pipeline_barrier)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT
+                                        | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    0,
+                                    1,
+                                    addr_of!(to_tx).cast::<c_void>(),
+                                    0,
+                                    null(),
+                                    0,
+                                    null(),
+                                );
+                                let st_cp = VkBufferCopy {
+                                    src_offset: 0,
+                                    dst_offset: 0,
+                                    size: st_copy_bytes,
+                                };
+                                (guard.dev_fns.cmd_copy_buffer)(
+                                    slot.cmd_buf,
+                                    sim.status_buf,
+                                    stat_rb.buf,
+                                    1,
+                                    addr_of!(st_cp),
+                                );
+                                slot.xray_status_epoch = disp.epoch;
+                                slot.xray_status_count = (st_copy_bytes / 4) as u32;
+                            }
+                        }
+
+                        let mut gpu_spans: Vec<GpuXrayParticleSpanGpu> =
+                            Vec::with_capacity(disp.quad_spans.len());
+                        let mut gpu_clears: Vec<GpuXrayParticleSpanGpu> =
+                            Vec::with_capacity(disp.pool_clears.len());
+                        let mut touched_meshes: Vec<usize> = Vec::new();
+                        let mut max_span_slots = 0u32;
+                        let mut max_tail_quads = 0u32;
+
+                        for sp in &disp.quad_spans {
+                            let mi = sp.mesh_id_or_slot as usize;
+                            let Some(entry) = self.blas_entries.get(mi) else {
+                                continue;
+                            };
+                            if !entry.deformable || sp.slot_count == 0 {
+                                continue;
+                            }
+                            let pos_off = self.blas_deform_offsets[mi].0;
+                            if (pos_off as u64) + u64::from(entry.vertex_count) * 12
+                                > self.deform_gpu_pos_cap
+                            {
+                                continue;
+                            }
+                            let max_q = entry.vertex_count / 4;
+                            let tot_q = sp.total_quads.min(max_q);
+                            if sp.quad_offset >= tot_q {
+                                continue;
+                            }
+                            let cnt = sp.slot_count.min(tot_q - sp.quad_offset);
+                            gpu_spans.push(GpuXrayParticleSpanGpu {
+                                first_packed_vert: entry.first_vtx,
+                                first_deform_vert: (pos_off / 12) as u32,
+                                quad_offset: sp.quad_offset,
+                                slot_first: sp.slot_first,
+                                slot_count: cnt,
+                                active_quads: 0,
+                                total_quads: tot_q,
+                                pad0: 0,
+                            });
+                            max_span_slots = max_span_slots.max(cnt);
+                            if !touched_meshes.contains(&mi) {
+                                touched_meshes.push(mi);
+                            }
+                        }
+
+                        for clr in &disp.pool_clears {
+                            let mi = clr.mesh_id_or_slot as usize;
+                            let Some(entry) = self.blas_entries.get(mi) else {
+                                continue;
+                            };
+                            if !entry.deformable {
+                                continue;
+                            }
+                            let pos_off = self.blas_deform_offsets[mi].0;
+                            if (pos_off as u64) + u64::from(entry.vertex_count) * 12
+                                > self.deform_gpu_pos_cap
+                            {
+                                continue;
+                            }
+                            let max_q = entry.vertex_count / 4;
+                            let tot_q = clr.total_quads.min(max_q);
+                            let act_q = clr.active_quads.min(tot_q);
+                            if tot_q > act_q {
+                                gpu_clears.push(GpuXrayParticleSpanGpu {
+                                    first_packed_vert: entry.first_vtx,
+                                    first_deform_vert: (pos_off / 12) as u32,
+                                    quad_offset: 0,
+                                    slot_first: 0,
+                                    slot_count: 0,
+                                    active_quads: act_q,
+                                    total_quads: tot_q,
+                                    pad0: 0,
+                                });
+                                max_tail_quads = max_tail_quads.max(tot_q - act_q);
+                                if !touched_meshes.contains(&mi) {
+                                    touched_meshes.push(mi);
+                                }
+                            }
+                        }
+
+                        if (!gpu_spans.is_empty() && max_span_slots > 0)
+                            || (!gpu_clears.is_empty() && max_tail_quads > 0)
+                        {
+                            let exp_uni = GpuXrayParticleExpandUniforms {
+                                cam_right: [
+                                    disp.cam_right_xray[0],
+                                    disp.cam_right_xray[1],
+                                    disp.cam_right_xray[2],
+                                    0.0,
+                                ],
+                                cam_up: [
+                                    disp.cam_up_xray[0],
+                                    disp.cam_up_xray[1],
+                                    disp.cam_up_xray[2],
+                                    0.0,
+                                ],
+                                cam_fwd: [
+                                    disp.cam_fwd_xray[0],
+                                    disp.cam_fwd_xray[1],
+                                    disp.cam_fwd_xray[2],
+                                    0.0,
+                                ],
+                                span_count: gpu_spans.len() as u32,
+                                clear_count: gpu_clears.len() as u32,
+                                total_slots: disp.particle_capacity,
+                                pad0: 0,
+                            };
+                            exp_uni_up.write_bytes(std::slice::from_raw_parts(
+                                addr_of!(exp_uni).cast::<u8>(),
+                                size_of::<GpuXrayParticleExpandUniforms>(),
+                            ));
+                            let spn_range = if gpu_spans.is_empty() {
+                                spn_up.write_bytes(&[0u8; 32]);
+                                32u64
+                            } else {
+                                let b = std::slice::from_raw_parts(
+                                    gpu_spans.as_ptr().cast::<u8>(),
+                                    gpu_spans.len() * size_of::<GpuXrayParticleSpanGpu>(),
+                                );
+                                spn_up.write_bytes(b);
+                                b.len() as u64
+                            };
+                            let clr_range = if gpu_clears.is_empty() {
+                                clr_up.write_bytes(&[0u8; 32]);
+                                32u64
+                            } else {
+                                let b = std::slice::from_raw_parts(
+                                    gpu_clears.as_ptr().cast::<u8>(),
+                                    gpu_clears.len() * size_of::<GpuXrayParticleSpanGpu>(),
+                                );
+                                clr_up.write_bytes(b);
+                                b.len() as u64
+                            };
+
+                            let euni_bi = VkDescriptorBufferInfo {
+                                buffer: exp_uni_up.buf,
+                                offset: 0,
+                                range: size_of::<GpuXrayParticleExpandUniforms>() as u64,
+                            };
+                            let espn_bi = VkDescriptorBufferInfo {
+                                buffer: spn_up.buf,
+                                offset: 0,
+                                range: spn_range.min(spn_up.cap_bytes as u64),
+                            };
+                            let eclr_bi = VkDescriptorBufferInfo {
+                                buffer: clr_up.buf,
+                                offset: 0,
+                                range: clr_range.min(clr_up.cap_bytes as u64),
+                            };
+                            let egpu_pos_bi = VkDescriptorBufferInfo {
+                                buffer: self.deform_gpu_pos_buf,
+                                offset: 0,
+                                range: self.deform_gpu_pos_cap,
+                            };
+                            let exp_writes = [
+                                sbo_write(slot.desc_sets[6], 0, addr_of!(euni_bi)),
+                                sbo_write(slot.desc_sets[6], 1, addr_of!(espn_bi)),
+                                sbo_write(slot.desc_sets[6], 2, addr_of!(eclr_bi)),
+                                sbo_write(slot.desc_sets[6], 3, addr_of!(prend_bi)),
+                                sbo_write(slot.desc_sets[6], 4, addr_of!(verts_bi)),
+                                sbo_write(slot.desc_sets[6], 5, addr_of!(egpu_pos_bi)),
+                            ];
+                            (guard.dev_fns.update_descriptor_sets)(
+                                guard.device,
+                                exp_writes.len() as u32,
+                                exp_writes.as_ptr(),
+                                0,
+                                null(),
+                            );
+
+                            if !gpu_spans.is_empty() && max_span_slots > 0 {
+                                (guard.dev_fns.cmd_bind_pipeline)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    sim.expand_pso.pipeline,
+                                );
+                                (guard.dev_fns.cmd_bind_descriptor_sets)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    sim.expand_pso.pipe_layout,
+                                    0,
+                                    1,
+                                    addr_of!(slot.desc_sets[6]),
+                                    0,
+                                    null(),
+                                );
+                                (guard.dev_fns.cmd_dispatch)(
+                                    slot.cmd_buf,
+                                    max_span_slots.div_ceil(64),
+                                    gpu_spans.len() as u32,
+                                    1,
+                                );
+                            }
+                            if !gpu_clears.is_empty() && max_tail_quads > 0 {
+                                (guard.dev_fns.cmd_bind_pipeline)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    sim.clear_tail_pso.pipeline,
+                                );
+                                (guard.dev_fns.cmd_bind_descriptor_sets)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    sim.clear_tail_pso.pipe_layout,
+                                    0,
+                                    1,
+                                    addr_of!(slot.desc_sets[6]),
+                                    0,
+                                    null(),
+                                );
+                                (guard.dev_fns.cmd_dispatch)(
+                                    slot.cmd_buf,
+                                    max_tail_quads.div_ceil(64),
+                                    gpu_clears.len() as u32,
+                                    1,
+                                );
+                            }
+
+                            let post_exp_bar = VkMemoryBarrier {
+                                s_type: STYPE_MEMORY_BARRIER,
+                                p_next: null(),
+                                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                                dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT
+                                    | VK_ACCESS_SHADER_READ_BIT,
+                            };
+                            (guard.dev_fns.cmd_pipeline_barrier)(
+                                slot.cmd_buf,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT
+                                    | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0,
+                                1,
+                                addr_of!(post_exp_bar).cast::<c_void>(),
+                                0,
+                                null(),
+                                0,
+                                null(),
+                            );
+
+                            for &mi in &touched_meshes {
+                                let entry = &self.blas_entries[mi];
+                                let pos_off = self.blas_deform_offsets[mi].0;
+                                let pos_copy = VkBufferCopy {
+                                    src_offset: pos_off as u64,
+                                    dst_offset: 0,
+                                    size: u64::from(entry.vertex_count) * 12,
+                                };
+                                (guard.dev_fns.cmd_copy_buffer)(
+                                    slot.cmd_buf,
+                                    self.deform_gpu_pos_buf,
+                                    entry.vtx_buf,
+                                    1,
+                                    addr_of!(pos_copy),
+                                );
+                            }
+
+                            let p_to_as_bar = VkMemoryBarrier {
+                                s_type: STYPE_MEMORY_BARRIER,
+                                p_next: null(),
+                                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                                dst_access_mask: VK_ACCESS_SHADER_READ_BIT
+                                    | VK_ACCESS_AS_READ_BIT_KHR,
+                            };
+                            (guard.dev_fns.cmd_pipeline_barrier)(
+                                slot.cmd_buf,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR,
+                                0,
+                                1,
+                                addr_of!(p_to_as_bar).cast::<c_void>(),
+                                0,
+                                null(),
+                                0,
+                                null(),
+                            );
+
+                            let as_ser_bar = VkMemoryBarrier {
+                                s_type: STYPE_MEMORY_BARRIER,
+                                p_next: null(),
+                                src_access_mask: VK_ACCESS_AS_WRITE_BIT_KHR
+                                    | VK_ACCESS_AS_READ_BIT_KHR,
+                                dst_access_mask: VK_ACCESS_AS_READ_BIT_KHR
+                                    | VK_ACCESS_AS_WRITE_BIT_KHR,
+                            };
+                            for &mi in &touched_meshes {
+                                let entry = &self.blas_entries[mi];
+                                let opaque =
+                                    self.blas_opaque_flags.get(mi).copied().unwrap_or(false);
+                                let geom = VkAsGeometryKHR {
+                                    s_type: STYPE_AS_GEOMETRY_KHR,
+                                    p_next: null(),
+                                    geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                                    geometry: VkAsGeometryDataKHR {
+                                        triangles: VkAsGeometryTrianglesDataKHR {
+                                            s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
+                                            p_next: null(),
+                                            vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
+                                            vertex_data: entry.vtx_addr,
+                                            vertex_stride: 12,
+                                            max_vertex: entry.vertex_count - 1,
+                                            index_type: VK_INDEX_TYPE_UINT32,
+                                            index_data: entry.idx_addr,
+                                            transform_data: 0,
+                                        },
+                                    },
+                                    flags: if opaque {
+                                        VK_GEOMETRY_OPAQUE_BIT_KHR
+                                    } else {
+                                        0
+                                    },
+                                };
+                                let bi = VkAsBuildGeometryInfoKHR {
+                                    s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
+                                    p_next: null(),
+                                    ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
+                                    flags: VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR
+                                        | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
+                                    mode: VK_BUILD_AS_MODE_UPDATE_KHR,
+                                    src_as: entry.blas,
+                                    dst_as: entry.blas,
+                                    geometry_count: 1,
+                                    p_geometries: addr_of!(geom),
+                                    pp_geometries: null(),
+                                    scratch_data: self.deform_scratch_addr,
+                                };
+                                let range = VkAsBuildRangeInfoKHR {
+                                    primitive_count: entry.prim_count,
+                                    primitive_offset: 0,
+                                    first_vertex: 0,
+                                    transform_offset: 0,
+                                };
+                                let range_ptr: *const VkAsBuildRangeInfoKHR = addr_of!(range);
+                                (rt.cmd_build_as)(
+                                    slot.cmd_buf,
+                                    1,
+                                    addr_of!(bi),
+                                    addr_of!(range_ptr),
+                                );
+                                (guard.dev_fns.cmd_pipeline_barrier)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR,
+                                    VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR,
+                                    0,
+                                    1,
+                                    addr_of!(as_ser_bar).cast::<c_void>(),
+                                    0,
+                                    null(),
+                                    0,
+                                    null(),
+                                );
+                            }
+                            self.blas_refits_executed += touched_meshes.len() as u64;
+                        }
+                    }
+                }
+
                 // Step A0: Zero-Alloc In-Command-Buffer Deformable/Skinned `BLAS` Refits (`0` `vkAllocateMemory`, `0` `vkQueueWaitIdle`!)
                 if !self.pending_blas_refits.is_empty() {
                     if let (Some(ref pos_up), Some(ref ssbo_up)) =
@@ -5370,6 +6936,12 @@ impl Drop for VulkanAaaaPipeline {
                     slot.skin_jobs_upload.as_ref(),
                     slot.skin_curr_bones_upload.as_ref(),
                     slot.skin_prev_bones_upload.as_ref(),
+                    slot.xray_uni_upload.as_ref(),
+                    slot.xray_inputs_upload.as_ref(),
+                    slot.xray_exp_uni_upload.as_ref(),
+                    slot.xray_spans_upload.as_ref(),
+                    slot.xray_clears_upload.as_ref(),
+                    slot.xray_status_readback.as_ref(),
                 ]
                 .into_iter()
                 .flatten()
@@ -5435,6 +7007,93 @@ impl Drop for VulkanAaaaPipeline {
             }
             if self.fsr_dsl != 0 {
                 (guard.dev_fns.destroy_descriptor_set_layout)(guard.device, self.fsr_dsl, null());
+            }
+            if self.xray_sim_dsl != 0 {
+                (guard.dev_fns.destroy_descriptor_set_layout)(
+                    guard.device,
+                    self.xray_sim_dsl,
+                    null(),
+                );
+            }
+            if self.xray_exp_dsl != 0 {
+                (guard.dev_fns.destroy_descriptor_set_layout)(
+                    guard.device,
+                    self.xray_exp_dsl,
+                    null(),
+                );
+            }
+            if let Some(ref sim) = self.xray_sim {
+                for pso in [
+                    &sim.write_pso,
+                    &sim.player_pso,
+                    &sim.main_pso,
+                    &sim.child_pso,
+                    &sim.finish_pso,
+                    &sim.expand_pso,
+                    &sim.clear_tail_pso,
+                ] {
+                    if pso.pipeline != 0 {
+                        (guard.dev_fns.destroy_pipeline)(guard.device, pso.pipeline, null());
+                    }
+                    if pso.pipe_layout != 0 {
+                        (guard.dev_fns.destroy_pipeline_layout)(
+                            guard.device,
+                            pso.pipe_layout,
+                            null(),
+                        );
+                    }
+                    if pso.dsl != 0 {
+                        (guard.dev_fns.destroy_descriptor_set_layout)(
+                            guard.device,
+                            pso.dsl,
+                            null(),
+                        );
+                    }
+                    if pso.shader_mod != 0 {
+                        (guard.dev_fns.destroy_shader_module)(guard.device, pso.shader_mod, null());
+                    }
+                }
+                for (buf, mem) in [
+                    (sim.static_buf, sim.static_mem),
+                    (sim.collision_buf, sim.collision_mem),
+                    (sim.emitters_buf, sim.emitters_mem),
+                    (sim.action_states_buf, sim.action_states_mem),
+                    (sim.particles_buf, sim.particles_mem),
+                    (sim.players_buf, sim.players_mem),
+                    (sim.items_buf, sim.items_mem),
+                    (sim.pools_buf, sim.pools_mem),
+                    (sim.status_buf, sim.status_mem),
+                    (sim.render_data_buf, sim.render_data_mem),
+                ] {
+                    if buf != 0 {
+                        (guard.dev_fns.destroy_buffer)(guard.device, buf, null());
+                    }
+                    if mem != 0 {
+                        (guard.dev_fns.free_memory)(guard.device, mem, null());
+                    }
+                }
+            }
+            for &(img, mem, view) in self.bindless_textures.iter().flatten() {
+                if view != 0 {
+                    (guard.dev_fns.destroy_image_view)(guard.device, view, null());
+                }
+                if img != 0 {
+                    (guard.dev_fns.destroy_image)(guard.device, img, null());
+                }
+                if mem != 0 {
+                    (guard.dev_fns.free_memory)(guard.device, mem, null());
+                }
+            }
+            for &(_, img, mem, view) in &self.retired_bindless_images {
+                if view != 0 {
+                    (guard.dev_fns.destroy_image_view)(guard.device, view, null());
+                }
+                if img != 0 {
+                    (guard.dev_fns.destroy_image)(guard.device, img, null());
+                }
+                if mem != 0 {
+                    (guard.dev_fns.free_memory)(guard.device, mem, null());
+                }
             }
 
             for pso in [

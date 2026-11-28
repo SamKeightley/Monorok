@@ -29,21 +29,33 @@ pub mod plugins;
 /// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
 pub mod runtime_store {
     #[cfg(all(
-        any(feature = "backend-vulkan", feature = "backend-dx12"),
         feature = "shaders",
-        target_os = "windows"
+        any(
+            all(
+                feature = "backend-vulkan",
+                any(target_os = "windows", target_os = "linux")
+            ),
+            all(feature = "backend-dx12", target_os = "windows")
+        )
     ))]
     pub use monorok_render::AaaaFrameOutcome;
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
     pub use monorok_render::Dx12PersistentGpuCache;
-    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    #[cfg(all(
+        feature = "backend-vulkan",
+        feature = "shaders",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     pub use monorok_render::WindowedPersistentGpuCache;
     #[cfg(feature = "animation")]
     pub use monorok_scene::RuntimeSkinnedRig;
     pub use monorok_scene::{
-        DirectGpuInstanceDesc, EngineAssetStore, GpuSkinStreamData, MeshLodStep, OverlayLayerDesc,
-        RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc,
-        RuntimeTextureAsset, RuntimeVfxEmitterDesc, SurfaceInteractionStamp,
+        CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip,
+        DirectGpuInstanceDesc, EngineAssetStore, GpuSkinStreamData, GpuXrayParticleCollisionTables,
+        GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
+        GpuXrayParticleStaticTables, MeshLodStep, OverlayLayerDesc, RuntimeFoliageLayerDesc,
+        RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc, RuntimeTextureAsset,
+        RuntimeVfxEmitterDesc, SurfaceInteractionStamp,
     };
 }
 
@@ -70,22 +82,34 @@ pub use monorok_math as math;
 pub use monorok_platform as platform;
 pub use monorok_platform::{FileChangeEvent, WindowBackendPreference};
 #[cfg(all(
-    any(feature = "backend-vulkan", feature = "backend-dx12"),
     feature = "shaders",
-    target_os = "windows"
+    any(
+        all(
+            feature = "backend-vulkan",
+            any(target_os = "windows", target_os = "linux")
+        ),
+        all(feature = "backend-dx12", target_os = "windows")
+    )
 ))]
 pub use monorok_render::AaaaFrameOutcome;
 #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
 pub use monorok_render::Dx12PersistentGpuCache;
-#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+#[cfg(all(
+    feature = "backend-vulkan",
+    feature = "shaders",
+    any(target_os = "windows", target_os = "linux")
+))]
 pub use monorok_render::WindowedPersistentGpuCache;
 pub use monorok_scene as scene;
 #[cfg(feature = "animation")]
 pub use monorok_scene::RuntimeSkinnedRig;
 pub use monorok_scene::{
-    DirectGpuInstanceDesc, EngineAssetStore, MeshLodStep, OverlayLayerDesc,
-    RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc,
-    RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment, SurfaceInteractionStamp,
+    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, DirectGpuInstanceDesc,
+    EngineAssetStore, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
+    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, MeshLodStep,
+    OverlayLayerDesc, RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
+    RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
+    SurfaceInteractionStamp,
 };
 pub use plugins::{
     AppBuilder, AppState, Plugin, RunIfInState, State, StateMachine, WindowHostControl,
@@ -1644,7 +1668,11 @@ impl Engine {
         #[cfg(not(any(feature = "backend-vulkan", feature = "backend-dx12")))]
         let _ = (&mut last_surface_extent, backend_pref);
 
-        #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+        #[cfg(all(
+            feature = "backend-vulkan",
+            feature = "shaders",
+            any(target_os = "windows", target_os = "linux")
+        ))]
         let mut gpu_cache = runtime_store::WindowedPersistentGpuCache::initialize(&vk_gpu);
         #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
         let mut dx12_cache = dx12_gpu
@@ -1756,7 +1784,11 @@ impl Engine {
                 let slang_modified = pending_reload_events
                     .iter()
                     .any(|e| e.kind == WatchedFileKind::SlangShader);
-                #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+                #[cfg(all(
+                    feature = "backend-vulkan",
+                    feature = "shaders",
+                    any(target_os = "windows", target_os = "linux")
+                ))]
                 if slang_modified {
                     let _ = gpu_cache.reload_shaders(&vk_gpu);
                 }
@@ -1767,9 +1799,14 @@ impl Engine {
                     }
                 }
                 #[cfg(not(all(
-                    any(feature = "backend-vulkan", feature = "backend-dx12"),
                     feature = "shaders",
-                    target_os = "windows"
+                    any(
+                        all(
+                            feature = "backend-vulkan",
+                            any(target_os = "windows", target_os = "linux")
+                        ),
+                        all(feature = "backend-dx12", target_os = "windows")
+                    )
                 )))]
                 let _ = slang_modified;
             }
@@ -1867,7 +1904,7 @@ impl Engine {
                 };
                 let want_shot = pending_shot.is_some();
 
-                #[cfg(all(feature = "shaders", target_os = "windows"))]
+                #[cfg(all(feature = "shaders", any(target_os = "windows", target_os = "linux")))]
                 let outcome = {
                     let out = session.render_aaaa(
                         &mut gpu_cache,
@@ -1881,10 +1918,13 @@ impl Engine {
                     session.set_gpu_timings(gpu_cache.last_gpu_timings());
                     out
                 };
-                #[cfg(not(all(feature = "shaders", target_os = "windows")))]
+                #[cfg(not(all(
+                    feature = "shaders",
+                    any(target_os = "windows", target_os = "linux")
+                )))]
                 let outcome = false;
 
-                #[cfg(all(feature = "shaders", target_os = "windows"))]
+                #[cfg(all(feature = "shaders", any(target_os = "windows", target_os = "linux")))]
                 match outcome {
                     runtime_store::AaaaFrameOutcome::PresentedZeroCopy => {}
                     runtime_store::AaaaFrameOutcome::ReadbackRgba(rgba) => {
@@ -1905,7 +1945,10 @@ impl Engine {
                         let _ = vk_gpu.present_rgba8_frame(rw, rh, &fb);
                     }
                 }
-                #[cfg(not(all(feature = "shaders", target_os = "windows")))]
+                #[cfg(not(all(
+                    feature = "shaders",
+                    any(target_os = "windows", target_os = "linux")
+                )))]
                 {
                     let _ = (outcome, want_shot);
                     let fb = session.render_software_fallback(rw, rh);
@@ -1952,9 +1995,14 @@ trait WindowedHostSession {
     fn hot_reload_dirs(&self) -> Vec<std::path::PathBuf>;
     fn deliver_hot_reload_events(&mut self, events: &[FileChangeEvent]);
     #[cfg(all(
-        any(feature = "backend-vulkan", feature = "backend-dx12"),
         feature = "shaders",
-        target_os = "windows"
+        any(
+            all(
+                feature = "backend-vulkan",
+                any(target_os = "windows", target_os = "linux")
+            ),
+            all(feature = "backend-dx12", target_os = "windows")
+        )
     ))]
     fn set_gpu_timings(&mut self, _timings: GpuFrameTimings) {}
     #[allow(clippy::too_many_arguments)]
@@ -1978,7 +2026,11 @@ trait WindowedHostSession {
         audio_ring: &monorok_platform::SpscSampleRing,
     );
     fn take_screenshot_request(&mut self) -> Option<std::path::PathBuf>;
-    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    #[cfg(all(
+        feature = "backend-vulkan",
+        feature = "shaders",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn render_aaaa(
         &mut self,
@@ -2035,9 +2087,14 @@ impl WindowedHostSession for GameHostSession<'_> {
     }
 
     #[cfg(all(
-        any(feature = "backend-vulkan", feature = "backend-dx12"),
         feature = "shaders",
-        target_os = "windows"
+        any(
+            all(
+                feature = "backend-vulkan",
+                any(target_os = "windows", target_os = "linux")
+            ),
+            all(feature = "backend-dx12", target_os = "windows")
+        )
     ))]
     fn set_gpu_timings(&mut self, timings: GpuFrameTimings) {
         self.ctx.live_overlay.set_gpu_timings(timings);
@@ -2172,7 +2229,11 @@ impl WindowedHostSession for GameHostSession<'_> {
         self.ctx.window_control.pending_screenshot.take()
     }
 
-    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    #[cfg(all(
+        feature = "backend-vulkan",
+        feature = "shaders",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     fn render_aaaa(
         &mut self,
         gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
@@ -2315,9 +2376,14 @@ impl WindowedHostSession for AppHostSession<'_> {
     }
 
     #[cfg(all(
-        any(feature = "backend-vulkan", feature = "backend-dx12"),
         feature = "shaders",
-        target_os = "windows"
+        any(
+            all(
+                feature = "backend-vulkan",
+                any(target_os = "windows", target_os = "linux")
+            ),
+            all(feature = "backend-dx12", target_os = "windows")
+        )
     ))]
     fn set_gpu_timings(&mut self, timings: GpuFrameTimings) {
         self.overlay.set_gpu_timings(timings);
@@ -2406,7 +2472,11 @@ impl WindowedHostSession for AppHostSession<'_> {
             .and_then(|c| c.pending_screenshot.take())
     }
 
-    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    #[cfg(all(
+        feature = "backend-vulkan",
+        feature = "shaders",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     fn render_aaaa(
         &mut self,
         gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,

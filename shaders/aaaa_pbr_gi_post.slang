@@ -486,10 +486,24 @@ Texture2D<float4> gSkyCubemapStripB;
 [[vk::binding(18, 0)]]
 Texture2D<float4> gSkyCloudsTex;
 
+[[vk::binding(19, 0)]]
+Texture2D<float4> gBindlessTextures[2048];
+
 static const uint HIRES_3D_TILE_OFFSET = 32768u;
+static const uint BINDLESS_3D_TILE_OFFSET = 65536u;
+static const uint MAX_BINDLESS_3D_TEXTURES = 2048u;
 
 float4 sampleMaterialTex(uint tileIndex, float2 rawUv, uint texW, uint tilePx, float mipLod)
 {
+    if (tileIndex >= BINDLESS_3D_TILE_OFFSET)
+    {
+        uint bIdx = min(tileIndex - BINDLESS_3D_TILE_OFFSET, MAX_BINDLESS_3D_TEXTURES - 1u);
+        return gBindlessTextures[NonUniformResourceIndex(bIdx)].SampleLevel(
+            gLinearSampler,
+            rawUv,
+            clamp(mipLod, 0.0, 13.0)
+        );
+    }
     if (tileIndex >= HIRES_3D_TILE_OFFSET)
     {
         float layerIdx = float(tileIndex - HIRES_3D_TILE_OFFSET);
@@ -507,6 +521,16 @@ float4 sampleMaterialTexGrad(
     uint tilePx
 )
 {
+    if (tileIndex >= BINDLESS_3D_TILE_OFFSET)
+    {
+        uint bIdx = min(tileIndex - BINDLESS_3D_TILE_OFFSET, MAX_BINDLESS_3D_TEXTURES - 1u);
+        return gBindlessTextures[NonUniformResourceIndex(bIdx)].SampleGrad(
+            gLinearSampler,
+            rawUv,
+            ddxUv,
+            ddyUv
+        );
+    }
     if (tileIndex >= HIRES_3D_TILE_OFFSET)
     {
         float layerIdx = float(tileIndex - HIRES_3D_TILE_OFFSET);
@@ -685,6 +709,65 @@ float3 wavelengthBandTint(int band)
     return float3(0.10, 0.40, 2.45);
 }
 
+// Phase-varied leaf UV wind flutter for `Foliage` (`alphaCutoff > 0 && subsurface > 0.05`)
+// driven by `gUniforms[0].cloudsOffsetPad.zw` (`windVelocityXZ`), attenuated smoothly near
+// integer UV borders so non-repeating branch cards never wrap across `[0, 1]` tile edges!
+float2 evalFoliageWindUvOffset(GpuAaaaMaterial mat, float3 worldPos, float2 baseUv, float timeSec)
+{
+    if (mat.roughUvCutoffCoat.z <= 0.0 || isDielectricGlass(mat) || mat.coatRoughSheenSubsurf.w <= 0.05)
+    {
+        return float2(0.0, 0.0);
+    }
+    float2 fUv = frac(baseUv);
+    float edgeFade = smoothstep(0.025, 0.18, fUv.x)
+        * smoothstep(0.025, 0.18, 1.0 - fUv.x)
+        * smoothstep(0.025, 0.18, fUv.y)
+        * smoothstep(0.025, 0.18, 1.0 - fUv.y);
+    if (edgeFade <= 1e-4)
+    {
+        return float2(0.0, 0.0);
+    }
+    float2 windVel = gUniforms[0].cloudsOffsetPad.zw;
+    float windMag = length(windVel);
+    float2 windDir = (windMag > 1e-3) ? (windVel / windMag) : float2(0.82, 0.57);
+    float effWind = clamp(0.20 + windMag * 0.14, 0.20, 1.40);
+    float freq = 1.65 + min(windMag * 0.22, 2.25);
+    float phase = dot(worldPos.xz, windDir * 0.85) + worldPos.y * 0.55;
+    float gust = 0.65 + 0.35 * sin(dot(worldPos.xz, float2(0.07, -0.05)) + timeSec * 0.65);
+    float s1 = sin(timeSec * freq + phase) * gust;
+    float s2 = cos(timeSec * (freq * 1.73) + phase * 1.9 + worldPos.x * 1.3) * 0.45;
+    return float2(s1, s2) * (0.015 * effWind * edgeFade);
+}
+
+// 8-wave golden-angle deep-water dispersion slope (`M_NoolithWater` / `water.wesl` parity)
+// modulated by live weather wind velocity (`windVel`).
+float2 evalWaterWaveSlope(float2 p, float timeSec, float away, float2 windVel)
+{
+    float windSpeed = length(windVel);
+    float waveSpeed = clamp(0.85 + windSpeed * 0.08, 0.75, 1.85);
+    float rippleAmp = clamp(0.85 + windSpeed * 0.07, 0.75, 1.65);
+    float2 windBias = (windSpeed > 0.05) ? (windVel / windSpeed) : float2(0.9, 0.35);
+    float t = timeSec * waveSpeed;
+    float calm = 0.6 + 0.4 * sin(dot(p, float2(0.031, 0.017)) * (2.0 * PI) + t * 0.05)
+        * sin(dot(p, float2(-0.013, 0.023)) * (2.0 * PI) - t * 0.04);
+    float2 slope = float2(0.0, 0.0);
+    float wavelength = 12.0;
+    [unroll]
+    for (int i = 0; i < 8; ++i)
+    {
+        float wave = float(i);
+        float angle = 0.35 + wave * 2.39996;
+        float2 dir = normalize(float2(cos(angle), sin(angle)) + windBias);
+        float k = (2.0 * PI) / wavelength;
+        float speed = sqrt(9.81 * k);
+        float height = 0.02 * wavelength;
+        slope += dir * (height * k * cos(dot(dir, p) * k - speed * t + wave * 1.618));
+        wavelength *= 0.72;
+    }
+    float fade = lerp(0.35, 1.0, clamp(1.0 - away / 100.0, 0.0, 1.0));
+    return slope * (0.35 * rippleAmp * calm * fade);
+}
+
 bool evalAlphaCutoutPasses(uint instIdx, uint primIdx, float2 bary, uint texW, uint tilePx)
 {
     GpuRtInstanceMeta meta = gInstances[instIdx];
@@ -701,6 +784,16 @@ bool evalAlphaCutoutPasses(uint instIdx, uint primIdx, float2 bary, uint texW, u
     GpuRtPackedVertex v2 = gVertices[tri.z];
     float scale = max(0.05, mat.roughUvCutoffCoat.y);
     float2 uv = (float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * bary.x + float2(v2.u, v2.v) * bary.y) * scale;
+    if (mat.coatRoughSheenSubsurf.w > 0.05 && !isDielectricGlass(mat))
+    {
+        float3 localPos = v0.position * b0 + v1.position * bary.x + v2.position * bary.y;
+        float3 approxWorld = float3(
+            dot(meta.prevRow0.xyz, localPos) + meta.prevRow0.w,
+            dot(meta.prevRow1.xyz, localPos) + meta.prevRow1.w,
+            dot(meta.prevRow2.xyz, localPos) + meta.prevRow2.w
+        );
+        uv += evalFoliageWindUvOffset(mat, approxWorld, uv, gUniforms[0].cameraUpTime.w);
+    }
     float alpha = mat.baseColor.w * sampleMaterialTex(mat.tiles.x, uv, texW, tilePx, 0.0).w;
     return alpha >= cutoff;
 }
@@ -1408,6 +1501,11 @@ float3 shadeSecondaryOrGlassHit(
     {
         nEntry = -nEntry;
     }
+    if (ior < 1.38 && nEntry.y > 0.65)
+    {
+        float2 wSlopeSec = evalWaterWaveSlope(hitPos.xz, timeSec, length(hitPos - camEye), gUniforms[0].cloudsOffsetPad.zw);
+        nEntry = normalize(float3(nEntry.x - wSlopeSec.x, nEntry.y, nEntry.z - wSlopeSec.y));
+    }
     float f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
     float cosI = max(0.0, dot(nEntry, -inRayDir));
     float fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - cosI, 5.0), 0.02, 1.0);
@@ -1673,6 +1771,8 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     float3 reprojectionWorldPos = camEye + rayDir * 450.0;
     float hitMask = 0.0;
     float3 surfaceAlbedo = float3(1.0, 1.0, 1.0);
+    float3 primaryWallIncident = float3(0.0, 0.0, 0.0);
+    float3 primaryHitGeomN = float3(0.0, 1.0, 0.0);
     float opaqueRoughMod = 0.0;
     float4 nextReservoir = float4(0.0, 0.0, 0.0, 0.0);
 
@@ -1712,6 +1812,9 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
         float uvScale = max(0.05, mat.roughUvCutoffCoat.y);
         float2 uv = (float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * bary.x + float2(v2.u, v2.v) * bary.y) * uvScale;
+        float2 foliageWindUv = evalFoliageWindUvOffset(mat, hitPos, uv, timeSec);
+        uv += foliageWindUv;
+        primaryHitGeomN = nGeom;
 
         float3 refUp = (abs(nGeom.y) < 0.98) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
         float3 tangent = normalize(cross(refUp, nGeom));
@@ -1883,9 +1986,15 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             subsurf = max(subsurf, 0.35 * snowMask);
         }
 
-        // Keep geometric normal in G-buffer for opaque surfaces so SVGF's `pow(dot(n0, n1), 28)`
-        // spatial denoiser stays 100% smooth across normal-mapped bricks, terrain, and weapons!
-        outNormal = isDielectricGlass(mat) ? nWorld : nGeom;
+        // Keep geometric normal in G-buffer for opaque & water surfaces so SVGF's `pow(dot(n0, n1), 28)`
+        // spatial denoiser stays 100% smooth across normal-mapped bricks, terrain, water, and weapons!
+        if (dot(foliageWindUv, foliageWindUv) > 1e-9)
+        {
+            nWorld = normalize(nWorld + tangent * (foliageWindUv.x * 5.5) + bitangent * (foliageWindUv.y * 5.5));
+        }
+        bool isGlassOrWater = isDielectricGlass(mat);
+        bool isWaterSurface = isGlassOrWater && (resolveMaterialIor(mat) < 1.38) && (nGeom.y > 0.65);
+        outNormal = (isGlassOrWater && !isWaterSurface) ? nWorld : nGeom;
         outRough = roughness;
         // Offset secondary/shadow/GI rays along the true geometric triangle plane (`nFace`) scaled
         // by hit distance (`Ray Tracing Gems` Ch. 6) so grazing low-poly terrain & curved meshes
@@ -1894,12 +2003,17 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         float3 rayOriginBias = hitPos + normalize(nFace * 0.78 + nGeom * 0.22) * rayBiasDist;
 
         // ====================================================================
-        // Branch A: Dielectric Glass + Simultaneous 3-Channel Cauchy Dispersion
-        //           + Belcour-Barla Airy Thin-Film Soap/Crystal Iridescence
+        // Branch A: Dielectric Glass / Animated Water + Cauchy Dispersion
+        //           + Belcour-Barla Airy Thin-Film + Shoreline Fade & Foam
         // ====================================================================
-        if (isDielectricGlass(mat))
+        if (isGlassOrWater)
         {
             float ior = resolveMaterialIor(mat);
+            if (isWaterSurface)
+            {
+                float2 wSlope = evalWaterWaveSlope(hitPos.xz, timeSec, hitDist, u.cloudsOffsetPad.zw);
+                nWorld = normalize(float3(nWorld.x - wSlope.x, nWorld.y, nWorld.z - wSlope.y));
+            }
             float f0Scalar = pow((ior - 1.0) / (ior + 1.0), 2.0);
             float cosI = max(0.0, dot(nWorld, -rayDir));
             float fresnel = clamp(f0Scalar + (1.0 - f0Scalar) * pow(1.0 - cosI, 5.0), 0.02, 1.0);
@@ -1936,7 +2050,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 reflRadiance = lerp(reflRadiance, rFogCol, rFogAmt);
             }
 
-            float2 roughJit = (roughness > 0.055)
+            float2 roughJit = (roughness > 0.055 && !isWaterSurface)
                 ? float2(rand01(rngSeed) - 0.5, rand01(rngSeed) - 0.5) * (roughness * roughness * 0.35)
                 : float2(0.0, 0.0);
             float3 nMicro = normalize(nWorld + tangent * roughJit.x + bitangent * roughJit.y);
@@ -1958,6 +2072,8 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             float3 exitDirB = refrDir1;
             float3 beerAbsorption = float3(1.0, 1.0, 1.0);
             bool hitClosedGlassExit = false;
+            float shoreFade = 1.0;
+            float shoreFoam = 0.0;
 
             if (rqInside.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
@@ -1986,9 +2102,14 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 }
                 else if (ior < 1.38)
                 {
-                    // Single-surface water plane (`IOR ~ 1.33`): apply Beer-Lambert underwater murk over depth!
+                    // Single-surface water plane (`IOR ~ 1.33`): Beer-Lambert underwater murk + soft shoreline fade & foam!
+                    float waterDepth = max(0.0, hitPos.y - exitPos.y);
+                    shoreFade = smoothstep(0.0, 0.34, waterDepth);
                     float3 sigmaWater = (float3(1.0, 1.0, 1.0) - clamp(albedo, float3(0.01, 0.01, 0.01), float3(1.0, 1.0, 1.0))) * 0.65;
-                    beerAbsorption = exp(-sigmaWater * min(tInside, 8.0));
+                    beerAbsorption = lerp(float3(1.0, 1.0, 1.0), exp(-sigmaWater * min(tInside, 8.0)), shoreFade);
+                    float foamBand = smoothstep(0.006, 0.035, waterDepth) * (1.0 - smoothstep(0.04, 0.16, waterDepth));
+                    float foamWave = 0.5 + 0.5 * sin(hitPos.x * 9.5 + timeSec * 1.8) * cos(hitPos.z * 8.7 - timeSec * 1.45);
+                    shoreFoam = foamBand * smoothstep(0.48, 0.88, foamWave) * 0.22;
                 }
             }
 
@@ -2067,11 +2188,14 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 1.0, max(0.035, roughness), 0.0, 0.5, 0.0, iridescenceInt, filmThickNm
             ) * sunColor * sunScale;
 
-            float transmissionWeight = clamp(1.0 - mat.baseColor.w, 0.0, 1.0);
-            finalRadiance = reflRadiance * fresnel * thinFilmTint
-                + transRadiance * beerAbsorption * (1.0 - fresnel) * transmissionWeight
-                + albedo * (1.0 - transmissionWeight) * 0.25
-                + glassSpec
+            float effFresnel = fresnel * shoreFade;
+            float transmissionWeight = lerp(1.0, clamp(1.0 - mat.baseColor.w, 0.0, 1.0), shoreFade);
+            float3 foamTint = (float3(0.62, 0.68, 0.74) * skyIntensity + sunColor * (sunScale * 0.35)) * shoreFoam;
+            finalRadiance = reflRadiance * effFresnel * thinFilmTint
+                + transRadiance * beerAbsorption * (1.0 - effFresnel) * transmissionWeight
+                + albedo * (1.0 - transmissionWeight) * (0.25 * shoreFade)
+                + glassSpec * shoreFade
+                + foamTint
                 + mat.emissiveMetallic.xyz;
             outRough = max(0.03, roughness * 0.5);
         }
@@ -2517,6 +2641,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 }
             }
 
+            primaryWallIncident = (directHdr + indirectDiffuse) / max(surfaceAlbedo, float3(0.06, 0.06, 0.06));
             finalRadiance = directHdr + indirectDiffuse + indirectSpec + mat.emissiveMetallic.xyz + evalAcousticWavefrontGlow(hitPos);
 
             if ((mat.tiles.w & 1u) != 0u)
@@ -2630,10 +2755,10 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     float3 weatherLightTint = float3(0.55, 0.64, 0.78) * skyIntensity + sunColor * (sunScale * 0.18);
     finalRadiance += evalWeatherParticles(camEye, rayDir, hitDist, timeSec, weatherMode, weatherInt, weatherLightTint);
 
-    // Multi-Layer Depth-Sorted Volumetric Particle & Tracer Ray-Through Pass (`vis_mask = 0x04u`)!
-    // Visits all overlapping flame tongues, muzzle flashes, sparks, smoke clouds, anomalies, and
-    // bullet tracers along `[0.004 .. hitDist]` in a single hardware `RayQuery` traversal without
-    // perturbing G-buffer normals, motion vectors, or SVGF surface albedo behind the particles!
+    // Multi-Layer Depth-Sorted Volumetric Particle, Tracer & Soft Decal Ray-Through Pass (`vis_mask = 0x04u`)!
+    // Visits overlapping flame tongues, muzzle flashes, sparks, smoke clouds, anomalies, bullet tracers,
+    // and soft Multiply/Alpha surface decals (`pMode == 4` / `5`) along `[0.004 .. hitDist + 0.018]`
+    // in a single hardware `RayQuery` traversal without perturbing G-buffer normals or motion vectors!
     float particleTransmittance = 1.0;
     float3 particleAccumRgb = float3(0.0, 0.0, 0.0);
     bool hasForegroundVfx = false;
@@ -2643,13 +2768,14 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         pRay.Origin = camEye;
         pRay.Direction = rayDir;
         pRay.TMin = 0.004;
-        pRay.TMax = hitDist;
+        pRay.TMax = (hitMask > 0.5) ? (hitDist + 0.018) : hitDist;
         RayQuery<RAY_FLAG_NONE> rqParticles;
         rqParticles.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x04u, pRay);
 
         uint pCount = 0u;
         float pDists[8];
-        float4 pLayers[8];
+        float3 pAdds[8];
+        float3 pTrans[8];
 
         while (rqParticles.Proceed())
         {
@@ -2683,25 +2809,112 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 float4 vertCol = vc0 * pb0 + vc1 * pBary.x + vc2 * pBary.y;
 
                 float conePx = (tCand * fovTan * 2.0 / max(float(height), 64.0)) * float(tilePx) * 0.45;
-                float pMip = clamp(log2(max(1.0, conePx)), 0.0, 2.5);
+                float pMip = clamp(log2(max(1.0, conePx)), 0.0, 4.0);
                 float4 pTex = sampleMaterialTex(pMat.tiles.x, pUv, texW, tilePx, pMip);
 
                 float pScale = max(0.05, pMat.emissiveMetallic.x);
-                float3 layerRgb = float3(0.0, 0.0, 0.0);
-                float layerAlpha = 0.0;
+                float3 layerAdd = float3(0.0, 0.0, 0.0);
+                float3 layerTrans = float3(1.0, 1.0, 1.0);
+                bool hasLayer = false;
+
+                float pfAmt = 0.0;
+                if (fogEndM > 0.0)
+                {
+                    float pfStart = max(0.0, u.fogColorStart.w);
+                    float pfSpan = max(fogEndM - pfStart, 1.0);
+                    float pfT = clamp((tCand - pfStart) / pfSpan, 0.0, 1.0);
+                    pfAmt = clamp(1.0 - exp(-2.5 * pfT * (0.45 + 0.55 * pfT)), 0.0, 0.97);
+                }
 
                 if (pMode == 2u)
                 {
                     // `particles\add`: pure additive glow (`tex.rgb * vert.rgb`), black corners = 0!
-                    layerRgb = pTex.xyz * vertCol.xyz * pMat.baseColor.xyz * pScale;
-                    layerAlpha = 0.0;
+                    layerAdd = pTex.xyz * vertCol.xyz * pMat.baseColor.xyz * (pScale * (1.0 - pfAmt));
+                    hasLayer = dot(layerAdd, float3(1.0, 1.0, 1.0)) > 5e-4;
                 }
                 else if (pMode == 3u)
                 {
                     // `particles\alpha_add`: additive glow weighted by `tex.a * vert.a`!
                     float w = clamp(pTex.w * vertCol.w * pMat.baseColor.w, 0.0, 1.0);
-                    layerRgb = pTex.xyz * vertCol.xyz * pMat.baseColor.xyz * (w * pScale);
-                    layerAlpha = 0.0;
+                    layerAdd = pTex.xyz * vertCol.xyz * pMat.baseColor.xyz * (w * pScale * (1.0 - pfAmt));
+                    hasLayer = dot(layerAdd, float3(1.0, 1.0, 1.0)) > 5e-4;
+                }
+                else if (pMode == 4u || pMode == 5u)
+                {
+                    float3 nLoc = pv0.normal * pb0 + pv1.normal * pBary.x + pv2.normal * pBary.y;
+                    float3 decalN = normalize(float3(
+                        dot(pMeta.normalRow0.xyz, nLoc),
+                        dot(pMeta.normalRow1.xyz, nLoc),
+                        dot(pMeta.normalRow2.xyz, nLoc)
+                    ));
+                    bool nearPrimaryWall = (hitMask > 0.5) && (abs(tCand - hitDist) < 0.06);
+                    if (nearPrimaryWall && dot(decalN, primaryHitGeomN) < -0.25 && tCand > hitDist + 0.002)
+                    {
+                        continue;
+                    }
+                    if (dot(decalN, -rayDir) < 0.0)
+                    {
+                        decalN = -decalN;
+                    }
+                    float grazeFade = smoothstep(0.025, 0.16, abs(dot(decalN, -rayDir)));
+                    float coverage = clamp(pTex.w * vertCol.w * pMat.baseColor.w * grazeFade, 0.0, 1.0);
+                    if (coverage > 0.004)
+                    {
+                        if (pMode == 4u)
+                        {
+                            // Multiply surface decal (`Blend::Multiply` / scorch / grime wallmarks):
+                            // modulates the already-lit & fogged wall behind it without double-lighting!
+                            float effCov = coverage * (1.0 - pfAmt);
+                            float3 mulRgb = clamp(pTex.xyz * vertCol.xyz * pMat.baseColor.xyz, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+                            layerTrans = lerp(float3(1.0, 1.0, 1.0), mulRgb, effCov);
+                            hasLayer = effCov > 0.004;
+                        }
+                        else
+                        {
+                            // Lit Alpha surface decal (`Blend::Alpha` bullet holes, wet blood splatters, soft alpha):
+                            float3 decalBase = pTex.xyz * vertCol.xyz * pMat.baseColor.xyz;
+                            float3 incidentLight;
+                            if (nearPrimaryWall)
+                            {
+                                incidentLight = primaryWallIncident;
+                            }
+                            else
+                            {
+                                float3 pWorld = camEye + rayDir * tCand;
+                                incidentLight = float3(1.0, 1.0, 1.0) * clamp(skyIntensity * 0.85 + sunScale * 0.24, 0.10, 1.35);
+                                uint dLightCap = min(lightCount, 12u);
+                                for (uint dli = 0u; dli < dLightCap; ++dli)
+                                {
+                                    GpuAaaaPunctualLight dlt = gLights[dli];
+                                    float3 dTo = dlt.posRange.xyz - pWorld;
+                                    float dRange = max(0.05, dlt.posRange.w);
+                                    if (dot(dTo, dTo) < dRange * dRange)
+                                    {
+                                        float3 dlDir;
+                                        float dlDist;
+                                        incidentLight += min(evaluateLightAttenuation(dlt, pWorld, dlDir, dlDist) * (1.0 / PI), float3(2.5, 2.5, 2.5));
+                                    }
+                                }
+                            }
+                            float3 decalLit = decalBase * incidentLight + pMat.emissiveMetallic.xyz;
+                            if (pMat.roughUvCutoffCoat.x < 0.42)
+                            {
+                                // Wet specular glint on glossy decals (fresh blood splatters)!
+                                float3 hVec = normalize(toSun - rayDir);
+                                float specGlint = pow(max(0.0, dot(decalN, hVec)), 28.0) * (1.0 - pMat.roughUvCutoffCoat.x * 2.0);
+                                decalLit += incidentLight * (0.28 * max(0.0, specGlint));
+                            }
+                            if (pfAmt > 0.001)
+                            {
+                                float3 pHoriz = evalPhysicalSky(normalize(float3(rayDir.x, max(0.03, rayDir.y * 0.25 + 0.04), rayDir.z)), toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+                                float3 pFogCol = (u.fogColorStart.x >= 0.0) ? lerp(u.fogColorStart.xyz, pHoriz, 0.28) : pHoriz;
+                                decalLit = lerp(decalLit, pFogCol, pfAmt);
+                            }
+                            layerAdd = decalLit * coverage;
+                            layerTrans = float3(1.0 - coverage, 1.0 - coverage, 1.0 - coverage);
+                            hasLayer = true;
+                        }
+                    }
                 }
                 else
                 {
@@ -2724,30 +2937,19 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                                 smokeLight += min(evaluateLightAttenuation(slt, pWorld, slDir, slDist) * (1.0 / PI), float3(2.2, 2.2, 2.2));
                             }
                         }
-                        layerRgb = pTex.xyz * vertCol.xyz * pMat.baseColor.xyz * smokeLight * (a * pScale);
-                        layerAlpha = a;
+                        layerAdd = pTex.xyz * vertCol.xyz * pMat.baseColor.xyz * smokeLight * (a * pScale);
+                        if (pfAmt > 0.001)
+                        {
+                            float3 pHoriz = evalPhysicalSky(normalize(float3(rayDir.x, max(0.03, rayDir.y * 0.25 + 0.04), rayDir.z)), toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+                            float3 pFogCol = (u.fogColorStart.x >= 0.0) ? lerp(u.fogColorStart.xyz, pHoriz, 0.28) : pHoriz;
+                            layerAdd = lerp(layerAdd, pFogCol * a, pfAmt);
+                        }
+                        layerTrans = float3(1.0 - a, 1.0 - a, 1.0 - a);
+                        hasLayer = true;
                     }
                 }
 
-                if (fogEndM > 0.0 && (layerAlpha > 0.004 || dot(layerRgb, float3(1.0, 1.0, 1.0)) > 5e-4))
-                {
-                    float pfStart = max(0.0, u.fogColorStart.w);
-                    float pfSpan = max(fogEndM - pfStart, 1.0);
-                    float pfT = clamp((tCand - pfStart) / pfSpan, 0.0, 1.0);
-                    float pfAmt = clamp(1.0 - exp(-2.5 * pfT * (0.45 + 0.55 * pfT)), 0.0, 0.97);
-                    if (layerAlpha > 0.004)
-                    {
-                        float3 pHoriz = evalPhysicalSky(normalize(float3(rayDir.x, max(0.03, rayDir.y * 0.25 + 0.04), rayDir.z)), toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
-                        float3 pFogCol = (u.fogColorStart.x >= 0.0) ? lerp(u.fogColorStart.xyz, pHoriz, 0.28) : pHoriz;
-                        layerRgb = lerp(layerRgb, pFogCol * layerAlpha, pfAmt);
-                    }
-                    else
-                    {
-                        layerRgb *= (1.0 - pfAmt);
-                    }
-                }
-
-                if (dot(layerRgb, float3(1.0, 1.0, 1.0)) > 5e-4 || layerAlpha > 0.004)
+                if (hasLayer)
                 {
                     if (pCount < 8u)
                     {
@@ -2755,11 +2957,13 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                         while (ins > 0u && tCand < pDists[ins - 1u])
                         {
                             pDists[ins] = pDists[ins - 1u];
-                            pLayers[ins] = pLayers[ins - 1u];
+                            pAdds[ins] = pAdds[ins - 1u];
+                            pTrans[ins] = pTrans[ins - 1u];
                             ins -= 1u;
                         }
                         pDists[ins] = tCand;
-                        pLayers[ins] = float4(layerRgb, layerAlpha);
+                        pAdds[ins] = layerAdd;
+                        pTrans[ins] = layerTrans;
                         pCount += 1u;
                     }
                     else if (tCand < pDists[7u])
@@ -2768,11 +2972,13 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                         while (ins > 0u && tCand < pDists[ins - 1u])
                         {
                             pDists[ins] = pDists[ins - 1u];
-                            pLayers[ins] = pLayers[ins - 1u];
+                            pAdds[ins] = pAdds[ins - 1u];
+                            pTrans[ins] = pTrans[ins - 1u];
                             ins -= 1u;
                         }
                         pDists[ins] = tCand;
-                        pLayers[ins] = float4(layerRgb, layerAlpha);
+                        pAdds[ins] = layerAdd;
+                        pTrans[ins] = layerTrans;
                     }
                 }
             }
@@ -2780,12 +2986,14 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
 
         if (pCount > 0u)
         {
+            float3 throughputRgb = float3(1.0, 1.0, 1.0);
             for (uint pi = 0u; pi < pCount; ++pi)
             {
-                particleAccumRgb += particleTransmittance * pLayers[pi].xyz;
-                particleTransmittance *= (1.0 - pLayers[pi].w);
+                particleAccumRgb += throughputRgb * pAdds[pi];
+                throughputRgb *= pTrans[pi];
             }
-            finalRadiance = finalRadiance * particleTransmittance + particleAccumRgb;
+            finalRadiance = finalRadiance * throughputRgb + particleAccumRgb;
+            particleTransmittance = min(throughputRgb.x, min(throughputRgb.y, throughputRgb.z));
             float pLuma = dot(particleAccumRgb, float3(0.2126, 0.7152, 0.0722));
             hasForegroundVfx = ((1.0 - particleTransmittance) > 0.025) || (pLuma > 0.025);
         }

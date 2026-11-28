@@ -1,7 +1,11 @@
 //! Zero-copy `VulkanAaaaPipeline` + textured GPU UI/Sprite/Tilemap/MSDF frame orchestration
 //! (`WindowedPersistentGpuCache`) shared by `monorok` and `monorok-studio` (`REN-H02`..`REN-H06`).
 
-#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+#[cfg(all(
+    feature = "backend-vulkan",
+    feature = "shaders",
+    any(target_os = "windows", target_os = "linux")
+))]
 use std::collections::BTreeMap;
 
 /// Resolves the engine's `.slang` shader directory (`./shaders` if present, otherwise Monorok's
@@ -19,9 +23,14 @@ pub fn engine_shaders_dir() -> std::path::PathBuf {
 }
 
 #[cfg(all(
-    any(feature = "backend-vulkan", feature = "backend-dx12"),
     feature = "shaders",
-    target_os = "windows"
+    any(
+        all(
+            feature = "backend-vulkan",
+            any(target_os = "windows", target_os = "linux")
+        ),
+        all(feature = "backend-dx12", target_os = "windows")
+    )
 ))]
 fn transform_local_sphere(
     tr: &monorok_ecs::Transform,
@@ -139,9 +148,14 @@ pub fn cull_spheres_perspective_simd4(
 
 /// Output of [`WindowedPersistentGpuCache::render_aaaa_frame`] and [`Dx12PersistentGpuCache::render_aaaa_frame`].
 #[cfg(all(
-    any(feature = "backend-vulkan", feature = "backend-dx12"),
     feature = "shaders",
-    target_os = "windows"
+    any(
+        all(
+            feature = "backend-vulkan",
+            any(target_os = "windows", target_os = "linux")
+        ),
+        all(feature = "backend-dx12", target_os = "windows")
+    )
 ))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AaaaFrameOutcome {
@@ -153,14 +167,22 @@ pub enum AaaaFrameOutcome {
     Unavailable,
 }
 
-#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+#[cfg(all(
+    feature = "backend-vulkan",
+    feature = "shaders",
+    any(target_os = "windows", target_os = "linux")
+))]
 fn encode_store_gpu_materials(
     store: &monorok_scene::EngineAssetStore,
     tex_slot_to_tile: &[u32],
     hires_cap: u32,
+    bindless_cap: u32,
 ) -> Vec<monorok_rhi_vk::GpuAaaaMaterial> {
     let resolve_mat_tex = |ts: u32| -> Option<u32> {
-        if (ts & monorok_scene::EngineAssetStore::HIRES_3D_TEXTURE_ID_FLAG) != 0 {
+        if (ts & monorok_scene::EngineAssetStore::BINDLESS_TEXTURE_ID_FLAG) != 0 {
+            let slot = ts & !monorok_scene::EngineAssetStore::BINDLESS_TEXTURE_ID_FLAG;
+            (slot < bindless_cap).then_some(monorok_rhi_vk::BINDLESS_3D_TILE_OFFSET + slot)
+        } else if (ts & monorok_scene::EngineAssetStore::HIRES_3D_TEXTURE_ID_FLAG) != 0 {
             let slot = ts & !monorok_scene::EngineAssetStore::HIRES_3D_TEXTURE_ID_FLAG;
             (slot < hires_cap).then_some(monorok_rhi_vk::HIRES_3D_TILE_OFFSET + slot)
         } else {
@@ -254,7 +276,11 @@ fn encode_store_gpu_materials(
 }
 
 /// Persistent hardware ray-traced GPU pipeline cache (`VulkanAaaaPipeline` + compiled SPIR-V + MSDF atlas).
-#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+#[cfg(all(
+    feature = "backend-vulkan",
+    feature = "shaders",
+    any(target_os = "windows", target_os = "linux")
+))]
 pub struct WindowedPersistentGpuCache {
     photon_spirv: Option<Vec<u8>>,
     rt_spirv: Option<Vec<u8>>,
@@ -274,6 +300,7 @@ pub struct WindowedPersistentGpuCache {
     modern_skin_batch_spirv: Option<Vec<u8>>,
     hiz_spirv: Option<Vec<u8>>,
     fsr_spirv: Option<Vec<u8>>,
+    xray_particle_spirvs: Option<[Vec<u8>; 7]>,
     msdf_atlas_w: u32,
     msdf_atlas_h: u32,
     msdf_atlas_rgba: Vec<u8>,
@@ -286,6 +313,7 @@ pub struct WindowedPersistentGpuCache {
     skin_bind_cache: BTreeMap<u32, Vec<monorok_rhi::GpuBindSkinVertex>>,
     ui_tex_uploaded_count: usize,
     hires_tex_uploaded_count: usize,
+    compressed_tex_uploaded_count: usize,
     bc7_uploaded_count: usize,
     bc7_array: Option<monorok_rhi_vk::VulkanBc7MaterialArray>,
     instances_scratch: Vec<monorok_rhi_vk::GpuRtMeshInstance>,
@@ -296,6 +324,7 @@ pub struct WindowedPersistentGpuCache {
     ui_quads_bytes_scratch: Vec<u8>,
     ui_glyphs_bytes_scratch: Vec<u8>,
     dirty_ids_scratch: Vec<u32>,
+    xray_dispatches_scratch: Vec<monorok_rhi_vk::GpuXrayParticleDispatch>,
     prev_view_proj: Option<monorok_math::Mat4>,
     prev_camera_eye: Option<monorok_math::Vec3>,
     prev_camera_fwd: Option<monorok_math::Vec3>,
@@ -313,7 +342,11 @@ pub struct WindowedPersistentGpuCache {
     lod_switches_last_frame: u32,
 }
 
-#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+#[cfg(all(
+    feature = "backend-vulkan",
+    feature = "shaders",
+    any(target_os = "windows", target_os = "linux")
+))]
 impl std::fmt::Debug for WindowedPersistentGpuCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WindowedPersistentGpuCache")
@@ -324,7 +357,11 @@ impl std::fmt::Debug for WindowedPersistentGpuCache {
     }
 }
 
-#[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+#[cfg(all(
+    feature = "backend-vulkan",
+    feature = "shaders",
+    any(target_os = "windows", target_os = "linux")
+))]
 impl WindowedPersistentGpuCache {
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -424,7 +461,27 @@ impl WindowedPersistentGpuCache {
             None
         };
 
-        let expected_hits = if has_rt { 18 } else { 12 };
+        let xray_part_path = shaders_dir.join("xray_particles_gpu.slang");
+        let xray_particle_spirvs = if has_rt && xray_part_path.is_file() {
+            match (
+                compile_entry(&mut sc, &xray_part_path, "csParticleWrite"),
+                compile_entry(&mut sc, &xray_part_path, "csParticlePlayer"),
+                compile_entry(&mut sc, &xray_part_path, "csParticleEffectMain"),
+                compile_entry(&mut sc, &xray_part_path, "csParticleEffectChild"),
+                compile_entry(&mut sc, &xray_part_path, "csParticleFinish"),
+                compile_entry(&mut sc, &xray_part_path, "csParticleExpandQuads"),
+                compile_entry(&mut sc, &xray_part_path, "csParticleClearTailQuads"),
+            ) {
+                (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4), Some(s5), Some(s6)) => {
+                    Some([s0, s1, s2, s3, s4, s5, s6])
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let expected_hits = if has_rt { 25 } else { 12 };
         if ui_bin_spirv.is_some() && sc.cache_hits().saturating_sub(hits_before) < expected_hits {
             let _ = sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
         }
@@ -452,6 +509,7 @@ impl WindowedPersistentGpuCache {
             modern_skin_batch_spirv,
             hiz_spirv,
             fsr_spirv,
+            xray_particle_spirvs,
             msdf_atlas_w,
             msdf_atlas_h,
             msdf_atlas_rgba,
@@ -464,6 +522,7 @@ impl WindowedPersistentGpuCache {
             skin_bind_cache: BTreeMap::new(),
             ui_tex_uploaded_count: 0,
             hires_tex_uploaded_count: 0,
+            compressed_tex_uploaded_count: 0,
             bc7_uploaded_count: 0,
             bc7_array: None,
             instances_scratch: Vec::with_capacity(256),
@@ -474,6 +533,7 @@ impl WindowedPersistentGpuCache {
             ui_quads_bytes_scratch: Vec::with_capacity(256 * 64),
             ui_glyphs_bytes_scratch: Vec::with_capacity(1024 * 48),
             dirty_ids_scratch: Vec::with_capacity(16),
+            xray_dispatches_scratch: Vec::new(),
             prev_view_proj: None,
             prev_camera_eye: None,
             prev_camera_fwd: None,
@@ -564,6 +624,7 @@ impl WindowedPersistentGpuCache {
         self.modern_skin_batch_spirv = fresh.modern_skin_batch_spirv;
         self.hiz_spirv = fresh.hiz_spirv;
         self.fsr_spirv = fresh.fsr_spirv;
+        self.xray_particle_spirvs = fresh.xray_particle_spirvs;
         self.pipeline = None;
         self.modern_pipeline = None;
         true
@@ -713,7 +774,8 @@ impl WindowedPersistentGpuCache {
                     }
 
                     if stream_ok {
-                        let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile, 0);
+                        let gpu_mats =
+                            encode_store_gpu_materials(store, &self.tex_slot_to_tile, 0, 0);
                         mpipe.update_materials(&gpu_mats);
                     }
                 }
@@ -809,8 +871,13 @@ impl WindowedPersistentGpuCache {
 
                     if stream_ok {
                         let hires_cap = pipe.hires_3d_layer_capacity();
-                        let gpu_mats =
-                            encode_store_gpu_materials(store, &self.tex_slot_to_tile, hires_cap);
+                        let bindless_cap = pipe.bindless_3d_texture_capacity();
+                        let gpu_mats = encode_store_gpu_materials(
+                            store,
+                            &self.tex_slot_to_tile,
+                            hires_cap,
+                            bindless_cap,
+                        );
                         if pipe.update_materials(&gpu_mats).is_err() {
                             stream_ok = false;
                         }
@@ -903,7 +970,17 @@ impl WindowedPersistentGpuCache {
             } else {
                 2
             };
-            let gpu_mats = encode_store_gpu_materials(store, &tex_slot_to_tile, est_hires_cap);
+            let est_bindless_cap = if want_modern {
+                0
+            } else {
+                monorok_rhi_vk::MAX_BINDLESS_3D_TEXTURES
+            };
+            let gpu_mats = encode_store_gpu_materials(
+                store,
+                &tex_slot_to_tile,
+                est_hires_cap,
+                est_bindless_cap,
+            );
 
             if want_modern {
                 if let (Some(mc), Some(md), Some(mv), Some(mh), Some(ms)) = (
@@ -1015,6 +1092,18 @@ impl WindowedPersistentGpuCache {
                     if let Some(ref fsr_spv) = self.fsr_spirv {
                         let _ = pipe.enable_fsr_upscaler(fsr_spv);
                     }
+                    if let Some(ref xspv) = self.xray_particle_spirvs {
+                        let refs = [
+                            xspv[0].as_slice(),
+                            xspv[1].as_slice(),
+                            xspv[2].as_slice(),
+                            xspv[3].as_slice(),
+                            xspv[4].as_slice(),
+                            xspv[5].as_slice(),
+                            xspv[6].as_slice(),
+                        ];
+                        let _ = pipe.enable_xray_gpu_particles(&refs);
+                    }
                     let hr_cap = pipe.hires_3d_layer_capacity() as usize;
                     if !store.hires_3d_textures().is_empty() {
                         let batch: Vec<(u32, u32, &[u8])> = store
@@ -1024,6 +1113,12 @@ impl WindowedPersistentGpuCache {
                             .map(|t| (t.width, t.height, t.rgba8.as_slice()))
                             .collect();
                         let _ = pipe.upload_hires_3d_layers_batch(&batch);
+                    }
+                    let b_cap = pipe.bindless_3d_texture_capacity() as usize;
+                    if !store.compressed_textures().is_empty() {
+                        let b_refs: Vec<&monorok_rhi_vk::CompressedTextureAsset> =
+                            store.compressed_textures().iter().take(b_cap).collect();
+                        let _ = pipe.upload_bindless_textures_batch(0, &b_refs);
                     }
                     for slot_i in 0..2 {
                         if let Some(st) = store.sky_cubemap_strip(slot_i) {
@@ -1042,6 +1137,9 @@ impl WindowedPersistentGpuCache {
             self.tex_slot_to_tile = tex_slot_to_tile;
             self.ui_tex_uploaded_count = 0;
             self.hires_tex_uploaded_count = store.hires_3d_texture_count();
+            self.compressed_tex_uploaded_count = store
+                .compressed_texture_count()
+                .min(monorok_rhi_vk::MAX_BINDLESS_3D_TEXTURES as usize);
             for s_i in 0..2 {
                 let _ = store.take_sky_cubemap_dirty(s_i);
             }
@@ -1054,8 +1152,17 @@ impl WindowedPersistentGpuCache {
             }
             store.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
             store.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
+            store.drain_dirty_compressed_textures_into(&mut self.dirty_ids_scratch);
             let _ = store.take_materials_dirty();
         }
+
+        store.set_xray_particles_gpu_supported(
+            !want_modern
+                && self
+                    .pipeline
+                    .as_ref()
+                    .is_some_and(monorok_rhi_vk::VulkanAaaaPipeline::has_xray_gpu_particles),
+        );
 
         if want_modern && self.modern_pipeline.is_none() {
             return AaaaFrameOutcome::Unavailable;
@@ -1195,12 +1302,39 @@ impl WindowedPersistentGpuCache {
             }
         }
 
-        // Stream newly registered/updated `512×512` `gHiResPbrArray` layers & weather sky cubemaps/clouds!
+        // Stream newly registered/updated `512×512` `gHiResPbrArray` layers, `gBindlessTextures`, & weather sky cubemaps/clouds!
         let hires_cap = self.pipeline.as_ref().map_or(
             0,
             monorok_rhi_vk::VulkanAaaaPipeline::hires_3d_layer_capacity,
         );
+        let bindless_cap = self.pipeline.as_ref().map_or(
+            0,
+            monorok_rhi_vk::VulkanAaaaPipeline::bindless_3d_texture_capacity,
+        );
         if let Some(ref mut pipe) = self.pipeline {
+            if store.compressed_texture_count() < self.compressed_tex_uploaded_count {
+                self.compressed_tex_uploaded_count = 0;
+            }
+            if store.compressed_texture_count() > self.compressed_tex_uploaded_count {
+                let end = store.compressed_texture_count().min(bindless_cap as usize);
+                let start_slot = self.compressed_tex_uploaded_count as u32;
+                let mut batch: Vec<&monorok_rhi_vk::CompressedTextureAsset> = Vec::new();
+                while self.compressed_tex_uploaded_count < end {
+                    let tex = &store.compressed_textures()[self.compressed_tex_uploaded_count];
+                    let est_bytes = tex.total_bytes().max(64);
+                    if !batch.is_empty()
+                        && streamed_bytes_this_frame + est_bytes > frame_stream_budget
+                    {
+                        break;
+                    }
+                    batch.push(tex);
+                    streamed_bytes_this_frame += est_bytes;
+                    self.compressed_tex_uploaded_count += 1;
+                }
+                if !batch.is_empty() {
+                    let _ = pipe.upload_bindless_textures_batch(start_slot, &batch);
+                }
+            }
             if store.hires_3d_texture_count() < self.hires_tex_uploaded_count {
                 self.hires_tex_uploaded_count = 0;
             }
@@ -1261,6 +1395,17 @@ impl WindowedPersistentGpuCache {
             }
         }
 
+        store.drain_dirty_compressed_textures_into(&mut self.dirty_ids_scratch);
+        if let Some(ref mut pipe) = self.pipeline {
+            for &dirty_b_slot in &self.dirty_ids_scratch {
+                if dirty_b_slot < bindless_cap {
+                    if let Some(tex) = store.compressed_textures().get(dirty_b_slot as usize) {
+                        let _ = pipe.update_bindless_texture(dirty_b_slot, tex);
+                    }
+                }
+            }
+        }
+
         store.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
         for &dirty_tex in &self.dirty_ids_scratch {
             if let (Some(&tile_idx), Some(tex)) = (
@@ -1279,12 +1424,40 @@ impl WindowedPersistentGpuCache {
         }
 
         if store.take_materials_dirty() {
-            let gpu_mats = encode_store_gpu_materials(store, &self.tex_slot_to_tile, hires_cap);
+            let gpu_mats =
+                encode_store_gpu_materials(store, &self.tex_slot_to_tile, hires_cap, bindless_cap);
             if let Some(ref mut pipe) = self.pipeline {
                 let _ = pipe.update_materials(&gpu_mats);
             }
             if let Some(ref mut mpipe) = self.modern_pipeline {
                 mpipe.update_materials(&gpu_mats);
+            }
+        }
+
+        store.drain_xray_particle_dispatches_into(&mut self.xray_dispatches_scratch);
+        if !self.xray_dispatches_scratch.is_empty() {
+            if let Some(ref mut pipe) = self.pipeline {
+                for mut disp in self.xray_dispatches_scratch.drain(..) {
+                    disp.quad_spans.retain_mut(|sp| {
+                        if let Some(&slot) = self.mesh_id_to_slot.get(&sp.mesh_id_or_slot) {
+                            sp.mesh_id_or_slot = slot;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    disp.pool_clears.retain_mut(|clr| {
+                        if let Some(&slot) = self.mesh_id_to_slot.get(&clr.mesh_id_or_slot) {
+                            clr.mesh_id_or_slot = slot;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    pipe.queue_xray_particle_dispatch(disp);
+                }
+            } else {
+                self.xray_dispatches_scratch.clear();
             }
         }
 
@@ -1768,7 +1941,12 @@ impl WindowedPersistentGpuCache {
                 env.clouds_color.z.max(0.0),
                 env.clouds_alpha.clamp(0.0, 1.0),
             ],
-            clouds_offset_pad: [env.clouds_offset[0], env.clouds_offset[1], 0.0, 0.0],
+            clouds_offset_pad: [
+                env.clouds_offset[0],
+                env.clouds_offset[1],
+                env.wind_velocity[0],
+                env.wind_velocity[1],
+            ],
             ppe_color_base_gray: [
                 env.ppe_color_base.x.max(0.0),
                 env.ppe_color_base.y.max(0.0),
@@ -1861,11 +2039,15 @@ impl WindowedPersistentGpuCache {
                 return AaaaFrameOutcome::Unavailable;
             };
             pipeline.set_render_scale(store.render_scale(), store.fsr_sharpness());
-            match pipeline.render_frame(&frame_desc) {
+            let res = match pipeline.render_frame(&frame_desc) {
                 Ok(Some(rgba)) => AaaaFrameOutcome::ReadbackRgba(rgba),
                 Ok(None) => AaaaFrameOutcome::PresentedZeroCopy,
                 Err(_) => AaaaFrameOutcome::Unavailable,
+            };
+            if let Some((ep, st)) = pipeline.latest_xray_particle_status() {
+                store.set_xray_particle_status(ep, st);
             }
+            res
         }
     }
 }
@@ -2550,7 +2732,12 @@ impl Dx12PersistentGpuCache {
                 env.clouds_color.z.max(0.0),
                 env.clouds_alpha.clamp(0.0, 1.0),
             ],
-            clouds_offset_pad: [env.clouds_offset[0], env.clouds_offset[1], 0.0, 0.0],
+            clouds_offset_pad: [
+                env.clouds_offset[0],
+                env.clouds_offset[1],
+                env.wind_velocity[0],
+                env.wind_velocity[1],
+            ],
             ppe_color_base_gray: [
                 env.ppe_color_base.x.max(0.0),
                 env.ppe_color_base.y.max(0.0),

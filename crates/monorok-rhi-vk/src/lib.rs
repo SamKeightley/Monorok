@@ -2,34 +2,37 @@
 //! `monorok-rhi-vk`: Audited Vulkan 1.3 Hardware Abstraction Layer (`VK_KHR_dynamic_rendering`,
 //! `VK_KHR_synchronization2`, `VK_EXT_descriptor_buffer`, `VK_EXT_mesh_shader`, `RES-001`).
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_aaaa;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_common;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_gpu_skin_bc7;
 mod vk_hal;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_modern_raster;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_rt;
 
 pub use monorok_rhi::{
-    pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
-    GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, Visibility64Sample,
-    WeatherMode,
+    pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, CompressedTextureAsset,
+    CompressedTextureFormat, CompressedTextureMip, DisplayTonemap, GpuAaaaFrameUniforms,
+    GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex, GpuFrameTimings,
+    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, GpuXrayParticleCollisionTables,
+    GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
+    GpuXrayParticleStaticTables, Visibility64Sample, WeatherMode,
 };
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use vk_aaaa::{
-    AaaaFrameDesc, AaaaOverlayDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline, FRAMES_IN_FLIGHT,
-    HIRES_3D_INTERACTIVE_LAYERS, HIRES_3D_TILE_OFFSET,
+    AaaaFrameDesc, AaaaOverlayDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline,
+    BINDLESS_3D_TILE_OFFSET, FRAMES_IN_FLIGHT, HIRES_3D_INTERACTIVE_LAYERS, HIRES_3D_TILE_OFFSET,
+    MAX_BINDLESS_3D_TEXTURES,
 };
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use vk_common::{build_default_pbr_atlas_rgba8, PbrAtlasPacker};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use vk_gpu_skin_bc7::VulkanBc7MaterialArray;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use vk_modern_raster::{ModernRasterInitDesc, VulkanModernRasterPipeline};
 
 use std::sync::{Arc, Mutex};
@@ -277,12 +280,42 @@ impl Vulkan13Device {
             .unwrap_or((0, 0, 0))
     }
 
+    #[must_use]
+    pub fn supports_bc_texture_compression(&self) -> bool {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            self.hardware
+                .as_ref()
+                .and_then(|h| h.lock().ok().map(|g| g.texture_compression_bc))
+                .unwrap_or(false)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    #[must_use]
+    pub fn supports_nonuniform_sampled_indexing(&self) -> bool {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            self.hardware
+                .as_ref()
+                .and_then(|h| h.lock().ok().map(|g| g.nonuniform_sampled_indexing))
+                .unwrap_or(false)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     /// Validates uploading a multi-layer, multi-mip `VK_FORMAT_BC7_UNORM_BLOCK` (`4x` VRAM-compressed)
     /// `2D_ARRAY` bindless PBR texture array into `DEVICE_LOCAL` VRAM (`AST-003`, `GPU-001`).
     ///
     /// # Errors
     /// Returns [`RhiError`] if Vulkan hardware is disconnected or image creation fails.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub fn validate_bc7_bindless_2d_array(
         &mut self,
         base_width: u32,
@@ -314,7 +347,7 @@ impl Vulkan13Device {
     ///
     /// # Errors
     /// Returns [`RhiError`] if Vulkan hardware is disconnected or `BC7` image allocation fails.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub fn create_bc7_material_array(
         &mut self,
         base_width: u32,
@@ -339,7 +372,7 @@ impl Vulkan13Device {
     ///
     /// # Errors
     /// Returns [`RhiError`] if Vulkan hardware is disconnected or PSO execution fails.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[allow(clippy::too_many_arguments)]
     pub fn execute_gpu_skinning_and_hiz_pass(
         &mut self,
@@ -395,7 +428,7 @@ impl Vulkan13Device {
     /// Returns the currently attached `VkSwapchainKHR` pixel extent `(width, height)`, if any.
     #[must_use]
     pub fn swapchain_extent(&self) -> Option<(u32, u32)> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             self.hardware.as_ref().and_then(|hw| {
                 let guard = hw.lock().ok()?;
@@ -403,7 +436,7 @@ impl Vulkan13Device {
                 Some((sc.extent.width, sc.extent.height))
             })
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             None
         }
@@ -416,7 +449,7 @@ impl Vulkan13Device {
     ///
     /// # Errors
     /// Returns [`RhiError`] if hardware ray tracing is unavailable or pipeline creation fails.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub fn create_aaaa_pipeline(
         &mut self,
         desc: &AaaaPipelineInitDesc<'_>,
@@ -438,7 +471,7 @@ impl Vulkan13Device {
     ///
     /// # Errors
     /// Returns [`RhiError`] if no hardware GPU is connected or pipeline creation fails.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub fn create_modern_raster_pipeline(
         &mut self,
         desc: &ModernRasterInitDesc<'_>,
@@ -536,7 +569,7 @@ impl Vulkan13Device {
     ///
     /// # Errors
     /// Returns [`RhiError`] if hardware ray tracing is unavailable or dispatch fails.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub fn render_hardware_rt_frame(
         &mut self,
         spirv_bytes: &[u8],
@@ -585,7 +618,7 @@ impl Vulkan13Device {
     ///
     /// # Errors
     /// Returns [`RhiError`] if hardware ray tracing is unavailable or mesh/material slices are empty.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[allow(clippy::too_many_arguments)]
     pub fn render_hardware_rt_scene(
         &mut self,
@@ -632,7 +665,7 @@ impl Vulkan13Device {
     /// Returns whether the live driver resolved `vkCmdDrawMeshTasksEXT` (`VK_EXT_mesh_shader`, `REN-H01`).
     #[must_use]
     pub fn hardware_mesh_shader_dispatch_ready(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             self.hardware
                 .as_ref()
@@ -643,7 +676,7 @@ impl Vulkan13Device {
                 })
                 .unwrap_or(false)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             false
         }
@@ -654,7 +687,7 @@ impl Vulkan13Device {
     ///
     /// # Errors
     /// Returns [`RhiError`] if no hardware GPU is connected or compute execution fails.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[allow(clippy::too_many_arguments)]
     pub fn execute_gpu_ui_msdf_pass(
         &mut self,
@@ -2254,6 +2287,65 @@ mod tests {
                 modern_pipe.resize_attachments(64, 36).unwrap();
                 assert_eq!(modern_pipe.extent(), (64, 36));
                 assert_eq!(modern_pipe.resizes_executed(), 1);
+
+                // Validate variable-res `BC7`/`RGBA8_SRGB` `gBindlessTextures` + 7-kernel `xray_particles_gpu.slang`!
+                let bindless_tex = CompressedTextureAsset {
+                    format: CompressedTextureFormat::Bc7Srgb,
+                    width: 8,
+                    height: 8,
+                    mips: vec![
+                        CompressedTextureMip {
+                            width: 8,
+                            height: 8,
+                            bytes: vec![0xAA; 64],
+                        },
+                        CompressedTextureMip {
+                            width: 4,
+                            height: 4,
+                            bytes: vec![0x55; 16],
+                        },
+                    ],
+                };
+                aaaa_pipe
+                    .upload_bindless_textures_batch(0, &[&bindless_tex])
+                    .unwrap();
+
+                let xray_slang = shaders_dir.join("xray_particles_gpu.slang");
+                let xp_entries = [
+                    "csParticleWrite",
+                    "csParticlePlayer",
+                    "csParticleEffectMain",
+                    "csParticleEffectChild",
+                    "csParticleFinish",
+                    "csParticleExpandQuads",
+                    "csParticleClearTailQuads",
+                ];
+                let xp_compiled: Vec<Vec<u8>> = xp_entries
+                    .iter()
+                    .map(|ep| {
+                        compiler
+                            .compile_file(
+                                &xray_slang,
+                                Some(&shaders_dir),
+                                ep,
+                                monorok_shader::ShaderStage::Compute,
+                                monorok_shader::ShaderTarget::Spirv1_5,
+                            )
+                            .unwrap()
+                            .bytecode
+                    })
+                    .collect();
+                let xp_refs = [
+                    xp_compiled[0].as_slice(),
+                    xp_compiled[1].as_slice(),
+                    xp_compiled[2].as_slice(),
+                    xp_compiled[3].as_slice(),
+                    xp_compiled[4].as_slice(),
+                    xp_compiled[5].as_slice(),
+                    xp_compiled[6].as_slice(),
+                ];
+                aaaa_pipe.enable_xray_gpu_particles(&xp_refs).unwrap();
+                assert!(aaaa_pipe.has_xray_gpu_particles());
             }
         }
     }
