@@ -132,7 +132,35 @@ impl GpuUiQuadCmd {
         uv_turn: u8,
         additive: bool,
     ) -> Self {
-        let flags = (if additive { 1u32 } else { 0u32 }) | (((uv_turn & 3) as u32) << 1);
+        Self::textured_sprite_clipped(
+            rect_px,
+            uv_rect,
+            tint_rgba,
+            atlas_tile_index,
+            rotation_rad,
+            uv_turn,
+            additive,
+            false,
+        )
+    }
+
+    /// Builds a textured 2D sprite GPU command with optional analytical 1-px anti-aliased
+    /// circular/elliptical aperture clipping (`bit 3 = 8u`, e.g. rounded HUD minimap radars).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn textured_sprite_clipped(
+        rect_px: [f32; 4],
+        uv_rect: [f32; 4],
+        tint_rgba: [f32; 4],
+        atlas_tile_index: f32,
+        rotation_rad: f32,
+        uv_turn: u8,
+        additive: bool,
+        circular_clip: bool,
+    ) -> Self {
+        let flags = (if additive { 1u32 } else { 0u32 })
+            | (((uv_turn & 3) as u32) << 1)
+            | (if circular_clip { 8u32 } else { 0u32 });
         Self {
             rect_px,
             fill_rgba: tint_rgba,

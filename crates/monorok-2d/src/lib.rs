@@ -40,6 +40,7 @@ pub struct Sprite {
     pub rotation_rad: f32,
     pub uv_turn: u8,
     pub additive: bool,
+    pub circular_clip: bool,
 }
 
 impl Default for Sprite {
@@ -56,6 +57,7 @@ impl Default for Sprite {
             rotation_rad: 0.0,
             uv_turn: 0,
             additive: false,
+            circular_clip: false,
         }
     }
 }

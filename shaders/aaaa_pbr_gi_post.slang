@@ -586,10 +586,16 @@ float3 evalPhysicalSky(
     }
 
     // X-Ray `sky2` vertical sky-box flattening (`v.y *= 1.7` dome stretch above horizon) + dual-hour blend!
-    float3 boxDir = normalize(float3(dir.x, dir.y * 1.45, dir.z));
+    float3 skySampleDir = float3(dir.x, max(dir.y, -0.08) * 1.45, dir.z);
+    float3 boxDir = normalize(skySampleDir);
     float3 colA = sampleCubemapStrip(gSkyCubemapStripA, rotateAroundY(boxDir, su.skyParams0.y));
     float3 colB = sampleCubemapStrip(gSkyCubemapStripB, rotateAroundY(boxDir, su.skyParams0.z));
     float3 sky = lerp(colA, colB, clamp(su.skyParams0.x, 0.0, 1.0)) * su.skyTintCloudsRot.xyz;
+    if (dir.y < -0.02)
+    {
+        float belowFade = clamp(1.0 + (dir.y + 0.02) * 3.5, 0.14, 1.0);
+        sky *= belowFade;
+    }
 
     // Scrolling weather cloud dome (`clouds2`) above the horizon!
     if ((skyFlags & 2u) != 0u && dir.y > -0.02 && su.cloudsColorAlpha.w > 0.005)
@@ -1617,7 +1623,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     RayDesc primaryRay;
     primaryRay.Origin = camEye;
     primaryRay.Direction = rayDir;
-    primaryRay.TMin = 0.02;
+    primaryRay.TMin = 0.004;
     primaryRay.TMax = 450.0;
 
     RayQuery<RAY_FLAG_NONE> rqPrimary;
