@@ -1380,6 +1380,9 @@ mod tests {
 
         // 1. Live Slang SPIR-V 1.5 compute execution on physical GPU (`visbuffer_cull.slang`).
         let mut compiler = SlangCompiler::discover();
+        let (vid, did, drv) = gpu.pci_and_driver_ids();
+        let shader_cache_dir = std::env::temp_dir().join("monorok_shader_cache");
+        let _ = compiler.load_disk_cache(&shader_cache_dir, vid, did, drv);
         if compiler.is_available() {
             let shaders_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
@@ -2018,6 +2021,51 @@ mod tests {
                         monorok_shader::ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
+                let mtp0 = compiler
+                    .compile_file(
+                        &mod_slang,
+                        Some(&shaders_dir),
+                        "csClassifyMeshletsPhase1",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let mtp1 = compiler
+                    .compile_file(
+                        &mod_slang,
+                        Some(&shaders_dir),
+                        "csBinCompactedPhase1",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let mtp2 = compiler
+                    .compile_file(
+                        &mod_slang,
+                        Some(&shaders_dir),
+                        "csClearPhase2TileBins",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let mtp3 = compiler
+                    .compile_file(
+                        &mod_slang,
+                        Some(&shaders_dir),
+                        "csRetestAndBinPhase2",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let mtp4 = compiler
+                    .compile_file(
+                        &mod_slang,
+                        Some(&shaders_dir),
+                        "csRasterVis64MergePhase2",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
                 let prism_pos_clone = deform_prism.positions.clone();
                 let mut modern_pipe = gpu
                     .create_modern_raster_pipeline(&ModernRasterInitDesc {
@@ -2049,6 +2097,16 @@ mod tests {
                         msdf_atlas_rgba8: &msdf_dummy,
                     })
                     .unwrap();
+                modern_pipe
+                    .enable_two_phase_indirect_culling(
+                        &mtp0.bytecode,
+                        &mtp1.bytecode,
+                        &mtp2.bytecode,
+                        &mtp3.bytecode,
+                        &mtp4.bytecode,
+                    )
+                    .unwrap();
+                assert!(modern_pipe.has_two_phase_indirect_culling());
                 let mod_rgba = modern_pipe
                     .render_frame(&AaaaFrameDesc {
                         uniforms: &resized_uni,
@@ -2212,6 +2270,39 @@ mod tests {
                     culled_mls >= 2,
                     "expected GPU meshlet culler to reject off-frustum + Hi-Z occluded meshlets (got {culled_mls})"
                 );
+                assert!(
+                    modern_pipe.indirect_dispatches_executed() >= 3,
+                    "expected GPU vkCmdDispatchIndirect execution across Phase 1 & Phase 2"
+                );
+                // Frame 3: Move foreground occluders (`floor_mesh` + `deform_prism`) away (`x = +50.0`)
+                // and verify Two-Phase Hi-Z rescues `streamed_tri` in the SAME frame with zero 1-frame popping!
+                let saved_floor_tf = mod_inst_hiz[0].transform_3x4;
+                let saved_prism_tf = mod_inst_hiz[1].transform_3x4;
+                mod_inst_hiz[0].transform_3x4[0][3] = 50.0;
+                mod_inst_hiz[1].transform_3x4[0][3] = 50.0;
+                let _ = modern_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &coherent_uni,
+                        instances: &mod_inst_hiz,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: false,
+                    })
+                    .unwrap();
+                let rescued_mls = modern_pipe.readback_disoccluded_meshlets().unwrap();
+                assert!(
+                    rescued_mls >= 1,
+                    "expected Two-Phase Hi-Z Phase 2 re-test to rescue disoccluded meshlet in the same frame (got {rescued_mls})"
+                );
+                mod_inst_hiz[0].transform_3x4 = saved_floor_tf;
+                mod_inst_hiz[1].transform_3x4 = saved_prism_tf;
+                let _ = compiler.save_disk_cache(&shader_cache_dir, vid, did, drv);
                 let aaaa_timings = aaaa_pipe.last_gpu_timings();
                 assert!(
                     aaaa_timings.total_gpu_ms > 0.0 && !aaaa_timings.modern_tier_active,

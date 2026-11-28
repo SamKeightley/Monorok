@@ -63,6 +63,7 @@ pub(crate) mod imp {
     const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: u32 = 0x0000_0010;
     pub(crate) const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x0000_0002;
     pub(crate) const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x0000_0020;
+    pub(crate) const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: u32 = 0x0000_0100;
     const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
     const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0000_0002;
     const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0000_0004;
@@ -100,9 +101,11 @@ pub(crate) mod imp {
     pub(crate) const VK_FILTER_LINEAR: u32 = 1;
     pub(crate) const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x0000_0001;
     pub(crate) const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x0000_0001;
+    pub(crate) const VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT: u32 = 0x0000_0002;
     pub(crate) const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0000_0800;
     pub(crate) const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x0000_1000;
     pub(crate) const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 0x0000_2000;
+    pub(crate) const VK_ACCESS_INDIRECT_COMMAND_READ_BIT: u32 = 0x0000_0001;
     pub(crate) const VK_ACCESS_SHADER_READ_BIT: u32 = 0x0000_0020;
     pub(crate) const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x0000_0040;
     pub(crate) const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x0000_1000;
@@ -1089,6 +1092,7 @@ pub(crate) mod imp {
             *const u32,
         ),
         pub(crate) cmd_dispatch: unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32),
+        pub(crate) cmd_dispatch_indirect: unsafe extern "system" fn(VkCommandBuffer, VkBuffer, u64),
         pub(crate) cmd_pipeline_barrier: unsafe extern "system" fn(
             VkCommandBuffer,
             u32,
@@ -2064,6 +2068,7 @@ pub(crate) mod imp {
                     cmd_bind_pipeline: load_dev_fn(gdpa, dev, c"vkCmdBindPipeline")?,
                     cmd_bind_descriptor_sets: load_dev_fn(gdpa, dev, c"vkCmdBindDescriptorSets")?,
                     cmd_dispatch: load_dev_fn(gdpa, dev, c"vkCmdDispatch")?,
+                    cmd_dispatch_indirect: load_dev_fn(gdpa, dev, c"vkCmdDispatchIndirect")?,
                     cmd_pipeline_barrier: load_dev_fn(gdpa, dev, c"vkCmdPipelineBarrier")?,
                     cmd_clear_color_image: load_dev_fn(gdpa, dev, c"vkCmdClearColorImage")?,
                     cmd_copy_buffer: load_dev_fn(gdpa, dev, c"vkCmdCopyBuffer")?,
