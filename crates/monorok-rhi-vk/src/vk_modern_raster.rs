@@ -334,6 +334,7 @@ pub struct VulkanModernRasterPipeline {
     queued_ui_tile_updates: Vec<QueuedTileUpdate>,
     meshlet_jobs_scratch: Vec<[u32; 2]>,
     gpu_instances_scratch: Vec<GpuModernInstance>,
+    last_instance_custom_ids: Vec<u32>,
     verts_buf: VkBuffer,
     verts_mem: VkDeviceMemory,
     verts_size: u64,
@@ -1050,6 +1051,7 @@ impl VulkanModernRasterPipeline {
             queued_ui_tile_updates: Vec::new(),
             meshlet_jobs_scratch: Vec::with_capacity(512),
             gpu_instances_scratch: Vec::with_capacity(256),
+            last_instance_custom_ids: Vec::with_capacity(256),
             verts_buf,
             verts_mem,
             verts_size,
@@ -2310,6 +2312,98 @@ impl VulkanModernRasterPipeline {
         self.write_all_ring_descriptors()
     }
 
+    /// Reads back ONLY the single `8`-byte `Visibility64` sample at `(px_x, px_y)` and resolves
+    /// its exact instance `selection_id` (`custom_id`, or `0` on sky/miss) (`TOOL-003`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if staging allocation or synchronization fails.
+    pub fn pick_selection_id_at_px(&self, px_x: u32, px_y: u32) -> Result<u32, RhiError> {
+        if self.width == 0 || self.height == 0 {
+            return Ok(0);
+        }
+        let scale = if self.fsr_pso.is_some() && self.render_scale < 0.999 {
+            self.render_scale
+        } else {
+            1.0
+        };
+        let rw = (((self.width as f32) * scale).round() as u32).clamp(1, self.width);
+        let rh = (((self.height as f32) * scale).round() as u32).clamp(1, self.height);
+        let sx = ((px_x.min(self.width - 1) * rw) / self.width).min(rw - 1);
+        let sy = ((px_y.min(self.height - 1) * rh) / self.height).min(rh - 1);
+        let byte_off = u64::from(sy * rw + sx) * 8;
+        if byte_off + 8 > self.vis64_size {
+            return Ok(0);
+        }
+
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let (stage_b, stage_m) =
+            guard.create_host_buffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
+        // SAFETY: Copies 8 bytes (`1` `Visibility64` pixel) from `vis64_buf` to `stage_b` and reads `draw_tri_plus1`.
+        let tri_plus1 = unsafe {
+            let _ = (guard.dev_fns.device_wait_idle)(guard.device);
+            let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+            let begin = VkCommandBufferBeginInfo {
+                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+            let c0 = VkBufferCopy {
+                src_offset: byte_off,
+                dst_offset: 0,
+                size: 8,
+            };
+            (guard.dev_fns.cmd_copy_buffer)(
+                guard.command_buffer,
+                self.vis64_buf,
+                stage_b,
+                1,
+                addr_of!(c0),
+            );
+            let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+            let submit = VkSubmitInfo {
+                s_type: STYPE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: addr_of!(guard.command_buffer),
+                signal_semaphore_count: 0,
+                p_signal_semaphores: null(),
+            };
+            let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+            let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+            let mut word0 = 0u32;
+            let mut ptr: *mut c_void = null_mut();
+            if (guard.dev_fns.map_memory)(guard.device, stage_m, 0, 8, 0, addr_of_mut!(ptr))
+                == VK_SUCCESS
+                && !ptr.is_null()
+            {
+                word0 = *ptr.cast::<u32>();
+                (guard.dev_fns.unmap_memory)(guard.device, stage_m);
+            }
+            (guard.dev_fns.destroy_buffer)(guard.device, stage_b, null());
+            (guard.dev_fns.free_memory)(guard.device, stage_m, null());
+            word0
+        };
+        drop(guard);
+
+        if tri_plus1 == 0 {
+            return Ok(0);
+        }
+        let job_idx = ((tri_plus1 - 1) >> 6) as usize;
+        let Some(&[inst_idx, _]) = self.meshlet_jobs_scratch.get(job_idx) else {
+            return Ok(0);
+        };
+        Ok(self
+            .last_instance_custom_ids
+            .get(inst_idx as usize)
+            .copied()
+            .unwrap_or(0))
+    }
+
     /// Reads back `(vis64_nonzero_pixels, hiz_mip1_floats)` from the most recent rendered frame.
     ///
     /// # Errors
@@ -2464,6 +2558,7 @@ impl VulkanModernRasterPipeline {
         let max_proj_tris =
             ((self.proj_tris_size / GPU_PROJECTED_TRI_BYTES) as u32).clamp(1_024, 0x00FF_FFFF);
         self.gpu_instances_scratch.clear();
+        self.last_instance_custom_ids.clear();
         self.meshlet_jobs_scratch.clear();
         let mut any_dynamic_moved =
             !self.pending_deform_updates.is_empty() || !self.queued_skin_jobs.is_empty();
@@ -2478,6 +2573,7 @@ impl VulkanModernRasterPipeline {
                 any_dynamic_moved = true;
             }
             let inst_idx = self.gpu_instances_scratch.len() as u32;
+            self.last_instance_custom_ids.push(inst.custom_id);
             let n_rows = inverse_transpose_3x3_rows(inst.transform_3x4);
             self.gpu_instances_scratch.push(GpuModernInstance {
                 model_row0: inst.transform_3x4[0],

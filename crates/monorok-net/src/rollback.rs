@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use monorok_core::Fnv64Hasher;
 use monorok_ecs::{World, WorldSnapshot};
 use monorok_input::DeterministicInputFrame;
-use monorok_physics::PhysicsWorld;
+use monorok_physics::{PhysicsSnapshot, PhysicsWorld};
 use monorok_replay::ReplayLog;
 
 /// Configuration for a [`RollbackSession`].
@@ -47,7 +47,7 @@ pub struct RollbackStepOutcome {
 struct SavedRollbackState {
     tick: u64,
     world: WorldSnapshot,
-    physics: PhysicsWorld,
+    physics: PhysicsSnapshot,
     digest: u64,
 }
 
@@ -163,7 +163,7 @@ impl RollbackSession {
         let entry = SavedRollbackState {
             tick,
             world: world.capture_snapshot(),
-            physics: physics.clone(),
+            physics: physics.capture_compact_snapshot(),
             digest,
         };
         if let Some(pos) = self.snapshots.iter().position(|s| s.tick == tick) {
@@ -175,6 +175,15 @@ impl RollbackSession {
             }
         }
         digest
+    }
+
+    /// Approximate total physics snapshot bytes currently retained across the rollback ring.
+    #[must_use]
+    pub fn approx_physics_ring_bytes(&self) -> usize {
+        self.snapshots
+            .iter()
+            .map(|s| s.physics.approx_heap_bytes())
+            .sum()
     }
 
     /// Executes any required rollback + fast-forward re-simulation, then steps `current_tick`.
@@ -199,7 +208,7 @@ impl RollbackSession {
                 let saved_world = self.snapshots[snap_idx].world.clone();
                 let saved_physics = self.snapshots[snap_idx].physics.clone();
                 world.restore_snapshot(saved_world);
-                *physics = saved_physics;
+                physics.restore_compact_snapshot(saved_physics);
                 rolled_back_from = Some(rb_tick);
                 self.total_rollbacks += 1;
 

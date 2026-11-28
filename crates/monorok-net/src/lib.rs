@@ -166,6 +166,12 @@ mod tests {
         }
 
         assert!(sess_a.total_rollbacks > 0 && sess_b.total_rollbacks > 0);
+        assert!(
+            sess_a.approx_physics_ring_bytes() > 0
+                && sess_a.approx_physics_ring_bytes()
+                    < j_a.approx_full_clone_bytes() * (sess_a.config.max_rollback_ticks + 2),
+            "compact PhysicsSnapshot ring should be smaller than full PhysicsWorld clones"
+        );
         // Both peers MUST converge to the exact same 64-bit FNV-1a World + PhysicsWorld digest!
         let hash_a = combined_world_physics_digest(&w_a, &j_a);
         let hash_b = combined_world_physics_digest(&w_b, &j_b);

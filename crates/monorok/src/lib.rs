@@ -2253,7 +2253,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         #[cfg(not(feature = "ui"))]
         let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
 
-        gpu_cache.render_aaaa_frame(
+        let out = gpu_cache.render_aaaa_frame(
             vk_gpu,
             &mut self.ctx.assets,
             &self.ctx.world,
@@ -2267,7 +2267,15 @@ impl WindowedHostSession for GameHostSession<'_> {
             elapsed_sec,
             present_to_swapchain,
             readback_rgba,
-        )
+        );
+        if self.ctx.live_overlay.visible {
+            let cx = self.ctx.raw_input.cursor_position.0.max(0.0) as u32;
+            let cy = self.ctx.raw_input.cursor_position.1.max(0.0) as u32;
+            self.ctx
+                .live_overlay
+                .set_gpu_hovered_entity(gpu_cache.pick_entity_at_px(&self.ctx.world, cx, cy));
+        }
+        out
     }
 
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
@@ -2496,7 +2504,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         #[cfg(not(feature = "ui"))]
         let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
 
-        gpu_cache.render_aaaa_frame(
+        let out = gpu_cache.render_aaaa_frame(
             vk_gpu,
             &mut self.app.assets,
             &self.app.world,
@@ -2510,7 +2518,22 @@ impl WindowedHostSession for AppHostSession<'_> {
             elapsed_sec,
             present_to_swapchain,
             readback_rgba,
-        )
+        );
+        if self.overlay.visible {
+            let (cx, cy) = self
+                .app
+                .world
+                .resource::<RawInputState>()
+                .map_or((0, 0), |ri| {
+                    (
+                        ri.cursor_position.0.max(0.0) as u32,
+                        ri.cursor_position.1.max(0.0) as u32,
+                    )
+                });
+            self.overlay
+                .set_gpu_hovered_entity(gpu_cache.pick_entity_at_px(&self.app.world, cx, cy));
+        }
+        out
     }
 
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]

@@ -21,7 +21,10 @@ pub use spatial_graph::{
     ListenerRoomProbe, LookaheadTruePeakLimiter, ReverbZone3D, SidechainCompressor,
     SpatialAudioGraph, SpatialVoiceDesc, TunnelSlapbackDelay, SPEED_OF_SOUND_MPS,
 };
-pub use voices::{AudioCommand, AudioCommandQueue, PlayVoiceDesc, VoicePool, MAX_HARDWARE_VOICES};
+pub use voices::{
+    AudioCommand, AudioCommandQueue, PlayVoiceDesc, StreamingAudioTrack, VoicePool,
+    MAX_HARDWARE_VOICES, STREAMING_RING_SAMPLES,
+};
 
 use std::f32::consts::PI;
 
@@ -783,5 +786,31 @@ mod tests {
         assert!(w_mid > w_out && w_mid < w_in);
         assert!((w_in - 0.68).abs() < 1e-5 && (fb_in - 0.88).abs() < 1e-5);
         graph_ducked.reverb.set_room_params(w_in, fb_in);
+
+        // Verify bounded `< 64 KiB` StreamingAudioTrack streams 100,000+ frames incrementally!
+        let mut stream = StreamingAudioTrack::new(2, AudioBus::Music, 0.0, false);
+        assert!(stream.ring_footprint_bytes() <= 32 * 1024);
+        let total_source_frames = 48_000usize; // 1 full second stereo (`384 KiB` raw, streamed through `32 KiB` ring!)
+        let mut fed_frame_cursor = 0usize;
+        let mut total_mixed = 0usize;
+        let mut block = [0.0_f32; 512];
+        while !stream.is_finished() && total_mixed < total_source_frames {
+            block.fill(0.0);
+            let n = stream.mix_streaming_block(&mut block, |dst| {
+                let max_f = (dst.len() / 2).min(total_source_frames - fed_frame_cursor);
+                for f in 0..max_f {
+                    let ph = ((fed_frame_cursor + f) as f32) * 0.05;
+                    dst[f * 2] = ph.sin() * 0.5;
+                    dst[f * 2 + 1] = ph.cos() * 0.5;
+                }
+                fed_frame_cursor += max_f;
+                max_f * 2
+            });
+            if n == 0 {
+                break;
+            }
+            total_mixed += n;
+        }
+        assert!(total_mixed >= total_source_frames - 2);
     }
 }

@@ -631,6 +631,59 @@ impl WindowedPersistentGpuCache {
         t
     }
 
+    /// Resolves the live ECS [`monorok_ecs::Entity`] under pixel `(px_x, px_y)` via 1-pixel GPU
+    /// `Visibility64` (`Modern`) or `G-Buffer` (`AAAA`) readback (`0` fullscreen copies, `TOOL-003`).
+    #[must_use]
+    pub fn pick_entity_at_px(
+        &self,
+        world: &monorok_ecs::World,
+        px_x: u32,
+        px_y: u32,
+    ) -> Option<monorok_ecs::Entity> {
+        if self.built_modern_mode {
+            let sel_id = self
+                .modern_pipeline
+                .as_ref()?
+                .pick_selection_id_at_px(px_x, px_y)
+                .ok()?;
+            if sel_id == 0 || sel_id >= 0x00FF_0000 {
+                return None;
+            }
+            let target_idx = sel_id - 1;
+            return world.entities().find(|e| e.index == target_idx);
+        }
+
+        let [wx, wy, wz, _dist] = self
+            .pipeline
+            .as_ref()?
+            .read_gbuffer_hit_at_px(px_x, px_y)
+            .ok()??;
+        let hit_pt = monorok_math::Vec3::new(wx, wy, wz);
+        let mut best_ent = None;
+        let mut best_score = f32::INFINITY;
+        for (ent, rend) in world.renderables.iter() {
+            if !rend.visible {
+                continue;
+            }
+            if let Some(tr) = world.transforms.get(ent) {
+                let rad = tr
+                    .scale
+                    .x
+                    .abs()
+                    .max(tr.scale.y.abs())
+                    .max(tr.scale.z.abs())
+                    .max(0.25)
+                    * 1.75;
+                let d = (tr.position - hit_pt).length();
+                if d <= rad && d < best_score {
+                    best_score = d;
+                    best_ent = Some(ent);
+                }
+            }
+        }
+        best_ent
+    }
+
     /// Recompiles all Vulkan `.slang` compute entry points from [`engine_shaders_dir`] and drops
     /// cached GPU pipelines so modified `.slang` files hot-reload live without restarting (`SHD-003`).
     pub fn reload_shaders(&mut self, vk_gpu: &monorok_rhi_vk::Vulkan13Device) -> bool {

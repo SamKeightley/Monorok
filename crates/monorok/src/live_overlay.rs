@@ -7,14 +7,17 @@ use std::path::{Path, PathBuf};
 use monorok_core::{world_to_screen_px, GpuFrameTimings, Quat, Vec2, Vec3, ViewportRay};
 #[cfg(feature = "ui")]
 use monorok_core::{Color, Rect};
-use monorok_ecs::{Entity, LocalTransform, Parent, Transform, World, WorldSnapshot};
+use monorok_ecs::{
+    Entity, LocalTransform, Parent, PointLight, Renderable, SpotLight, Transform, World,
+    WorldSnapshot,
+};
 use monorok_input::{KeyCode, MouseButton, RawInputState};
 use monorok_scene::SceneEnvironment;
 
 const MAX_OVERLAY_UNDO_HISTORY: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
-struct OverlayUndoEntry {
+struct EntityPropertyDiff {
     entity: Entity,
     before_transform: Option<Transform>,
     after_transform: Option<Transform>,
@@ -26,7 +29,7 @@ struct OverlayUndoEntry {
     after_spot_intensity: Option<f32>,
 }
 
-impl OverlayUndoEntry {
+impl EntityPropertyDiff {
     fn snapshot_before(world: &World, entity: Entity) -> Self {
         let tr = world.transforms.get(entity).copied();
         let lt = world.local_transforms.get(entity).copied();
@@ -106,6 +109,72 @@ impl OverlayUndoEntry {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DuplicatedEntityBundle {
+    transform: Option<Transform>,
+    local_transform: Option<LocalTransform>,
+    parent: Option<Parent>,
+    renderable: Option<Renderable>,
+    point_light: Option<PointLight>,
+    spot_light: Option<SpotLight>,
+}
+
+impl DuplicatedEntityBundle {
+    fn capture_with_offset(world: &World, src: Entity, offset: Vec3) -> Self {
+        let mut transform = world.transforms.get(src).copied();
+        if let Some(ref mut tr) = transform {
+            tr.position += offset;
+        }
+        let mut local_transform = world.local_transforms.get(src).copied();
+        if let Some(ref mut lt) = local_transform {
+            lt.0.position += offset;
+        }
+        Self {
+            transform,
+            local_transform,
+            parent: world.parents.get(src).copied(),
+            renderable: world.renderables.get(src).cloned(),
+            point_light: world.point_lights.get(src).copied(),
+            spot_light: world.spot_lights.get(src).copied(),
+        }
+    }
+
+    fn spawn_into(&self, world: &mut World) -> Entity {
+        let ent = world.spawn();
+        let tick = world.tick;
+        if let Some(tr) = self.transform {
+            world.transforms.insert_tracked(ent, tr, tick);
+            world
+                .previous_transforms
+                .insert(ent, monorok_ecs::PreviousTransform(tr));
+        }
+        if let Some(lt) = self.local_transform {
+            world.local_transforms.insert_tracked(ent, lt, tick);
+        }
+        if let Some(par) = self.parent {
+            if world.is_alive(par.0) {
+                world.parents.insert_tracked(ent, par, tick);
+            }
+        }
+        if let Some(ref r) = self.renderable {
+            world.renderables.insert_tracked(ent, r.clone(), tick);
+        }
+        if let Some(pl) = self.point_light {
+            world.point_lights.insert_tracked(ent, pl, tick);
+        }
+        if let Some(sl) = self.spot_light {
+            world.spot_lights.insert_tracked(ent, sl, tick);
+        }
+        ent
+    }
+}
+
+#[derive(Clone, Debug)]
+enum OverlayUndoEntry {
+    Modify(Vec<EntityPropertyDiff>),
+    Duplicate(Vec<(Entity, DuplicatedEntityBundle)>),
+}
+
 /// Active 3D gizmo manipulation mode inside [`LiveInspectorOverlay`] (`W` / `E` / `R`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LiveGizmoMode {
@@ -168,13 +237,15 @@ pub struct LiveInspectorOverlay {
     pub gizmo_mode: LiveGizmoMode,
     pub active_axis: LiveGizmoAxis,
     pub selected_entity: Option<Entity>,
+    pub selected_entities: Vec<Entity>,
     pub hot_reloads_applied: u64,
     pub scenes_saved: u64,
     pub gpu_timings: GpuFrameTimings,
+    gpu_hovered_entity: Option<(bool, Option<Entity>)>,
     scene_export_path: PathBuf,
     undo_stack: Vec<OverlayUndoEntry>,
     redo_stack: Vec<OverlayUndoEntry>,
-    drag_start_entry: Option<OverlayUndoEntry>,
+    drag_start_diffs: Vec<EntityPropertyDiff>,
     pie_checkpoint: Option<WorldSnapshot>,
     frame_times_ms: [f32; 60],
     frame_cursor: usize,
@@ -189,13 +260,15 @@ impl Default for LiveInspectorOverlay {
             gizmo_mode: LiveGizmoMode::Translate,
             active_axis: LiveGizmoAxis::None,
             selected_entity: None,
+            selected_entities: Vec::new(),
             hot_reloads_applied: 0,
             scenes_saved: 0,
             gpu_timings: GpuFrameTimings::default(),
+            gpu_hovered_entity: None,
             scene_export_path: PathBuf::from("live_studio_export.mrks"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            drag_start_entry: None,
+            drag_start_diffs: Vec::new(),
             pie_checkpoint: None,
             frame_times_ms: [0.0; 60],
             frame_cursor: 0,
@@ -218,6 +291,56 @@ impl LiveInspectorOverlay {
     /// Updates the live GPU pass timestamp & culling telemetry displayed by [`Self::draw_hud_and_gizmos`].
     pub const fn set_gpu_timings(&mut self, timings: GpuFrameTimings) {
         self.gpu_timings = timings;
+    }
+
+    /// Supplies the pixel-exact 1-pixel GPU `Visibility64` / `G-Buffer` entity under the cursor (`TOOL-003`).
+    pub const fn set_gpu_hovered_entity(&mut self, entity: Option<Entity>) {
+        self.gpu_hovered_entity = Some((true, entity));
+    }
+
+    /// Clears GPU cursor override so headless callers fall back to `ViewportRay` AABB picking.
+    pub const fn clear_gpu_hovered_entity(&mut self) {
+        self.gpu_hovered_entity = None;
+    }
+
+    fn sync_selection_from_primary_if_needed(&mut self, world: &World) {
+        self.selected_entities.retain(|&e| world.is_alive(e));
+        if let Some(sel) = self.selected_entity {
+            if !world.is_alive(sel) {
+                self.selected_entity = self.selected_entities.last().copied();
+            } else if !self.selected_entities.contains(&sel) {
+                self.selected_entities.push(sel);
+            }
+        } else if !self.selected_entities.is_empty() {
+            self.selected_entity = self.selected_entities.last().copied();
+        }
+    }
+
+    /// Clones all currently selected entities (`Transform` offset by `+0.25m X`, `LocalTransform`,
+    /// `Parent`, `Renderable`, `PointLight`, `SpotLight`) and selects the newly spawned duplicates (`Ctrl+D`).
+    pub fn duplicate_selected_entities(&mut self, world: &mut World) -> Vec<Entity> {
+        self.commit_active_drag(world);
+        self.sync_selection_from_primary_if_needed(world);
+        if self.selected_entities.is_empty() {
+            return Vec::new();
+        }
+        let offset = Vec3::new(0.25, 0.0, 0.0);
+        let mut spawned_pairs = Vec::with_capacity(self.selected_entities.len());
+        let mut new_sel = Vec::with_capacity(self.selected_entities.len());
+        for &src in &self.selected_entities {
+            if world.is_alive(src) {
+                let bundle = DuplicatedEntityBundle::capture_with_offset(world, src, offset);
+                let clone_ent = bundle.spawn_into(world);
+                spawned_pairs.push((clone_ent, bundle));
+                new_sel.push(clone_ent);
+            }
+        }
+        if !spawned_pairs.is_empty() {
+            self.selected_entities.clone_from(&new_sel);
+            self.selected_entity = self.selected_entities.last().copied();
+            self.push_undo_entry(OverlayUndoEntry::Duplicate(spawned_pairs));
+        }
+        new_sel
     }
 
     /// Captures an in-memory [`WorldSnapshot`] for instant `PIE` rollback (`F9`).
@@ -259,32 +382,72 @@ impl LiveInspectorOverlay {
     }
 
     fn commit_active_drag(&mut self, world: &World) {
-        if let Some(mut entry) = self.drag_start_entry.take() {
-            if entry.capture_after(world) {
-                self.push_undo_entry(entry);
-            }
+        if self.drag_start_diffs.is_empty() {
+            return;
+        }
+        let mut diffs = std::mem::take(&mut self.drag_start_diffs);
+        diffs.retain_mut(|d| d.capture_after(world));
+        if !diffs.is_empty() {
+            self.push_undo_entry(OverlayUndoEntry::Modify(diffs));
         }
     }
 
-    /// Reverts the most recent gizmo drag or property scrub (`Ctrl+Z`).
+    /// Reverts the most recent gizmo drag, property scrub, or `Ctrl+D` duplication (`Ctrl+Z`).
     pub fn undo(&mut self, world: &mut World) -> bool {
         self.commit_active_drag(world);
         let Some(entry) = self.undo_stack.pop() else {
             return false;
         };
-        let ok = entry.apply_state(world, false);
+        let ok = match entry {
+            OverlayUndoEntry::Modify(ref diffs) => {
+                let mut any = false;
+                for d in diffs {
+                    any |= d.apply_state(world, false);
+                }
+                any
+            }
+            OverlayUndoEntry::Duplicate(ref pairs) => {
+                let mut any = false;
+                for &(ent, _) in pairs {
+                    if world.despawn(ent) {
+                        any = true;
+                        self.selected_entities.retain(|&s| s != ent);
+                    }
+                }
+                self.selected_entity = self.selected_entities.last().copied();
+                any
+            }
+        };
         if ok {
             self.redo_stack.push(entry);
         }
         ok
     }
 
-    /// Reapplies the most recently undone gizmo drag or property scrub (`Ctrl+Y`).
+    /// Reapplies the most recently undone gizmo drag, property scrub, or `Ctrl+D` duplication (`Ctrl+Y`).
     pub fn redo(&mut self, world: &mut World) -> bool {
-        let Some(entry) = self.redo_stack.pop() else {
+        let Some(mut entry) = self.redo_stack.pop() else {
             return false;
         };
-        let ok = entry.apply_state(world, true);
+        let ok = match entry {
+            OverlayUndoEntry::Modify(ref diffs) => {
+                let mut any = false;
+                for d in diffs {
+                    any |= d.apply_state(world, true);
+                }
+                any
+            }
+            OverlayUndoEntry::Duplicate(ref mut pairs) => {
+                self.selected_entities.clear();
+                for pair in pairs.iter_mut() {
+                    let new_ent = pair.1.spawn_into(world);
+                    pair.0 = new_ent;
+                    self.selected_entities.push(new_ent);
+                }
+                self.selected_entity = self.selected_entities.last().copied();
+                !pairs.is_empty()
+            }
+        };
         if ok {
             self.undo_stack.push(entry);
         }
@@ -382,10 +545,16 @@ impl LiveInspectorOverlay {
 
         let ctrl_down = raw_input.is_key_down(KeyCode::ControlLeft)
             || raw_input.is_key_down(KeyCode::ControlRight);
+        let shift_down =
+            raw_input.is_key_down(KeyCode::ShiftLeft) || raw_input.is_key_down(KeyCode::ShiftRight);
+        self.sync_selection_from_primary_if_needed(world);
+
         if ctrl_down && raw_input.key_just_pressed(KeyCode::KeyZ) {
             let _ = self.undo(world);
         } else if ctrl_down && raw_input.key_just_pressed(KeyCode::KeyY) {
             let _ = self.redo(world);
+        } else if ctrl_down && raw_input.key_just_pressed(KeyCode::KeyD) {
+            let _ = self.duplicate_selected_entities(world);
         } else if ctrl_down && raw_input.key_just_pressed(KeyCode::KeyS) {
             let path = self.scene_export_path.clone();
             let _ = self.export_world_to_mrks(world, &path);
@@ -398,8 +567,9 @@ impl LiveInspectorOverlay {
             self.pie_paused = !self.pie_paused;
         }
         if raw_input.key_just_pressed(KeyCode::F9) {
-            self.drag_start_entry = None;
+            self.drag_start_diffs.clear();
             let _ = self.restore_pie_checkpoint(world);
+            self.sync_selection_from_primary_if_needed(world);
         }
         if !ctrl_down {
             if raw_input.key_just_pressed(KeyCode::KeyW) {
@@ -411,17 +581,20 @@ impl LiveInspectorOverlay {
             }
         }
 
-        if let Some(sel) = self.selected_entity {
-            if !world.is_alive(sel) {
-                self.selected_entity = None;
-                self.active_axis = LiveGizmoAxis::None;
-                self.drag_start_entry = None;
-            } else if raw_input.key_just_pressed(KeyCode::BracketLeft)
-                || raw_input.key_just_pressed(KeyCode::BracketRight)
-            {
-                let grow = raw_input.key_just_pressed(KeyCode::BracketRight);
-                let mut scrub_entry = OverlayUndoEntry::snapshot_before(world, sel);
-                let tick = world.tick;
+        if !self.selected_entities.is_empty()
+            && (raw_input.key_just_pressed(KeyCode::BracketLeft)
+                || raw_input.key_just_pressed(KeyCode::BracketRight))
+        {
+            let grow = raw_input.key_just_pressed(KeyCode::BracketRight);
+            let mut diffs: Vec<EntityPropertyDiff> = self
+                .selected_entities
+                .iter()
+                .copied()
+                .filter(|&e| world.is_alive(e))
+                .map(|e| EntityPropertyDiff::snapshot_before(world, e))
+                .collect();
+            let tick = world.tick;
+            for &sel in &self.selected_entities {
                 if let Some(pl) = world.point_lights.get_mut_tracked(sel, tick) {
                     let factor = if grow { 1.15 } else { 0.85 };
                     pl.intensity_lumens = (pl.intensity_lumens * factor).clamp(0.05, 100_000.0);
@@ -440,9 +613,10 @@ impl LiveInspectorOverlay {
                         .previous_transforms
                         .insert(sel, monorok_ecs::PreviousTransform(updated));
                 }
-                if scrub_entry.capture_after(world) {
-                    self.push_undo_entry(scrub_entry);
-                }
+            }
+            diffs.retain_mut(|d| d.capture_after(world));
+            if !diffs.is_empty() {
+                self.push_undo_entry(OverlayUndoEntry::Modify(diffs));
             }
         }
 
@@ -493,60 +667,86 @@ impl LiveInspectorOverlay {
 
             if hit_axis == LiveGizmoAxis::None {
                 self.active_axis = LiveGizmoAxis::None;
-                let ray = ViewportRay::from_screen_px(
-                    cursor,
-                    vp,
-                    env.camera_eye,
-                    env.camera_target,
-                    env.fov_y_degrees,
-                );
-                let mut best_t = f32::INFINITY;
-                let mut picked = None;
-                for (ent, rend) in world.renderables.iter() {
-                    if !rend.visible {
-                        continue;
-                    }
-                    if let Some(tr) = world.transforms.get(ent) {
-                        let half = Vec3::new(
-                            tr.scale.x.abs().max(0.35) * 0.65,
-                            tr.scale.y.abs().max(0.35) * 0.65,
-                            tr.scale.z.abs().max(0.35) * 0.65,
-                        );
-                        if let Some(t) = ray.intersect_aabb(tr.position - half, tr.position + half)
-                        {
-                            if t < best_t {
-                                best_t = t;
-                                picked = Some(ent);
+                let picked = if let Some((true, gpu_pick)) = self.gpu_hovered_entity {
+                    gpu_pick.filter(|&e| world.is_alive(e))
+                } else {
+                    let ray = ViewportRay::from_screen_px(
+                        cursor,
+                        vp,
+                        env.camera_eye,
+                        env.camera_target,
+                        env.fov_y_degrees,
+                    );
+                    let mut best_t = f32::INFINITY;
+                    let mut ray_picked = None;
+                    for (ent, rend) in world.renderables.iter() {
+                        if !rend.visible {
+                            continue;
+                        }
+                        if let Some(tr) = world.transforms.get(ent) {
+                            let half = Vec3::new(
+                                tr.scale.x.abs().max(0.35) * 0.65,
+                                tr.scale.y.abs().max(0.35) * 0.65,
+                                tr.scale.z.abs().max(0.35) * 0.65,
+                            );
+                            if let Some(t) =
+                                ray.intersect_aabb(tr.position - half, tr.position + half)
+                            {
+                                if t < best_t {
+                                    best_t = t;
+                                    ray_picked = Some(ent);
+                                }
                             }
                         }
                     }
+                    ray_picked
+                };
+
+                if shift_down {
+                    if let Some(ent) = picked {
+                        if let Some(pos) = self.selected_entities.iter().position(|&e| e == ent) {
+                            self.selected_entities.remove(pos);
+                        } else {
+                            self.selected_entities.push(ent);
+                        }
+                        self.selected_entity = self.selected_entities.last().copied();
+                    }
+                } else {
+                    self.selected_entities.clear();
+                    if let Some(ent) = picked {
+                        self.selected_entities.push(ent);
+                    }
+                    self.selected_entity = picked;
                 }
-                self.selected_entity = picked;
             } else {
                 self.active_axis = hit_axis;
-                if let Some(sel) = self.selected_entity {
-                    self.drag_start_entry = Some(OverlayUndoEntry::snapshot_before(world, sel));
-                }
+                self.drag_start_diffs = self
+                    .selected_entities
+                    .iter()
+                    .copied()
+                    .filter(|&e| world.is_alive(e))
+                    .map(|e| EntityPropertyDiff::snapshot_before(world, e))
+                    .collect();
             }
         } else if !raw_input.is_mouse_down(MouseButton::Left) {
             self.commit_active_drag(world);
             self.active_axis = LiveGizmoAxis::None;
         } else if self.active_axis != LiveGizmoAxis::None && cursor_delta.length_sq() > 1e-4 {
-            if let Some(sel) = self.selected_entity {
-                if let Some(&curr_tr) = world.transforms.get(sel) {
+            if let Some(anchor_sel) = self.selected_entity {
+                if let Some(&anchor_tr) = world.transforms.get(anchor_sel) {
                     let axis_vec = self.active_axis.unit_vec();
-                    let cam_dist = (curr_tr.position - env.camera_eye).length().max(1.0);
+                    let cam_dist = (anchor_tr.position - env.camera_eye).length().max(1.0);
                     let axis_len = (cam_dist * 0.18).clamp(0.6, 8.0);
                     let screen_dir = if let (Some(o_px), Some(t_px)) = (
                         world_to_screen_px(
-                            curr_tr.position,
+                            anchor_tr.position,
                             vp,
                             env.camera_eye,
                             env.camera_target,
                             env.fov_y_degrees,
                         ),
                         world_to_screen_px(
-                            curr_tr.position + axis_vec * axis_len,
+                            anchor_tr.position + axis_vec * axis_len,
                             vp,
                             env.camera_eye,
                             env.camera_target,
@@ -565,68 +765,74 @@ impl LiveInspectorOverlay {
 
                     let signed_px = cursor_delta.dot(screen_dir);
                     let world_per_px = (cam_dist * 0.0022).clamp(0.001, 0.25);
-                    let mut next_tr = curr_tr;
-                    match self.gizmo_mode {
-                        LiveGizmoMode::Translate => {
-                            next_tr.position += axis_vec * (signed_px * world_per_px);
-                        }
-                        LiveGizmoMode::Rotate => {
-                            let dq = Quat::from_axis_angle(axis_vec, signed_px * 0.015);
-                            next_tr.rotation = (dq * next_tr.rotation).normalize();
-                        }
-                        LiveGizmoMode::Scale => {
-                            let ds = signed_px * 0.01;
-                            next_tr.scale = Vec3::new(
-                                (next_tr.scale.x + axis_vec.x * ds).max(0.05),
-                                (next_tr.scale.y + axis_vec.y * ds).max(0.05),
-                                (next_tr.scale.z + axis_vec.z * ds).max(0.05),
-                            );
-                        }
-                    }
                     let tick = world.tick;
-                    world.transforms.insert_tracked(sel, next_tr, tick);
-                    world
-                        .previous_transforms
-                        .insert(sel, monorok_ecs::PreviousTransform(next_tr));
-                    if world.local_transforms.contains(sel) {
-                        if let Some(Parent(p)) = world.parents.get(sel).copied() {
-                            if let Some(p_tr) = world.transforms.get(p).copied() {
-                                let inv_rot = p_tr.rotation.conjugate();
-                                let rel_pos = inv_rot * (next_tr.position - p_tr.position);
-                                let safe_scale = Vec3::new(
-                                    if p_tr.scale.x.abs() > 1e-5 {
-                                        1.0 / p_tr.scale.x
-                                    } else {
-                                        1.0
-                                    },
-                                    if p_tr.scale.y.abs() > 1e-5 {
-                                        1.0 / p_tr.scale.y
-                                    } else {
-                                        1.0
-                                    },
-                                    if p_tr.scale.z.abs() > 1e-5 {
-                                        1.0 / p_tr.scale.z
-                                    } else {
-                                        1.0
-                                    },
+
+                    for &sel in &self.selected_entities {
+                        let Some(&curr_tr) = world.transforms.get(sel) else {
+                            continue;
+                        };
+                        let mut next_tr = curr_tr;
+                        match self.gizmo_mode {
+                            LiveGizmoMode::Translate => {
+                                next_tr.position += axis_vec * (signed_px * world_per_px);
+                            }
+                            LiveGizmoMode::Rotate => {
+                                let dq = Quat::from_axis_angle(axis_vec, signed_px * 0.015);
+                                next_tr.rotation = (dq * next_tr.rotation).normalize();
+                            }
+                            LiveGizmoMode::Scale => {
+                                let ds = signed_px * 0.01;
+                                next_tr.scale = Vec3::new(
+                                    (next_tr.scale.x + axis_vec.x * ds).max(0.05),
+                                    (next_tr.scale.y + axis_vec.y * ds).max(0.05),
+                                    (next_tr.scale.z + axis_vec.z * ds).max(0.05),
                                 );
-                                let next_local = Transform {
-                                    position: rel_pos.component_mul(safe_scale),
-                                    rotation: (inv_rot * next_tr.rotation).normalize(),
-                                    scale: next_tr.scale.component_mul(safe_scale),
-                                };
+                            }
+                        }
+                        world.transforms.insert_tracked(sel, next_tr, tick);
+                        world
+                            .previous_transforms
+                            .insert(sel, monorok_ecs::PreviousTransform(next_tr));
+                        if world.local_transforms.contains(sel) {
+                            if let Some(Parent(p)) = world.parents.get(sel).copied() {
+                                if let Some(p_tr) = world.transforms.get(p).copied() {
+                                    let inv_rot = p_tr.rotation.conjugate();
+                                    let rel_pos = inv_rot * (next_tr.position - p_tr.position);
+                                    let safe_scale = Vec3::new(
+                                        if p_tr.scale.x.abs() > 1e-5 {
+                                            1.0 / p_tr.scale.x
+                                        } else {
+                                            1.0
+                                        },
+                                        if p_tr.scale.y.abs() > 1e-5 {
+                                            1.0 / p_tr.scale.y
+                                        } else {
+                                            1.0
+                                        },
+                                        if p_tr.scale.z.abs() > 1e-5 {
+                                            1.0 / p_tr.scale.z
+                                        } else {
+                                            1.0
+                                        },
+                                    );
+                                    let next_local = Transform {
+                                        position: rel_pos.component_mul(safe_scale),
+                                        rotation: (inv_rot * next_tr.rotation).normalize(),
+                                        scale: next_tr.scale.component_mul(safe_scale),
+                                    };
+                                    world.local_transforms.insert_tracked(
+                                        sel,
+                                        LocalTransform(next_local),
+                                        tick,
+                                    );
+                                }
+                            } else {
                                 world.local_transforms.insert_tracked(
                                     sel,
-                                    LocalTransform(next_local),
+                                    LocalTransform(next_tr),
                                     tick,
                                 );
                             }
-                        } else {
-                            world.local_transforms.insert_tracked(
-                                sel,
-                                LocalTransform(next_tr),
-                                tick,
-                            );
                         }
                     }
                 }
@@ -654,6 +860,22 @@ impl LiveInspectorOverlay {
             viewport_extent.0.max(1) as f32,
             viewport_extent.1.max(1) as f32,
         );
+
+        for &co_sel in &self.selected_entities {
+            if Some(co_sel) != self.selected_entity {
+                if let Some(co_tr) = world.transforms.get(co_sel) {
+                    if let Some(co_px) = world_to_screen_px(
+                        co_tr.position,
+                        vp,
+                        env.camera_eye,
+                        env.camera_target,
+                        env.fov_y_degrees,
+                    ) {
+                        canvas.circle_stroke(co_px, 11.0, 1.5, Color::new(0.45, 0.86, 1.0, 0.88));
+                    }
+                }
+            }
+        }
 
         if let Some(sel) = self.selected_entity {
             if let Some(tr) = world.transforms.get(sel) {
@@ -860,6 +1082,7 @@ mod tests {
     use monorok_ecs::{Renderable, Transform};
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn f12_overlay_picks_3d_entity_drags_gizmo_axis_and_restores_pie_snapshot() {
         let mut world = World::new();
         let ent = world.spawn();
@@ -976,5 +1199,54 @@ mod tests {
         input.press_key(KeyCode::F9);
         let _ = overlay.step_input_and_gizmos(&input, &mut world, &env, (800, 600), 0.016);
         assert!(world.transforms.get(ent).unwrap().position.x.abs() < 1e-5);
+
+        // 6. Verify 1-pixel GPU cursor pick override, `Shift+Click` multi-selection, multi-entity gizmo drag,
+        //    and `Ctrl+D` live entity duplication with `Ctrl+Z` despawn / `Ctrl+Y` respawn!
+        let ent2 = world.spawn();
+        world
+            .transforms
+            .insert(ent2, Transform::from_xyz(-1.5, 0.0, -5.0));
+        world.renderables.insert(
+            ent2,
+            Renderable {
+                meshlet_asset_id: 0,
+                material_slot: 0,
+                cast_shadows: true,
+                visible: true,
+                culled: false,
+            },
+        );
+        overlay.set_gpu_hovered_entity(Some(ent2));
+        input.begin_frame();
+        input.set_cursor_position(100.0, 300.0, 800, 600);
+        input.press_key(KeyCode::ShiftLeft);
+        input.press_mouse_button(MouseButton::Left);
+        let _ = overlay.step_input_and_gizmos(&input, &mut world, &env, (800, 600), 0.016);
+        assert_eq!(overlay.selected_entities.len(), 2);
+        input.release_mouse_button(MouseButton::Left);
+        input.release_key(KeyCode::ShiftLeft);
+        overlay.clear_gpu_hovered_entity();
+
+        // Ctrl+D duplicates both selected entities (+2 entities) and selects the clones!
+        let count_before_dup = world.entity_count();
+        input.begin_frame();
+        input.press_key(KeyCode::ControlLeft);
+        input.press_key(KeyCode::KeyD);
+        let _ = overlay.step_input_and_gizmos(&input, &mut world, &env, (800, 600), 0.016);
+        assert_eq!(world.entity_count(), count_before_dup + 2);
+        assert_eq!(overlay.selected_entities.len(), 2);
+        input.release_key(KeyCode::KeyD);
+
+        // Ctrl+Z despawns both duplicated entities; Ctrl+Y respawns them!
+        input.begin_frame();
+        input.press_key(KeyCode::KeyZ);
+        let _ = overlay.step_input_and_gizmos(&input, &mut world, &env, (800, 600), 0.016);
+        assert_eq!(world.entity_count(), count_before_dup);
+        input.release_key(KeyCode::KeyZ);
+
+        input.begin_frame();
+        input.press_key(KeyCode::KeyY);
+        let _ = overlay.step_input_and_gizmos(&input, &mut world, &env, (800, 600), 0.016);
+        assert_eq!(world.entity_count(), count_before_dup + 2);
     }
 }
