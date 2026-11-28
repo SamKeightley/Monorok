@@ -151,6 +151,25 @@ float4 sampleDx12PbrTile(uint tileIdx, float2 uv, uint tilePx)
     return lerp(lerp(c00, c10, wx), lerp(c01, c11, wx), wy);
 }
 
+float4 sampleDx12PbrTileAniso(
+    uint tileIdx,
+    float2 uv,
+    float2 majorAxisUv,
+    uint tilePx)
+{
+    float spanLen = length(majorAxisUv);
+    if (spanLen < (0.75 / float(max(16u, tilePx))))
+    {
+        return sampleDx12PbrTile(tileIdx, uv, tilePx);
+    }
+    float2 stepUv = majorAxisUv * 0.25;
+    return 0.25 * (
+        sampleDx12PbrTile(tileIdx, uv - stepUv * 1.5, tilePx) +
+        sampleDx12PbrTile(tileIdx, uv - stepUv * 0.5, tilePx) +
+        sampleDx12PbrTile(tileIdx, uv + stepUv * 0.5, tilePx) +
+        sampleDx12PbrTile(tileIdx, uv + stepUv * 1.5, tilePx));
+}
+
 float3 evalSky(float3 dir, float3 toSun, float3 sunColor, float skyIntensity)
 {
     float cosTheta = clamp(dir.y, -1.0, 1.0);
@@ -301,7 +320,12 @@ void csDx12AaaaPrimaryPbrGiPost(uint3 px : SV_DispatchThreadID, uint3 gtid : SV_
             GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
             float uvScale = max(mat.roughUvCutoffCoat.y, 0.01);
             float2 texUv = baseUv * uvScale;
-            float4 albedoTex = sampleDx12PbrTile(mat.tiles.x, texUv, pbrTilePx);
+            float nDotVAniso = max(abs(dot(N, V)), 0.08);
+            float coneRadius = hitT * (2.0 * tanHalf / float(max(height, 1u)));
+            float anisoLen = clamp((coneRadius * uvScale) / nDotVAniso, 0.0, 6.0 / float(pbrTilePx));
+            float3 surfTan = rayDir - N * dot(rayDir, N);
+            float2 anisoAxis = normalize(surfTan.xz + float2(1e-5, 1e-5)) * anisoLen;
+            float4 albedoTex = sampleDx12PbrTileAniso(mat.tiles.x, texUv, anisoAxis, pbrTilePx);
             float3 albedo = pow(max(albedoTex.rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2)) * mat.baseColor.xyz;
             if (mat.splatParams.x > 0.5)
             {
@@ -309,18 +333,20 @@ void csDx12AaaaPrimaryPbrGiPost(uint3 px : SV_DispatchThreadID, uint3 gtid : SV_
                 float4 weights = sampleDx12PbrTile(maskTile, baseUv, pbrTilePx);
                 float wSum = max(weights.r + weights.g + weights.b + weights.a, 1e-4);
                 weights /= wSum;
-                float2 detUv = baseUv * max(mat.splatParams.y, 1.0);
-                float3 d0 = pow(sampleDx12PbrTile(mat.splatDetailTiles.x, detUv, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
-                float3 d1 = pow(sampleDx12PbrTile(mat.splatDetailTiles.y, detUv, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
-                float3 d2 = pow(sampleDx12PbrTile(mat.splatDetailTiles.z, detUv, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
-                float3 d3 = pow(sampleDx12PbrTile(mat.splatDetailTiles.w, detUv, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
+                float detScale = max(mat.splatParams.y, 1.0);
+                float2 detUv = baseUv * detScale;
+                float2 detAniso = anisoAxis * (detScale / uvScale);
+                float3 d0 = pow(sampleDx12PbrTileAniso(mat.splatDetailTiles.x, detUv, detAniso, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
+                float3 d1 = pow(sampleDx12PbrTileAniso(mat.splatDetailTiles.y, detUv, detAniso, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
+                float3 d2 = pow(sampleDx12PbrTileAniso(mat.splatDetailTiles.z, detUv, detAniso, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
+                float3 d3 = pow(sampleDx12PbrTileAniso(mat.splatDetailTiles.w, detUv, detAniso, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
                 albedo = (d0 * weights.r + d1 * weights.g + d2 * weights.b + d3 * weights.a) * mat.baseColor.xyz;
             }
-            float4 mrSample = sampleDx12PbrTile(mat.tiles.z, texUv, pbrTilePx);
+            float4 mrSample = sampleDx12PbrTileAniso(mat.tiles.z, texUv, anisoAxis, pbrTilePx);
             float metallic = clamp(mat.emissiveMetallic.w * lerp(0.5, 1.5, mrSample.b), 0.0, 1.0);
             float roughness = clamp(mat.roughUvCutoffCoat.x * lerp(0.65, 1.35, mrSample.g), 0.045, 1.0);
 
-            float4 nSample = sampleDx12PbrTile(mat.tiles.y, texUv, pbrTilePx);
+            float4 nSample = sampleDx12PbrTileAniso(mat.tiles.y, texUv, anisoAxis, pbrTilePx);
             float2 nXY = nSample.xy - float2(128.0 / 255.0, 128.0 / 255.0);
             if (dot(nXY, nXY) > 1e-4)
             {
