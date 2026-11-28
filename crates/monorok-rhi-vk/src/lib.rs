@@ -8,6 +8,8 @@ mod vk_aaaa;
 mod vk_common;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_gpu_skin_bc7;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod vk_gpu_vfx;
 mod vk_hal;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_modern_raster;
@@ -18,9 +20,10 @@ pub use monorok_rhi::{
     pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, CompressedTextureAsset,
     CompressedTextureFormat, CompressedTextureMip, DisplayTonemap, GpuAaaaFrameUniforms,
     GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex, GpuFrameTimings,
-    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, GpuXrayParticleCollisionTables,
-    GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
-    GpuXrayParticleStaticTables, Visibility64Sample, WeatherMode,
+    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, GpuVfxEmitterCmd,
+    GpuXrayParticleCollisionTables, GpuXrayParticleDispatch, GpuXrayParticlePoolClear,
+    GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, Visibility64Sample, WeatherMode,
+    GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
 };
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use vk_aaaa::{
@@ -2437,6 +2440,157 @@ mod tests {
                 ];
                 aaaa_pipe.enable_xray_gpu_particles(&xp_refs).unwrap();
                 assert!(aaaa_pipe.has_xray_gpu_particles());
+
+                // Validate 65K persistent `DEVICE_LOCAL` GPU compute VFX pool (`Hi-Z` / `G-Buffer`
+                // scene depth collisions + `SHARC` GI bounce lighting + `16x16` tiled compositor)!
+                let vfx_slang = shaders_dir.join("vfx_particles.slang");
+                let vfx_clear = compiler
+                    .compile_file(
+                        &vfx_slang,
+                        Some(&shaders_dir),
+                        "csClearGpuVfxBins",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let vfx_step = compiler
+                    .compile_file(
+                        &vfx_slang,
+                        Some(&shaders_dir),
+                        "csStepAndCollideGpuVfxPool",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let vfx_comp = compiler
+                    .compile_file(
+                        &vfx_slang,
+                        Some(&shaders_dir),
+                        "csCompositeGpuVfxTiled",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let _ = compiler.save_disk_cache(&shader_cache_dir, vid, did, drv);
+
+                aaaa_pipe.update_materials(&[clearcoat_gold]).unwrap();
+                aaaa_pipe
+                    .enable_gpu_vfx_pool(
+                        &vfx_clear.bytecode,
+                        &vfx_step.bytecode,
+                        &vfx_comp.bytecode,
+                    )
+                    .unwrap();
+                assert!(aaaa_pipe.has_gpu_vfx_pool());
+                aaaa_pipe.set_render_scale(1.0, 0.25);
+
+                // Downward-firing emitter directly above `floor_mesh` (`y = 0.0`, `floorY` disabled
+                // so collisions occur strictly via GPU `G-Buffer` / `Hi-Z` scene depth!)
+                let mut test_em = GpuVfxEmitterCmd {
+                    origin_spread: [0.0, 0.42, -0.5, 0.08],
+                    dir_speed_min: [0.0, -1.0, 0.0, 4.5],
+                    gravity_speed_max: [0.0, -9.8, 0.0, 5.5],
+                    physics_params: [0.05, 0.2, 1.2, 0.65],
+                    life_size_floor: [2.0, 0.20, 0.08, -1.0e9],
+                    tint_rgba: [1.8, 0.85, 0.25, 0.95],
+                    pool_range: [0, 4_096, 0, 256],
+                    stretch_seed_blend: [0.04_f32.to_bits(), 0xCAFE_1234, 1, 3],
+                };
+                aaaa_pipe.queue_gpu_vfx_emitters(&[test_em], 0.03, 4_096, true);
+                let _ = aaaa_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &resized_uni,
+                        instances: &aaaa_inst,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: false,
+                    })
+                    .unwrap();
+                test_em.pool_range[3] = 0; // 0 new spawns: step existing persistent VRAM particles into `floor_mesh`!
+                aaaa_pipe.queue_gpu_vfx_emitters(&[test_em], 0.065, 4_096, false);
+                let aaaa_vfx_rgba = aaaa_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &resized_uni,
+                        instances: &aaaa_inst,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: true,
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(aaaa_vfx_rgba.len(), 96 * 54 * 4);
+                assert_eq!(aaaa_pipe.gpu_vfx_dispatches_executed(), 2);
+                let aaaa_vfx_cnt = aaaa_pipe.readback_gpu_vfx_counters().unwrap();
+                assert!(
+                    aaaa_vfx_cnt[0] >= 200 && aaaa_vfx_cnt[1] >= 1 && aaaa_vfx_cnt[2] >= 1,
+                    "expected AAAA persistent GPU VFX alive/G-buffer-collided/visible sprites: {aaaa_vfx_cnt:?}"
+                );
+
+                modern_pipe
+                    .enable_gpu_vfx_pool(
+                        &vfx_clear.bytecode,
+                        &vfx_step.bytecode,
+                        &vfx_comp.bytecode,
+                    )
+                    .unwrap();
+                assert!(modern_pipe.has_gpu_vfx_pool());
+                let mut mod_vfx_uni = coherent_uni;
+                mod_vfx_uni.counts_and_flags[0] = 64;
+                mod_vfx_uni.counts_and_flags[1] = 36;
+                test_em.pool_range[3] = 256;
+                modern_pipe.queue_gpu_vfx_emitters(&[test_em], 0.03, 4_096, true);
+                let _ = modern_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &mod_vfx_uni,
+                        instances: &mod_inst_hiz,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: false,
+                    })
+                    .unwrap();
+                test_em.pool_range[3] = 0;
+                modern_pipe.queue_gpu_vfx_emitters(&[test_em], 0.065, 4_096, false);
+                let mod_vfx_rgba = modern_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &mod_vfx_uni,
+                        instances: &mod_inst_hiz,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: true,
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(mod_vfx_rgba.len(), 64 * 36 * 4);
+                assert_eq!(modern_pipe.gpu_vfx_dispatches_executed(), 2);
+                let mod_vfx_cnt = modern_pipe.readback_gpu_vfx_counters().unwrap();
+                assert!(
+                    mod_vfx_cnt[0] >= 200 && mod_vfx_cnt[1] >= 1 && mod_vfx_cnt[2] >= 1,
+                    "expected Modern persistent GPU VFX alive/Hi-Z-collided/visible sprites: {mod_vfx_cnt:?}"
+                );
             }
         }
     }

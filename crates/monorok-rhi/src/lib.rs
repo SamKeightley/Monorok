@@ -21,8 +21,9 @@ use std::fmt;
 use monorok_core::Handle;
 pub use monorok_core::{
     CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuFrameTimings,
-    GpuXrayParticleCollisionTables, GpuXrayParticleDispatch, GpuXrayParticlePoolClear,
-    GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables,
+    GpuVfxEmitterCmd, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
+    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables,
+    GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

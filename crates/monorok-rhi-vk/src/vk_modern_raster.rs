@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
     GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
-    GpuFrameTimings, GpuPhysicsSurfaceStamp, RhiError,
+    GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuVfxEmitterCmd, RhiError,
 };
 
 use crate::vk_aaaa::{
@@ -23,6 +23,7 @@ use crate::vk_common::{
     compile_cached_pso, update_mipmapped_rgba8_atlas_tile, upload_mipmapped_rgba8_sampled_atlas,
     upload_rgba8_sampled_atlas, upload_sparse_tiled_rgba8_atlas, CachedComputePso,
 };
+use crate::vk_gpu_vfx::{VfxFrameDispatchCtx, VfxPipelineAttachments, VulkanGpuVfxPool};
 use crate::vk_hal::imp::{
     VkBuffer, VkBufferCopy, VkCommandBuffer, VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo,
     VkCommandPool, VkCommandPoolCreateInfo, VkDescriptorBufferInfo, VkDescriptorImageInfo,
@@ -393,6 +394,7 @@ pub struct VulkanModernRasterPipeline {
     ui_pso: CachedComputePso,
     two_phase_psos: Option<[CachedComputePso; 5]>,
     skin_pso: Option<CachedComputePso>,
+    gpu_vfx_pool: Option<VulkanGpuVfxPool>,
     fsr_dsl: VkDescriptorSetLayout,
     fsr_pso: Option<CachedComputePso>,
     render_scale: f32,
@@ -1108,6 +1110,7 @@ impl VulkanModernRasterPipeline {
             ui_pso,
             two_phase_psos: None,
             skin_pso: None,
+            gpu_vfx_pool: None,
             fsr_dsl,
             fsr_pso: None,
             render_scale: 1.0,
@@ -1990,6 +1993,82 @@ impl VulkanModernRasterPipeline {
         self.gpu_skin_dispatches_executed
     }
 
+    fn vfx_attachments(&self) -> VfxPipelineAttachments {
+        VfxPipelineAttachments {
+            is_aaaa: false,
+            out_width: self.width,
+            out_height: self.height,
+            modern_depth_buf: self.depth_buf,
+            modern_depth_size: self.depth_size,
+            modern_hiz_buf: self.hiz_buf,
+            modern_hiz_size: self.hiz_size,
+            aaaa_gbuffer_buf: 0,
+            aaaa_gbuffer_size: 0,
+            aaaa_sharc_buf: 0,
+            aaaa_sharc_size: 0,
+            final_rgba_buf: self.final_rgba_buf,
+            final_rgba_size: self.final_rgba_size,
+        }
+    }
+
+    /// Attaches the persistent `65,536`-particle `DEVICE_LOCAL` GPU compute VFX pool (`SHD-004`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if SPIR-V PSO compilation or VRAM buffer allocation fails.
+    pub fn enable_gpu_vfx_pool(
+        &mut self,
+        clear_spirv: &[u8],
+        step_spirv: &[u8],
+        composite_spirv: &[u8],
+    ) -> Result<(), RhiError> {
+        if self.gpu_vfx_pool.is_some() {
+            return Ok(());
+        }
+        let att = self.vfx_attachments();
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let pool =
+            VulkanGpuVfxPool::create(&guard, clear_spirv, step_spirv, composite_spirv, &att)?;
+        drop(guard);
+        self.gpu_vfx_pool = Some(pool);
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn has_gpu_vfx_pool(&self) -> bool {
+        self.gpu_vfx_pool.is_some()
+    }
+
+    pub fn queue_gpu_vfx_emitters(
+        &mut self,
+        emitters: &[GpuVfxEmitterCmd],
+        dt_sec: f32,
+        active_pool_limit: u32,
+        reset_pool: bool,
+    ) {
+        if let Some(ref mut pool) = self.gpu_vfx_pool {
+            pool.queue_emitters(emitters, dt_sec, active_pool_limit, reset_pool);
+        }
+    }
+
+    #[must_use]
+    pub fn gpu_vfx_dispatches_executed(&self) -> u64 {
+        self.gpu_vfx_pool
+            .as_ref()
+            .map_or(0, VulkanGpuVfxPool::dispatches_executed)
+    }
+
+    /// Reads back `[alive_particles, depth_collisions, visible_sprites, spawned_this_frame]`.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if no GPU VFX pool is attached or staging synchronization fails.
+    pub fn readback_gpu_vfx_counters(&self) -> Result<[u32; 4], RhiError> {
+        let Some(ref pool) = self.gpu_vfx_pool else {
+            return Err(RhiError::InvalidDescriptorSlot);
+        };
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        pool.readback_counters(&guard)
+    }
+
     /// Uploads static bind-pose vertices + bone weights for deformable `mesh_index` once into
     /// persistent GPU memory (`ANIM-003`).
     ///
@@ -2223,6 +2302,10 @@ impl VulkanModernRasterPipeline {
         self.height = new_height;
         self.prev_hiz_ready = false;
         self.resizes_executed += 1;
+        let vfx_att = self.vfx_attachments();
+        if let Some(ref mut vfx) = self.gpu_vfx_pool {
+            vfx.resize_and_rebind(&guard, &vfx_att)?;
+        }
         drop(guard);
         self.write_all_ring_descriptors()
     }
@@ -3229,6 +3312,24 @@ impl VulkanModernRasterPipeline {
                 );
             }
 
+            if let Some(ref mut vfx) = self.gpu_vfx_pool {
+                vfx.record_frame_dispatches(
+                    &guard,
+                    slot.cmd_buf,
+                    slot_idx,
+                    &VfxFrameDispatchCtx {
+                        uniforms: &frame_uni,
+                        out_width: self.width,
+                        out_height: self.height,
+                        depth_width: render_w,
+                        depth_height: render_h,
+                        has_valid_scene_depth: meshlet_job_count > 0,
+                        swap_bgra: swapchain_is_bgra && acquired_idx.is_some(),
+                        frame_idx: self.frames_rendered as u32,
+                    },
+                );
+            }
+
             if has_ui_or_overlay {
                 (guard.dev_fns.cmd_pipeline_barrier)(
                     slot.cmd_buf,
@@ -3645,6 +3746,9 @@ impl Drop for VulkanModernRasterPipeline {
 
             if self.fsr_dsl != 0 {
                 (guard.dev_fns.destroy_descriptor_set_layout)(guard.device, self.fsr_dsl, null());
+            }
+            if let Some(ref mut vfx) = self.gpu_vfx_pool {
+                vfx.destroy(&guard);
             }
             if let Some(ref tp) = self.two_phase_psos {
                 for pso in tp {

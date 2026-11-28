@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
     CompressedTextureAsset, GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight,
-    GpuBindSkinVertex, GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuXrayParticleDispatch, RhiError,
+    GpuBindSkinVertex, GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuVfxEmitterCmd,
+    GpuXrayParticleDispatch, RhiError,
 };
 
 use crate::vk_common::{
@@ -27,6 +28,7 @@ use crate::vk_common::{
     upload_mipmapped_rgba8_sampled_atlas, upload_rgba8_sampled_atlas,
     upload_sparse_tiled_rgba8_atlas, CachedComputePso, PersistentBlasEntry, UnbuiltBlasBuildDesc,
 };
+use crate::vk_gpu_vfx::{VfxFrameDispatchCtx, VfxPipelineAttachments, VulkanGpuVfxPool};
 use crate::vk_hal::imp::{
     VkBuffer, VkBufferCopy, VkCommandBuffer, VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo,
     VkCommandPool, VkCommandPoolCreateInfo, VkDescriptorBufferInfo, VkDescriptorImageInfo,
@@ -477,6 +479,7 @@ pub struct VulkanAaaaPipeline {
     xray_sim_dsl: VkDescriptorSetLayout,
     xray_exp_dsl: VkDescriptorSetLayout,
     xray_sim: Option<XrayGpuParticleSimState>,
+    gpu_vfx_pool: Option<VulkanGpuVfxPool>,
     queued_xray_dispatches: Vec<GpuXrayParticleDispatch>,
     latest_xray_status: Option<(u64, Vec<u32>)>,
     bindless_textures: Vec<Option<(VkImage, VkDeviceMemory, VkImageView)>>,
@@ -1657,6 +1660,7 @@ impl VulkanAaaaPipeline {
             xray_sim_dsl,
             xray_exp_dsl,
             xray_sim: None,
+            gpu_vfx_pool: None,
             queued_xray_dispatches: Vec::new(),
             latest_xray_status: None,
             bindless_textures: vec![None; MAX_BINDLESS_3D_TEXTURES as usize],
@@ -1929,7 +1933,6 @@ impl VulkanAaaaPipeline {
             create_present_blit_image(&guard, width, height)?;
         let (readback_stage_buf, readback_stage_mem) =
             guard.create_host_buffer(final_rgba_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
-        drop(guard);
 
         self.width = width;
         self.height = height;
@@ -1957,6 +1960,11 @@ impl VulkanAaaaPipeline {
         self.readback_stage_buf = readback_stage_buf;
         self.readback_stage_mem = readback_stage_mem;
         self.resizes_executed += 1;
+        let vfx_att = self.vfx_attachments();
+        if let Some(ref mut vfx) = self.gpu_vfx_pool {
+            vfx.resize_and_rebind(&guard, &vfx_att)?;
+        }
+        drop(guard);
         Ok(())
     }
 
@@ -2268,6 +2276,83 @@ impl VulkanAaaaPipeline {
         self.latest_xray_status
             .as_ref()
             .map(|(ep, words)| (*ep, words.as_slice()))
+    }
+
+    fn vfx_attachments(&self) -> VfxPipelineAttachments {
+        VfxPipelineAttachments {
+            is_aaaa: true,
+            out_width: self.width,
+            out_height: self.height,
+            modern_depth_buf: 0,
+            modern_depth_size: 0,
+            modern_hiz_buf: 0,
+            modern_hiz_size: 0,
+            aaaa_gbuffer_buf: self.gbuffer_buf,
+            aaaa_gbuffer_size: self.gbuffer_size,
+            aaaa_sharc_buf: self.radiance_cache_buf,
+            aaaa_sharc_size: self.radiance_cache_size,
+            final_rgba_buf: self.final_rgba_buf,
+            final_rgba_size: self.final_rgba_size,
+        }
+    }
+
+    /// Attaches the persistent `65,536`-particle `DEVICE_LOCAL` GPU compute VFX pool with
+    /// `G-Buffer` surface-normal depth collisions and `65,536`-slot Cascaded `SHARC` GI bounce lighting.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if SPIR-V PSO compilation or VRAM buffer allocation fails.
+    pub fn enable_gpu_vfx_pool(
+        &mut self,
+        clear_spirv: &[u8],
+        step_spirv: &[u8],
+        composite_spirv: &[u8],
+    ) -> Result<(), RhiError> {
+        if self.gpu_vfx_pool.is_some() {
+            return Ok(());
+        }
+        let att = self.vfx_attachments();
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let pool =
+            VulkanGpuVfxPool::create(&guard, clear_spirv, step_spirv, composite_spirv, &att)?;
+        drop(guard);
+        self.gpu_vfx_pool = Some(pool);
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn has_gpu_vfx_pool(&self) -> bool {
+        self.gpu_vfx_pool.is_some()
+    }
+
+    pub fn queue_gpu_vfx_emitters(
+        &mut self,
+        emitters: &[GpuVfxEmitterCmd],
+        dt_sec: f32,
+        active_pool_limit: u32,
+        reset_pool: bool,
+    ) {
+        if let Some(ref mut pool) = self.gpu_vfx_pool {
+            pool.queue_emitters(emitters, dt_sec, active_pool_limit, reset_pool);
+        }
+    }
+
+    #[must_use]
+    pub fn gpu_vfx_dispatches_executed(&self) -> u64 {
+        self.gpu_vfx_pool
+            .as_ref()
+            .map_or(0, VulkanGpuVfxPool::dispatches_executed)
+    }
+
+    /// Reads back `[alive_particles, depth_collisions, visible_sprites, spawned_this_frame]`.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if no GPU VFX pool is attached or staging synchronization fails.
+    pub fn readback_gpu_vfx_counters(&self) -> Result<[u32; 4], RhiError> {
+        let Some(ref pool) = self.gpu_vfx_pool else {
+            return Err(RhiError::InvalidDescriptorSlot);
+        };
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        pool.readback_counters(&guard)
     }
 
     /// Queues a `512×512` mipmapped `2D_ARRAY` 3D material layer update (`gHiResPbrArray`).
@@ -3299,12 +3384,17 @@ impl VulkanAaaaPipeline {
     #[allow(clippy::too_many_lines)]
     pub fn render_frame(&mut self, frame: &AaaaFrameDesc<'_>) -> Result<Option<Vec<u8>>, RhiError> {
         let pure_2d_only = frame.instances.is_empty();
+        let has_pending_vfx = self
+            .gpu_vfx_pool
+            .as_ref()
+            .is_some_and(VulkanGpuVfxPool::has_pending_work);
         if frame.uniforms.counts_and_flags[0] != self.width
             || frame.uniforms.counts_and_flags[1] != self.height
             || (pure_2d_only
                 && frame.ui_quad_count == 0
                 && frame.ui_glyph_count == 0
-                && frame.overlay_rgba.is_none())
+                && frame.overlay_rgba.is_none()
+                && !has_pending_vfx)
         {
             return Err(RhiError::InvalidDescriptorSlot);
         }
@@ -6405,13 +6495,35 @@ impl VulkanAaaaPipeline {
                 }
             }
 
+            let mut ran_gpu_vfx = false;
+            if let Some(ref mut vfx) = self.gpu_vfx_pool {
+                if vfx.has_pending_work() {
+                    vfx.record_frame_dispatches(
+                        &guard,
+                        slot.cmd_buf,
+                        slot_idx,
+                        &VfxFrameDispatchCtx {
+                            uniforms: &eff_uni,
+                            out_width: self.width,
+                            out_height: self.height,
+                            depth_width: render_w,
+                            depth_height: render_h,
+                            has_valid_scene_depth: !pure_2d_only,
+                            swap_bgra: swapchain_is_bgra,
+                            frame_idx: self.frames_rendered as u32,
+                        },
+                    );
+                    ran_gpu_vfx = true;
+                }
+            }
+
             // Step F (`Pass 3`): `16×16` Screen-Tile UI Binning + Early-Exit Sprite/MSDF/Overlay Compositor!
             if has_ui || has_overlay {
                 let tiles16_x = self.width.div_ceil(16);
                 let tiles16_y = self.height.div_ceil(16);
                 let total_tiles16 = tiles16_x * tiles16_y;
 
-                if !pure_2d_only {
+                if !pure_2d_only || ran_gpu_vfx {
                     (guard.dev_fns.cmd_pipeline_barrier)(
                         slot.cmd_buf,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -7021,6 +7133,9 @@ impl Drop for VulkanAaaaPipeline {
                     self.xray_exp_dsl,
                     null(),
                 );
+            }
+            if let Some(ref mut vfx) = self.gpu_vfx_pool {
+                vfx.destroy(&guard);
             }
             if let Some(ref sim) = self.xray_sim {
                 for pso in [

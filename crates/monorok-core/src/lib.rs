@@ -365,6 +365,35 @@ pub struct GpuXrayParticleDispatch {
     pub pool_clears: Vec<GpuXrayParticlePoolClear>,
 }
 
+/// Persistent `DEVICE_LOCAL` GPU compute VFX particle pool capacity (`65,536` particles, `SHD-004`).
+pub const GPU_VFX_POOL_CAPACITY: u32 = 65_536;
+
+/// Maximum concurrent GPU compute VFX emitters dispatched per frame (`SHD-004`).
+pub const MAX_GPU_VFX_EMITTERS: usize = 64;
+
+/// 128-byte `#[repr(C, align(16))]` GPU compute VFX emitter command uploaded per frame (`0` per-particle CPU work).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuVfxEmitterCmd {
+    /// `xyz = world_origin`, `w = spread_cone_rad`.
+    pub origin_spread: [f32; 4],
+    /// `xyz = emit_direction`, `w = initial_speed_min`.
+    pub dir_speed_min: [f32; 4],
+    /// `xyz = gravity`, `w = initial_speed_max`.
+    pub gravity_speed_max: [f32; 4],
+    /// `x = drag`, `y = curl_strength`, `z = curl_frequency`, `w = restitution`.
+    pub physics_params: [f32; 4],
+    /// `x = lifetime_sec`, `y = start_size`, `z = end_size`, `w = floor_y` (`< -1e8` disables plane floor).
+    pub life_size_floor: [f32; 4],
+    /// `xyz = linear_rgb_plus_emissive`, `w = opacity`.
+    pub tint_rgba: [f32; 4],
+    /// `[pool_first, pool_capacity, spawn_cursor, spawn_count]`.
+    pub pool_range: [u32; 4],
+    /// `[velocity_stretch_bits, seed, blend_mode, flags]`.
+    pub stretch_seed_blend: [u32; 4],
+}
+const _: () = assert!(core::mem::size_of::<GpuVfxEmitterCmd>() == 128);
+
 // ============================================================================
 // Fixed-Timestep Clock (`PLAT-005`, `PHY-003`)
 // ============================================================================
