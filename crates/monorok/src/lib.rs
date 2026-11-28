@@ -1906,7 +1906,7 @@ impl Engine {
 
 #[cfg(feature = "backend-vulkan")]
 fn clamp_interactive_render_extent(sw: u32, sh: u32) -> (u32, u32) {
-    const MAX_INTERACTIVE_PIXELS: u64 = 1_658_880;
+    const MAX_INTERACTIVE_PIXELS: u64 = 1_244_160;
     let w = sw.max(64);
     let h = sh.max(64);
     let px = u64::from(w) * u64::from(h);
