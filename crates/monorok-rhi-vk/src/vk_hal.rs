@@ -796,6 +796,14 @@ pub(crate) mod imp {
                 *mut VkSurfaceFormatKHR,
             ) -> VkResult,
         >,
+        get_surface_present_modes_khr: Option<
+            unsafe extern "system" fn(
+                VkPhysicalDevice,
+                VkSurfaceKHR,
+                *mut u32,
+                *mut u32,
+            ) -> VkResult,
+        >,
     }
 
     pub(crate) struct VkDeviceFns {
@@ -1369,6 +1377,11 @@ pub(crate) mod imp {
                         .flatten(),
                     get_surface_formats_khr: has_win32_surface
                         .then(|| load_inst_fn(gipa, inst, c"vkGetPhysicalDeviceSurfaceFormatsKHR"))
+                        .flatten(),
+                    get_surface_present_modes_khr: has_win32_surface
+                        .then(|| {
+                            load_inst_fn(gipa, inst, c"vkGetPhysicalDeviceSurfacePresentModesKHR")
+                        })
                         .flatten(),
                 })
             }
@@ -2412,7 +2425,42 @@ pub(crate) mod imp {
                         .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
                 }
             };
-            let mut min_images = caps.min_image_count.max(2);
+            let mut has_mailbox = false;
+            if let Some(get_modes) = self.inst_fns.get_surface_present_modes_khr {
+                let mut mode_count = 0u32;
+                // SAFETY: Queries supported swapchain presentation modes for `surface`.
+                let _ = unsafe {
+                    get_modes(
+                        self.physical_device,
+                        surface,
+                        addr_of_mut!(mode_count),
+                        null_mut(),
+                    )
+                };
+                if mode_count > 0 {
+                    let mut modes = vec![VK_PRESENT_MODE_FIFO_KHR; mode_count as usize];
+                    // SAFETY: `modes` holds `mode_count` elements.
+                    let _ = unsafe {
+                        get_modes(
+                            self.physical_device,
+                            surface,
+                            addr_of_mut!(mode_count),
+                            modes.as_mut_ptr(),
+                        )
+                    };
+                    has_mailbox =
+                        modes[..mode_count as usize].contains(&VK_PRESENT_MODE_MAILBOX_KHR);
+                }
+            }
+
+            let chosen_present_mode = if has_mailbox {
+                VK_PRESENT_MODE_MAILBOX_KHR
+            } else {
+                let _ = desc.vsync;
+                VK_PRESENT_MODE_FIFO_KHR
+            };
+            let wanted_images = if has_mailbox { 3 } else { 2 };
+            let mut min_images = caps.min_image_count.max(wanted_images);
             if caps.max_image_count > 0 && min_images > caps.max_image_count {
                 min_images = caps.max_image_count;
             }
@@ -2433,12 +2481,7 @@ pub(crate) mod imp {
                 p_queue_family_indices: null(),
                 pre_transform: caps.current_transform,
                 composite_alpha: VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-                present_mode: if desc.vsync {
-                    VK_PRESENT_MODE_FIFO_KHR
-                } else {
-                    let _ = VK_PRESENT_MODE_MAILBOX_KHR;
-                    VK_PRESENT_MODE_FIFO_KHR
-                },
+                present_mode: chosen_present_mode,
                 clipped: 1,
                 old_swapchain: 0,
             };

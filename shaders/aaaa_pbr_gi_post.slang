@@ -2103,9 +2103,32 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                                 clearcoat, clearcoatRough, sheenInt, sheenRough, subsurf, iridescenceInt, filmThickNm
                             );
                             float3 visTr = float3(1.0, 1.0, 1.0);
-                            if (lt.outerRadiusShadowVol.z > 0.5 && lDist > 0.04)
+                            float ltClearance = max(0.03, lt.outerRadiusShadowVol.y);
+                            if (lt.outerRadiusShadowVol.z > 0.5 && lDist > ltClearance + 0.04)
                             {
-                                visTr = traceShadowTransmittance(rayOriginBias, lDir, lDist - 0.03, texW, tilePx);
+                                if (lt.outerRadiusShadowVol.y >= 0.25)
+                                {
+                                    RayDesc pShRay;
+                                    pShRay.Origin = rayOriginBias;
+                                    pShRay.Direction = lDir;
+                                    pShRay.TMin = 0.02;
+                                    pShRay.TMax = lDist - ltClearance;
+                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqPSh;
+                                    rqPSh.TraceRayInline(
+                                        gSceneTlas,
+                                        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                                        0x02u,
+                                        pShRay
+                                    );
+                                    while (rqPSh.Proceed()) {}
+                                    visTr = (rqPSh.CommittedStatus() == COMMITTED_NOTHING)
+                                        ? float3(1.0, 1.0, 1.0)
+                                        : float3(0.0, 0.0, 0.0);
+                                }
+                                else
+                                {
+                                    visTr = traceShadowTransmittance(rayOriginBias, lDir, lDist - ltClearance, texW, tilePx);
+                                }
                             }
                             directHdr += bsdf * liRad * visTr;
                         }
@@ -2171,25 +2194,10 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             giRay.Origin = rayOriginBias;
             giRay.Direction = giDir;
             giRay.TMin = 0.02;
-            giRay.TMax = 64.0;
-            RayQuery<RAY_FLAG_NONE> rqGi;
-            rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, giRay);
-            while (rqGi.Proceed())
-            {
-                if (rqGi.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-                {
-                    if (evalAlphaCutoutPasses(
-                            rqGi.CandidateInstanceID(),
-                            rqGi.CandidatePrimitiveIndex(),
-                            rqGi.CandidateTriangleBarycentrics(),
-                            texW,
-                            tilePx
-                        ))
-                    {
-                        rqGi.CommitNonOpaqueTriangleHit();
-                    }
-                }
-            }
+            giRay.TMax = 48.0;
+            RayQuery<RAY_FLAG_FORCE_OPAQUE> rqGi;
+            rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x02u, giRay);
+            while (rqGi.Proceed()) {}
 
             float3 giSampleIrr = float3(0.0, 0.0, 0.0);
             float giAo = 1.0;
@@ -2258,7 +2266,26 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                         float bnDotL = max(0.0, dot(bnWorld, blDir));
                         if (bnDotL > 0.001)
                         {
-                            bounceDirect += bAlbedo * (bnDotL * (1.0 / PI)) * bliRad;
+                            float bVis = 1.0;
+                            float bClear = max(0.03, blt.outerRadiusShadowVol.y);
+                            if (blt.outerRadiusShadowVol.z > 0.5 && blDist > bClear + 0.06)
+                            {
+                                RayDesc bLtRay;
+                                bLtRay.Origin = bouncePos + bnWorld * 0.04;
+                                bLtRay.Direction = blDir;
+                                bLtRay.TMin = 0.02;
+                                bLtRay.TMax = blDist - bClear;
+                                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBLt;
+                                rqBLt.TraceRayInline(
+                                    gSceneTlas,
+                                    RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                                    0x02u,
+                                    bLtRay
+                                );
+                                while (rqBLt.Proceed()) {}
+                                bVis = (rqBLt.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
+                            }
+                            bounceDirect += bAlbedo * (bnDotL * bVis * (1.0 / PI)) * bliRad;
                         }
                     }
                     giSampleIrr = min(bounceDirect, float3(2.5, 2.5, 2.5)) * giAo;
@@ -2731,9 +2758,9 @@ void csResolveLuminanceHistogram(uint groupIndex : SV_GroupIndex)
         // Progressive Unreal-style partial eye adaptation (`slope = 0.55` in dark rooms):
         // stepping indoors smoothly boosts camera sensitivity up to ~4.5x over ~0.9 s so dim
         // interiors are readable without ever normalizing dark buildings to daylight brightness!
-        float adaptSlope = (deltaLog >= 0.0) ? 0.80 : 0.55;
+        float adaptSlope = (deltaLog >= 0.0) ? 0.82 : 0.42;
         float rawEv = baseEv + deltaLog * adaptSlope;
-        float targetEv = clamp(rawEv, baseEv - 2.10, baseEv + 1.25);
+        float targetEv = clamp(rawEv, baseEv - 1.55, baseEv + 1.25);
         float4 expState = gExposureState[0];
         float curTime = u.cameraUpTime.w;
         float dt = (expState.z > 0.5 && curTime > expState.y)
