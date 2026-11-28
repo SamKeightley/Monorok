@@ -1245,6 +1245,8 @@ pub struct EngineAssetStore {
     use_gpu_compute_skinning: bool,
     use_bc7_material_array: bool,
     force_modern_raster_tier: bool,
+    render_scale: f32,
+    fsr_sharpness: f32,
     #[cfg(feature = "animation")]
     skinned_rigs: BTreeMap<u32, RuntimeSkinnedRig>,
     #[cfg(feature = "animation")]
@@ -1305,6 +1307,8 @@ impl Default for EngineAssetStore {
             use_gpu_compute_skinning: true,
             use_bc7_material_array: true,
             force_modern_raster_tier: false,
+            render_scale: 1.0,
+            fsr_sharpness: 0.25,
             #[cfg(feature = "animation")]
             skinned_rigs: BTreeMap::new(),
             #[cfg(feature = "animation")]
@@ -1342,6 +1346,29 @@ impl EngineAssetStore {
     #[must_use]
     pub const fn topology_generation(&self) -> u64 {
         self.topology_generation
+    }
+
+    /// Sets the dynamic 3D render resolution scale (`0.50..=1.0`, default `1.0`) for GPU `FSR`
+    /// `EASU + RCAS` upsampling prior to native-resolution `UI`/`MSDF` compositing (`REN-H06`, `REN-M05`).
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.render_scale = scale.clamp(0.50, 1.0);
+    }
+
+    /// Returns the active 3D render resolution scale (`0.50..=1.0`).
+    #[must_use]
+    pub const fn render_scale(&self) -> f32 {
+        self.render_scale
+    }
+
+    /// Sets the `FSR RCAS` contrast-adaptive sharpening strength (`0.0..=1.0`, default `0.25`).
+    pub fn set_fsr_sharpness(&mut self, sharpness: f32) {
+        self.fsr_sharpness = sharpness.clamp(0.0, 1.0);
+    }
+
+    /// Returns the active `FSR RCAS` sharpening strength (`0.0..=1.0`).
+    #[must_use]
+    pub const fn fsr_sharpness(&self) -> f32 {
+        self.fsr_sharpness
     }
 
     #[must_use]

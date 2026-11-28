@@ -15,8 +15,8 @@ mod dx12_rt;
 pub use dx12_aaaa::{Dx12AaaaPipeline, Dx12UiCompositeDesc};
 pub use monorok_rhi::{
     pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp,
-    GpuRtMeshAsset, GpuRtMeshInstance, WeatherMode,
+    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuFrameTimings,
+    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, WeatherMode,
 };
 
 use std::sync::{Arc, Mutex};
@@ -788,6 +788,11 @@ mod tests {
                         rb_ui[sprite_center + 1] > 180
                             && rb_ui[sprite_center + 1] > rb_ui[sprite_center]
                     ); // Textured rotated sprite painted green!
+                    let dx12_timings = dx12_aaaa.last_gpu_timings();
+                    assert!(
+                        dx12_timings.total_gpu_ms > 0.0 && !dx12_timings.modern_tier_active,
+                        "expected positive DirectX 12 hardware timestamp telemetry: {dx12_timings:?}"
+                    );
 
                     let extra_tri = GpuRtMeshAsset {
                         positions: vec![[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.5, 0.5]],

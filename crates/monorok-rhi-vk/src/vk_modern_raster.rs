@@ -27,26 +27,28 @@ use crate::vk_hal::imp::{
     VkBuffer, VkBufferCopy, VkCommandBuffer, VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo,
     VkCommandPool, VkCommandPoolCreateInfo, VkDescriptorBufferInfo, VkDescriptorImageInfo,
     VkDescriptorPool, VkDescriptorPoolCreateInfo, VkDescriptorPoolSize, VkDescriptorSet,
-    VkDescriptorSetAllocateInfo, VkDescriptorSetLayoutBinding, VkDeviceMemory, VkExtent3D, VkImage,
-    VkImageMemoryBarrier, VkImageSubresourceRange, VkImageView, VkMemoryBarrier, VkPresentInfoKHR,
-    VkQueryPool, VkQueryPoolCreateInfo, VkSampler, VkSemaphoreWaitInfo, VkSubmitInfo,
+    VkDescriptorSetAllocateInfo, VkDescriptorSetLayout, VkDescriptorSetLayoutBinding,
+    VkDescriptorSetLayoutCreateInfo, VkDeviceMemory, VkExtent3D, VkImage, VkImageMemoryBarrier,
+    VkImageSubresourceRange, VkImageView, VkMemoryBarrier, VkPresentInfoKHR, VkQueryPool,
+    VkQueryPoolCreateInfo, VkSampler, VkSemaphoreWaitInfo, VkSubmitInfo,
     VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet, VulkanHardwareRuntime,
     STYPE_COMMAND_BUFFER_ALLOCATE_INFO, STYPE_COMMAND_BUFFER_BEGIN_INFO,
     STYPE_COMMAND_POOL_CREATE_INFO, STYPE_DESCRIPTOR_POOL_CREATE_INFO,
-    STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_BARRIER,
-    STYPE_PRESENT_INFO_KHR, STYPE_QUERY_POOL_CREATE_INFO, STYPE_SEMAPHORE_WAIT_INFO,
-    STYPE_SUBMIT_INFO, STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, STYPE_WRITE_DESCRIPTOR_SET,
-    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-    VK_COMMAND_BUFFER_LEVEL_PRIMARY, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-    VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST,
-    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-    VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_BIND_POINT_COMPUTE,
-    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_QUERY_TYPE_TIMESTAMP,
-    VK_SHADER_STAGE_COMPUTE_BIT, VK_SUCCESS,
+    STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+    STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_BARRIER, STYPE_PRESENT_INFO_KHR,
+    STYPE_QUERY_POOL_CREATE_INFO, STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO,
+    STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT,
+    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST, VK_IMAGE_ASPECT_COLOR_BIT,
+    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_QUERY_TYPE_TIMESTAMP, VK_SHADER_STAGE_COMPUTE_BIT,
+    VK_SUCCESS,
 };
 use crate::vk_rt::{
     inverse_transpose_3x3_rows, VkBufferImageCopy, VkImageSubresourceLayers, VkOffset3D,
@@ -238,12 +240,14 @@ struct ModernRingSlot {
     modern_set: VkDescriptorSet,
     ui_set: VkDescriptorSet,
     skin_set: VkDescriptorSet,
+    fsr_set: VkDescriptorSet,
     uni_upload: PersistentUploadBuf,
     jobs_upload: PersistentUploadBuf,
     inst_upload: PersistentUploadBuf,
     lights_upload: PersistentUploadBuf,
     stamps_upload: PersistentUploadBuf,
     ui_u_upload: PersistentUploadBuf,
+    fsr_uni_upload: PersistentUploadBuf,
     ui_q_upload: PersistentUploadBuf,
     ui_g_upload: PersistentUploadBuf,
     overlay_upload: PersistentUploadBuf,
@@ -348,6 +352,8 @@ pub struct VulkanModernRasterPipeline {
     final_rgba_buf: VkBuffer,
     final_rgba_mem: VkDeviceMemory,
     final_rgba_size: u64,
+    scaled_rgba_buf: VkBuffer,
+    scaled_rgba_mem: VkDeviceMemory,
     readback_stage_buf: VkBuffer,
     readback_stage_mem: VkDeviceMemory,
     pbr_atlas_img: VkImage,
@@ -370,6 +376,11 @@ pub struct VulkanModernRasterPipeline {
     ui_bin_pso: CachedComputePso,
     ui_pso: CachedComputePso,
     skin_pso: Option<CachedComputePso>,
+    fsr_dsl: VkDescriptorSetLayout,
+    fsr_pso: Option<CachedComputePso>,
+    render_scale: f32,
+    prev_applied_scale: f32,
+    fsr_sharpness: f32,
     skin_bind_upload: PersistentUploadBuf,
     skin_bind_cursor: u32,
     mesh_skin_ranges: std::collections::BTreeMap<usize, (u32, u32)>,
@@ -622,6 +633,12 @@ impl VulkanModernRasterPipeline {
         )?;
         let (final_rgba_buf, final_rgba_mem) =
             guard.create_device_local_buffer(final_rgba_size, dev_rw, None, false)?;
+        let (scaled_rgba_buf, scaled_rgba_mem) = guard.create_device_local_buffer(
+            final_rgba_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            false,
+        )?;
         let (readback_stage_buf, readback_stage_mem) =
             guard.create_host_buffer(final_rgba_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
 
@@ -747,6 +764,24 @@ impl VulkanModernRasterPipeline {
         let ui_bin_pso =
             compile_cached_pso(&guard, desc.ui_bin_spirv, desc.ui_bin_entry, &ui_bindings)?;
         let ui_pso = compile_cached_pso(&guard, desc.ui_spirv, desc.ui_entry, &ui_bindings)?;
+        let fsr_bindings = [sbo_binding(0), sbo_binding(1), sbo_binding(2)];
+        let mut fsr_dsl: VkDescriptorSetLayout = 0;
+        // SAFETY: Creates 3-SBO descriptor set layout for `csFsrEasuRcasUpscale`.
+        unsafe {
+            let fsr_dsl_ci = VkDescriptorSetLayoutCreateInfo {
+                s_type: STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                binding_count: fsr_bindings.len() as u32,
+                p_bindings: fsr_bindings.as_ptr(),
+            };
+            let _ = (guard.dev_fns.create_descriptor_set_layout)(
+                guard.device,
+                addr_of!(fsr_dsl_ci),
+                null(),
+                addr_of_mut!(fsr_dsl),
+            );
+        }
 
         let skin_bind_cap = max_deform_verts.max(if interactive_slack { 32_768 } else { 1_024 })
             * size_of::<GpuBindSkinVertex>();
@@ -763,11 +798,12 @@ impl VulkanModernRasterPipeline {
             let mut desc_pool: VkDescriptorPool = 0;
             let modern_set: VkDescriptorSet;
             let ui_set: VkDescriptorSet;
+            let fsr_set: VkDescriptorSet;
 
             let pool_sizes = [
                 VkDescriptorPoolSize {
                     ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                    descriptor_count: 32,
+                    descriptor_count: 38,
                 },
                 VkDescriptorPoolSize {
                     ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -782,7 +818,7 @@ impl VulkanModernRasterPipeline {
                 s_type: STYPE_DESCRIPTOR_POOL_CREATE_INFO,
                 p_next: null(),
                 flags: 0,
-                max_sets: 4,
+                max_sets: 5,
                 pool_size_count: pool_sizes.len() as u32,
                 p_pool_sizes: pool_sizes.as_ptr(),
             };
@@ -846,13 +882,13 @@ impl VulkanModernRasterPipeline {
                 {
                     return Err(RhiError::BackendInitFailed);
                 }
-                let dsls = [shade_pso.dsl, ui_pso.dsl];
-                let mut sets = [0u64; 2];
+                let dsls = [shade_pso.dsl, ui_pso.dsl, fsr_dsl];
+                let mut sets = [0u64; 3];
                 let ds_ai = VkDescriptorSetAllocateInfo {
                     s_type: STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                     p_next: null(),
                     descriptor_pool: desc_pool,
-                    descriptor_set_count: 2,
+                    descriptor_set_count: 3,
                     p_set_layouts: dsls.as_ptr(),
                 };
                 if (guard.dev_fns.allocate_descriptor_sets)(
@@ -865,6 +901,7 @@ impl VulkanModernRasterPipeline {
                 }
                 modern_set = sets[0];
                 ui_set = sets[1];
+                fsr_set = sets[2];
             }
 
             let deform_cap_verts =
@@ -882,6 +919,7 @@ impl VulkanModernRasterPipeline {
                 modern_set,
                 ui_set,
                 skin_set: 0,
+                fsr_set,
                 uni_upload: create_persistent_upload(
                     &guard,
                     size_of::<ModernGpuUniforms>(),
@@ -914,6 +952,11 @@ impl VulkanModernRasterPipeline {
                 ui_u_upload: create_persistent_upload(
                     &guard,
                     64,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                )?,
+                fsr_uni_upload: create_persistent_upload(
+                    &guard,
+                    32,
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 )?,
                 ui_q_upload: create_persistent_upload(
@@ -1006,6 +1049,8 @@ impl VulkanModernRasterPipeline {
             final_rgba_buf,
             final_rgba_mem,
             final_rgba_size,
+            scaled_rgba_buf,
+            scaled_rgba_mem,
             readback_stage_buf,
             readback_stage_mem,
             pbr_atlas_img,
@@ -1028,6 +1073,11 @@ impl VulkanModernRasterPipeline {
             ui_bin_pso,
             ui_pso,
             skin_pso: None,
+            fsr_dsl,
+            fsr_pso: None,
+            render_scale: 1.0,
+            prev_applied_scale: 1.0,
+            fsr_sharpness: 0.25,
             skin_bind_upload,
             skin_bind_cursor: 0,
             mesh_skin_ranges: std::collections::BTreeMap::new(),
@@ -1163,7 +1213,7 @@ impl VulkanModernRasterPipeline {
             ];
 
             let sbo_bindings_idx = [0u32, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16];
-            let mut writes = Vec::with_capacity(28);
+            let mut writes = Vec::with_capacity(32);
             for (bi, &binding) in sbo_bindings_idx.iter().enumerate() {
                 writes.push(VkWriteDescriptorSet {
                     s_type: STYPE_WRITE_DESCRIPTOR_SET,
@@ -1299,6 +1349,38 @@ impl VulkanModernRasterPipeline {
                 p_texel_buffer_view: null(),
             });
 
+            let fsr_bufs = [
+                VkDescriptorBufferInfo {
+                    buffer: slot.fsr_uni_upload.buf,
+                    offset: 0,
+                    range: 32,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: self.scaled_rgba_buf,
+                    offset: 0,
+                    range: self.final_rgba_size,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: self.final_rgba_buf,
+                    offset: 0,
+                    range: self.final_rgba_size,
+                },
+            ];
+            for (bi, buf_info) in fsr_bufs.iter().enumerate() {
+                writes.push(VkWriteDescriptorSet {
+                    s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: null(),
+                    dst_set: slot.fsr_set,
+                    dst_binding: bi as u32,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: null(),
+                    p_buffer_info: addr_of!(*buf_info),
+                    p_texel_buffer_view: null(),
+                });
+            }
+
             // SAFETY: All buffer and image infos outlive the synchronous `vkUpdateDescriptorSets` call.
             unsafe {
                 (guard.dev_fns.update_descriptor_sets)(
@@ -1341,6 +1423,32 @@ impl VulkanModernRasterPipeline {
     #[must_use]
     pub const fn meshlet_count(&self) -> usize {
         self.total_packed_meshlets as usize
+    }
+
+    /// Compiles and attaches `csFsrEasuRcasUpscale` (`shaders/temporal_upscale_fsr.slang`) for
+    /// zero-reallocation dynamic sub-native 3D upsampling (`REN-M05`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if SPIR-V compilation fails.
+    pub fn enable_fsr_upscaler(&mut self, fsr_spirv: &[u8]) -> Result<(), RhiError> {
+        let bindings = [sbo_binding(0), sbo_binding(1), sbo_binding(2)];
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let pso = compile_cached_pso(&guard, fsr_spirv, "csFsrEasuRcasUpscale", &bindings)?;
+        drop(guard);
+        self.fsr_pso = Some(pso);
+        Ok(())
+    }
+
+    /// Sets the dynamic 3D render resolution scale (`0.50..=1.0`) and `RCAS` sharpness (`0.0..=1.0`)
+    /// with **zero** `vkDeviceWaitIdle` or VRAM reallocations (`REN-M05`).
+    pub fn set_render_scale(&mut self, scale: f32, sharpness: f32) {
+        self.render_scale = scale.clamp(0.50, 1.0);
+        self.fsr_sharpness = sharpness.clamp(0.0, 1.0);
+    }
+
+    #[must_use]
+    pub const fn render_scale(&self) -> f32 {
+        self.render_scale
     }
 
     #[must_use]
@@ -1958,6 +2066,7 @@ impl VulkanModernRasterPipeline {
                 (self.modern_tile_bins_buf, self.modern_tile_bins_mem),
                 (self.ui_bins_buf, self.ui_bins_mem),
                 (self.final_rgba_buf, self.final_rgba_mem),
+                (self.scaled_rgba_buf, self.scaled_rgba_mem),
                 (self.readback_stage_buf, self.readback_stage_mem),
             ] {
                 (guard.dev_fns.destroy_buffer)(guard.device, buf, null());
@@ -1998,6 +2107,12 @@ impl VulkanModernRasterPipeline {
         )?;
         (self.final_rgba_buf, self.final_rgba_mem) =
             guard.create_device_local_buffer(self.final_rgba_size, dev_rw, None, false)?;
+        (self.scaled_rgba_buf, self.scaled_rgba_mem) = guard.create_device_local_buffer(
+            self.final_rgba_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            false,
+        )?;
         (self.readback_stage_buf, self.readback_stage_mem) = guard.create_host_buffer(
             self.final_rgba_size,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -2280,13 +2395,25 @@ impl VulkanModernRasterPipeline {
             }
         }
 
+        let use_fsr = self.fsr_pso.is_some() && self.render_scale < 0.999;
+        let (render_w, render_h) = if use_fsr {
+            (
+                (((self.width as f32) * self.render_scale).round() as u32).clamp(16, self.width),
+                (((self.height as f32) * self.render_scale).round() as u32).clamp(16, self.height),
+            )
+        } else {
+            (self.width, self.height)
+        };
+        let scale_changed = (self.render_scale - self.prev_applied_scale).abs() > 1e-4;
+        self.prev_applied_scale = self.render_scale;
+
         let need_cpu_copy = frame.readback_rgba || fallback_present;
         let mut frame_uni = *frame.uniforms;
         let light_cnt = frame.lights.len().min(MAX_MODERN_LIGHTS) as u32;
         let stamp_cnt = frame.surface_stamps.len().min(MAX_MODERN_STAMPS) as u32;
         let frame_low16 = (self.frames_rendered as u32) & 0xFFFF;
-        frame_uni.counts_and_flags[0] = self.width;
-        frame_uni.counts_and_flags[1] = self.height;
+        frame_uni.counts_and_flags[0] = render_w;
+        frame_uni.counts_and_flags[1] = render_h;
         frame_uni.counts_and_flags[2] =
             (light_cnt & 0x3FF) | ((stamp_cnt & 0x3F) << 10) | (frame_low16 << 16);
         frame_uni.counts_and_flags[3] =
@@ -2298,6 +2425,7 @@ impl VulkanModernRasterPipeline {
         let dz = frame_uni.camera_eye_fov[2] - self.prev_cam_eye_fov[2];
         let cam_same_eye = (dx * dx + dy * dy + dz * dz) <= 1e-6;
         let prev_hiz_coherent = self.prev_hiz_ready
+            && !scale_changed
             && !any_dynamic_moved
             && cam_same_eye
             && (frame_uni.counts_and_flags[3] & GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET) == 0;
@@ -2382,7 +2510,19 @@ impl VulkanModernRasterPipeline {
             packed_quad_word |= 0x8000_0000;
         }
         let ui_uni_words = [self.width, self.height, packed_quad_word, g_cnt];
+        let fsr_uni_words: [u32; 8] = [
+            render_w,
+            render_h,
+            self.width,
+            self.height,
+            self.fsr_sharpness.to_bits(),
+            0,
+            0,
+            0,
+        ];
         slot.ui_u_upload.write_bytes(as_pod_bytes(&ui_uni_words));
+        slot.fsr_uni_upload
+            .write_bytes(as_pod_bytes(&fsr_uni_words));
         slot.ui_q_upload.write_bytes(frame.ui_quads_bytes);
         slot.ui_g_upload.write_bytes(frame.ui_glyphs_bytes);
 
@@ -2437,6 +2577,34 @@ impl VulkanModernRasterPipeline {
 
         // SAFETY: Records and submits the 7-kernel GPU Modern rasterizer + swapchain blit command buffer.
         let submit_status = unsafe {
+            let shade_out_bi = VkDescriptorBufferInfo {
+                buffer: if use_fsr {
+                    self.scaled_rgba_buf
+                } else {
+                    self.final_rgba_buf
+                },
+                offset: 0,
+                range: self.final_rgba_size,
+            };
+            let shade_out_write = VkWriteDescriptorSet {
+                s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                p_next: null(),
+                dst_set: slot.modern_set,
+                dst_binding: 12,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: null(),
+                p_buffer_info: addr_of!(shade_out_bi),
+                p_texel_buffer_view: null(),
+            };
+            (guard.dev_fns.update_descriptor_sets)(
+                guard.device,
+                1,
+                addr_of!(shade_out_write),
+                0,
+                null(),
+            );
             let _ = (guard.dev_fns.reset_command_pool)(guard.device, slot.cmd_pool, 0);
             let begin = VkCommandBufferBeginInfo {
                 s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -2543,8 +2711,8 @@ impl VulkanModernRasterPipeline {
                 }
             }
 
-            let tiles_x = self.width.div_ceil(16);
-            let tiles_y = self.height.div_ceil(16);
+            let tiles_x = render_w.div_ceil(16);
+            let tiles_y = render_h.div_ceil(16);
             let num_tiles = tiles_x * tiles_y;
 
             // Pass 0: Clear `16x16` per-tile triangle bin & `Hi-Z` occlusion counters (`O(tiles)`)
@@ -2636,8 +2804,8 @@ impl VulkanModernRasterPipeline {
                 VK_PIPELINE_BIND_POINT_COMPUTE,
                 self.hiz_pso.pipeline,
             );
-            let hiz_gx = (self.width.max(2) >> 1).div_ceil(8);
-            let hiz_gy = (self.height.max(2) >> 1).div_ceil(8);
+            let hiz_gx = (render_w.max(2) >> 1).div_ceil(8);
+            let hiz_gy = (render_h.max(2) >> 1).div_ceil(8);
             (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, hiz_gx, hiz_gy, 1);
             if slot.query_pool != 0 {
                 (guard.dev_fns.cmd_write_timestamp)(
@@ -2656,10 +2824,47 @@ impl VulkanModernRasterPipeline {
             );
             (guard.dev_fns.cmd_dispatch)(
                 slot.cmd_buf,
-                self.width.div_ceil(8),
-                self.height.div_ceil(8),
+                render_w.div_ceil(8),
+                render_h.div_ceil(8),
                 1,
             );
+            if use_fsr {
+                if let Some(ref fsr_pso) = self.fsr_pso {
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(rw_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        fsr_pso.pipeline,
+                    );
+                    (guard.dev_fns.cmd_bind_descriptor_sets)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        fsr_pso.pipe_layout,
+                        0,
+                        1,
+                        addr_of!(slot.fsr_set),
+                        0,
+                        null(),
+                    );
+                    (guard.dev_fns.cmd_dispatch)(
+                        slot.cmd_buf,
+                        self.width.div_ceil(8),
+                        self.height.div_ceil(8),
+                        1,
+                    );
+                }
+            }
             if slot.query_pool != 0 {
                 (guard.dev_fns.cmd_write_timestamp)(
                     slot.cmd_buf,
@@ -3031,6 +3236,7 @@ impl Drop for VulkanModernRasterPipeline {
                     Some(&slot.lights_upload),
                     Some(&slot.stamps_upload),
                     Some(&slot.ui_u_upload),
+                    Some(&slot.fsr_uni_upload),
                     Some(&slot.ui_q_upload),
                     Some(&slot.ui_g_upload),
                     Some(&slot.overlay_upload),
@@ -3066,18 +3272,32 @@ impl Drop for VulkanModernRasterPipeline {
                 (guard.dev_fns.free_memory)(guard.device, up.mem, null());
             }
 
-            if let Some(ref sp) = self.skin_pso {
-                if sp.pipeline != 0 {
-                    (guard.dev_fns.destroy_pipeline)(guard.device, sp.pipeline, null());
+            if self.fsr_dsl != 0 {
+                (guard.dev_fns.destroy_descriptor_set_layout)(guard.device, self.fsr_dsl, null());
+            }
+            for opt_pso in [self.skin_pso.as_ref(), self.fsr_pso.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if opt_pso.pipeline != 0 {
+                    (guard.dev_fns.destroy_pipeline)(guard.device, opt_pso.pipeline, null());
                 }
-                if sp.pipe_layout != 0 {
-                    (guard.dev_fns.destroy_pipeline_layout)(guard.device, sp.pipe_layout, null());
+                if opt_pso.pipe_layout != 0 {
+                    (guard.dev_fns.destroy_pipeline_layout)(
+                        guard.device,
+                        opt_pso.pipe_layout,
+                        null(),
+                    );
                 }
-                if sp.dsl != 0 {
-                    (guard.dev_fns.destroy_descriptor_set_layout)(guard.device, sp.dsl, null());
+                if opt_pso.dsl != 0 {
+                    (guard.dev_fns.destroy_descriptor_set_layout)(
+                        guard.device,
+                        opt_pso.dsl,
+                        null(),
+                    );
                 }
-                if sp.shader_mod != 0 {
-                    (guard.dev_fns.destroy_shader_module)(guard.device, sp.shader_mod, null());
+                if opt_pso.shader_mod != 0 {
+                    (guard.dev_fns.destroy_shader_module)(guard.device, opt_pso.shader_mod, null());
                 }
             }
 
@@ -3149,6 +3369,7 @@ impl Drop for VulkanModernRasterPipeline {
                 (self.modern_tile_bins_buf, self.modern_tile_bins_mem),
                 (self.ui_bins_buf, self.ui_bins_mem),
                 (self.final_rgba_buf, self.final_rgba_mem),
+                (self.scaled_rgba_buf, self.scaled_rgba_mem),
                 (self.readback_stage_buf, self.readback_stage_mem),
             ] {
                 if buf != 0 {

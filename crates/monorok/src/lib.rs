@@ -638,6 +638,23 @@ impl EngineContext {
         self.assets.clear_vfx_emitters();
     }
 
+    /// Sets the dynamic 3D internal resolution scale (`0.50..=1.0`, default `1.0`) upsampled via
+    /// GPU `FSR 1.0 EASU + RCAS` before crisp native-resolution `UI`/`Sprites`/`MSDF` compositing.
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.assets.set_render_scale(scale);
+    }
+
+    /// Returns the active 3D internal resolution scale (`0.50..=1.0`).
+    #[must_use]
+    pub const fn render_scale(&self) -> f32 {
+        self.assets.render_scale()
+    }
+
+    /// Sets the `FSR RCAS` contrast-adaptive sharpening strength (`0.0..=1.0`, default `0.25`).
+    pub fn set_fsr_sharpness(&mut self, sharpness: f32) {
+        self.assets.set_fsr_sharpness(sharpness);
+    }
+
     /// Spawns a dynamic omnidirectional [`PointLight`] entity consumed by GPU `ReSTIR DI` & volumetrics (`REN-003`, `REN-M04`).
     pub fn spawn_point_light(&mut self, position: Vec3, light: PointLight) -> Entity {
         let entity = self.world.spawn();
@@ -1794,7 +1811,7 @@ impl Engine {
                     (320, 180)
                 };
                 let want_shot = pending_shot.is_some();
-                match session.render_dx12_aaaa(
+                let dx12_out = session.render_dx12_aaaa(
                     d12_cache,
                     d12,
                     rw,
@@ -1803,7 +1820,9 @@ impl Engine {
                     elapsed_sec,
                     visible,
                     !visible || want_shot,
-                ) {
+                );
+                session.set_gpu_timings(d12_cache.last_gpu_timings());
+                match dx12_out {
                     runtime_store::AaaaFrameOutcome::PresentedZeroCopy => true,
                     runtime_store::AaaaFrameOutcome::ReadbackRgba(rgba) => {
                         #[cfg(feature = "assets")]
@@ -1923,7 +1942,11 @@ trait WindowedHostSession {
     fn quit_requested(&self) -> bool;
     fn hot_reload_dirs(&self) -> Vec<std::path::PathBuf>;
     fn deliver_hot_reload_events(&mut self, events: &[FileChangeEvent]);
-    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    #[cfg(all(
+        any(feature = "backend-vulkan", feature = "backend-dx12"),
+        feature = "shaders",
+        target_os = "windows"
+    ))]
     fn set_gpu_timings(&mut self, _timings: GpuFrameTimings) {}
     #[allow(clippy::too_many_arguments)]
     fn step_frame(
@@ -2002,7 +2025,11 @@ impl WindowedHostSession for GameHostSession<'_> {
         }
     }
 
-    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    #[cfg(all(
+        any(feature = "backend-vulkan", feature = "backend-dx12"),
+        feature = "shaders",
+        target_os = "windows"
+    ))]
     fn set_gpu_timings(&mut self, timings: GpuFrameTimings) {
         self.ctx.live_overlay.set_gpu_timings(timings);
     }
@@ -2278,7 +2305,11 @@ impl WindowedHostSession for AppHostSession<'_> {
         }
     }
 
-    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    #[cfg(all(
+        any(feature = "backend-vulkan", feature = "backend-dx12"),
+        feature = "shaders",
+        target_os = "windows"
+    ))]
     fn set_gpu_timings(&mut self, timings: GpuFrameTimings) {
         self.overlay.set_gpu_timings(timings);
     }
