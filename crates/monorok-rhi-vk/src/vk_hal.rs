@@ -10,7 +10,7 @@
 
 use monorok_rhi::{DeviceCapabilities, RhiError, SurfaceDesc};
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) mod imp {
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::mem::{size_of, transmute_copy, zeroed};
@@ -79,6 +79,19 @@ pub(crate) mod imp {
     pub(crate) const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x0000_0002;
     pub(crate) const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x0000_0004;
     pub(crate) const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
+    pub(crate) const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
+    pub(crate) const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
+    pub(crate) const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50;
+    pub(crate) const VK_FORMAT_BC1_RGBA_UNORM_BLOCK: u32 = 133;
+    pub(crate) const VK_FORMAT_BC1_RGBA_SRGB_BLOCK: u32 = 134;
+    pub(crate) const VK_FORMAT_BC2_UNORM_BLOCK: u32 = 135;
+    pub(crate) const VK_FORMAT_BC2_SRGB_BLOCK: u32 = 136;
+    pub(crate) const VK_FORMAT_BC3_UNORM_BLOCK: u32 = 137;
+    pub(crate) const VK_FORMAT_BC3_SRGB_BLOCK: u32 = 138;
+    pub(crate) const VK_FORMAT_BC4_UNORM_BLOCK: u32 = 139;
+    pub(crate) const VK_FORMAT_BC5_UNORM_BLOCK: u32 = 141;
+    pub(crate) const VK_FORMAT_BC7_UNORM_BLOCK: u32 = 145;
+    pub(crate) const VK_FORMAT_BC7_SRGB_BLOCK: u32 = 146;
     pub(crate) const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
     pub(crate) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
     pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
@@ -130,8 +143,13 @@ pub(crate) mod imp {
     pub(crate) const STYPE_MEMORY_BARRIER: u32 = 46;
     const STYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1_000_001_000;
     pub(crate) const STYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
+    #[cfg(target_os = "linux")]
+    const STYPE_XLIB_SURFACE_CREATE_INFO_KHR: u32 = 1_000_004_000;
+    #[cfg(target_os = "windows")]
     const STYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1_000_009_000;
+    const STYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
     const STYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: u32 = 1_000_150_013;
+    const STYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: u32 = 1_000_161_001;
     const STYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: u32 = 1_000_207_000;
     const STYPE_SEMAPHORE_TYPE_CREATE_INFO: u32 = 1_000_207_002;
     pub(crate) const STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: u32 = 1_000_207_003;
@@ -140,11 +158,76 @@ pub(crate) mod imp {
     const STYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT: u32 = 1_000_328_000;
     const STYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: u32 = 1_000_348_013;
 
+    #[cfg(target_os = "windows")]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LoadLibraryW(lp_lib_file_name: *const u16) -> Hmodule;
         fn FreeLibrary(h_lib_module: Hmodule) -> i32;
         fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const c_char) -> *mut c_void;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> i32;
+    }
+
+    fn open_vulkan_library() -> Hmodule {
+        #[cfg(target_os = "windows")]
+        {
+            let dll_wide: Vec<u16> = "vulkan-1.dll\0".encode_utf16().collect();
+            // SAFETY: `dll_wide` is NUL-terminated UTF-16.
+            unsafe { LoadLibraryW(dll_wide.as_ptr()) }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            const RTLD_NOW: i32 = 2;
+            // SAFETY: Loads `libvulkan.so.1` (or `libvulkan.so`) dynamically on Linux.
+            unsafe {
+                let h = dlopen(c"libvulkan.so.1".as_ptr(), RTLD_NOW);
+                let h = if h.is_null() {
+                    dlopen(c"libvulkan.so".as_ptr(), RTLD_NOW)
+                } else {
+                    h
+                };
+                h as isize
+            }
+        }
+    }
+
+    fn lookup_vulkan_entry(module: Hmodule) -> *mut c_void {
+        #[cfg(target_os = "windows")]
+        {
+            // SAFETY: Queries `vkGetInstanceProcAddr` from loaded `vulkan-1.dll`.
+            unsafe { GetProcAddress(module, c"vkGetInstanceProcAddr".as_ptr()) }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: Queries `vkGetInstanceProcAddr` from loaded `libvulkan.so.1`.
+            unsafe { dlsym(module as *mut c_void, c"vkGetInstanceProcAddr".as_ptr()) }
+        }
+    }
+
+    fn close_vulkan_library(module: Hmodule) {
+        if module == 0 {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // SAFETY: Frees valid `vulkan-1.dll` module handle.
+            unsafe {
+                let _ = FreeLibrary(module);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: Closes valid `libvulkan.so.1` `dlopen` handle.
+            unsafe {
+                let _ = dlclose(module as *mut c_void);
+            }
+        }
     }
 
     type FnGetInstanceProcAddr =
@@ -273,6 +356,20 @@ pub(crate) mod imp {
         s_type: u32,
         p_next: *mut c_void,
         timeline_semaphore: u32,
+    }
+
+    #[repr(C)]
+    struct VkPhysicalDeviceDescriptorIndexingFeatures {
+        s_type: u32,
+        p_next: *mut c_void,
+        flags: [u32; 20],
+    }
+
+    #[repr(C)]
+    struct VkPhysicalDeviceFeatures2 {
+        s_type: u32,
+        p_next: *mut c_void,
+        features: [u32; 55],
     }
 
     #[repr(C)]
@@ -632,6 +729,7 @@ pub(crate) mod imp {
         pub(crate) p_texel_buffer_view: *const c_void,
     }
 
+    #[cfg(target_os = "windows")]
     #[repr(C)]
     struct VkWin32SurfaceCreateInfoKHR {
         s_type: u32,
@@ -639,6 +737,16 @@ pub(crate) mod imp {
         flags: u32,
         hinstance: usize,
         hwnd: usize,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct VkXlibSurfaceCreateInfoKHR {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: u32,
+        dpy: usize,
+        window: usize,
     }
 
     #[repr(C)]
@@ -751,6 +859,8 @@ pub(crate) mod imp {
             unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceHeader),
         get_physical_device_features:
             Option<unsafe extern "system" fn(VkPhysicalDevice, *mut [u32; 55])>,
+        get_physical_device_features2:
+            Option<unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2)>,
         get_physical_device_memory_properties:
             unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties),
         get_physical_device_queue_family_properties:
@@ -768,10 +878,20 @@ pub(crate) mod imp {
             *mut VkDevice,
         ) -> VkResult,
         pub(crate) get_device_proc_addr: FnGetDeviceProcAddr,
+        #[cfg(target_os = "windows")]
         create_win32_surface_khr: Option<
             unsafe extern "system" fn(
                 VkInstance,
                 *const VkWin32SurfaceCreateInfoKHR,
+                *const c_void,
+                *mut VkSurfaceKHR,
+            ) -> VkResult,
+        >,
+        #[cfg(target_os = "linux")]
+        create_xlib_surface_khr: Option<
+            unsafe extern "system" fn(
+                VkInstance,
+                *const VkXlibSurfaceCreateInfoKHR,
                 *const c_void,
                 *mut VkSurfaceKHR,
             ) -> VkResult,
@@ -1093,6 +1213,7 @@ pub(crate) mod imp {
         pub(crate) present_stage_cap: usize,
     }
 
+    #[allow(clippy::struct_excessive_bools)]
     pub(crate) struct VulkanHardwareRuntime {
         module: Hmodule,
         instance: VkInstance,
@@ -1111,6 +1232,8 @@ pub(crate) mod imp {
         pub(crate) dev_fns: VkDeviceFns,
         pub(crate) hw_rt_enabled: bool,
         pub(crate) sampler_anisotropy: bool,
+        pub(crate) texture_compression_bc: bool,
+        pub(crate) nonuniform_sampled_indexing: bool,
         pub(crate) adapter_name: String,
         pub(crate) vendor_id: u32,
         pub(crate) device_id: u32,
@@ -1176,20 +1299,14 @@ pub(crate) mod imp {
                 *mut VkInstance,
             ) -> VkResult;
 
-            let dll_wide: Vec<u16> = "vulkan-1.dll\0".encode_utf16().collect();
-            // SAFETY: `dll_wide` is NUL-terminated UTF-16.
-            let module = unsafe { LoadLibraryW(dll_wide.as_ptr()) };
+            let module = open_vulkan_library();
             if module == 0 {
                 return None;
             }
 
-            // SAFETY: Static NUL-terminated symbol queried on loaded `vulkan-1.dll`.
-            let gipa_ptr = unsafe { GetProcAddress(module, c"vkGetInstanceProcAddr".as_ptr()) };
+            let gipa_ptr = lookup_vulkan_entry(module);
             if gipa_ptr.is_null() {
-                // SAFETY: Frees loaded `vulkan-1.dll` when entry symbol is missing.
-                unsafe {
-                    let _ = FreeLibrary(module);
-                }
+                close_vulkan_library(module);
                 return None;
             }
             // SAFETY: `vkGetInstanceProcAddr` matches `FnGetInstanceProcAddr`.
@@ -1201,7 +1318,7 @@ pub(crate) mod imp {
                 let Some(f1) =
                     load_inst_fn::<FnEnumLayers>(gipa, 0, c"vkEnumerateInstanceLayerProperties")
                 else {
-                    let _ = FreeLibrary(module);
+                    close_vulkan_library(module);
                     return None;
                 };
                 let Some(f2) = load_inst_fn::<FnEnumInstExts>(
@@ -1209,11 +1326,11 @@ pub(crate) mod imp {
                     0,
                     c"vkEnumerateInstanceExtensionProperties",
                 ) else {
-                    let _ = FreeLibrary(module);
+                    close_vulkan_library(module);
                     return None;
                 };
                 let Some(f3) = load_inst_fn::<FnCreateInst>(gipa, 0, c"vkCreateInstance") else {
-                    let _ = FreeLibrary(module);
+                    close_vulkan_library(module);
                     return None;
                 };
                 (f1, f2, f3)
@@ -1252,18 +1369,29 @@ pub(crate) mod imp {
                     let _ = enum_inst_exts(null(), addr_of_mut!(ext_count), inst_exts.as_mut_ptr());
                 }
             }
-            let has_win32_surface = inst_exts
-                .iter()
-                .any(|e| cstr_from_bytes(&e.extension_name) == "VK_KHR_win32_surface");
+            let has_win32_surface = cfg!(target_os = "windows")
+                && inst_exts
+                    .iter()
+                    .any(|e| cstr_from_bytes(&e.extension_name) == "VK_KHR_win32_surface");
+            let has_xlib_surface = cfg!(target_os = "linux")
+                && inst_exts
+                    .iter()
+                    .any(|e| cstr_from_bytes(&e.extension_name) == "VK_KHR_xlib_surface");
+            let has_any_surface = has_win32_surface || has_xlib_surface;
 
             let mut enabled_layers: Vec<*const c_char> = Vec::new();
             if has_khronos_validation {
                 enabled_layers.push(c"VK_LAYER_KHRONOS_validation".as_ptr());
             }
             let mut enabled_inst_exts: Vec<*const c_char> = Vec::new();
-            if has_win32_surface {
+            if has_any_surface {
                 enabled_inst_exts.push(c"VK_KHR_surface".as_ptr());
+            }
+            if has_win32_surface {
                 enabled_inst_exts.push(c"VK_KHR_win32_surface".as_ptr());
+            }
+            if has_xlib_surface {
+                enabled_inst_exts.push(c"VK_KHR_xlib_surface".as_ptr());
             }
 
             let app_info = VkApplicationInfo {
@@ -1300,20 +1428,22 @@ pub(crate) mod imp {
                 != VK_SUCCESS
                 || instance == 0
             {
-                // SAFETY: Frees `vulkan-1.dll` on failure.
-                unsafe {
-                    let _ = FreeLibrary(module);
-                }
+                close_vulkan_library(module);
                 return None;
             }
 
             // SAFETY: `instance` was just created by `vkCreateInstance`.
-            let inst_fns = unsafe { Self::load_instance_fns(gipa, instance, has_win32_surface) };
+            let inst_fns = unsafe {
+                Self::load_instance_fns(
+                    gipa,
+                    instance,
+                    has_any_surface,
+                    has_win32_surface,
+                    has_xlib_surface,
+                )
+            };
             let Some(inst_fns) = inst_fns else {
-                // SAFETY: Frees `vulkan-1.dll` if instance table fails to resolve.
-                unsafe {
-                    let _ = FreeLibrary(module);
-                }
+                close_vulkan_library(module);
                 return None;
             };
 
@@ -1323,8 +1453,11 @@ pub(crate) mod imp {
         unsafe fn load_instance_fns(
             gipa: FnGetInstanceProcAddr,
             inst: VkInstance,
+            has_any_surface: bool,
             has_win32_surface: bool,
+            has_xlib_surface: bool,
         ) -> Option<VkInstanceFns> {
+            let _ = (has_win32_surface, has_xlib_surface);
             // SAFETY: Loads standard Vulkan 1.0–1.3 instance-level function pointers.
             unsafe {
                 Some(VkInstanceFns {
@@ -1344,6 +1477,11 @@ pub(crate) mod imp {
                         inst,
                         c"vkGetPhysicalDeviceFeatures",
                     ),
+                    get_physical_device_features2: load_inst_fn(
+                        gipa,
+                        inst,
+                        c"vkGetPhysicalDeviceFeatures2",
+                    ),
                     get_physical_device_memory_properties: load_inst_fn(
                         gipa,
                         inst,
@@ -1361,24 +1499,29 @@ pub(crate) mod imp {
                     )?,
                     create_device: load_inst_fn(gipa, inst, c"vkCreateDevice")?,
                     get_device_proc_addr: load_inst_fn(gipa, inst, c"vkGetDeviceProcAddr")?,
+                    #[cfg(target_os = "windows")]
                     create_win32_surface_khr: has_win32_surface
                         .then(|| load_inst_fn(gipa, inst, c"vkCreateWin32SurfaceKHR"))
                         .flatten(),
-                    destroy_surface_khr: has_win32_surface
+                    #[cfg(target_os = "linux")]
+                    create_xlib_surface_khr: has_xlib_surface
+                        .then(|| load_inst_fn(gipa, inst, c"vkCreateXlibSurfaceKHR"))
+                        .flatten(),
+                    destroy_surface_khr: has_any_surface
                         .then(|| load_inst_fn(gipa, inst, c"vkDestroySurfaceKHR"))
                         .flatten(),
-                    get_surface_support_khr: has_win32_surface
+                    get_surface_support_khr: has_any_surface
                         .then(|| load_inst_fn(gipa, inst, c"vkGetPhysicalDeviceSurfaceSupportKHR"))
                         .flatten(),
-                    get_surface_capabilities_khr: has_win32_surface
+                    get_surface_capabilities_khr: has_any_surface
                         .then(|| {
                             load_inst_fn(gipa, inst, c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
                         })
                         .flatten(),
-                    get_surface_formats_khr: has_win32_surface
+                    get_surface_formats_khr: has_any_surface
                         .then(|| load_inst_fn(gipa, inst, c"vkGetPhysicalDeviceSurfaceFormatsKHR"))
                         .flatten(),
-                    get_surface_present_modes_khr: has_win32_surface
+                    get_surface_present_modes_khr: has_any_surface
                         .then(|| {
                             load_inst_fn(gipa, inst, c"vkGetPhysicalDeviceSurfacePresentModesKHR")
                         })
@@ -1401,11 +1544,11 @@ pub(crate) mod imp {
             } != VK_SUCCESS
                 || gpu_count == 0
             {
-                // SAFETY: Cleans up `instance` and `module`.
+                // SAFETY: Cleans up `instance` and unloads Vulkan library.
                 unsafe {
                     (inst_fns.destroy_instance)(instance, null());
-                    let _ = FreeLibrary(module);
                 }
+                close_vulkan_library(module);
                 return None;
             }
 
@@ -1576,9 +1719,45 @@ pub(crate) mod imp {
                 buffer_device_address_capture_replay: 0,
                 buffer_device_address_multi_device: 0,
             };
+            let mut queried_desc_indexing = VkPhysicalDeviceDescriptorIndexingFeatures {
+                s_type: STYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
+                p_next: null_mut(),
+                flags: [0; 20],
+            };
+            if let Some(get_feats2) = inst_fns.get_physical_device_features2 {
+                let mut f2 = VkPhysicalDeviceFeatures2 {
+                    s_type: STYPE_PHYSICAL_DEVICE_FEATURES_2,
+                    p_next: addr_of_mut!(queried_desc_indexing).cast::<c_void>(),
+                    features: [0; 55],
+                };
+                // SAFETY: Queries Vulkan 1.2+ descriptor indexing support (`shaderSampledImageArrayNonUniformIndexing`).
+                unsafe {
+                    get_feats2(chosen_gpu, addr_of_mut!(f2));
+                }
+            }
+            let nonuniform_sampled_indexing = queried_desc_indexing.flags[4] != 0;
+            let mut enabled_desc_indexing = VkPhysicalDeviceDescriptorIndexingFeatures {
+                s_type: STYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
+                p_next: if has_hw_rt {
+                    addr_of_mut!(bda_features).cast::<c_void>()
+                } else if has_mesh_shader {
+                    addr_of_mut!(mesh_features).cast::<c_void>()
+                } else {
+                    null_mut()
+                },
+                flags: [0; 20],
+            };
+            if nonuniform_sampled_indexing {
+                enabled_desc_indexing.flags[4] = 1;
+            }
+            if queried_desc_indexing.flags[19] != 0 {
+                enabled_desc_indexing.flags[19] = 1;
+            }
             let timeline_features = VkPhysicalDeviceTimelineSemaphoreFeatures {
                 s_type: STYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
-                p_next: if has_hw_rt {
+                p_next: if nonuniform_sampled_indexing {
+                    addr_of_mut!(enabled_desc_indexing).cast::<c_void>()
+                } else if has_hw_rt {
                     addr_of_mut!(bda_features).cast::<c_void>()
                 } else if has_mesh_shader {
                     addr_of_mut!(mesh_features).cast::<c_void>()
@@ -1608,12 +1787,23 @@ pub(crate) mod imp {
                     get_feats(chosen_gpu, addr_of_mut!(supported_features));
                 }
             }
-            // Index `19` in `VkPhysicalDeviceFeatures` is `samplerAnisotropy`.
+            // Indices in `VkPhysicalDeviceFeatures`:
+            // `19` = `samplerAnisotropy`, `22` = `textureCompressionBC`, `34` = `shaderSampledImageArrayDynamicIndexing`.
             let sampler_anisotropy = supported_features[19] != 0;
+            let texture_compression_bc = supported_features[22] != 0;
+            let dynamic_sampled_indexing = supported_features[34] != 0;
             let mut enabled_features = [0u32; 55];
             if sampler_anisotropy {
                 enabled_features[19] = 1;
             }
+            if texture_compression_bc {
+                enabled_features[22] = 1;
+            }
+            if dynamic_sampled_indexing {
+                enabled_features[34] = 1;
+            }
+            let any_core_feature =
+                sampler_anisotropy || texture_compression_bc || dynamic_sampled_indexing;
 
             let dev_ci = VkDeviceCreateInfo {
                 s_type: STYPE_DEVICE_CREATE_INFO,
@@ -1629,7 +1819,7 @@ pub(crate) mod imp {
                 } else {
                     enabled_dev_exts.as_ptr()
                 },
-                p_enabled_features: if sampler_anisotropy {
+                p_enabled_features: if any_core_feature {
                     addr_of!(enabled_features).cast::<c_void>()
                 } else {
                     null()
@@ -1643,11 +1833,11 @@ pub(crate) mod imp {
             } != VK_SUCCESS
                 || device == 0
             {
-                // SAFETY: Destroys `instance` and unloads `vulkan-1.dll`.
+                // SAFETY: Destroys `instance` and unloads Vulkan library.
                 unsafe {
                     (inst_fns.destroy_instance)(instance, null());
-                    let _ = FreeLibrary(module);
                 }
+                close_vulkan_library(module);
                 return None;
             }
 
@@ -1661,11 +1851,11 @@ pub(crate) mod imp {
                 )
             };
             let Some(dev_fns) = dev_fns else {
-                // SAFETY: Cleans up `instance` and `module`.
+                // SAFETY: Cleans up `instance` and Vulkan library.
                 unsafe {
                     (inst_fns.destroy_instance)(instance, null());
-                    let _ = FreeLibrary(module);
                 }
+                close_vulkan_library(module);
                 return None;
             };
 
@@ -1701,8 +1891,8 @@ pub(crate) mod imp {
                 unsafe {
                     (dev_fns.destroy_device)(device, null());
                     (inst_fns.destroy_instance)(instance, null());
-                    let _ = FreeLibrary(module);
                 }
+                close_vulkan_library(module);
                 return None;
             }
 
@@ -1780,6 +1970,8 @@ pub(crate) mod imp {
                 dev_fns,
                 hw_rt_enabled: has_hw_rt,
                 sampler_anisotropy,
+                texture_compression_bc,
+                nonuniform_sampled_indexing,
                 adapter_name,
                 vendor_id: chosen_props.vendor_id,
                 device_id: chosen_props.device_id,
@@ -2320,15 +2512,16 @@ pub(crate) mod imp {
         #[allow(clippy::too_many_lines)]
         pub(crate) fn attach_surface(&mut self, desc: &SurfaceDesc) -> Result<(), RhiError> {
             self.destroy_swapchain_state();
+            if desc.hwnd <= 1 || (cfg!(target_os = "linux") && desc.hinstance == 0) {
+                return Err(RhiError::BackendInitFailed);
+            }
             let (
-                Some(create_surf),
                 Some(get_support),
                 Some(get_caps),
                 Some(get_formats),
                 Some(create_sc),
                 Some(get_images),
             ) = (
-                self.inst_fns.create_win32_surface_khr,
                 self.inst_fns.get_surface_support_khr,
                 self.inst_fns.get_surface_capabilities_khr,
                 self.inst_fns.get_surface_formats_khr,
@@ -2339,26 +2532,58 @@ pub(crate) mod imp {
                 return Err(RhiError::BackendInitFailed);
             };
 
-            let surf_ci = VkWin32SurfaceCreateInfoKHR {
-                s_type: STYPE_WIN32_SURFACE_CREATE_INFO_KHR,
-                p_next: null(),
-                flags: 0,
-                hinstance: desc.hinstance,
-                hwnd: desc.hwnd,
-            };
             let mut surface: VkSurfaceKHR = 0;
-            // SAFETY: `desc.hwnd` and `desc.hinstance` identify a live Win32 window.
-            if unsafe {
-                create_surf(
-                    self.instance,
-                    addr_of!(surf_ci),
-                    null(),
-                    addr_of_mut!(surface),
-                )
-            } != VK_SUCCESS
-                || surface == 0
+            #[cfg(target_os = "windows")]
             {
-                return Err(RhiError::BackendInitFailed);
+                let Some(create_surf) = self.inst_fns.create_win32_surface_khr else {
+                    return Err(RhiError::BackendInitFailed);
+                };
+                let surf_ci = VkWin32SurfaceCreateInfoKHR {
+                    s_type: STYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+                    p_next: null(),
+                    flags: 0,
+                    hinstance: desc.hinstance,
+                    hwnd: desc.hwnd,
+                };
+                // SAFETY: `desc.hwnd` and `desc.hinstance` identify a live Win32 window.
+                if unsafe {
+                    create_surf(
+                        self.instance,
+                        addr_of!(surf_ci),
+                        null(),
+                        addr_of_mut!(surface),
+                    )
+                } != VK_SUCCESS
+                    || surface == 0
+                {
+                    return Err(RhiError::BackendInitFailed);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let Some(create_surf) = self.inst_fns.create_xlib_surface_khr else {
+                    return Err(RhiError::BackendInitFailed);
+                };
+                let surf_ci = VkXlibSurfaceCreateInfoKHR {
+                    s_type: STYPE_XLIB_SURFACE_CREATE_INFO_KHR,
+                    p_next: null(),
+                    flags: 0,
+                    dpy: desc.hinstance,
+                    window: desc.hwnd,
+                };
+                // SAFETY: `desc.hinstance` (`Display*`) and `desc.hwnd` (`Window`) identify a live X11 window.
+                if unsafe {
+                    create_surf(
+                        self.instance,
+                        addr_of!(surf_ci),
+                        null(),
+                        addr_of_mut!(surface),
+                    )
+                } != VK_SUCCESS
+                    || surface == 0
+                {
+                    return Err(RhiError::BackendInitFailed);
+                }
             }
 
             let mut supported = 0u32;
@@ -3244,18 +3469,17 @@ pub(crate) mod imp {
                 if self.instance != 0 {
                     (self.inst_fns.destroy_instance)(self.instance, null());
                 }
-                if self.module != 0 {
-                    let _ = FreeLibrary(self.module);
-                }
             }
+            close_vulkan_library(self.module);
         }
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod imp {
     use super::{DeviceCapabilities, RhiError, SurfaceDesc};
 
+    #[allow(clippy::struct_excessive_bools)]
     pub(crate) struct VulkanHardwareRuntime {
         pub(crate) adapter_name: String,
         pub(crate) vendor_id: u32,

@@ -4,7 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use monorok_core::{ArtStyleMode, DisplayTonemap, WeatherMode};
+use monorok_core::{
+    ArtStyleMode, CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip,
+    DisplayTonemap, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
+    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, WeatherMode,
+};
 use monorok_math::Vec3;
 
 /// Complete AAAA camera, sunlight, physical volumetric atmosphere, live GPU weather, and cinematic
@@ -51,6 +55,7 @@ pub struct SceneEnvironment {
     pub clouds_color: Vec3,
     pub clouds_alpha: f32,
     pub clouds_offset: [f32; 2],
+    pub wind_velocity: [f32; 2],
     pub ppe_color_base: Vec3,
     pub ppe_gray: f32,
     pub ppe_color_gray: Vec3,
@@ -102,6 +107,7 @@ impl Default for SceneEnvironment {
             clouds_color: Vec3::ONE,
             clouds_alpha: 0.0,
             clouds_offset: [0.0, 0.0],
+            wind_velocity: [0.0, 0.0],
             ppe_color_base: Vec3::splat(0.5),
             ppe_gray: 0.0,
             ppe_color_gray: Vec3::splat(1.0 / 3.0),
@@ -896,6 +902,37 @@ impl RuntimeMaterialDesc {
             ..Self::default()
         }
     }
+
+    /// Creates a soft multiplicative surface decal material (`particle_blend_mode = 4`, e.g. scorch marks, soot, bullet craters).
+    #[must_use]
+    pub fn decal_multiply(albedo_texture: Option<u32>, tint: [f32; 4]) -> Self {
+        Self {
+            base_color: tint,
+            emissive: [1.0, 0.0, 0.0],
+            metallic: 0.0,
+            roughness: 0.95,
+            alpha_cutoff: 0.0,
+            albedo_texture,
+            particle_blend_mode: 4,
+            ..Self::default()
+        }
+    }
+
+    /// Creates a soft alpha-blended surface decal material lit by primary surface irradiance
+    /// (`particle_blend_mode = 5`, with wet specular highlights when `roughness < 0.35`, e.g. fresh blood splatters).
+    #[must_use]
+    pub fn decal_lit_alpha(albedo_texture: Option<u32>, tint: [f32; 4], roughness: f32) -> Self {
+        Self {
+            base_color: tint,
+            emissive: [1.0, 0.0, 0.0],
+            metallic: 0.0,
+            roughness: roughness.clamp(0.04, 1.0),
+            alpha_cutoff: 0.0,
+            albedo_texture,
+            particle_blend_mode: 5,
+            ..Self::default()
+        }
+    }
 }
 
 /// Decoded `RGBA8` texture retained in [`EngineAssetStore`] for high-res GPU PBR & sprite atlas packing.
@@ -1276,11 +1313,16 @@ pub struct EngineAssetStore {
     textures: Vec<RuntimeTextureAsset>,
     ui_textures: Vec<RuntimeTextureAsset>,
     hires_3d_textures: Vec<RuntimeTextureAsset>,
+    compressed_textures: Vec<CompressedTextureAsset>,
     sky_cubemap_strips: [Option<RuntimeTextureAsset>; 2],
     sky_clouds_texture: Option<RuntimeTextureAsset>,
     surface_stamps: Vec<SurfaceInteractionStamp>,
     overlay_layer: Option<OverlayLayerDesc>,
     gpu_skin_streams: BTreeMap<u32, GpuSkinStreamData>,
+    xray_particle_dispatches: Vec<GpuXrayParticleDispatch>,
+    xray_particle_status: Vec<u32>,
+    xray_particle_status_epoch: u64,
+    xray_particles_gpu_supported: bool,
     active_terrain: Option<RuntimeTerrainDesc>,
     foliage_layers: Vec<(RuntimeFoliageLayerDesc, Vec<FoliageBladeSeed>)>,
     vfx_emitters: Vec<RuntimeVfxEmitterState>,
@@ -1302,6 +1344,7 @@ pub struct EngineAssetStore {
     dirty_textures: Vec<u32>,
     dirty_ui_textures: Vec<u32>,
     dirty_hires_3d_textures: Vec<u32>,
+    dirty_compressed_textures: Vec<u32>,
     sky_cubemap_dirty: [bool; 2],
     sky_clouds_dirty: bool,
     materials_dirty: bool,
@@ -1340,11 +1383,16 @@ impl Default for EngineAssetStore {
             textures: Vec::new(),
             ui_textures: Vec::new(),
             hires_3d_textures: Vec::new(),
+            compressed_textures: Vec::new(),
             sky_cubemap_strips: [None, None],
             sky_clouds_texture: None,
             surface_stamps: Vec::new(),
             overlay_layer: None,
             gpu_skin_streams: BTreeMap::new(),
+            xray_particle_dispatches: Vec::new(),
+            xray_particle_status: Vec::new(),
+            xray_particle_status_epoch: 0,
+            xray_particles_gpu_supported: false,
             active_terrain: None,
             foliage_layers: Vec::new(),
             vfx_emitters: Vec::new(),
@@ -1366,6 +1414,7 @@ impl Default for EngineAssetStore {
             dirty_textures: Vec::new(),
             dirty_ui_textures: Vec::new(),
             dirty_hires_3d_textures: Vec::new(),
+            dirty_compressed_textures: Vec::new(),
             sky_cubemap_dirty: [false, false],
             sky_clouds_dirty: false,
             materials_dirty: false,
@@ -1387,6 +1436,9 @@ impl EngineAssetStore {
     /// High bit tagging a high-resolution `512×512` mipmapped 3D material texture stored in
     /// `gHiResPbrArray` (`VK_IMAGE_VIEW_TYPE_2D_ARRAY` with hardware `REPEAT` wrapping).
     pub const HIRES_3D_TEXTURE_ID_FLAG: u32 = 0x2000_0000;
+    /// High bit tagging a native variable-resolution (`up to 4K`), multi-mip (`BC1`–`BC7`/`RGBA8`)
+    /// hardware bindless 2D texture stored in `gBindlessTextures[2048]`.
+    pub const BINDLESS_TEXTURE_ID_FLAG: u32 = 0x1000_0000;
 
     #[must_use]
     pub const fn topology_generation(&self) -> u64 {
@@ -1801,6 +1853,103 @@ impl EngineAssetStore {
     pub fn drain_dirty_hires_3d_textures_into(&mut self, out: &mut Vec<u32>) {
         out.clear();
         out.append(&mut self.dirty_hires_3d_textures);
+    }
+
+    /// Registers a variable-resolution (`up to 4096×4096`), multi-mip (`1..=13`) hardware
+    /// block-compressed (`BC1`–`BC7`) or uncompressed (`RGBA8`/`BGRA8`) 2D texture in `gBindlessTextures`
+    /// without perturbing `topology_generation`.
+    pub fn register_compressed_texture(&mut self, mut asset: CompressedTextureAsset) -> u32 {
+        asset.width = asset.width.max(1);
+        asset.height = asset.height.max(1);
+        let id = self.compressed_textures.len() as u32;
+        self.compressed_textures.push(asset);
+        Self::BINDLESS_TEXTURE_ID_FLAG | id
+    }
+
+    /// Replaces a resident bindless 2D texture in `gBindlessTextures` at runtime.
+    pub fn update_compressed_texture(
+        &mut self,
+        texture_id: u32,
+        mut asset: CompressedTextureAsset,
+    ) -> bool {
+        let slot = texture_id & !Self::BINDLESS_TEXTURE_ID_FLAG;
+        let Some(entry) = self.compressed_textures.get_mut(slot as usize) else {
+            return false;
+        };
+        asset.width = asset.width.max(1);
+        asset.height = asset.height.max(1);
+        *entry = asset;
+        if !self.dirty_compressed_textures.contains(&slot) {
+            self.dirty_compressed_textures.push(slot);
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn compressed_texture_count(&self) -> usize {
+        self.compressed_textures.len()
+    }
+
+    #[must_use]
+    pub fn compressed_textures(&self) -> &[CompressedTextureAsset] {
+        &self.compressed_textures
+    }
+
+    pub fn drain_dirty_compressed_textures_into(&mut self, out: &mut Vec<u32>) {
+        out.clear();
+        out.append(&mut self.dirty_compressed_textures);
+    }
+
+    /// Clears all resident bindless 2D textures (e.g. when transitioning between levels).
+    pub fn clear_compressed_textures(&mut self) {
+        self.compressed_textures.clear();
+        self.dirty_compressed_textures.clear();
+        self.topology_generation = self.topology_generation.wrapping_add(1);
+    }
+
+    /// Enqueues a GPU compute X-Ray particle simulation + deformable `BLAS` quad-expansion packet.
+    pub fn queue_xray_particle_dispatch(&mut self, dispatch: GpuXrayParticleDispatch) {
+        self.xray_particle_dispatches.push(dispatch);
+    }
+
+    /// Drains queued GPU compute X-Ray particle simulation packets into `out`.
+    pub fn drain_xray_particle_dispatches_into(&mut self, out: &mut Vec<GpuXrayParticleDispatch>) {
+        out.clear();
+        out.append(&mut self.xray_particle_dispatches);
+    }
+
+    /// Stores the latest readback player status array (`1` = active, `0` = finished) for `epoch`.
+    pub fn set_xray_particle_status(&mut self, epoch: u64, status: &[u32]) {
+        self.xray_particle_status_epoch = epoch;
+        self.xray_particle_status.clear();
+        self.xray_particle_status.extend_from_slice(status);
+    }
+
+    /// Returns the most recently completed GPU particle player status array if its `epoch` matches.
+    #[must_use]
+    pub fn latest_xray_particle_status(&self, epoch: u64) -> Option<&[u32]> {
+        (self.xray_particle_status_epoch == epoch && !self.xray_particle_status.is_empty())
+            .then_some(self.xray_particle_status.as_slice())
+    }
+
+    #[must_use]
+    pub const fn xray_particles_gpu_supported(&self) -> bool {
+        self.xray_particles_gpu_supported
+    }
+
+    pub fn set_xray_particles_gpu_supported(&mut self, supported: bool) {
+        self.xray_particles_gpu_supported = supported;
+    }
+
+    #[allow(dead_code)]
+    const fn _reexport_core_types_marker(
+        _f: Option<CompressedTextureFormat>,
+        _m: Option<&CompressedTextureMip>,
+        _s: Option<&GpuXrayParticleStaticTables>,
+        _c: Option<&GpuXrayParticleCollisionTables>,
+        _q: Option<GpuXrayParticleQuadSpan>,
+        _p: Option<GpuXrayParticlePoolClear>,
+    ) {
     }
 
     /// Sets one of the dual weather skybox horizontal `6×1` cubemap strips (`slot = 0` or `1`,

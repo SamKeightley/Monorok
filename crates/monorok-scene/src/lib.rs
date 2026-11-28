@@ -14,6 +14,11 @@ pub use asset_store::{
     RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc,
     RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment, SurfaceInteractionStamp,
 };
+pub use monorok_core::{
+    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip,
+    GpuXrayParticleCollisionTables, GpuXrayParticleDispatch, GpuXrayParticlePoolClear,
+    GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables,
+};
 pub use serialization::{
     decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload,
     instantiate_prefab_with_overrides, serialize_scene_to_mrks, PrefabPropertyOverride,

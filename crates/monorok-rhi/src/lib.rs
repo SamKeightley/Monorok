@@ -18,8 +18,12 @@ pub use heap::{GpuHeapSubAllocator, GpuSubAllocation};
 use std::error::Error;
 use std::fmt;
 
-pub use monorok_core::GpuFrameTimings;
 use monorok_core::Handle;
+pub use monorok_core::{
+    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuFrameTimings,
+    GpuXrayParticleCollisionTables, GpuXrayParticleDispatch, GpuXrayParticlePoolClear,
+    GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferTag;
