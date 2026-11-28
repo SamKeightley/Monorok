@@ -506,6 +506,18 @@ pub struct Parent(pub Entity);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Children(pub Vec<Entity>);
 
+/// Parent-relative 3D transform (`position + rotation + scale`) cascaded into world [`Transform`]
+/// by [`World::propagate_hierarchy`] and [`HierarchyPropagateSystem`] (`ENT-006`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LocalTransform(pub Transform);
+
+impl LocalTransform {
+    #[must_use]
+    pub const fn from_xyz(x: f32, y: f32, z: f32) -> Self {
+        Self(Transform::from_xyz(x, y, z))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RigidBodyMode {
     Static,
@@ -633,6 +645,7 @@ impl Default for ReflectionRegistry {
 
 impl ReflectionRegistry {
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn with_builtins() -> Self {
         let mut reg = Self {
             components: BTreeMap::new(),
@@ -726,6 +739,23 @@ impl ReflectionRegistry {
                 },
             ],
         );
+        reg.register(
+            "LocalTransform",
+            vec![
+                FieldMeta {
+                    name: "position",
+                    kind: ReflectedFieldKind::Vec3,
+                },
+                FieldMeta {
+                    name: "rotation",
+                    kind: ReflectedFieldKind::Quat,
+                },
+                FieldMeta {
+                    name: "scale",
+                    kind: ReflectedFieldKind::Vec3,
+                },
+            ],
+        );
         reg
     }
 
@@ -800,6 +830,11 @@ impl<'w> EntityView<'w> {
     }
 
     #[must_use]
+    pub fn local_transform(self) -> Option<&'w LocalTransform> {
+        self.world.local_transforms.get(self.entity)
+    }
+
+    #[must_use]
     pub fn position(self) -> Vec3 {
         self.transform().map_or(Vec3::ZERO, |t| t.position)
     }
@@ -854,6 +889,7 @@ pub struct World {
     stable_ids: BTreeMap<StableId, Entity>,
     entity_stable_ids: SparseSet<StableId>,
     pub transforms: SparseSet<Transform>,
+    pub local_transforms: SparseSet<LocalTransform>,
     pub previous_transforms: SparseSet<PreviousTransform>,
     pub world_positions_64: SparseSet<monorok_core::WorldPos64>,
     pub velocities: SparseSet<Velocity>,
@@ -959,6 +995,7 @@ impl World {
         }
 
         self.transforms.remove(entity);
+        self.local_transforms.remove(entity);
         self.previous_transforms.remove(entity);
         self.world_positions_64.remove(entity);
         self.velocities.remove(entity);
@@ -975,10 +1012,21 @@ impl World {
         true
     }
 
-    /// Attaches `child` under `parent` in the ECS hierarchy (`ENT-006`).
+    /// Attaches `child` under `parent` in the ECS hierarchy (`ENT-006`), rejecting self-cycles and
+    /// multi-hop ancestor cycles.
     pub fn set_parent(&mut self, child: Entity, parent: Entity) -> bool {
         if child == parent || !self.is_alive(child) || !self.is_alive(parent) {
             return false;
+        }
+        let mut anc = Some(parent);
+        let mut hops = 0usize;
+        let max_hops = self.generations.len().max(1);
+        while let Some(cur) = anc {
+            if cur == child || hops > max_hops {
+                return false;
+            }
+            hops += 1;
+            anc = self.parents.get(cur).map(|p| p.0);
         }
         if let Some(Parent(old_parent)) = self.parents.get(child).copied() {
             if let Some(Children(list)) = self.children.get_mut(old_parent) {
@@ -996,6 +1044,103 @@ impl World {
                 .insert_tracked(parent, Children(vec![child]), self.tick);
         }
         true
+    }
+
+    /// Cascades [`Parent`] * [`LocalTransform`] into world [`Transform`] across arbitrary hierarchy
+    /// depths in topological ancestor-first order (`ENT-006`).
+    pub fn propagate_hierarchy(&mut self) -> usize {
+        let mut stack = Vec::new();
+        let mut resolved = Vec::new();
+        let mut on_stack = Vec::new();
+        self.propagate_hierarchy_with_scratch(&mut stack, &mut resolved, &mut on_stack)
+    }
+
+    /// Zero-steady-state-allocation variant of [`Self::propagate_hierarchy`] reusing caller scratch.
+    pub fn propagate_hierarchy_with_scratch(
+        &mut self,
+        stack: &mut Vec<Entity>,
+        resolved_words: &mut Vec<u64>,
+        on_stack_words: &mut Vec<u64>,
+    ) -> usize {
+        let word_count = self.generations.len().div_ceil(64);
+        resolved_words.clear();
+        resolved_words.resize(word_count, 0);
+        on_stack_words.clear();
+        on_stack_words.resize(word_count, 0);
+        stack.clear();
+
+        let tick = self.tick;
+        let mut propagated = 0usize;
+        let local_count = self.local_transforms.len();
+        for dense_idx in 0..local_count {
+            let leaf = self.local_transforms.entities()[dense_idx];
+            if !self.is_alive(leaf) {
+                continue;
+            }
+            let lw = (leaf.index as usize) >> 6;
+            let lb = 1u64 << (leaf.index & 63);
+            if lw < resolved_words.len() && (resolved_words[lw] & lb) != 0 {
+                continue;
+            }
+
+            stack.clear();
+            let mut cur = leaf;
+            while self.is_alive(cur) {
+                let w = (cur.index as usize) >> 6;
+                let b = 1u64 << (cur.index & 63);
+                if w >= resolved_words.len() || (resolved_words[w] & b) != 0 {
+                    break;
+                }
+                if (on_stack_words[w] & b) != 0 {
+                    // Cycle detected in manually mutated `parents` column; break safely.
+                    break;
+                }
+                on_stack_words[w] |= b;
+                stack.push(cur);
+                if let Some(Parent(p)) = self.parents.get(cur).copied() {
+                    if self.is_alive(p) {
+                        cur = p;
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            while let Some(node) = stack.pop() {
+                let w = (node.index as usize) >> 6;
+                let b = 1u64 << (node.index & 63);
+                if w < on_stack_words.len() {
+                    on_stack_words[w] &= !b;
+                    resolved_words[w] |= b;
+                }
+                if let Some(Parent(p)) = self.parents.get(node).copied() {
+                    if self.is_alive(p) {
+                        if let Some(&LocalTransform(local)) = self.local_transforms.get(node) {
+                            let parent_world = self
+                                .transforms
+                                .get(p)
+                                .copied()
+                                .unwrap_or(Transform::IDENTITY);
+                            let world_tr = parent_world.mul_transform(&local);
+                            if let Some(slot) = self.transforms.get_mut_tracked(node, tick) {
+                                *slot = world_tr;
+                            } else {
+                                self.transforms.insert_tracked(node, world_tr, tick);
+                            }
+                            propagated += 1;
+                        }
+                        continue;
+                    }
+                }
+                if let Some(&LocalTransform(local)) = self.local_transforms.get(node) {
+                    if !self.transforms.contains(node) {
+                        self.transforms.insert_tracked(node, local, tick);
+                        propagated += 1;
+                    }
+                }
+            }
+        }
+        propagated
     }
 
     /// Inserts an arbitrary user-defined component `T` on `entity`.
@@ -1067,6 +1212,7 @@ impl World {
         self.stable_ids.clear();
         self.entity_stable_ids = SparseSet::new();
         self.transforms = SparseSet::new();
+        self.local_transforms = SparseSet::new();
         self.previous_transforms = SparseSet::new();
         self.world_positions_64 = SparseSet::new();
         self.velocities = SparseSet::new();
@@ -1113,7 +1259,10 @@ impl World {
         if self.point_lights.contains(entity) || self.spot_lights.contains(entity) {
             bits |= ArchetypeMask::LIGHT;
         }
-        if self.parents.contains(entity) || self.children.contains(entity) {
+        if self.parents.contains(entity)
+            || self.children.contains(entity)
+            || self.local_transforms.contains(entity)
+        {
             bits |= ArchetypeMask::HIERARCHY;
         }
         if self
@@ -1313,6 +1462,7 @@ impl World {
             stable_ids: self.stable_ids.clone(),
             entity_stable_ids: self.entity_stable_ids.clone(),
             transforms: self.transforms.clone(),
+            local_transforms: self.local_transforms.clone(),
             previous_transforms: self.previous_transforms.clone(),
             world_positions_64: self.world_positions_64.clone(),
             velocities: self.velocities.clone(),
@@ -1338,6 +1488,7 @@ impl World {
         self.stable_ids = snap.stable_ids;
         self.entity_stable_ids = snap.entity_stable_ids;
         self.transforms = snap.transforms;
+        self.local_transforms = snap.local_transforms;
         self.previous_transforms = snap.previous_transforms;
         self.world_positions_64 = snap.world_positions_64;
         self.velocities = snap.velocities;
@@ -1365,6 +1516,7 @@ pub struct WorldSnapshot {
     stable_ids: BTreeMap<StableId, Entity>,
     entity_stable_ids: SparseSet<StableId>,
     pub transforms: SparseSet<Transform>,
+    pub local_transforms: SparseSet<LocalTransform>,
     pub previous_transforms: SparseSet<PreviousTransform>,
     pub world_positions_64: SparseSet<monorok_core::WorldPos64>,
     pub velocities: SparseSet<Velocity>,
@@ -1384,6 +1536,7 @@ type BoxedWorldCommand = Box<dyn FnOnce(&mut World) + Send>;
 enum QueuedWorldCommand {
     Despawn(Entity),
     InsertTransform(Entity, Transform, u64),
+    InsertLocalTransform(Entity, LocalTransform, u64),
     InsertVelocity(Entity, Velocity, u64),
     InsertRenderable(Entity, Renderable, u64),
     SetParent { child: Entity, parent: Entity },
@@ -1446,6 +1599,13 @@ impl CommandBuffer {
             .push(QueuedWorldCommand::InsertTransform(entity, transform, tick));
     }
 
+    /// Queues inserting or updating `LocalTransform` on `entity` without heap allocation.
+    pub fn insert_local_transform(&mut self, entity: Entity, local: LocalTransform, tick: u64) {
+        self.commands.push(QueuedWorldCommand::InsertLocalTransform(
+            entity, local, tick,
+        ));
+    }
+
     /// Queues inserting or updating `Velocity` on `entity` without heap allocation.
     pub fn insert_velocity(&mut self, entity: Entity, velocity: Velocity, tick: u64) {
         self.commands
@@ -1483,6 +1643,11 @@ impl CommandBuffer {
                 QueuedWorldCommand::InsertTransform(e, tr, tick) => {
                     if world.is_alive(e) {
                         world.transforms.insert_tracked(e, tr, tick);
+                    }
+                }
+                QueuedWorldCommand::InsertLocalTransform(e, lt, tick) => {
+                    if world.is_alive(e) {
+                        world.local_transforms.insert_tracked(e, lt, tick);
                     }
                 }
                 QueuedWorldCommand::InsertVelocity(e, vel, tick) => {
@@ -1737,6 +1902,39 @@ impl DeterministicSystem for RenderCullAndSortSystem {
     }
 }
 
+/// Stage 4: Zero-steady-state-allocation topological hierarchy transform propagator (`ENT-006`).
+#[derive(Clone, Debug, Default)]
+pub struct HierarchyPropagateSystem {
+    stack: Vec<Entity>,
+    resolved_words: Vec<u64>,
+    on_stack_words: Vec<u64>,
+}
+
+impl HierarchyPropagateSystem {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            resolved_words: Vec::new(),
+            on_stack_words: Vec::new(),
+        }
+    }
+}
+
+impl DeterministicSystem for HierarchyPropagateSystem {
+    fn name(&self) -> &'static str {
+        "HierarchyPropagateSystem"
+    }
+
+    fn run(&mut self, world: &mut World, _fixed_dt: f32) {
+        let _ = world.propagate_hierarchy_with_scratch(
+            &mut self.stack,
+            &mut self.resolved_words,
+            &mut self.on_stack_words,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1967,5 +2165,36 @@ mod tests {
             generation: 1
         }));
         assert_eq!(arch.step_all_kinematic_simd4(0.5), 9);
+
+        // 5. `HierarchyPropagateSystem` cascades 3-level TRS (`root -> turret -> barrel`) and blocks cycles!
+        let mut h_world = World::new();
+        let chassis = h_world.spawn();
+        let turret = h_world.spawn();
+        let barrel = h_world.spawn();
+        h_world.transforms.insert(
+            chassis,
+            Transform::from_xyz(10.0, 2.0, 0.0).with_uniform_scale(2.0),
+        );
+        h_world.local_transforms.insert(
+            turret,
+            LocalTransform(
+                Transform::from_xyz(0.0, 1.0, 0.0).with_rotation_y(std::f32::consts::FRAC_PI_2),
+            ),
+        );
+        h_world
+            .local_transforms
+            .insert(barrel, LocalTransform::from_xyz(0.0, 0.0, -3.0));
+        assert!(h_world.set_parent(turret, chassis));
+        assert!(h_world.set_parent(barrel, turret));
+        // Rejects multi-hop cycle `chassis -> barrel` (`chassis -> turret -> barrel -> chassis`)!
+        assert!(!h_world.set_parent(chassis, barrel));
+
+        let mut h_sys = HierarchyPropagateSystem::new();
+        h_sys.run(&mut h_world, 1.0 / 60.0);
+        let barrel_world = h_world.transforms.get(barrel).unwrap();
+        // chassis `(10, 2, 0)` scale `2` -> turret at `(10, 4, 0)` rotated `+90° Y` -> barrel `(0, 0, -3)` * scale `2` rotated `+90° Y` = `(-6, 0, 0)` -> `(4, 4, 0)`!
+        assert!((barrel_world.position.x - 4.0).abs() < 1e-4);
+        assert!((barrel_world.position.y - 4.0).abs() < 1e-4);
+        assert!(barrel_world.position.z.abs() < 1e-4);
     }
 }

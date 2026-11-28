@@ -346,12 +346,15 @@ pub struct ContactManifold {
 #[derive(Clone, Copy, Debug)]
 struct CachedContactPoint {
     point: Vec3,
+    local_a: Vec3,
+    local_b: Vec3,
     normal_impulse: f32,
     tangent_impulse: Vec2,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct CachedManifold {
+    normal: Vec3,
     points: [CachedContactPoint; 4],
     count: u8,
 }
@@ -404,6 +407,7 @@ pub struct PhysicsWorld {
     non_moving_dirty: bool,
     moving_dirty: bool,
     static_bvh_rebuilds: u64,
+    persistent_manifold_hits: u64,
     island_builder: IslandBuilder,
     last_island_count: u32,
     bvh_entries_scratch: Vec<(BodyHandle, Aabb)>,
@@ -457,6 +461,7 @@ impl PhysicsWorld {
             non_moving_dirty: false,
             moving_dirty: false,
             static_bvh_rebuilds: 0,
+            persistent_manifold_hits: 0,
             island_builder: IslandBuilder::new(),
             last_island_count: 0,
             bvh_entries_scratch: Vec::with_capacity(128),
@@ -508,6 +513,13 @@ impl PhysicsWorld {
     #[must_use]
     pub const fn static_broadphase_rebuilds(&self) -> u64 {
         self.static_bvh_rebuilds
+    }
+
+    /// Cumulative count of contact points warm-started or retained via local-space persistent
+    /// manifold anchor reprojection (`PHY-004`).
+    #[must_use]
+    pub const fn persistent_manifold_hits(&self) -> u64 {
+        self.persistent_manifold_hits
     }
 
     /// Registers a multi-part Jolt [`CompoundCollider`] (`StaticCompoundShape`) (`PHY-001`).
@@ -1357,7 +1369,13 @@ impl PhysicsWorld {
         )
     }
 
-    fn commit_narrowphase_hit(&mut self, ha: BodyHandle, hb: BodyHandle, np: NarrowphaseManifold) {
+    #[allow(clippy::too_many_lines)]
+    fn commit_narrowphase_hit(
+        &mut self,
+        ha: BodyHandle,
+        hb: BodyHandle,
+        mut np: NarrowphaseManifold,
+    ) {
         let (Some(&a), Some(&b)) = (self.bodies.get(ha), self.bodies.get(hb)) else {
             return;
         };
@@ -1393,6 +1411,9 @@ impl PhysicsWorld {
             .ok()
             .map(|idx| self.warm_cache[idx].1);
 
+        let normal_aligned = cached.is_some_and(|cm| cm.normal.dot(np.normal) > 0.92);
+        let mut matched_cached = [false; 4];
+
         for k in 0..np.point_count {
             let pt = np.points[k];
             let r_a = pt - a.position;
@@ -1404,11 +1425,52 @@ impl PhysicsWorld {
                 restitution_bias[k] = -e * vn;
             }
             if let Some(cm) = cached {
-                for cp in cm.points.iter().take(usize::from(cm.count)) {
-                    if (cp.point - pt).length_sq() < 0.0064 {
-                        normal_impulses[k] = cp.normal_impulse * 0.80;
-                        tangent_impulses[k] = cp.tangent_impulse * 0.80;
+                for (ci, cp) in cm.points.iter().enumerate().take(usize::from(cm.count)) {
+                    let world_a = a.position + a.orientation * cp.local_a;
+                    let world_b = b.position + b.orientation * cp.local_b;
+                    let reproj_mid = (world_a + world_b) * 0.5;
+                    let world_match = (cp.point - pt).length_sq() < 0.0064;
+                    let local_match = normal_aligned && (reproj_mid - pt).length_sq() < 0.0081;
+                    if world_match || local_match {
+                        normal_impulses[k] = cp.normal_impulse * 0.85;
+                        tangent_impulses[k] = cp.tangent_impulse * 0.85;
+                        matched_cached[ci] = true;
+                        self.persistent_manifold_hits += 1;
                         break;
+                    }
+                }
+            }
+        }
+
+        // Persistent Manifold Support Retention: if micro-tilt temporarily clipped `< 4` points on a
+        // resting stack, retain unmatched local-space anchors still within `6 mm` skin & `2 cm` tangential drift.
+        if normal_aligned && np.point_count < 4 {
+            if let Some(cm) = cached {
+                for (ci, cp) in cm.points.iter().enumerate().take(usize::from(cm.count)) {
+                    if np.point_count >= 4 {
+                        break;
+                    }
+                    if matched_cached[ci] || cp.normal_impulse <= 1e-4 {
+                        continue;
+                    }
+                    let world_a = a.position + a.orientation * cp.local_a;
+                    let world_b = b.position + b.orientation * cp.local_b;
+                    let drift = world_b - world_a;
+                    let normal_delta = drift.dot(np.normal);
+                    let tangent_drift_sq = (drift - np.normal * normal_delta).length_sq();
+                    if (-0.020..=0.006).contains(&normal_delta) && tangent_drift_sq <= 0.0004 {
+                        let reproj_pt = (world_a + world_b) * 0.5;
+                        let distinct = (0..np.point_count)
+                            .all(|ek| (np.points[ek] - reproj_pt).length_sq() > 0.0016);
+                        if distinct {
+                            let slot = np.point_count;
+                            np.points[slot] = reproj_pt;
+                            np.penetrations[slot] = (-normal_delta).max(0.0);
+                            normal_impulses[slot] = cp.normal_impulse * 0.80;
+                            tangent_impulses[slot] = cp.tangent_impulse * 0.80;
+                            np.point_count += 1;
+                            self.persistent_manifold_hits += 1;
+                        }
                     }
                 }
             }
@@ -1954,17 +2016,34 @@ impl PhysicsWorld {
             }
         }
 
-        // Persist converged impulses into sorted flat `warm_cache` without heap allocations (`PHY-004`).
+        // Persist converged impulses + local-space anchors into sorted flat `warm_cache` without heap allocations (`PHY-004`).
         self.warm_cache_next.clear();
         for m in &self.manifolds_scratch {
+            let (pos_a, inv_rot_a) = self
+                .bodies
+                .get(m.body_a)
+                .map_or((Vec3::ZERO, Quat::IDENTITY), |b| {
+                    (b.position, b.orientation.conjugate())
+                });
+            let (pos_b, inv_rot_b) = self
+                .bodies
+                .get(m.body_b)
+                .map_or((Vec3::ZERO, Quat::IDENTITY), |b| {
+                    (b.position, b.orientation.conjugate())
+                });
             let mut pts = [CachedContactPoint {
                 point: Vec3::ZERO,
+                local_a: Vec3::ZERO,
+                local_b: Vec3::ZERO,
                 normal_impulse: 0.0,
                 tangent_impulse: Vec2::ZERO,
             }; 4];
             for k in 0..usize::from(m.point_count) {
+                let pt = m.points[k];
                 pts[k] = CachedContactPoint {
-                    point: m.points[k],
+                    point: pt,
+                    local_a: inv_rot_a * (pt - pos_a),
+                    local_b: inv_rot_b * (pt - pos_b),
                     normal_impulse: m.normal_impulses[k],
                     tangent_impulse: m.tangent_impulses[k],
                 };
@@ -1972,6 +2051,7 @@ impl PhysicsWorld {
             self.warm_cache_next.push((
                 (m.body_a, m.body_b),
                 CachedManifold {
+                    normal: m.normal,
                     points: pts,
                     count: m.point_count,
                 },
@@ -3240,5 +3320,40 @@ mod tests {
         let res = rot_ccd.step_deterministic(1.0 / 60.0);
         // Without angular CCD, `90 rad/s * (1/60 s) = 1.5 rad (~86°)` sweeps straight past `-0.35 m` with `0` contacts!
         assert!(res.contacts_solved >= 1);
+
+        // 4. Persistent local-space manifold anchors warm-start crates riding a fast (`30 m/s` -> `0.50 m/tick` > `8 cm`)
+        //    platform while preserving bit-exact `DET-004` determinism!
+        let mut sled_a = PhysicsWorld::new();
+        let mut sled_b = PhysicsWorld::new();
+        for sw in [&mut sled_a, &mut sled_b] {
+            let plat = sw.add_body(RigidBodyDesc {
+                position: Vec3::new(0.0, 0.0, 0.0),
+                velocity: Vec3::new(30.0, 0.0, 0.0),
+                half_extents: Vec3::new(4.0, 0.5, 4.0),
+                inv_mass: 0.0,
+                restitution: 0.0,
+                friction: 0.9,
+            });
+            let cargo = sw.add_body(RigidBodyDesc {
+                position: Vec3::new(0.0, 0.99, 0.0),
+                velocity: Vec3::new(30.0, 0.0, 0.0),
+                half_extents: Vec3::splat(0.5),
+                inv_mass: 1.0,
+                restitution: 0.0,
+                friction: 0.9,
+            });
+            for _ in 0..10 {
+                // Advance kinematic platform at 30 m/s (`0.50 m` per 60 Hz step > 0.08 m world-space cache radius!)
+                sw.body_mut(plat).unwrap().position.x += 30.0 / 60.0;
+                sw.non_moving_dirty = true;
+                let _ = sw.step_deterministic(1.0 / 60.0);
+            }
+            assert!(sw.persistent_manifold_hits() >= 12);
+            assert!((sw.body(cargo).unwrap().position.y - 1.0).abs() < 0.05);
+        }
+        assert_eq!(
+            sled_a.step_deterministic(1.0 / 60.0).state_hash,
+            sled_b.step_deterministic(1.0 / 60.0).state_hash
+        );
     }
 }

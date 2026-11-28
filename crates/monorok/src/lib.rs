@@ -165,9 +165,9 @@ pub fn save_screenshot_png(
 
 use monorok_core::{FixedClock, Quat, Vec3};
 use monorok_ecs::{
-    CapturePreviousTransformSystem, DeterministicSystem, Entity, ParallelWaveSchedule,
-    PhysicsIntegrationSystem, PointLight, RenderCullAndSortSystem, Renderable, SpotLight,
-    Transform, World,
+    CapturePreviousTransformSystem, DeterministicSystem, Entity, HierarchyPropagateSystem,
+    ParallelWaveSchedule, PhysicsIntegrationSystem, PointLight, RenderCullAndSortSystem,
+    Renderable, SpotLight, Transform, World,
 };
 use monorok_input::{
     ActionId, ActionKind, ActionMap, DeterministicInputFrame, InputSource, KeyCode, RawInputState,
@@ -205,8 +205,9 @@ pub mod prelude {
     pub use monorok_codecs::ProceduralImage;
     pub use monorok_core::{FixedClock, Handle, StableId};
     pub use monorok_ecs::{
-        ArchetypeFilter, ArchetypeMask, Entity, Event, Events, PointLight, Renderable, Resource,
-        RigidBodyMode, ScheduleStage, SpotLight, Transform, Velocity, World,
+        ArchetypeFilter, ArchetypeMask, Children, Entity, Event, Events, HierarchyPropagateSystem,
+        LocalTransform, Parent, PointLight, Renderable, Resource, RigidBodyMode, ScheduleStage,
+        SpotLight, Transform, Velocity, World,
     };
     pub use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, MouseButton};
     pub use monorok_math::{
@@ -1391,6 +1392,7 @@ impl Engine {
         core_schedule
             .add_system(CapturePreviousTransformSystem)
             .add_system(PhysicsIntegrationSystem)
+            .add_system(HierarchyPropagateSystem::new())
             .add_system(RenderCullAndSortSystem::default());
 
         #[cfg(feature = "render")]
@@ -1505,6 +1507,7 @@ impl Engine {
         core_schedule
             .add_system(CapturePreviousTransformSystem)
             .add_system(PhysicsIntegrationSystem)
+            .add_system(HierarchyPropagateSystem::new())
             .add_system(RenderCullAndSortSystem::default());
         let clock = FixedClock::new(self.fixed_dt_nanos);
         let mut session = GameHostSession {
