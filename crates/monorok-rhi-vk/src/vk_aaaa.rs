@@ -165,7 +165,7 @@ const CAUSTIC_GRID_UINT_COUNT: usize = 16_384 * 4;
 const MAX_RING_INSTANCES: usize = 8_192;
 const MAX_RING_LIGHTS: usize = 256;
 const MAX_RING_STAMPS: usize = 64;
-const MAX_RING_UI_QUADS: usize = 4_096;
+const MAX_RING_UI_QUADS: usize = 8_192;
 const MAX_RING_UI_GLYPHS: usize = 16_384;
 const MAX_RING_OVERLAY_BYTES: usize = 32 + 1_920 * 1_080 * 4;
 const MAX_SKIN_JOBS_PER_FRAME: usize = 512;
@@ -464,6 +464,7 @@ pub struct VulkanAaaaPipeline {
     blas_entries: Vec<PersistentBlasEntry>,
     blas_opaque_flags: Vec<bool>,
     mat_is_particle: Vec<bool>,
+    mat_is_caustic: Vec<bool>,
     blas_deform_offsets: Vec<(usize, usize)>,
     deform_scratch_buf: VkBuffer,
     deform_scratch_mem: VkDeviceMemory,
@@ -587,6 +588,11 @@ impl std::fmt::Debug for VulkanAaaaPipeline {
             .field("zero_copy_presents", &self.zero_copy_presents)
             .finish_non_exhaustive()
     }
+}
+
+fn is_caustic_material(m: &GpuAaaaMaterial) -> bool {
+    (m.base_color[3] < 0.98 && m.rough_uv_cutoff_coat[2] <= 0.0)
+        || (m.emissive_metallic[3] > 0.78 && m.rough_uv_cutoff_coat[0] < 0.22)
 }
 
 fn sbo_binding(binding: u32) -> VkDescriptorSetLayoutBinding {
@@ -920,20 +926,24 @@ impl VulkanAaaaPipeline {
                     desc.pbr_atlas_rgba8,
                 )?
             };
-        let (ui_atlas_w, ui_atlas_h, ui_atlas_tile_px) = if interactive_slack {
-            (8_192, 8_192, 1_024)
+        let (
+            ui_atlas_w,
+            ui_atlas_h,
+            ui_atlas_tile_px,
+            (ui_atlas_img, ui_atlas_mem, ui_atlas_view, ui_atlas_sampler, _),
+        ) = if interactive_slack {
+            if let Ok(res16k) =
+                upload_sparse_tiled_rgba8_atlas(&guard, 16_384, 16_384, 1_024, 1, &[])
+            {
+                (16_384, 16_384, 1_024, res16k)
+            } else {
+                let res8k = upload_sparse_tiled_rgba8_atlas(&guard, 8_192, 8_192, 1_024, 1, &[])?;
+                (8_192, 8_192, 1_024, res8k)
+            }
         } else {
-            (64, 64, 32)
+            let res64 = upload_sparse_tiled_rgba8_atlas(&guard, 64, 64, 32, 1, &[])?;
+            (64, 64, 32, res64)
         };
-        let (ui_atlas_img, ui_atlas_mem, ui_atlas_view, ui_atlas_sampler, _) =
-            upload_sparse_tiled_rgba8_atlas(
-                &guard,
-                ui_atlas_w,
-                ui_atlas_h,
-                ui_atlas_tile_px,
-                1,
-                &[],
-            )?;
         let (hires_array_side, hires_array_layers, hires_array_mips) = if interactive_slack {
             let vram_bytes = guard.largest_device_local_heap_bytes();
             if vram_bytes >= 7 * 1024 * 1024 * 1024 {
@@ -1645,6 +1655,7 @@ impl VulkanAaaaPipeline {
                 .iter()
                 .map(|m| m.splat_params[3] >= 0.5)
                 .collect(),
+            mat_is_caustic: desc.materials.iter().map(is_caustic_material).collect(),
             blas_deform_offsets,
             deform_scratch_buf,
             deform_scratch_mem,
@@ -3276,6 +3287,9 @@ impl VulkanAaaaPipeline {
         self.mat_is_particle.clear();
         self.mat_is_particle
             .extend(materials.iter().map(|m| m.splat_params[3] >= 0.5));
+        self.mat_is_caustic.clear();
+        self.mat_is_caustic
+            .extend(materials.iter().map(is_caustic_material));
         Ok(())
     }
 
@@ -3502,6 +3516,7 @@ impl VulkanAaaaPipeline {
 
         self.vk_instances_scratch.clear();
         self.instance_metas_scratch.clear();
+        let mut has_caustic_caster = false;
         for (slot, inst) in capped_instances.iter().enumerate() {
             let blas_entry = &self.blas_entries[inst.mesh_index as usize];
             let (normal_row0, normal_row1, normal_row2) =
@@ -3511,6 +3526,15 @@ impl VulkanAaaaPipeline {
                 .get(inst.material_index as usize)
                 .copied()
                 .unwrap_or(false);
+            if !is_particle
+                && self
+                    .mat_is_caustic
+                    .get(inst.material_index as usize)
+                    .copied()
+                    .unwrap_or(false)
+            {
+                has_caustic_caster = true;
+            }
             let vis_mask: u32 = if is_particle {
                 0x04
             } else if inst.cast_shadows {
@@ -4287,6 +4311,9 @@ impl VulkanAaaaPipeline {
         }
         if self.sky_clouds_ready() {
             sky_flags |= 2;
+        }
+        if has_caustic_caster {
+            sky_flags |= 4;
         }
         eff_uni.sky_params0[3] = sky_flags as f32;
 
@@ -5857,24 +5884,29 @@ impl VulkanAaaaPipeline {
                         if (!gpu_spans.is_empty() && max_span_slots > 0)
                             || (!gpu_clears.is_empty() && max_tail_quads > 0)
                         {
+                            let dead_anchor = [
+                                eff_uni.camera_eye_fov[0] - eff_uni.camera_forward_aspect[0] * 4.0,
+                                eff_uni.camera_eye_fov[1] - eff_uni.camera_forward_aspect[1] * 4.0,
+                                eff_uni.camera_eye_fov[2] - eff_uni.camera_forward_aspect[2] * 4.0,
+                            ];
                             let exp_uni = GpuXrayParticleExpandUniforms {
                                 cam_right: [
                                     disp.cam_right_xray[0],
                                     disp.cam_right_xray[1],
                                     disp.cam_right_xray[2],
-                                    0.0,
+                                    dead_anchor[0],
                                 ],
                                 cam_up: [
                                     disp.cam_up_xray[0],
                                     disp.cam_up_xray[1],
                                     disp.cam_up_xray[2],
-                                    0.0,
+                                    dead_anchor[1],
                                 ],
                                 cam_fwd: [
                                     disp.cam_fwd_xray[0],
                                     disp.cam_fwd_xray[1],
                                     disp.cam_fwd_xray[2],
-                                    0.0,
+                                    dead_anchor[2],
                                 ],
                                 span_count: gpu_spans.len() as u32,
                                 clear_count: gpu_clears.len() as u32,
@@ -5944,7 +5976,8 @@ impl VulkanAaaaPipeline {
                                 null(),
                             );
 
-                            if !gpu_spans.is_empty() && max_span_slots > 0 {
+                            let ran_expand = !gpu_spans.is_empty() && max_span_slots > 0;
+                            if ran_expand {
                                 (guard.dev_fns.cmd_bind_pipeline)(
                                     slot.cmd_buf,
                                     VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -5968,6 +6001,20 @@ impl VulkanAaaaPipeline {
                                 );
                             }
                             if !gpu_clears.is_empty() && max_tail_quads > 0 {
+                                if ran_expand {
+                                    (guard.dev_fns.cmd_pipeline_barrier)(
+                                        slot.cmd_buf,
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                        0,
+                                        1,
+                                        addr_of!(compute_barrier).cast::<c_void>(),
+                                        0,
+                                        null(),
+                                        0,
+                                        null(),
+                                    );
+                                }
                                 (guard.dev_fns.cmd_bind_pipeline)(
                                     slot.cmd_buf,
                                     VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -6328,13 +6375,15 @@ impl VulkanAaaaPipeline {
                 };
                 let tlas_range_ptr: *const VkAsBuildRangeInfoKHR = addr_of!(tlas_range);
                 (rt.cmd_build_as)(slot.cmd_buf, 1, addr_of!(tlas_bi), addr_of!(tlas_range_ptr));
-                (guard.dev_fns.cmd_fill_buffer)(
-                    slot.cmd_buf,
-                    self.caustic_photon_buf,
-                    0,
-                    self.caustic_photon_size,
-                    0,
-                );
+                if has_caustic_caster {
+                    (guard.dev_fns.cmd_fill_buffer)(
+                        slot.cmd_buf,
+                        self.caustic_photon_buf,
+                        0,
+                        self.caustic_photon_size,
+                        0,
+                    );
+                }
                 (guard.dev_fns.cmd_pipeline_barrier)(
                     slot.cmd_buf,
                     VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -6348,36 +6397,38 @@ impl VulkanAaaaPipeline {
                     null(),
                 );
 
-                // Step B (`Pass 0`): `4,096`-Ray Light-Space Snell Refractive & Mirror Photon Caustics!
-                (guard.dev_fns.cmd_bind_pipeline)(
-                    slot.cmd_buf,
-                    VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.photon_pso.pipeline,
-                );
-                (guard.dev_fns.cmd_bind_descriptor_sets)(
-                    slot.cmd_buf,
-                    VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.photon_pso.pipe_layout,
-                    0,
-                    1,
-                    addr_of!(slot.desc_sets[0]),
-                    0,
-                    null(),
-                );
-                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, 64, 1, 1);
+                // Step B (`Pass 0`): `4,096`-Ray Light-Space Snell Refractive & Mirror Photon Caustics (skipped when no caustic casters are active)!
+                if has_caustic_caster {
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        self.photon_pso.pipeline,
+                    );
+                    (guard.dev_fns.cmd_bind_descriptor_sets)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        self.photon_pso.pipe_layout,
+                        0,
+                        1,
+                        addr_of!(slot.desc_sets[0]),
+                        0,
+                        null(),
+                    );
+                    (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, 64, 1, 1);
 
-                (guard.dev_fns.cmd_pipeline_barrier)(
-                    slot.cmd_buf,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0,
-                    1,
-                    addr_of!(compute_barrier).cast::<c_void>(),
-                    0,
-                    null(),
-                    0,
-                    null(),
-                );
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(compute_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+                }
 
                 // Step C (`Pass 1`): `[numthreads(8, 8, 1)]` 2D-Tiled RT + Spectral + ReSTIR GI + Cascaded SHARC!
                 let tiles8_x = render_w.div_ceil(8);

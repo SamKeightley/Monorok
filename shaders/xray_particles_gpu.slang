@@ -2657,9 +2657,8 @@ uint packLinearRgbaVertexColorGpu(float3 linRgb, float linAlpha)
     return (packed == 0u) ? 1u : packed;
 }
 
-void writeCollapsedQuad(uint firstPackedV, uint firstDeformV)
+void writeCollapsedQuad(uint firstPackedV, uint firstDeformV, float3 deadPos)
 {
-    float3 deadPos = float3(0.0, -10000.0, 0.0);
     [unroll]
     for (uint k = 0u; k < 4u; ++k)
     {
@@ -2676,6 +2675,24 @@ void writeCollapsedQuad(uint firstPackedV, uint firstDeformV)
         gExpOutBlasPositionsF32[bf + 1u] = deadPos.y;
         gExpOutBlasPositionsF32[bf + 2u] = deadPos.z;
     }
+}
+
+float3 resolveSpanCollapsedAnchor(GpuXrayParticleExpandUniforms uni, GpuXrayParticleSpanGpu span)
+{
+    uint probeCount = min(span.slotCount, 32u);
+    for (uint i = 0u; i < probeCount; ++i)
+    {
+        uint s = span.slotFirst + i;
+        if (s < uni.totalSlots)
+        {
+            float4 p0 = gExpRenderData[s * RENDER_TEXELS];
+            if (p0.w >= -0.5)
+            {
+                return xrayToMonorok(p0.xyz);
+            }
+        }
+    }
+    return float3(uni.camRight.w, uni.camUp.w, uni.camFwd.w);
 }
 
 [shader("compute")]
@@ -2703,7 +2720,7 @@ void csParticleExpandQuads(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_Group
     uint slot = span.slotFirst + localQuad;
     if (slot >= uni.totalSlots)
     {
-        writeCollapsedQuad(firstPackedV, firstDeformV);
+        writeCollapsedQuad(firstPackedV, firstDeformV, resolveSpanCollapsedAnchor(uni, span));
         return;
     }
 
@@ -2711,7 +2728,7 @@ void csParticleExpandQuads(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_Group
     float4 d0 = gExpRenderData[base + 0u];
     if (d0.w < -0.5)
     {
-        writeCollapsedQuad(firstPackedV, firstDeformV);
+        writeCollapsedQuad(firstPackedV, firstDeformV, resolveSpanCollapsedAnchor(uni, span));
         return;
     }
     float4 d1 = gExpRenderData[base + 1u];
@@ -2798,6 +2815,13 @@ void csParticleClearTailQuads(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_Gr
     {
         return;
     }
+    float3 deadPos = (clr.activeQuads > 0u)
+        ? float3(
+            gExpOutBlasPositionsF32[clr.firstDeformVert * 3u + 0u],
+            gExpOutBlasPositionsF32[clr.firstDeformVert * 3u + 1u],
+            gExpOutBlasPositionsF32[clr.firstDeformVert * 3u + 2u]
+        )
+        : float3(uni.camRight.w, uni.camUp.w, uni.camFwd.w);
     uint dstQuad = clr.activeQuads + tid.x;
-    writeCollapsedQuad(clr.firstPackedVert + dstQuad * 4u, clr.firstDeformVert + dstQuad * 4u);
+    writeCollapsedQuad(clr.firstPackedVert + dstQuad * 4u, clr.firstDeformVert + dstQuad * 4u, deadPos);
 }
