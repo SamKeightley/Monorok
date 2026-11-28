@@ -79,9 +79,12 @@ StructuredBuffer<uint3> gTriangles : register(t2);
 StructuredBuffer<GpuRtInstanceMeta> gInstances : register(t3);
 StructuredBuffer<GpuAaaaMaterial> gMaterials : register(t4);
 StructuredBuffer<GpuAaaaPunctualLight> gLights : register(t5);
+StructuredBuffer<uint> gPbrAtlasTexels : register(t6);
+StructuredBuffer<uint> gUiHiResTexels : register(t7);
 RWStructuredBuffer<uint> gFinalRgba : register(u0);
 
 static const float PI = 3.14159265359;
+static const uint DX12_PBR_GRID_DIM = 16u;
 
 uint pcgHash(uint v)
 {
@@ -96,14 +99,74 @@ float rand01(inout uint seed)
     return float(seed & 0x00FFFFFFu) / 16777216.0;
 }
 
+float dx12ValueNoise2D(float2 p)
+{
+    int2 ip = int2(floor(p));
+    float2 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    uint hx0 = uint(ip.x);
+    uint hx1 = uint(ip.x + 1);
+    uint hy0 = uint(ip.y) * 4099u;
+    uint hy1 = uint(ip.y + 1) * 4099u;
+    float v00 = float(pcgHash(hx0 ^ hy0) & 0xFFFFu) / 65535.0;
+    float v10 = float(pcgHash(hx1 ^ hy0) & 0xFFFFu) / 65535.0;
+    float v01 = float(pcgHash(hx0 ^ hy1) & 0xFFFFu) / 65535.0;
+    float v11 = float(pcgHash(hx1 ^ hy1) & 0xFFFFu) / 65535.0;
+    return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
+}
+
+float4 unpackRgba8Unorm(uint packed)
+{
+    return float4(
+        float(packed & 255u),
+        float((packed >> 8u) & 255u),
+        float((packed >> 16u) & 255u),
+        float((packed >> 24u) & 255u)) * (1.0 / 255.0);
+}
+
+float4 sampleDx12PbrTile(uint tileIdx, float2 uv, uint tilePx)
+{
+    uint safeTilePx = max(16u, tilePx);
+    uint atlasW = safeTilePx * DX12_PBR_GRID_DIM;
+    uint clampedTile = tileIdx % (DX12_PBR_GRID_DIM * DX12_PBR_GRID_DIM);
+    uint tx = clampedTile % DX12_PBR_GRID_DIM;
+    uint ty = clampedTile / DX12_PBR_GRID_DIM;
+    float2 fuv = frac(uv);
+    float pxX = float(tx * safeTilePx) + clamp(fuv.x * float(safeTilePx) - 0.5, 0.0, float(safeTilePx - 1u));
+    float pxY = float(ty * safeTilePx) + clamp(fuv.y * float(safeTilePx) - 0.5, 0.0, float(safeTilePx - 1u));
+    uint x0 = uint(floor(pxX));
+    uint y0 = uint(floor(pxY));
+    uint x1 = min(x0 + 1u, (tx + 1u) * safeTilePx - 1u);
+    uint y1 = min(y0 + 1u, (ty + 1u) * safeTilePx - 1u);
+    float wx = frac(pxX);
+    float wy = frac(pxY);
+    float4 c00 = unpackRgba8Unorm(gPbrAtlasTexels[y0 * atlasW + x0]);
+    float4 c10 = unpackRgba8Unorm(gPbrAtlasTexels[y0 * atlasW + x1]);
+    float4 c01 = unpackRgba8Unorm(gPbrAtlasTexels[y1 * atlasW + x0]);
+    float4 c11 = unpackRgba8Unorm(gPbrAtlasTexels[y1 * atlasW + x1]);
+    return lerp(lerp(c00, c10, wx), lerp(c01, c11, wx), wy);
+}
+
 float3 evalSky(float3 dir, float3 toSun, float3 sunColor, float skyIntensity)
 {
     float cosTheta = clamp(dir.y, -1.0, 1.0);
     float t = pow(clamp(1.0 - max(0.0, cosTheta), 0.0, 1.0), 2.4);
-    float3 sky = lerp(float3(0.07, 0.20, 0.56), float3(0.46, 0.62, 0.86), t);
+    float3 sky = lerp(float3(0.07, 0.20, 0.56), float3(0.46, 0.62, 0.86), t) * max(skyIntensity, 0.1);
+    sky *= max(gUni.skyTintCloudsRot.xyz, float3(0.0, 0.0, 0.0));
+    if (gUni.cloudsColorAlpha.w > 1e-3 && dir.y > 0.02)
+    {
+        float ca = cos(gUni.skyTintCloudsRot.w);
+        float sa = sin(gUni.skyTintCloudsRot.w);
+        float2 domeUv = dir.xz / max(dir.y + 0.22, 0.15);
+        float2 rotUv = float2(domeUv.x * ca - domeUv.y * sa, domeUv.x * sa + domeUv.y * ca);
+        float2 cUv = rotUv * 1.65 + gUni.cloudsOffsetPad.xy * 4.0;
+        float fbm = 0.62 * dx12ValueNoise2D(cUv) + 0.38 * dx12ValueNoise2D(cUv * 2.13 + float2(7.3, 3.1));
+        float cloudCov = smoothstep(0.42, 0.82, fbm) * clamp(gUni.cloudsColorAlpha.w, 0.0, 1.0) * smoothstep(0.02, 0.20, dir.y);
+        sky = lerp(sky, gUni.cloudsColorAlpha.xyz * max(skyIntensity, 0.25), cloudCov);
+    }
     float mu = max(0.0, dot(dir, toSun));
-    sky += sunColor * (pow(mu, 8.0) * 0.22 + pow(mu, 512.0) * 12.0);
-    return sky * max(skyIntensity, 0.1);
+    sky += sunColor * (pow(mu, 8.0) * 0.22 + pow(mu, 512.0) * 12.0) * max(skyIntensity, 0.1);
+    return max(sky, float3(0.0, 0.0, 0.0));
 }
 
 float3 agxFilmicLinear(float3 hdr, float ev100)
@@ -225,10 +288,40 @@ void csDx12AaaaPrimaryPbrGiPost(uint3 px : SV_DispatchThreadID)
             N = -N;
         }
         float3 hitPos = rayOrigin + rayDir * hitT;
+        float2 baseUv = float2(v0.u, v0.v) * w0 + float2(v1.u, v1.v) * bary.x + float2(v2.u, v2.v) * bary.y;
+        uint pbrTilePx = max(16u, (gUni.countsAndFlags.w >> 16u) & 0x7FFFu);
+
         GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
-        float3 albedo = mat.baseColor.xyz;
-        float metallic = clamp(mat.emissiveMetallic.w, 0.0, 1.0);
-        float roughness = clamp(mat.roughUvCutoffCoat.x, 0.045, 1.0);
+        float uvScale = max(mat.roughUvCutoffCoat.y, 0.01);
+        float2 uv = baseUv * uvScale;
+        float4 albedoTex = sampleDx12PbrTile(mat.tiles.x, uv, pbrTilePx);
+        float3 albedo = pow(max(albedoTex.rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2)) * mat.baseColor.xyz;
+        if (mat.splatParams.x > 0.5)
+        {
+            uint maskTile = uint(mat.splatParams.x - 0.5);
+            float4 weights = sampleDx12PbrTile(maskTile, baseUv, pbrTilePx);
+            float wSum = max(weights.r + weights.g + weights.b + weights.a, 1e-4);
+            weights /= wSum;
+            float2 detUv = baseUv * max(mat.splatParams.y, 1.0);
+            float3 d0 = pow(sampleDx12PbrTile(mat.splatDetailTiles.x, detUv, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
+            float3 d1 = pow(sampleDx12PbrTile(mat.splatDetailTiles.y, detUv, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
+            float3 d2 = pow(sampleDx12PbrTile(mat.splatDetailTiles.z, detUv, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
+            float3 d3 = pow(sampleDx12PbrTile(mat.splatDetailTiles.w, detUv, pbrTilePx).rgb, float3(2.2, 2.2, 2.2));
+            albedo = (d0 * weights.r + d1 * weights.g + d2 * weights.b + d3 * weights.a) * mat.baseColor.xyz;
+        }
+        float4 mrSample = sampleDx12PbrTile(mat.tiles.z, uv, pbrTilePx);
+        float metallic = clamp(mat.emissiveMetallic.w * lerp(0.5, 1.5, mrSample.b), 0.0, 1.0);
+        float roughness = clamp(mat.roughUvCutoffCoat.x * lerp(0.65, 1.35, mrSample.g), 0.045, 1.0);
+
+        float4 nSample = sampleDx12PbrTile(mat.tiles.y, uv, pbrTilePx);
+        float2 nXY = nSample.xy - float2(128.0 / 255.0, 128.0 / 255.0);
+        if (dot(nXY, nXY) > 1e-4)
+        {
+            float3 upN = (abs(N.y) < 0.98) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+            float3 tN = normalize(cross(upN, N));
+            float3 bN = cross(N, tN);
+            N = normalize(N + (tN * (nXY.x * 2.0) + bN * (nXY.y * 2.0)) * 0.45);
+        }
 
         if (dot(N, toSun) > 0.0 && sunScale > 0.001)
         {
@@ -325,6 +418,28 @@ void csDx12AaaaPrimaryPbrGiPost(uint3 px : SV_DispatchThreadID)
     ldr *= clamp(1.0 - dot(vigD, vigD) * gUni.postParams0.z * 1.4, 0.15, 1.0);
 
     float3 srgb = pow(clamp(ldr, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    float ppeGrayAmt = clamp(gUni.ppeColorBaseGray.w, 0.0, 1.0);
+    if (ppeGrayAmt > 1e-4)
+    {
+        float ppeLuma = dot(srgb, gUni.ppeColorGrayDualityH.xyz);
+        srgb = lerp(srgb, float3(ppeLuma, ppeLuma, ppeLuma), ppeGrayAmt);
+    }
+    if (gUni.ppeNoiseBlur.x > 0.001)
+    {
+        float nFps = max(1.0, gUni.ppeNoiseBlur.z);
+        float nGrain = max(1.0, gUni.ppeNoiseBlur.y);
+        uint nStep = uint(max(0.0, floor(gUni.cameraUpTime.w * nFps)));
+        uint gx = uint(floor(float(px.x) / nGrain));
+        uint gy = uint(floor(float(px.y) / nGrain));
+        uint nSeed = pcgHash((gy * 4099u + gx) ^ (nStep * 1597334677u));
+        float nVal = float(nSeed & 0xFFFFu) / 65535.0;
+        srgb = lerp(srgb, float3(nVal, nVal, nVal), clamp(gUni.ppeNoiseBlur.x * 0.45, 0.0, 0.85));
+    }
+    float3 ppeMul = (dot(gUni.ppeColorBaseGray.xyz, gUni.ppeColorBaseGray.xyz) > 1e-5)
+        ? (gUni.ppeColorBaseGray.xyz * 2.0)
+        : float3(1.0, 1.0, 1.0);
+    srgb = clamp(srgb * ppeMul + gUni.ppeColorAddDualityV.xyz, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+
     uint r8 = uint(clamp(srgb.x * 255.0 + 0.5, 0.0, 255.0));
     uint g8 = uint(clamp(srgb.y * 255.0 + 0.5, 0.0, 255.0));
     uint b8 = uint(clamp(srgb.z * 255.0 + 0.5, 0.0, 255.0));

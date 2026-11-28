@@ -739,13 +739,26 @@ mod tests {
                     assert!(rb[center_px] > rb[center_px + 2]); // Warm lit red/orange quad at screen center!
                     assert_eq!(dx12_aaaa.frames_rendered(), 1);
 
-                    // Validate GPU UI quad compositing, incremental `append_meshes`, and in-place `resize_attachments`!
-                    let mut ui_quad_bytes = [0u8; 64];
+                    // Validate GPU UI quad + textured/rotated 2D sprite compositing, `append_meshes`,
+                    // deformable `BLAS` refits (`update_deformable_mesh`), and `resize_attachments`!
+                    let mut green_tile = [0u8; 4 * 4 * 4];
+                    for px in green_tile.chunks_exact_mut(4) {
+                        px.copy_from_slice(&[12, 245, 28, 255]);
+                    }
+                    dx12_aaaa
+                        .upload_pbr_atlas_tile(7, 4, 4, &green_tile)
+                        .unwrap();
+
+                    let mut ui_quad_bytes = [0u8; 128];
                     for (i, v) in [
-                        0.0f32, 0.0, 16.0, 16.0, // rectPx
+                        0.0f32, 0.0, 16.0, 16.0, // quad 0: rectPx
                         0.0, 0.2, 1.0, 1.0, // blue fillRgba
                         1.0, 1.0, 1.0, 0.0, // borderRgba
-                        0.0, 0.0, 0.0, 0.0, // cornerBorderPad
+                        0.0, 0.0, 0.0, 0.0, // mode 0 = UI rounded rect
+                        20.0, 4.0, 16.0, 16.0, // quad 1: textured rotated sprite rectPx
+                        1.0, 1.0, 1.0, 1.0, // white sprite tint
+                        0.0, 0.0, 1.0, 1.0, // uvRect
+                        0.15, 0.0, 1.0, 7.0, // rotRad = 0.15, flags = 0, mode = 1.0, tile = 7
                     ]
                     .into_iter()
                     .enumerate()
@@ -759,7 +772,7 @@ mod tests {
                             &[mat],
                             &[],
                             Some(&Dx12UiCompositeDesc {
-                                ui_quad_count: 1,
+                                ui_quad_count: 2,
                                 ui_quads_bytes: &ui_quad_bytes,
                                 ..Dx12UiCompositeDesc::default()
                             }),
@@ -770,6 +783,11 @@ mod tests {
                         .unwrap();
                     let top_left = ((4 * 64 + 4) * 4) as usize;
                     assert!(rb_ui[top_left + 2] > rb_ui[top_left]); // GPU UI quad painted crisp blue at (4,4)!
+                    let sprite_center = ((12 * 64 + 28) * 4) as usize;
+                    assert!(
+                        rb_ui[sprite_center + 1] > 180
+                            && rb_ui[sprite_center + 1] > rb_ui[sprite_center]
+                    ); // Textured rotated sprite painted green!
 
                     let extra_tri = GpuRtMeshAsset {
                         positions: vec![[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.5, 0.5]],
@@ -779,6 +797,16 @@ mod tests {
                     };
                     dx12_aaaa.append_meshes(&[extra_tri]).unwrap();
                     assert_eq!(dx12_aaaa.mesh_count(), 2);
+                    let deformed_pos = [[-0.5, -0.4, 0.5], [0.5, -0.4, 0.5], [0.0, 0.6, 0.5]];
+                    dx12_aaaa
+                        .update_deformable_mesh(
+                            1,
+                            &deformed_pos,
+                            &deformed_pos,
+                            &[[0.0, 0.0, 1.0]; 3],
+                        )
+                        .unwrap();
+                    assert_eq!(dx12_aaaa.blas_refits_executed(), 1);
 
                     dx12_aaaa.resize_attachments(640, 360).unwrap();
                     assert_eq!(dx12_aaaa.extent(), (640, 360));

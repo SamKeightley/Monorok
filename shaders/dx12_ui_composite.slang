@@ -10,7 +10,7 @@ struct GpuDx12UiUniforms
     uint4 dimsAndCounts; // x = width, y = height, z = quadCount, w = glyphCount
     uint4 atlasAndOvSrc; // x = msdfW, y = msdfH, z = ovW, w = ovH
     uint4 ovDstRect;     // x = dstX, y = dstY, z = dstW, w = dstH
-    uint4 ovFlagsPad;    // x = ovFlags (bit 0 = active, bit 1 = letterbox), yzw = 0
+    uint4 ovFlagsPad;    // x = ovFlags (bit 0 = active, bit 1 = letterbox), y = pbrTilePx, z = uiTilePx, w = 0
 };
 
 struct GpuUiQuadCmd
@@ -33,7 +33,13 @@ StructuredBuffer<GpuUiQuadCmd> gQuads : register(t1);
 StructuredBuffer<GpuMsdfGlyphCmd> gGlyphs : register(t2);
 StructuredBuffer<uint> gMsdfTexels : register(t3);
 StructuredBuffer<uint> gOverlayTexels : register(t4);
+StructuredBuffer<uint> gSpriteAtlasTexels : register(t6);
+StructuredBuffer<uint> gUiHiResTexels : register(t7);
 RWStructuredBuffer<uint> gFinalRgba : register(u0);
+
+static const uint UI_HIRES_TILE_OFFSET = 16384u;
+static const uint DX12_PBR_GRID_DIM = 16u;
+static const uint DX12_UI_GRID_DIM = 4u;
 
 groupshared uint sAnyHit;
 groupshared uint sHitMask[8];
@@ -98,15 +104,88 @@ bool rectOverlapsTile(float4 r, float2 tileMin, float2 tileMax)
     return (r.x + r.z >= tileMin.x) && (r.x <= tileMax.x) && (r.y + r.w >= tileMin.y) && (r.y <= tileMax.y);
 }
 
-void shadeDx12Quad(GpuUiQuadCmd q, float2 p, inout float3 rgb)
+bool quadOverlapsTile(GpuUiQuadCmd q, float2 tileMin, float2 tileMax)
 {
-    if (p.x < q.rectPx.x - 1.0 || p.y < q.rectPx.y - 1.0 ||
-        p.x > q.rectPx.x + q.rectPx.z + 1.0 || p.y > q.rectPx.y + q.rectPx.w + 1.0)
+    float4 r = q.rectPx;
+    float2 qMin = r.xy;
+    float2 qMax = r.xy + r.zw;
+    if (q.cornerBorderPad.z >= 0.5 && q.cornerBorderPad.z < 1.5 && abs(q.cornerBorderPad.x) > 1e-4)
     {
-        return;
+        float ca = cos(q.cornerBorderPad.x);
+        float sa = sin(q.cornerBorderPad.x);
+        float2 center = r.xy + r.zw * 0.5;
+        float2 halfExt = 0.5 * float2(abs(ca) * r.z + abs(sa) * r.w, abs(sa) * r.z + abs(ca) * r.w);
+        qMin = center - halfExt;
+        qMax = center + halfExt;
     }
+    return (qMax.x >= tileMin.x) && (qMin.x <= tileMax.x) && (qMax.y >= tileMin.y) && (qMin.y <= tileMax.y);
+}
+
+float4 unpackDx12Rgba8(uint packed)
+{
+    return float4(
+        float(packed & 255u),
+        float((packed >> 8u) & 255u),
+        float((packed >> 16u) & 255u),
+        float((packed >> 24u) & 255u)) * (1.0 / 255.0);
+}
+
+float4 sampleDx12SpriteTile(uint tileIdx, float2 subUv, uint pbrTilePx, uint uiTilePx)
+{
+    float2 clamped = clamp(subUv, float2(0.0, 0.0), float2(1.0, 1.0));
+    if (tileIdx >= UI_HIRES_TILE_OFFSET)
+    {
+        uint hiSlot = (tileIdx - UI_HIRES_TILE_OFFSET) % (DX12_UI_GRID_DIM * DX12_UI_GRID_DIM);
+        uint safeTp = max(16u, uiTilePx);
+        uint atlasW = safeTp * DX12_UI_GRID_DIM;
+        uint tx = hiSlot % DX12_UI_GRID_DIM;
+        uint ty = hiSlot / DX12_UI_GRID_DIM;
+        float pxX = float(tx * safeTp) + clamp(clamped.x * float(safeTp) - 0.5, 0.0, float(safeTp - 1u));
+        float pxY = float(ty * safeTp) + clamp(clamped.y * float(safeTp) - 0.5, 0.0, float(safeTp - 1u));
+        uint x0 = uint(floor(pxX));
+        uint y0 = uint(floor(pxY));
+        uint x1 = min(x0 + 1u, (tx + 1u) * safeTp - 1u);
+        uint y1 = min(y0 + 1u, (ty + 1u) * safeTp - 1u);
+        float wx = frac(pxX);
+        float wy = frac(pxY);
+        float4 c00 = unpackDx12Rgba8(gUiHiResTexels[y0 * atlasW + x0]);
+        float4 c10 = unpackDx12Rgba8(gUiHiResTexels[y0 * atlasW + x1]);
+        float4 c01 = unpackDx12Rgba8(gUiHiResTexels[y1 * atlasW + x0]);
+        float4 c11 = unpackDx12Rgba8(gUiHiResTexels[y1 * atlasW + x1]);
+        return lerp(lerp(c00, c10, wx), lerp(c01, c11, wx), wy);
+    }
+    else
+    {
+        uint slot = tileIdx % (DX12_PBR_GRID_DIM * DX12_PBR_GRID_DIM);
+        uint safeTp = max(16u, pbrTilePx);
+        uint atlasW = safeTp * DX12_PBR_GRID_DIM;
+        uint tx = slot % DX12_PBR_GRID_DIM;
+        uint ty = slot / DX12_PBR_GRID_DIM;
+        float pxX = float(tx * safeTp) + clamp(clamped.x * float(safeTp) - 0.5, 0.0, float(safeTp - 1u));
+        float pxY = float(ty * safeTp) + clamp(clamped.y * float(safeTp) - 0.5, 0.0, float(safeTp - 1u));
+        uint x0 = uint(floor(pxX));
+        uint y0 = uint(floor(pxY));
+        uint x1 = min(x0 + 1u, (tx + 1u) * safeTp - 1u);
+        uint y1 = min(y0 + 1u, (ty + 1u) * safeTp - 1u);
+        float wx = frac(pxX);
+        float wy = frac(pxY);
+        float4 c00 = unpackDx12Rgba8(gSpriteAtlasTexels[y0 * atlasW + x0]);
+        float4 c10 = unpackDx12Rgba8(gSpriteAtlasTexels[y0 * atlasW + x1]);
+        float4 c01 = unpackDx12Rgba8(gSpriteAtlasTexels[y1 * atlasW + x0]);
+        float4 c11 = unpackDx12Rgba8(gSpriteAtlasTexels[y1 * atlasW + x1]);
+        return lerp(lerp(c00, c10, wx), lerp(c01, c11, wx), wy);
+    }
+}
+
+void shadeDx12Quad(GpuUiQuadCmd q, float2 p, uint pbrTilePx, uint uiTilePx, inout float3 rgb)
+{
     if (q.cornerBorderPad.z >= 1.5)
     {
+        if (p.x < q.rectPx.x - 1.0 || p.y < q.rectPx.y - 1.0 ||
+            p.x > q.rectPx.x + q.rectPx.z + 1.0 || p.y > q.rectPx.y + q.rectPx.w + 1.0)
+        {
+            return;
+        }
         float sdLine = sdSegment2D(p, q.fillRgba.xy, q.fillRgba.zw) - max(q.cornerBorderPad.x, 0.5);
         float covLine = clamp(0.5 - sdLine, 0.0, 1.0);
         if (covLine > 0.0)
@@ -114,13 +193,82 @@ void shadeDx12Quad(GpuUiQuadCmd q, float2 p, inout float3 rgb)
             rgb = blendOver(rgb, float4(q.borderRgba.rgb, q.borderRgba.a * covLine));
         }
     }
+    else if (q.cornerBorderPad.z >= 0.5)
+    {
+        float rotRad = q.cornerBorderPad.x;
+        float2 size = max(q.rectPx.zw, float2(1.0, 1.0));
+        float2 localPt;
+        float edgeCov = 1.0;
+        if (abs(rotRad) > 1e-4)
+        {
+            float2 halfSz = size * 0.5;
+            float2 dp = p - (q.rectPx.xy + halfSz);
+            float ca = cos(rotRad);
+            float sa = sin(rotRad);
+            float2 rotDp = float2(dp.x * ca + dp.y * sa, -dp.x * sa + dp.y * ca);
+            float2 distOut = abs(rotDp) - halfSz;
+            float maxDist = max(distOut.x, distOut.y);
+            if (maxDist > 0.5)
+            {
+                return;
+            }
+            edgeCov = clamp(0.5 - maxDist, 0.0, 1.0);
+            localPt = rotDp + halfSz;
+        }
+        else
+        {
+            if (p.x < q.rectPx.x || p.y < q.rectPx.y ||
+                p.x > q.rectPx.x + q.rectPx.z || p.y > q.rectPx.y + q.rectPx.w)
+            {
+                return;
+            }
+            localPt = p - q.rectPx.xy;
+        }
+
+        float2 localUv = clamp(localPt / size, float2(0.0, 0.0), float2(1.0, 1.0));
+        uint spriteFlags = uint(max(0.0, round(q.cornerBorderPad.y)));
+        uint uvTurn = (spriteFlags >> 1u) & 3u;
+        if (uvTurn == 1u)
+        {
+            localUv = float2(localUv.y, 1.0 - localUv.x);
+        }
+        else if (uvTurn == 2u)
+        {
+            localUv = float2(1.0 - localUv.x, 1.0 - localUv.y);
+        }
+        else if (uvTurn == 3u)
+        {
+            localUv = float2(1.0 - localUv.y, localUv.x);
+        }
+
+        float2 subUv = lerp(q.borderRgba.xy, q.borderRgba.zw, localUv);
+        uint tileIdx = uint(max(0.0, round(q.cornerBorderPad.w)));
+        float4 texel = sampleDx12SpriteTile(tileIdx, subUv, pbrTilePx, uiTilePx) * q.fillRgba;
+        texel.a *= edgeCov;
+        if (texel.a > 0.005)
+        {
+            if ((spriteFlags & 1u) != 0u)
+            {
+                rgb = clamp(rgb + texel.rgb * texel.a, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+            }
+            else
+            {
+                rgb = blendOver(rgb, texel);
+            }
+        }
+    }
     else
     {
+        if (p.x < q.rectPx.x - 1.0 || p.y < q.rectPx.y - 1.0 ||
+            p.x > q.rectPx.x + q.rectPx.z + 1.0 || p.y > q.rectPx.y + q.rectPx.w + 1.0)
+        {
+            return;
+        }
         float sd = sdRoundedRect(p, q.rectPx.xy, q.rectPx.zw, q.cornerBorderPad.x);
         float outerCov = clamp(0.5 - sd, 0.0, 1.0);
         if (outerCov > 0.0)
         {
-            float bw = (q.cornerBorderPad.z < 0.5) ? max(q.cornerBorderPad.y, 0.0) : 0.0;
+            float bw = max(q.cornerBorderPad.y, 0.0);
             float innerCov = (bw > 0.0) ? clamp(0.5 - (sd + bw), 0.0, 1.0) : outerCov;
             float borderFactor = clamp(outerCov - innerCov, 0.0, 1.0);
             rgb = blendOver(rgb, float4(q.fillRgba.rgb, q.fillRgba.a * innerCov));
@@ -167,6 +315,8 @@ void csDx12CompositeUiAndMsdf(
     uint ovW = gUiUni.atlasAndOvSrc.z;
     uint ovH = gUiUni.atlasAndOvSrc.w;
     uint ovFlags = gUiUni.ovFlagsPad.x;
+    uint pbrTilePx = max(16u, gUiUni.ovFlagsPad.y);
+    uint uiTilePx = max(16u, gUiUni.ovFlagsPad.z);
     bool ovActive = (ovFlags & 1u) != 0u && ovW > 0u && ovH > 0u;
 
     float2 tileMin = float2(float(groupId.x * 16u) - 1.5, float(groupId.y * 16u) - 1.5);
@@ -180,7 +330,7 @@ void csDx12CompositeUiAndMsdf(
 
     for (uint qi = groupIndex; qi < quadCount; qi += 256u)
     {
-        if (rectOverlapsTile(gQuads[qi].rectPx, tileMin, tileMax))
+        if (quadOverlapsTile(gQuads[qi], tileMin, tileMax))
         {
             InterlockedOr(sAnyHit, 1u);
         }
@@ -252,7 +402,7 @@ void csDx12CompositeUiAndMsdf(
             }
             GroupMemoryBarrierWithGroupSync();
             uint qi = base + groupIndex;
-            if (qi < quadCount && rectOverlapsTile(gQuads[qi].rectPx, tileMin, tileMax))
+            if (qi < quadCount && quadOverlapsTile(gQuads[qi], tileMin, tileMax))
             {
                 InterlockedOr(sHitMask[groupIndex >> 5u], 1u << (groupIndex & 31u));
             }
@@ -268,7 +418,7 @@ void csDx12CompositeUiAndMsdf(
                     {
                         uint bit = firstbitlow(mask);
                         mask &= (mask - 1u);
-                        shadeDx12Quad(gQuads[base + (w << 5u) + bit], p, rgb);
+                        shadeDx12Quad(gQuads[base + (w << 5u) + bit], p, pbrTilePx, uiTilePx, rgb);
                     }
                 }
             }
