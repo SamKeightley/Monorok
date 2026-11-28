@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
     GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
-    GpuPhysicsSurfaceStamp, RhiError,
+    GpuFrameTimings, GpuPhysicsSurfaceStamp, RhiError,
 };
 
 use crate::vk_common::{
@@ -32,15 +32,16 @@ use crate::vk_hal::imp::{
     VkDescriptorPool, VkDescriptorPoolCreateInfo, VkDescriptorPoolSize, VkDescriptorSet,
     VkDescriptorSetAllocateInfo, VkDescriptorSetLayout, VkDescriptorSetLayoutBinding,
     VkDescriptorSetLayoutCreateInfo, VkDeviceMemory, VkExtent3D, VkImage, VkImageMemoryBarrier,
-    VkImageSubresourceRange, VkImageView, VkMemoryBarrier, VkPresentInfoKHR, VkSampler,
-    VkSemaphoreWaitInfo, VkSubmitInfo, VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet,
-    VulkanHardwareRuntime, STYPE_COMMAND_BUFFER_ALLOCATE_INFO, STYPE_COMMAND_BUFFER_BEGIN_INFO,
+    VkImageSubresourceRange, VkImageView, VkMemoryBarrier, VkPresentInfoKHR, VkQueryPool,
+    VkQueryPoolCreateInfo, VkSampler, VkSemaphoreWaitInfo, VkSubmitInfo,
+    VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet, VulkanHardwareRuntime,
+    STYPE_COMMAND_BUFFER_ALLOCATE_INFO, STYPE_COMMAND_BUFFER_BEGIN_INFO,
     STYPE_COMMAND_POOL_CREATE_INFO, STYPE_DESCRIPTOR_POOL_CREATE_INFO,
     STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
     STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_BARRIER, STYPE_PRESENT_INFO_KHR,
-    STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO, STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-    STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-    VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    STYPE_QUERY_POOL_CREATE_INFO, STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO,
+    STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT,
+    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
     VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
@@ -49,7 +50,8 @@ use crate::vk_hal::imp::{
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED,
     VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHADER_STAGE_COMPUTE_BIT, VK_SUCCESS,
+    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_QUERY_RESULT_64_BIT, VK_QUERY_TYPE_TIMESTAMP,
+    VK_SHADER_STAGE_COMPUTE_BIT, VK_SUCCESS,
 };
 use crate::vk_rt::{
     inverse_transpose_3x3_rows, VkAccelerationStructureKHR, VkAsBuildGeometryInfoKHR,
@@ -107,6 +109,46 @@ struct AaaaInstanceMeta {
 const _: () = assert!(size_of::<AaaaInstanceMeta>() == 112);
 
 pub const FRAMES_IN_FLIGHT: usize = 2;
+pub(crate) const PASS_TIMESTAMP_COUNT: u32 = 5;
+
+pub(crate) unsafe fn resolve_slot_gpu_timings(
+    guard: &VulkanHardwareRuntime,
+    query_pool: VkQueryPool,
+    modern: bool,
+) -> Option<GpuFrameTimings> {
+    if query_pool == 0 {
+        return None;
+    }
+    let mut ts = [0u64; PASS_TIMESTAMP_COUNT as usize];
+    // SAFETY: `ts` holds 5 `u64` timestamps and caller already waited on the slot's timeline semaphore.
+    let res = unsafe {
+        (guard.dev_fns.get_query_pool_results)(
+            guard.device,
+            query_pool,
+            0,
+            PASS_TIMESTAMP_COUNT,
+            size_of::<[u64; PASS_TIMESTAMP_COUNT as usize]>(),
+            ts.as_mut_ptr().cast::<c_void>(),
+            size_of::<u64>() as u64,
+            VK_QUERY_RESULT_64_BIT,
+        )
+    };
+    if res != VK_SUCCESS {
+        return None;
+    }
+    let ns_to_ms = (f64::from(guard.timestamp_period_ns) * 1e-6).max(1e-9);
+    let span_ms = |a: u64, b: u64| (b.saturating_sub(a) as f64 * ns_to_ms) as f32;
+    Some(GpuFrameTimings {
+        total_gpu_ms: span_ms(ts[0], ts[4]),
+        primary_or_vis_ms: span_ms(ts[0], ts[1]),
+        denoise_or_hiz_ms: span_ms(ts[1], ts[2]),
+        post_or_shade_ms: span_ms(ts[2], ts[3]),
+        ui_composite_ms: span_ms(ts[3], ts[4]),
+        culled_primitives: 0,
+        lod_switches: 0,
+        modern_tier_active: modern,
+    })
+}
 pub const HIRES_3D_TILE_OFFSET: u32 = 32_768;
 pub const HIRES_3D_INTERACTIVE_LAYERS: u32 = 224;
 const SHARC_CACHE_CELLS: usize = 65_536;
@@ -263,6 +305,8 @@ struct FrameInFlightSlot {
     skin_jobs_upload: Option<PersistentUploadBuf>,
     skin_curr_bones_upload: Option<PersistentUploadBuf>,
     skin_prev_bones_upload: Option<PersistentUploadBuf>,
+    query_pool: VkQueryPool,
+    query_ready: bool,
     in_flight_timeline: u64,
 }
 
@@ -384,6 +428,7 @@ pub struct VulkanAaaaPipeline {
     blas_refits_executed: u64,
     resizes_executed: u64,
     zero_copy_presents: u64,
+    last_gpu_timings: GpuFrameTimings,
 }
 
 impl std::fmt::Debug for VulkanAaaaPipeline {
@@ -1050,9 +1095,26 @@ impl VulkanAaaaPipeline {
             let mut desc_pool: VkDescriptorPool = 0;
             let mut desc_sets = [0u64; 4];
             let mut tlas: VkAccelerationStructureKHR = 0;
+            let mut query_pool: VkQueryPool = 0;
 
-            // SAFETY: Creates dedicated per-slot command pool, command buffer, `TLAS` handle, and descriptor sets.
+            // SAFETY: Creates dedicated per-slot command pool, command buffer, `TLAS` handle, timestamp pool, and descriptor sets.
             unsafe {
+                if guard.capabilities.timestamp_queries {
+                    let qp_ci = VkQueryPoolCreateInfo {
+                        s_type: STYPE_QUERY_POOL_CREATE_INFO,
+                        p_next: null(),
+                        flags: 0,
+                        query_type: VK_QUERY_TYPE_TIMESTAMP,
+                        query_count: PASS_TIMESTAMP_COUNT,
+                        pipeline_statistics: 0,
+                    };
+                    let _ = (guard.dev_fns.create_query_pool)(
+                        guard.device,
+                        addr_of!(qp_ci),
+                        null(),
+                        addr_of_mut!(query_pool),
+                    );
+                }
                 let cp_ci = VkCommandPoolCreateInfo {
                     s_type: STYPE_COMMAND_POOL_CREATE_INFO,
                     p_next: null(),
@@ -1214,6 +1276,8 @@ impl VulkanAaaaPipeline {
                 skin_jobs_upload,
                 skin_curr_bones_upload,
                 skin_prev_bones_upload,
+                query_pool,
+                query_ready: false,
                 in_flight_timeline: 0,
             });
         }
@@ -1335,7 +1399,13 @@ impl VulkanAaaaPipeline {
             blas_refits_executed: 0,
             resizes_executed: 0,
             zero_copy_presents: 0,
+            last_gpu_timings: GpuFrameTimings::default(),
         })
+    }
+
+    #[must_use]
+    pub const fn last_gpu_timings(&self) -> GpuFrameTimings {
+        self.last_gpu_timings
     }
 
     #[must_use]
@@ -1391,6 +1461,7 @@ impl VulkanAaaaPipeline {
         }
         for slot in &mut self.ring_slots {
             slot.in_flight_timeline = 0;
+            slot.query_ready = false;
             let needed_ov = 32 + (width as usize).saturating_mul(height as usize) * 4;
             if needed_ov > slot.overlay_upload.cap_bytes {
                 // SAFETY: `device_wait_idle` completed above; safe to grow per-slot overlay upload arena.
@@ -2615,6 +2686,16 @@ impl VulkanAaaaPipeline {
             unsafe {
                 let _ =
                     (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+                if self.ring_slots[slot_idx].query_ready {
+                    if let Some(timings) = resolve_slot_gpu_timings(
+                        &guard,
+                        self.ring_slots[slot_idx].query_pool,
+                        false,
+                    ) {
+                        self.last_gpu_timings = timings;
+                    }
+                    self.ring_slots[slot_idx].query_ready = false;
+                }
             }
         }
 
@@ -2999,6 +3080,7 @@ impl VulkanAaaaPipeline {
             Vec::new()
         };
         let mut did_zero_copy_present = false;
+        let mut sync_timings = None;
         let slot = &self.ring_slots[slot_idx];
 
         // SAFETY: Updates persistent descriptor sets for `slot`, builds `TLAS` + clears caustic grid +
@@ -3386,6 +3468,20 @@ impl VulkanAaaaPipeline {
                 p_inheritance_info: null(),
             };
             let _ = (guard.dev_fns.begin_command_buffer)(slot.cmd_buf, addr_of!(begin));
+            if slot.query_pool != 0 {
+                (guard.dev_fns.cmd_reset_query_pool)(
+                    slot.cmd_buf,
+                    slot.query_pool,
+                    0,
+                    PASS_TIMESTAMP_COUNT,
+                );
+                (guard.dev_fns.cmd_write_timestamp)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    slot.query_pool,
+                    0,
+                );
+            }
 
             // Step 0A: Inline zero-stall mipmapped PBR/video atlas tile uploads (`0` extra submits/waits!).
             if !inline_tile_regions.is_empty() {
@@ -3612,6 +3708,16 @@ impl VulkanAaaaPipeline {
                     0,
                     null(),
                 );
+                if slot.query_pool != 0 {
+                    for qi in 1..=3 {
+                        (guard.dev_fns.cmd_write_timestamp)(
+                            slot.cmd_buf,
+                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            slot.query_pool,
+                            qi,
+                        );
+                    }
+                }
             } else {
                 // Step A0-GPU: Zero-Readback Single-Dispatch Inline GPU Skeletal Skinning (`csSkinVerticesBatch`)!
                 if !self.queued_gpu_skin_jobs.is_empty() {
@@ -4184,6 +4290,14 @@ impl VulkanAaaaPipeline {
                     null(),
                 );
                 (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
+                if slot.query_pool != 0 {
+                    (guard.dev_fns.cmd_write_timestamp)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        slot.query_pool,
+                        1,
+                    );
+                }
 
                 (guard.dev_fns.cmd_pipeline_barrier)(
                     slot.cmd_buf,
@@ -4296,6 +4410,14 @@ impl VulkanAaaaPipeline {
                         null(),
                     );
                 }
+                if slot.query_pool != 0 {
+                    (guard.dev_fns.cmd_write_timestamp)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        slot.query_pool,
+                        2,
+                    );
+                }
 
                 (guard.dev_fns.cmd_bind_pipeline)(
                     slot.cmd_buf,
@@ -4313,6 +4435,14 @@ impl VulkanAaaaPipeline {
                     null(),
                 );
                 (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
+                if slot.query_pool != 0 {
+                    (guard.dev_fns.cmd_write_timestamp)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        slot.query_pool,
+                        3,
+                    );
+                }
             }
 
             // Step F (`Pass 3`): `16×16` Screen-Tile UI Binning + Early-Exit Sprite/MSDF/Overlay Compositor!
@@ -4543,6 +4673,14 @@ impl VulkanAaaaPipeline {
                 }
             }
 
+            if slot.query_pool != 0 {
+                (guard.dev_fns.cmd_write_timestamp)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    slot.query_pool,
+                    4,
+                );
+            }
             let _ = (guard.dev_fns.end_command_buffer)(slot.cmd_buf);
 
             let prev_submit_tl = self.last_submitted_timeline;
@@ -4623,6 +4761,9 @@ impl VulkanAaaaPipeline {
                 };
                 let _ =
                     (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+                if slot.query_pool != 0 && sr == VK_SUCCESS {
+                    sync_timings = resolve_slot_gpu_timings(&guard, slot.query_pool, false);
+                }
                 let mut mapped: *mut c_void = null_mut();
                 if (guard.dev_fns.map_memory)(
                     guard.device,
@@ -4644,6 +4785,13 @@ impl VulkanAaaaPipeline {
             }
             sr
         };
+
+        if let Some(timings) = sync_timings {
+            self.last_gpu_timings = timings;
+        }
+        self.ring_slots[slot_idx].query_ready = submit_status == VK_SUCCESS
+            && !need_cpu_copy
+            && self.ring_slots[slot_idx].query_pool != 0;
 
         if submit_status == VK_ERROR_DEVICE_LOST {
             return Err(RhiError::DeviceLost);
@@ -4732,6 +4880,9 @@ impl Drop for VulkanAaaaPipeline {
                 (guard.dev_fns.free_memory)(guard.device, slot.tlas_scratch_mem, null());
                 if slot.desc_pool != 0 {
                     (guard.dev_fns.destroy_descriptor_pool)(guard.device, slot.desc_pool, null());
+                }
+                if slot.query_pool != 0 {
+                    (guard.dev_fns.destroy_query_pool)(guard.device, slot.query_pool, null());
                 }
                 if slot.cmd_pool != 0 {
                     (guard.dev_fns.destroy_command_pool)(guard.device, slot.cmd_pool, null());

@@ -17,7 +17,8 @@ mod vk_rt;
 pub use monorok_rhi::{
     pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
     GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
-    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, Visibility64Sample, WeatherMode,
+    GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, Visibility64Sample,
+    WeatherMode,
 };
 #[cfg(target_os = "windows")]
 pub use vk_aaaa::{
@@ -2097,6 +2098,16 @@ mod tests {
                 assert!(
                     occ_cnt >= 1,
                     "expected temporal Hi-Z to cull occluded triangle"
+                );
+                let aaaa_timings = aaaa_pipe.last_gpu_timings();
+                assert!(
+                    aaaa_timings.total_gpu_ms > 0.0 && !aaaa_timings.modern_tier_active,
+                    "expected positive Vulkan AAAA hardware GPU pass timestamp telemetry: {aaaa_timings:?}"
+                );
+                let mod_timings = modern_pipe.last_gpu_timings();
+                assert!(
+                    mod_timings.total_gpu_ms > 0.0 && mod_timings.modern_tier_active,
+                    "expected positive Vulkan Modern hardware GPU pass timestamp telemetry: {mod_timings:?}"
                 );
                 modern_pipe
                     .queue_ui_atlas_tile_update(0, 4, 4, &[255u8; 64])

@@ -20,7 +20,8 @@ pub use monorok_math::{
     WorldPos64,
 };
 pub use profiler::{
-    FrameTelemetrySummary, MemoryBudgetTracker, ProfileSpan, Profiler, SubsystemMemoryStats,
+    FrameTelemetrySummary, GpuFrameTimings, MemoryBudgetTracker, ProfileSpan, Profiler,
+    SubsystemMemoryStats,
 };
 
 use std::cmp::Reverse;

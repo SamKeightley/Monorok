@@ -84,6 +84,30 @@ pub struct FrameTelemetrySummary {
     pub p95_frame_ms: f32,
 }
 
+/// Hardware GPU pass-level frame telemetry (`PROF-002`, `PROF-004`, `TOOL-005`).
+///
+/// Captures zero-stall ring-buffered `VkQueryPool` pass timings (in milliseconds) alongside
+/// CPU/GPU culling and LOD selection counters for the live `F12` Studio Inspector HUD.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuFrameTimings {
+    /// End-to-end GPU command-buffer execution time (`ms`).
+    pub total_gpu_ms: f32,
+    /// Primary pass (`TLAS` + Caustic Photons + `ReSTIR GI` on `HighEnd`, or `Vis64` raster on `Modern`, `ms`).
+    pub primary_or_vis_ms: f32,
+    /// Denoiser / depth-pyramid pass (Histogram + `SVGF` À-Trous on `HighEnd`, or `Hi-Z` build on `Modern`, `ms`).
+    pub denoise_or_hiz_ms: f32,
+    /// Temporal resolve, cinematic post-processing, and PBR shade pass (`ms`).
+    pub post_or_shade_ms: f32,
+    /// Tiled `16x16` 2D Sprite / `UI` / `MSDF` composite & swapchain blit (`ms`).
+    pub ui_composite_ms: f32,
+    /// Frustum- or `Hi-Z`-culled instances/triangles recorded on the latest frame.
+    pub culled_primitives: u32,
+    /// Automatic distance `MeshLodStep` switches recorded on the latest frame.
+    pub lod_switches: u32,
+    /// `true` when running the `Modern` (`Vis64` + `Hi-Z`) compute rasterizer rather than `HighEnd` RT.
+    pub modern_tier_active: bool,
+}
+
 /// Pre-allocated per-frame profiler timeline (`PROF-001`..`PROF-004`).
 #[derive(Clone, Debug)]
 pub struct Profiler {
@@ -195,6 +219,31 @@ impl Profiler {
     /// Records a hardware GPU timestamp pass span (`PROF-002`).
     pub fn record_gpu_pass(&mut self, pass_name: &'static str, start_ns: u64, duration_ns: u64) {
         self.record_span(pass_name, SubsystemTag::Render, 99, start_ns, duration_ns);
+    }
+
+    /// Appends hardware pass breakdown spans from [`GpuFrameTimings`] onto the GPU timeline track (`PROF-002`).
+    pub fn ingest_gpu_timings(&mut self, timings: &GpuFrameTimings) {
+        if !self.enabled || timings.total_gpu_ms <= 0.0 {
+            return;
+        }
+        let to_ns = |ms: f32| (f64::from(ms.max(0.0)) * 1_000_000.0) as u64;
+        let d0 = to_ns(timings.primary_or_vis_ms);
+        let d1 = to_ns(timings.denoise_or_hiz_ms);
+        let d2 = to_ns(timings.post_or_shade_ms);
+        let d3 = to_ns(timings.ui_composite_ms);
+        let (p0, p1, p2) = if timings.modern_tier_active {
+            ("GPU::Vis64Raster", "GPU::HiZMipBuild", "GPU::ShadePbrPost")
+        } else {
+            (
+                "GPU::RtPrimaryGi",
+                "GPU::HistogramSvgf",
+                "GPU::TemporalPost",
+            )
+        };
+        self.record_gpu_pass(p0, 0, d0);
+        self.record_gpu_pass(p1, d0, d1);
+        self.record_gpu_pass(p2, d0 + d1, d2);
+        self.record_gpu_pass("GPU::UiComposite", d0 + d1 + d2, d3);
     }
 
     /// Exports CPU and GPU spans in Tracy-compatible CSV zone format (`PROF-003`).

@@ -63,7 +63,7 @@ pub use audio_bridge::{
 pub use live_overlay::{LiveGizmoAxis, LiveGizmoMode, LiveInspectorOverlay};
 pub use monorok_2d as gfx2d;
 pub use monorok_core as core;
-pub use monorok_core::{ArtStyleMode, DisplayTonemap, WeatherMode};
+pub use monorok_core::{ArtStyleMode, DisplayTonemap, GpuFrameTimings, WeatherMode};
 pub use monorok_ecs as ecs;
 pub use monorok_input as input;
 pub use monorok_math as math;
@@ -1070,6 +1070,12 @@ impl EngineContext {
         self.window_extent
     }
 
+    /// Latest non-blocking GPU pass timestamp breakdown & culling telemetry (`PROF-002`, `TOOL-005`).
+    #[must_use]
+    pub const fn last_gpu_timings(&self) -> GpuFrameTimings {
+        self.live_overlay.gpu_timings
+    }
+
     /// Confines and hides the OS cursor inside the active window (`FPS` / `6-DOF` spaceflight).
     pub fn set_cursor_locked(&mut self, locked: bool) {
         self.window_control.cursor_locked = locked;
@@ -1832,15 +1838,19 @@ impl Engine {
                 let want_shot = pending_shot.is_some();
 
                 #[cfg(all(feature = "shaders", target_os = "windows"))]
-                let outcome = session.render_aaaa(
-                    &mut gpu_cache,
-                    &mut vk_gpu,
-                    rw,
-                    rh,
-                    elapsed_sec,
-                    visible,
-                    !visible || want_shot,
-                );
+                let outcome = {
+                    let out = session.render_aaaa(
+                        &mut gpu_cache,
+                        &mut vk_gpu,
+                        rw,
+                        rh,
+                        elapsed_sec,
+                        visible,
+                        !visible || want_shot,
+                    );
+                    session.set_gpu_timings(gpu_cache.last_gpu_timings());
+                    out
+                };
                 #[cfg(not(all(feature = "shaders", target_os = "windows")))]
                 let outcome = false;
 
@@ -1896,6 +1906,8 @@ trait WindowedHostSession {
     fn quit_requested(&self) -> bool;
     fn hot_reload_dirs(&self) -> Vec<std::path::PathBuf>;
     fn deliver_hot_reload_events(&mut self, events: &[FileChangeEvent]);
+    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    fn set_gpu_timings(&mut self, _timings: GpuFrameTimings) {}
     #[allow(clippy::too_many_arguments)]
     fn step_frame(
         &mut self,
@@ -1971,6 +1983,11 @@ impl WindowedHostSession for GameHostSession<'_> {
             self.ctx.hot_reload_events.extend_from_slice(events);
             self.ctx.live_overlay.hot_reloads_applied += events.len() as u64;
         }
+    }
+
+    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    fn set_gpu_timings(&mut self, timings: GpuFrameTimings) {
+        self.ctx.live_overlay.set_gpu_timings(timings);
     }
 
     fn step_frame(
@@ -2242,6 +2259,11 @@ impl WindowedHostSession for AppHostSession<'_> {
                 self.app.world.send_event(ev.clone());
             }
         }
+    }
+
+    #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
+    fn set_gpu_timings(&mut self, timings: GpuFrameTimings) {
+        self.overlay.set_gpu_timings(timings);
     }
 
     fn step_frame(
