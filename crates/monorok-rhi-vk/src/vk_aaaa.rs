@@ -287,7 +287,7 @@ struct FrameInFlightSlot {
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     desc_pool: VkDescriptorPool,
-    desc_sets: [VkDescriptorSet; 4],
+    desc_sets: [VkDescriptorSet; 5],
     tlas: VkAccelerationStructureKHR,
     tlas_buf: VkBuffer,
     tlas_mem: VkDeviceMemory,
@@ -300,6 +300,7 @@ struct FrameInFlightSlot {
     lights_upload: PersistentUploadBuf,
     stamps_upload: PersistentUploadBuf,
     ui_u_upload: PersistentUploadBuf,
+    fsr_uni_upload: PersistentUploadBuf,
     ui_q_upload: PersistentUploadBuf,
     ui_g_upload: PersistentUploadBuf,
     overlay_upload: PersistentUploadBuf,
@@ -355,6 +356,11 @@ pub struct VulkanAaaaPipeline {
     deform_gpu_pos_cap: u64,
     skin_dsl: VkDescriptorSetLayout,
     skin_pso: Option<CachedComputePso>,
+    fsr_dsl: VkDescriptorSetLayout,
+    fsr_pso: Option<CachedComputePso>,
+    render_scale: f32,
+    prev_applied_scale: f32,
+    fsr_sharpness: f32,
     skin_bind_upload: Option<PersistentUploadBuf>,
     skin_bind_cursor: u32,
     mesh_skin_ranges: BTreeMap<usize, (u32, u32)>,
@@ -400,6 +406,8 @@ pub struct VulkanAaaaPipeline {
     final_rgba_buf: VkBuffer,
     final_rgba_mem: VkDeviceMemory,
     final_rgba_size: u64,
+    scaled_rgba_buf: VkBuffer,
+    scaled_rgba_mem: VkDeviceMemory,
     present_blit_img: VkImage,
     present_blit_mem: VkDeviceMemory,
     readback_stage_buf: VkBuffer,
@@ -754,6 +762,12 @@ impl VulkanAaaaPipeline {
             None,
             false,
         )?;
+        let (scaled_rgba_buf, scaled_rgba_mem) = guard.create_device_local_buffer(
+            final_rgba_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            false,
+        )?;
         let (present_blit_img, present_blit_mem) =
             create_present_blit_image(&guard, desc.width, desc.height)?;
         let (readback_stage_buf, readback_stage_mem) =
@@ -976,7 +990,9 @@ impl VulkanAaaaPipeline {
             sbo_binding(5),
         ];
         let mut skin_dsl: VkDescriptorSetLayout = 0;
-        // SAFETY: Creates 6-SBO descriptor set layout for `csSkinVerticesBatch`.
+        let fsr_bindings = [sbo_binding(0), sbo_binding(1), sbo_binding(2)];
+        let mut fsr_dsl: VkDescriptorSetLayout = 0;
+        // SAFETY: Creates 6-SBO descriptor set layout for `csSkinVerticesBatch` and 3-SBO layout for `csFsrEasuRcasUpscale`.
         unsafe {
             let dsl_ci = VkDescriptorSetLayoutCreateInfo {
                 s_type: STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -990,6 +1006,19 @@ impl VulkanAaaaPipeline {
                 addr_of!(dsl_ci),
                 null(),
                 addr_of_mut!(skin_dsl),
+            );
+            let fsr_dsl_ci = VkDescriptorSetLayoutCreateInfo {
+                s_type: STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                binding_count: fsr_bindings.len() as u32,
+                p_bindings: fsr_bindings.as_ptr(),
+            };
+            let _ = (guard.dev_fns.create_descriptor_set_layout)(
+                guard.device,
+                addr_of!(fsr_dsl_ci),
+                null(),
+                addr_of_mut!(fsr_dsl),
             );
         }
 
@@ -1071,6 +1100,8 @@ impl VulkanAaaaPipeline {
             )?;
             let ui_u_upload =
                 alloc_persistent_upload(&guard, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, None)?;
+            let fsr_uni_upload =
+                alloc_persistent_upload(&guard, 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, None)?;
             let ui_q_upload = alloc_persistent_upload(
                 &guard,
                 MAX_RING_UI_QUADS * 64,
@@ -1159,7 +1190,7 @@ impl VulkanAaaaPipeline {
             let mut cmd_pool: VkCommandPool = 0;
             let mut cmd_buf: VkCommandBuffer = 0;
             let mut desc_pool: VkDescriptorPool = 0;
-            let mut desc_sets = [0u64; 4];
+            let mut desc_sets = [0u64; 5];
             let mut tlas: VkAccelerationStructureKHR = 0;
             let mut query_pool: VkQueryPool = 0;
 
@@ -1228,7 +1259,7 @@ impl VulkanAaaaPipeline {
                     },
                     VkDescriptorPoolSize {
                         ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        descriptor_count: 42,
+                        descriptor_count: 48,
                     },
                     VkDescriptorPoolSize {
                         ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -1243,7 +1274,7 @@ impl VulkanAaaaPipeline {
                     s_type: STYPE_DESCRIPTOR_POOL_CREATE_INFO,
                     p_next: null(),
                     flags: 0,
-                    max_sets: 4,
+                    max_sets: 5,
                     pool_size_count: pool_sizes.len() as u32,
                     p_pool_sizes: pool_sizes.as_ptr(),
                 };
@@ -1253,12 +1284,12 @@ impl VulkanAaaaPipeline {
                     null(),
                     addr_of_mut!(desc_pool),
                 );
-                let set_layouts = [rt_pso.dsl, post_pso.dsl, ui_pso.dsl, skin_dsl];
+                let set_layouts = [rt_pso.dsl, post_pso.dsl, ui_pso.dsl, skin_dsl, fsr_dsl];
                 let ds_ai = VkDescriptorSetAllocateInfo {
                     s_type: STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                     p_next: null(),
                     descriptor_pool: desc_pool,
-                    descriptor_set_count: 4,
+                    descriptor_set_count: 5,
                     p_set_layouts: set_layouts.as_ptr(),
                 };
                 let _ = (guard.dev_fns.allocate_descriptor_sets)(
@@ -1333,6 +1364,7 @@ impl VulkanAaaaPipeline {
                 lights_upload,
                 stamps_upload,
                 ui_u_upload,
+                fsr_uni_upload,
                 ui_q_upload,
                 ui_g_upload,
                 overlay_upload,
@@ -1388,6 +1420,11 @@ impl VulkanAaaaPipeline {
             deform_gpu_pos_cap,
             skin_dsl,
             skin_pso: None,
+            fsr_dsl,
+            fsr_pso: None,
+            render_scale: 1.0,
+            prev_applied_scale: 1.0,
+            fsr_sharpness: 0.25,
             skin_bind_upload,
             skin_bind_cursor: 0,
             mesh_skin_ranges: BTreeMap::new(),
@@ -1433,6 +1470,8 @@ impl VulkanAaaaPipeline {
             final_rgba_buf,
             final_rgba_mem,
             final_rgba_size,
+            scaled_rgba_buf,
+            scaled_rgba_mem,
             present_blit_img,
             present_blit_mem,
             readback_stage_buf,
@@ -1517,6 +1556,7 @@ impl VulkanAaaaPipeline {
                 (self.atrous_buf, self.atrous_mem),
                 (self.ui_tile_bins_buf, self.ui_tile_bins_mem),
                 (self.final_rgba_buf, self.final_rgba_mem),
+                (self.scaled_rgba_buf, self.scaled_rgba_mem),
                 (self.readback_stage_buf, self.readback_stage_mem),
             ] {
                 if buf != 0 {
@@ -1612,6 +1652,12 @@ impl VulkanAaaaPipeline {
             None,
             false,
         )?;
+        let (scaled_rgba_buf, scaled_rgba_mem) = guard.create_device_local_buffer(
+            final_rgba_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            false,
+        )?;
         let (present_blit_img, present_blit_mem) =
             create_present_blit_image(&guard, width, height)?;
         let (readback_stage_buf, readback_stage_mem) =
@@ -1637,6 +1683,8 @@ impl VulkanAaaaPipeline {
         self.final_rgba_buf = final_rgba_buf;
         self.final_rgba_mem = final_rgba_mem;
         self.final_rgba_size = final_rgba_size;
+        self.scaled_rgba_buf = scaled_rgba_buf;
+        self.scaled_rgba_mem = scaled_rgba_mem;
         self.present_blit_img = present_blit_img;
         self.present_blit_mem = present_blit_mem;
         self.readback_stage_buf = readback_stage_buf;
@@ -1987,6 +2035,32 @@ impl VulkanAaaaPipeline {
     #[must_use]
     pub const fn has_gpu_skinning(&self) -> bool {
         self.skin_pso.is_some() && self.skin_bind_upload.is_some() && self.deform_gpu_pos_buf != 0
+    }
+
+    /// Compiles and attaches `csFsrEasuRcasUpscale` (`shaders/temporal_upscale_fsr.slang`) for
+    /// zero-reallocation dynamic sub-native 3D upsampling (`REN-H06`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if SPIR-V compilation fails.
+    pub fn enable_fsr_upscaler(&mut self, fsr_spirv: &[u8]) -> Result<(), RhiError> {
+        let bindings = [sbo_binding(0), sbo_binding(1), sbo_binding(2)];
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let pso = compile_cached_pso(&guard, fsr_spirv, "csFsrEasuRcasUpscale", &bindings)?;
+        drop(guard);
+        self.fsr_pso = Some(pso);
+        Ok(())
+    }
+
+    /// Sets the dynamic 3D render resolution scale (`0.50..=1.0`) and `RCAS` sharpness (`0.0..=1.0`)
+    /// with **zero** `vkDeviceWaitIdle` or VRAM reallocations (`REN-H06`).
+    pub fn set_render_scale(&mut self, scale: f32, sharpness: f32) {
+        self.render_scale = scale.clamp(0.50, 1.0);
+        self.fsr_sharpness = sharpness.clamp(0.0, 1.0);
+    }
+
+    #[must_use]
+    pub const fn render_scale(&self) -> f32 {
+        self.render_scale
     }
 
     /// Uploads static bind-pose vertices + bone weights for deformable `mesh_index` once into
@@ -3021,13 +3095,27 @@ impl VulkanAaaaPipeline {
         let fallback_present =
             frame.present_to_swapchain && !can_direct_blit && guard.swapchain.is_some();
 
+        let use_fsr = self.fsr_pso.is_some() && self.render_scale < 0.999 && !pure_2d_only;
+        let (render_w, render_h) = if use_fsr {
+            (
+                (((self.width as f32) * self.render_scale).round() as u32).clamp(16, self.width),
+                (((self.height as f32) * self.render_scale).round() as u32).clamp(16, self.height),
+            )
+        } else {
+            (self.width, self.height)
+        };
+        let scale_changed = (self.render_scale - self.prev_applied_scale).abs() > 1e-4;
+        self.prev_applied_scale = self.render_scale;
+
         let mut eff_uni = *frame.uniforms;
+        eff_uni.counts_and_flags[0] = render_w;
+        eff_uni.counts_and_flags[1] = render_h;
         let light_count = frame.lights.len().min(MAX_RING_LIGHTS).min(1023) as u32;
         let stamp_count = frame.surface_stamps.len().min(32) as u32;
         let frame_idx_u16 = (self.frames_rendered as u32) & 0xFFFF;
         eff_uni.counts_and_flags[2] = light_count | (stamp_count << 10) | (frame_idx_u16 << 16);
         let mut flags_low = eff_uni.counts_and_flags[3] & 0xFFFF;
-        if self.frames_rendered == 0 {
+        if self.frames_rendered == 0 || scale_changed {
             flags_low |= GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
         }
         if swapchain_is_bgra {
@@ -3123,9 +3211,23 @@ impl VulkanAaaaPipeline {
         ui_uni_bytes[8..12].copy_from_slice(&packed_ui_quad_hdr.to_le_bytes());
         ui_uni_bytes[12..16].copy_from_slice(&clamped_ui_glyphs.to_le_bytes());
 
+        let fsr_uni_words: [u32; 8] = [
+            render_w,
+            render_h,
+            self.width,
+            self.height,
+            self.fsr_sharpness.to_bits(),
+            0,
+            0,
+            0,
+        ];
         {
             let slot_ref = &self.ring_slots[slot_idx];
             slot_ref.ui_u_upload.write_bytes(&ui_uni_bytes);
+            // SAFETY: `fsr_uni_words` is a 32-byte `u32` array POD.
+            slot_ref.fsr_uni_upload.write_bytes(unsafe {
+                std::slice::from_raw_parts(fsr_uni_words.as_ptr().cast::<u8>(), 32)
+            });
             if !frame.ui_quads_bytes.is_empty() {
                 slot_ref.ui_q_upload.write_bytes(frame.ui_quads_bytes);
             }
@@ -3272,6 +3374,25 @@ impl VulkanAaaaPipeline {
                 buffer: self.final_rgba_buf,
                 offset: 0,
                 range: self.final_rgba_size,
+            };
+            let scaled_bi = VkDescriptorBufferInfo {
+                buffer: self.scaled_rgba_buf,
+                offset: 0,
+                range: self.final_rgba_size,
+            };
+            let post_out_bi = VkDescriptorBufferInfo {
+                buffer: if use_fsr {
+                    self.scaled_rgba_buf
+                } else {
+                    self.final_rgba_buf
+                },
+                offset: 0,
+                range: self.final_rgba_size,
+            };
+            let fsr_uni_bi = VkDescriptorBufferInfo {
+                buffer: slot.fsr_uni_upload.buf,
+                offset: 0,
+                range: 32,
             };
             let pbr_img_ii = VkDescriptorImageInfo {
                 sampler: 0,
@@ -3462,7 +3583,7 @@ impl VulkanAaaaPipeline {
                 sbo_write(slot.desc_sets[1], 2, addr_of!(hist_in_bi)),
                 sbo_write(slot.desc_sets[1], 3, addr_of!(hist_out_bi)),
                 sbo_write(slot.desc_sets[1], 4, addr_of!(exp_bi)),
-                sbo_write(slot.desc_sets[1], 5, addr_of!(final_bi)),
+                sbo_write(slot.desc_sets[1], 5, addr_of!(post_out_bi)),
                 sbo_write(slot.desc_sets[1], 6, addr_of!(lum_hist_bi)),
                 sbo_write(slot.desc_sets[1], 7, addr_of!(atrous_bi)),
                 // Pass 3 Tiled UI (`slot.desc_sets[2]` bindings 0..=8)
@@ -3520,6 +3641,10 @@ impl VulkanAaaaPipeline {
                     p_buffer_info: null(),
                     p_texel_buffer_view: null(),
                 },
+                // Optional Pass 2C FSR EASU + RCAS Upscaler (`slot.desc_sets[4]` bindings 0..=2)
+                sbo_write(slot.desc_sets[4], 0, addr_of!(fsr_uni_bi)),
+                sbo_write(slot.desc_sets[4], 1, addr_of!(scaled_bi)),
+                sbo_write(slot.desc_sets[4], 2, addr_of!(final_bi)),
             ];
             let active_writes = if pure_2d_only {
                 &writes[27..]
@@ -4361,8 +4486,8 @@ impl VulkanAaaaPipeline {
                 );
 
                 // Step C (`Pass 1`): `[numthreads(8, 8, 1)]` 2D-Tiled RT + Spectral + ReSTIR GI + Cascaded SHARC!
-                let tiles8_x = self.width.div_ceil(8);
-                let tiles8_y = self.height.div_ceil(8);
+                let tiles8_x = render_w.div_ceil(8);
+                let tiles8_y = render_h.div_ceil(8);
                 (guard.dev_fns.cmd_bind_pipeline)(
                     slot.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -4403,8 +4528,8 @@ impl VulkanAaaaPipeline {
 
                 // Step D (`Pass 1.5`): 256-Bin Luminance Histogram + Outlier-Trimmed Auto-Exposure!
                 if (flags_low & GpuAaaaFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE) != 0 {
-                    let hist_gx = self.width.div_ceil(32);
-                    let hist_gy = self.height.div_ceil(32);
+                    let hist_gx = render_w.div_ceil(32);
+                    let hist_gy = render_h.div_ceil(32);
                     (guard.dev_fns.cmd_bind_pipeline)(
                         slot.cmd_buf,
                         VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -4524,6 +4649,43 @@ impl VulkanAaaaPipeline {
                     null(),
                 );
                 (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
+                if use_fsr {
+                    if let Some(ref fsr_pso) = self.fsr_pso {
+                        (guard.dev_fns.cmd_pipeline_barrier)(
+                            slot.cmd_buf,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0,
+                            1,
+                            addr_of!(compute_barrier).cast::<c_void>(),
+                            0,
+                            null(),
+                            0,
+                            null(),
+                        );
+                        (guard.dev_fns.cmd_bind_pipeline)(
+                            slot.cmd_buf,
+                            VK_PIPELINE_BIND_POINT_COMPUTE,
+                            fsr_pso.pipeline,
+                        );
+                        (guard.dev_fns.cmd_bind_descriptor_sets)(
+                            slot.cmd_buf,
+                            VK_PIPELINE_BIND_POINT_COMPUTE,
+                            fsr_pso.pipe_layout,
+                            0,
+                            1,
+                            addr_of!(slot.desc_sets[4]),
+                            0,
+                            null(),
+                        );
+                        (guard.dev_fns.cmd_dispatch)(
+                            slot.cmd_buf,
+                            self.width.div_ceil(8),
+                            self.height.div_ceil(8),
+                            1,
+                        );
+                    }
+                }
                 if slot.query_pool != 0 {
                     (guard.dev_fns.cmd_write_timestamp)(
                         slot.cmd_buf,
@@ -5055,6 +5217,7 @@ impl Drop for VulkanAaaaPipeline {
                     Some(&slot.lights_upload),
                     Some(&slot.stamps_upload),
                     Some(&slot.ui_u_upload),
+                    Some(&slot.fsr_uni_upload),
                     Some(&slot.ui_q_upload),
                     Some(&slot.ui_g_upload),
                     Some(&slot.overlay_upload),
@@ -5103,6 +5266,9 @@ impl Drop for VulkanAaaaPipeline {
             if self.skin_dsl != 0 {
                 (guard.dev_fns.destroy_descriptor_set_layout)(guard.device, self.skin_dsl, null());
             }
+            if self.fsr_dsl != 0 {
+                (guard.dev_fns.destroy_descriptor_set_layout)(guard.device, self.fsr_dsl, null());
+            }
 
             for pso in [
                 Some(&self.photon_pso),
@@ -5114,6 +5280,7 @@ impl Drop for VulkanAaaaPipeline {
                 Some(&self.ui_bin_pso),
                 Some(&self.ui_pso),
                 self.skin_pso.as_ref(),
+                self.fsr_pso.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -5206,6 +5373,7 @@ impl Drop for VulkanAaaaPipeline {
                 (self.atrous_buf, self.atrous_mem),
                 (self.ui_tile_bins_buf, self.ui_tile_bins_mem),
                 (self.final_rgba_buf, self.final_rgba_mem),
+                (self.scaled_rgba_buf, self.scaled_rgba_mem),
                 (self.readback_stage_buf, self.readback_stage_mem),
             ] {
                 if buf != 0 {

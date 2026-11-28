@@ -2129,6 +2129,65 @@ mod tests {
                     mod_timings.total_gpu_ms > 0.0 && mod_timings.modern_tier_active,
                     "expected positive Vulkan Modern hardware GPU pass timestamp telemetry: {mod_timings:?}"
                 );
+
+                // Validate dynamic sub-native `FSR 1.0 EASU + RCAS` GPU upsampling (`0.67x -> 1.0x`) on both tiers!
+                let fsr_up_spv = compiler
+                    .compile_file(
+                        &shaders_dir.join("temporal_upscale_fsr.slang"),
+                        Some(&shaders_dir),
+                        "csFsrEasuRcasUpscale",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                aaaa_pipe.enable_fsr_upscaler(&fsr_up_spv.bytecode).unwrap();
+                aaaa_pipe.set_render_scale(0.67, 0.25);
+                let aaaa_fsr_rgba = aaaa_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &resized_uni,
+                        instances: &aaaa_inst,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: true,
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(aaaa_fsr_rgba.len(), 96 * 54 * 4);
+                assert!(aaaa_fsr_rgba
+                    .chunks_exact(4)
+                    .any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20));
+
+                modern_pipe
+                    .enable_fsr_upscaler(&fsr_up_spv.bytecode)
+                    .unwrap();
+                modern_pipe.set_render_scale(0.67, 0.25);
+                let mod_fsr_rgba = modern_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &coherent_uni,
+                        instances: &mod_inst_hiz,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: true,
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(mod_fsr_rgba.len(), 96 * 54 * 4);
+                assert!(mod_fsr_rgba
+                    .chunks_exact(4)
+                    .any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20));
+                modern_pipe.set_render_scale(1.0, 0.25);
                 modern_pipe
                     .queue_ui_atlas_tile_update(0, 4, 4, &[255u8; 64])
                     .unwrap();

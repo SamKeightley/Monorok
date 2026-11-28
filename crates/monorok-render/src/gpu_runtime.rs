@@ -273,6 +273,7 @@ pub struct WindowedPersistentGpuCache {
     skin_batch_spirv: Option<Vec<u8>>,
     modern_skin_batch_spirv: Option<Vec<u8>>,
     hiz_spirv: Option<Vec<u8>>,
+    fsr_spirv: Option<Vec<u8>>,
     msdf_atlas_w: u32,
     msdf_atlas_h: u32,
     msdf_atlas_rgba: Vec<u8>,
@@ -414,7 +415,14 @@ impl WindowedPersistentGpuCache {
                 (None, None, None, None)
             };
 
-        let expected_hits = if has_rt { 17 } else { 11 };
+        let fsr_path = shaders_dir.join("temporal_upscale_fsr.slang");
+        let fsr_spirv = if fsr_path.is_file() {
+            compile_entry(&mut sc, &fsr_path, "csFsrEasuRcasUpscale")
+        } else {
+            None
+        };
+
+        let expected_hits = if has_rt { 18 } else { 12 };
         if ui_bin_spirv.is_some() && sc.cache_hits().saturating_sub(hits_before) < expected_hits {
             let _ = sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
         }
@@ -441,6 +449,7 @@ impl WindowedPersistentGpuCache {
             skin_batch_spirv,
             modern_skin_batch_spirv,
             hiz_spirv,
+            fsr_spirv,
             msdf_atlas_w,
             msdf_atlas_h,
             msdf_atlas_rgba,
@@ -550,6 +559,7 @@ impl WindowedPersistentGpuCache {
         self.skin_batch_spirv = fresh.skin_batch_spirv;
         self.modern_skin_batch_spirv = fresh.modern_skin_batch_spirv;
         self.hiz_spirv = fresh.hiz_spirv;
+        self.fsr_spirv = fresh.fsr_spirv;
         self.pipeline = None;
         self.modern_pipeline = None;
         true
@@ -968,6 +978,9 @@ impl WindowedPersistentGpuCache {
                         if let Some(ref msb) = self.modern_skin_batch_spirv {
                             let _ = mpipe.enable_gpu_skinning(msb);
                         }
+                        if let Some(ref fsr_spv) = self.fsr_spirv {
+                            let _ = mpipe.enable_fsr_upscaler(fsr_spv);
+                        }
                     }
                     self.modern_pipeline = created;
                 }
@@ -1021,6 +1034,9 @@ impl WindowedPersistentGpuCache {
                     let _ = pipe.upload_pbr_tiles_batch(packer.tiles());
                     if let Some(ref sb_spv) = self.skin_batch_spirv {
                         let _ = pipe.enable_gpu_skinning(sb_spv);
+                    }
+                    if let Some(ref fsr_spv) = self.fsr_spirv {
+                        let _ = pipe.enable_fsr_upscaler(fsr_spv);
                     }
                     let hr_cap = pipe.hires_3d_layer_capacity() as usize;
                     if !store.hires_3d_textures().is_empty() {
@@ -1776,6 +1792,7 @@ impl WindowedPersistentGpuCache {
             let Some(mpipe) = self.modern_pipeline.as_mut() else {
                 return AaaaFrameOutcome::Unavailable;
             };
+            mpipe.set_render_scale(store.render_scale(), store.fsr_sharpness());
             match mpipe.render_frame(&frame_desc) {
                 Ok(Some(rgba)) => {
                     self.modern_frames_rendered += 1;
@@ -1791,6 +1808,7 @@ impl WindowedPersistentGpuCache {
             let Some(pipeline) = self.pipeline.as_mut() else {
                 return AaaaFrameOutcome::Unavailable;
             };
+            pipeline.set_render_scale(store.render_scale(), store.fsr_sharpness());
             match pipeline.render_frame(&frame_desc) {
                 Ok(Some(rgba)) => AaaaFrameOutcome::ReadbackRgba(rgba),
                 Ok(None) => AaaaFrameOutcome::PresentedZeroCopy,
@@ -1942,6 +1960,15 @@ impl Dx12PersistentGpuCache {
             built_generation: 0,
             built_extent: (0, 0),
         }
+    }
+
+    /// Returns the most recent non-blocking DirectX 12 GPU pass timestamp breakdown (`PROF-002`, `TOOL-005`).
+    #[must_use]
+    pub fn last_gpu_timings(&self) -> monorok_core::GpuFrameTimings {
+        self.pipeline.as_ref().map_or_else(
+            monorok_core::GpuFrameTimings::default,
+            monorok_rhi_dx12::Dx12AaaaPipeline::last_gpu_timings,
+        )
     }
 
     /// Recompiles `shaders/dx12_aaaa_rt.slang` and `shaders/dx12_ui_composite.slang` to SM 6.6

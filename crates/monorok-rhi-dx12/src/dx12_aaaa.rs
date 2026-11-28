@@ -8,8 +8,8 @@ use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuRtMeshAsset, GpuRtMeshInstance,
-    RhiError,
+    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuFrameTimings, GpuRtMeshAsset,
+    GpuRtMeshInstance, RhiError,
 };
 
 use crate::dx12_hal::imp::{
@@ -33,10 +33,14 @@ const D3D12_HEAP_TYPE_READBACK: u32 = 3;
 const D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4;
 const D3D12_RESOURCE_STATE_COMMON: u32 = 0;
 const D3D12_RESOURCE_STATE_UNORDERED_ACCESS: u32 = 0x8;
+const D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 const D3D12_RESOURCE_STATE_COPY_SOURCE: u32 = 0x0800;
 const D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x0040_0000;
 const D3D12_RESOURCE_BARRIER_TYPE_TRANSITION: u32 = 0;
 const D3D12_RESOURCE_BARRIER_TYPE_UAV: u32 = 2;
+const D3D12_QUERY_HEAP_TYPE_TIMESTAMP: u32 = 1;
+const D3D12_QUERY_TYPE_TIMESTAMP: u32 = 2;
+const DX12_PASS_TIMESTAMP_COUNT: u32 = 4;
 const D3D12_RT_AS_TYPE_TOP_LEVEL: u32 = 0;
 const D3D12_RT_AS_TYPE_BOTTOM_LEVEL: u32 = 1;
 const D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE: u32 = 0x4;
@@ -68,6 +72,19 @@ static IID_ID3D12PIPELINESTATE: Guid = Guid {
     data3: 0x4C6F,
     data4: [0xA8, 0x28, 0xAC, 0xE9, 0x48, 0x62, 0x24, 0x45],
 };
+static IID_ID3D12QUERYHEAP: Guid = Guid {
+    data1: 0x0D96_58AE,
+    data2: 0xED45,
+    data3: 0x469E,
+    data4: [0xA6, 0x1D, 0x97, 0x0E, 0xC5, 0x83, 0xCA, 0xB4],
+};
+
+#[repr(C)]
+struct D3d12QueryHeapDesc {
+    ty: u32,
+    count: u32,
+    node_mask: u32,
+}
 
 /// Optional GPU-side UI quad, 3-channel MSDF vector glyph, and `RGBA8` overlay payload composited
 /// directly onto `out_uav_res` inside [`Dx12AaaaPipeline::render_frame_with_ui`].
@@ -242,6 +259,9 @@ struct Dx12RingSlot {
     tlas_va: u64,
     tlas_scr_res: usize,
     tlas_scr_va: u64,
+    query_heap: usize,
+    query_rb_res: usize,
+    query_ready: bool,
     in_flight_fence: u64,
 }
 
@@ -404,6 +424,11 @@ pub struct Dx12AaaaPipeline {
     out_uav_va: u64,
     out_rb_res: usize,
     out_in_copy_source: bool,
+    history_bufs: [(usize, u64); 2],
+    history_states: [u32; 2],
+    history_parity: usize,
+    timestamp_freq_hz: u64,
+    last_gpu_timings: GpuFrameTimings,
     ring_slots: Vec<Dx12RingSlot>,
     rt_insts_scratch: Vec<RtInstanceDesc>,
     metas_scratch: Vec<Dx12InstanceMeta>,
@@ -501,6 +526,13 @@ impl Dx12AaaaPipeline {
         type ExecListsFn = unsafe extern "system" fn(*mut ComObj, u32, *const *mut ComObj);
         type MapFn =
             unsafe extern "system" fn(*mut ComObj, u32, *const c_void, *mut *mut c_void) -> Hresult;
+        type CreateQueryHeapFn = unsafe extern "system" fn(
+            *mut ComObj,
+            *const D3d12QueryHeapDesc,
+            *const Guid,
+            *mut *mut ComObj,
+        ) -> Hresult;
+        type GetTsFreqFn = unsafe extern "system" fn(*mut ComObj, *mut u64) -> Hresult;
 
         if width == 0 || height == 0 || dxil_bytes.is_empty() || meshes.is_empty() {
             return Err(RhiError::InvalidDescriptorSlot);
@@ -565,6 +597,16 @@ impl Dx12AaaaPipeline {
             RootParameter {
                 parameter_type: 3,
                 u: root_descriptor(7),
+                shader_visibility: 0,
+            },
+            RootParameter {
+                parameter_type: 3,
+                u: root_descriptor(8),
+                shader_visibility: 0,
+            },
+            RootParameter {
+                parameter_type: 4,
+                u: root_descriptor(1),
                 shader_visibility: 0,
             },
         ];
@@ -697,10 +739,14 @@ impl Dx12AaaaPipeline {
         let mut ring_slots = Vec::with_capacity(DX12_FRAMES_IN_FLIGHT);
         let mut fence_seq = base_fence + 100;
         let mut max_blas_scratch = 65_536u64;
+        let mut timestamp_freq_hz = 0u64;
 
-        // SAFETY: Builds all initial mesh BLASes, allocates persistent 2-frame-in-flight mapped upload
-        // and TLAS ring resources, transitions TLAS scratch buffers to `UNORDERED_ACCESS`, and waits idle once.
+        // SAFETY: Builds all initial mesh BLASes, allocates persistent 2-frame-in-flight mapped upload,
+        // timestamp query heap, and TLAS ring resources, transitions TLAS scratch buffers, and waits idle once.
         unsafe {
+            let get_ts_freq: GetTsFreqFn = vtbl_fn(queue, 16);
+            let _ = get_ts_freq(queue, addr_of_mut!(timestamp_freq_hz));
+            let create_qh: CreateQueryHeapFn = vtbl_fn(dev, 39);
             let ar: AllocResetFn = vtbl_fn(alloc, 8);
             let _ = ar(alloc);
             let lr: ListResetFn = vtbl_fn(list4, 10);
@@ -905,6 +951,26 @@ impl Dx12AaaaPipeline {
                 };
                 barrier_fn(list4, 1, addr_of!(scr_to_uav));
 
+                let mut query_heap_obj: *mut ComObj = null_mut();
+                let qh_desc = D3d12QueryHeapDesc {
+                    ty: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    count: DX12_PASS_TIMESTAMP_COUNT,
+                    node_mask: 0,
+                };
+                let _ = create_qh(
+                    dev,
+                    addr_of!(qh_desc),
+                    addr_of!(IID_ID3D12QUERYHEAP),
+                    addr_of_mut!(query_heap_obj),
+                );
+                let (query_rb_res, _) = guard.create_dxr_buffer(
+                    D3D12_HEAP_TYPE_READBACK,
+                    u64::from(DX12_PASS_TIMESTAMP_COUNT) * 8,
+                    0,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                )?;
+
                 ring_slots.push(Dx12RingSlot {
                     cmd_alloc: slot_alloc as usize,
                     upload_res: upload_res as usize,
@@ -915,6 +981,9 @@ impl Dx12AaaaPipeline {
                     tlas_va,
                     tlas_scr_res: tlas_scr_res as usize,
                     tlas_scr_va,
+                    query_heap: query_heap_obj as usize,
+                    query_rb_res: query_rb_res as usize,
+                    query_ready: false,
                     in_flight_fence: 0,
                 });
             }
@@ -1030,6 +1099,7 @@ impl Dx12AaaaPipeline {
         );
 
         let out_bytes = u64::from(width) * u64::from(height) * 4;
+        let hist_bytes = (u64::from(width) * u64::from(height) * 16).max(64);
         let (out_uav_res, out_uav_va) = guard.create_dxr_buffer(
             D3D12_HEAP_TYPE_DEFAULT,
             out_bytes,
@@ -1042,6 +1112,20 @@ impl Dx12AaaaPipeline {
             out_bytes,
             0,
             D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+        )?;
+        let (hist_a_res, hist_a_va) = guard.create_dxr_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            hist_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+        )?;
+        let (hist_b_res, hist_b_va) = guard.create_dxr_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            hist_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
             None,
         )?;
         drop(guard);
@@ -1079,6 +1163,14 @@ impl Dx12AaaaPipeline {
             out_uav_va,
             out_rb_res: out_rb_res as usize,
             out_in_copy_source: false,
+            history_bufs: [
+                (hist_a_res as usize, hist_a_va),
+                (hist_b_res as usize, hist_b_va),
+            ],
+            history_states: [D3D12_RESOURCE_STATE_COMMON; 2],
+            history_parity: 0,
+            timestamp_freq_hz,
+            last_gpu_timings: GpuFrameTimings::default(),
             ring_slots,
             rt_insts_scratch: Vec::with_capacity(256),
             metas_scratch: Vec::with_capacity(256),
@@ -1093,6 +1185,46 @@ impl Dx12AaaaPipeline {
     #[must_use]
     pub const fn extent(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    #[must_use]
+    pub const fn last_gpu_timings(&self) -> GpuFrameTimings {
+        self.last_gpu_timings
+    }
+
+    fn resolve_query_rb(query_rb_res: usize, freq_hz: u64) -> Option<GpuFrameTimings> {
+        type MapFn =
+            unsafe extern "system" fn(*mut ComObj, u32, *const c_void, *mut *mut c_void) -> Hresult;
+        type UnmapFn = unsafe extern "system" fn(*mut ComObj, u32, *const c_void);
+
+        if query_rb_res == 0 || freq_hz == 0 {
+            return None;
+        }
+        let mut ticks = [0u64; DX12_PASS_TIMESTAMP_COUNT as usize];
+        // SAFETY: Caller waited on the slot's fence before mapping `query_rb_res`.
+        unsafe {
+            let rb = query_rb_res as *mut ComObj;
+            let map_fn: MapFn = vtbl_fn(rb, 8);
+            let unmap_fn: UnmapFn = vtbl_fn(rb, 9);
+            let mut ptr: *mut c_void = null_mut();
+            if map_fn(rb, 0, null(), addr_of_mut!(ptr)) < 0 || ptr.is_null() {
+                return None;
+            }
+            copy_nonoverlapping(ptr.cast::<u64>(), ticks.as_mut_ptr(), ticks.len());
+            unmap_fn(rb, 0, null());
+        }
+        let tick_to_ms = 1_000.0 / (freq_hz as f64);
+        let span_ms = |a: u64, b: u64| (b.saturating_sub(a) as f64 * tick_to_ms) as f32;
+        Some(GpuFrameTimings {
+            total_gpu_ms: span_ms(ticks[0], ticks[3]),
+            primary_or_vis_ms: span_ms(ticks[0], ticks[1]),
+            denoise_or_hiz_ms: 0.0,
+            post_or_shade_ms: 0.0,
+            ui_composite_ms: span_ms(ticks[1], ticks[2]),
+            culled_primitives: 0,
+            lod_switches: 0,
+            modern_tier_active: false,
+        })
     }
 
     #[must_use]
@@ -1258,12 +1390,15 @@ impl Dx12AaaaPipeline {
         let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         self.fence_seq += 1;
         guard.wait_for_gpu_idle(self.fence_seq)?;
-        // SAFETY: Queue is idle; releases previous resolution-dependent UAV & readback buffers.
+        // SAFETY: Queue is idle; releases previous resolution-dependent UAV, SVGF history, & readback buffers.
         unsafe {
             com_release(self.out_uav_res as *mut ComObj);
             com_release(self.out_rb_res as *mut ComObj);
+            com_release(self.history_bufs[0].0 as *mut ComObj);
+            com_release(self.history_bufs[1].0 as *mut ComObj);
         }
         let out_bytes = u64::from(new_width) * u64::from(new_height) * 4;
+        let hist_bytes = (u64::from(new_width) * u64::from(new_height) * 16).max(64);
         let (out_uav_res, out_uav_va) = guard.create_dxr_buffer(
             D3D12_HEAP_TYPE_DEFAULT,
             out_bytes,
@@ -1278,10 +1413,34 @@ impl Dx12AaaaPipeline {
             D3D12_RESOURCE_STATE_COPY_DEST,
             None,
         )?;
+        let (hist_a_res, hist_a_va) = guard.create_dxr_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            hist_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+        )?;
+        let (hist_b_res, hist_b_va) = guard.create_dxr_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            hist_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+        )?;
+        for slot in &mut self.ring_slots {
+            slot.in_flight_fence = 0;
+            slot.query_ready = false;
+        }
         self.out_uav_res = out_uav_res as usize;
         self.out_uav_va = out_uav_va;
         self.out_rb_res = out_rb_res as usize;
         self.out_in_copy_source = false;
+        self.history_bufs = [
+            (hist_a_res as usize, hist_a_va),
+            (hist_b_res as usize, hist_b_va),
+        ];
+        self.history_states = [D3D12_RESOURCE_STATE_COMMON; 2];
+        self.history_parity = 0;
         self.width = new_width;
         self.height = new_height;
         self.resizes_executed += 1;
@@ -1588,6 +1747,9 @@ impl Dx12AaaaPipeline {
         type DispatchFn = unsafe extern "system" fn(*mut ComObj, u32, u32, u32);
         type CopyBufFn =
             unsafe extern "system" fn(*mut ComObj, *mut ComObj, u64, *mut ComObj, u64, u64);
+        type EndQueryFn = unsafe extern "system" fn(*mut ComObj, *mut ComObj, u32, u32);
+        type ResolveQueryFn =
+            unsafe extern "system" fn(*mut ComObj, *mut ComObj, u32, u32, u32, *mut ComObj, u64);
         type CopyTexFn = unsafe extern "system" fn(
             *mut ComObj,
             *const D3d12TextureCopyLocation,
@@ -1658,6 +1820,15 @@ impl Dx12AaaaPipeline {
         let slot_idx = (self.frames_rendered as usize) % DX12_FRAMES_IN_FLIGHT;
         let mut guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         guard.wait_fence_value(self.ring_slots[slot_idx].in_flight_fence)?;
+        if self.ring_slots[slot_idx].query_ready {
+            if let Some(timings) = Self::resolve_query_rb(
+                self.ring_slots[slot_idx].query_rb_res,
+                self.timestamp_freq_hz,
+            ) {
+                self.last_gpu_timings = timings;
+            }
+            self.ring_slots[slot_idx].query_ready = false;
+        }
 
         let deform_batch = std::mem::take(&mut self.pending_deform_updates);
         if !deform_batch.is_empty() {
@@ -1706,8 +1877,11 @@ impl Dx12AaaaPipeline {
         }
 
         let mut local_uni = *uniforms;
-        local_uni.counts_and_flags[3] =
-            (uniforms.counts_and_flags[3] & 0xFFFF) | ((self.pbr_tile_px & 0x7FFF) << 16);
+        let mut flags_low = uniforms.counts_and_flags[3] & 0xFFFF;
+        if self.frames_rendered == 0 || self.history_states == [D3D12_RESOURCE_STATE_COMMON; 2] {
+            flags_low |= GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
+        }
+        local_uni.counts_and_flags[3] = flags_low | ((self.pbr_tile_px & 0x7FFF) << 16);
 
         let mut bump = UploadBump {
             base_ptr: self.ring_slots[slot_idx].mapped_addr,
@@ -1810,12 +1984,20 @@ impl Dx12AaaaPipeline {
         let out_rb_res = self.out_rb_res as *mut ComObj;
         let out_bytes = u64::from(self.width) * u64::from(self.height) * 4;
         let prev_in_copy = self.out_in_copy_source;
+        let hist_in_idx = self.history_parity & 1;
+        let hist_out_idx = hist_in_idx ^ 1;
+        let (hist_in_res, hist_in_va) = self.history_bufs[hist_in_idx];
+        let (hist_out_res, hist_out_va) = self.history_bufs[hist_out_idx];
+        let prev_hist_in_state = self.history_states[hist_in_idx];
+        let prev_hist_out_state = self.history_states[hist_out_idx];
+        let slot_qh = self.ring_slots[slot_idx].query_heap as *mut ComObj;
+        let slot_qrb = self.ring_slots[slot_idx].query_rb_res as *mut ComObj;
 
         let mut list4: *mut ComObj = null_mut();
         let mut present_hr: Hresult = 0;
 
-        // SAFETY: Records in-place TLAS build, DXR 1.1 primary+GI compute pass, optional GPU UI/MSDF
-        // pass, and direct VRAM `CopyTextureRegion` swapchain present in ONE command list with zero allocations!
+        // SAFETY: Records in-place TLAS build, DXR 1.1 primary+GI+SVGF compute pass, optional GPU UI/MSDF
+        // pass, timestamp queries, and direct VRAM `CopyTextureRegion` swapchain present in ONE command list!
         unsafe {
             let qi_lst: QiFn = vtbl_fn(list, 0);
             let _ = qi_lst(
@@ -1837,6 +2019,12 @@ impl Dx12AaaaPipeline {
             let dispatch: DispatchFn = vtbl_fn(list4, 14);
             let copy_buf: CopyBufFn = vtbl_fn(list4, 15);
             let copy_tex: CopyTexFn = vtbl_fn(list4, 16);
+            let end_query: EndQueryFn = vtbl_fn(list4, 53);
+            let resolve_query: ResolveQueryFn = vtbl_fn(list4, 54);
+
+            if !slot_qh.is_null() {
+                end_query(list4, slot_qh, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            }
 
             let out_to_uav = D3d12ResourceBarrier {
                 ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -1852,6 +2040,32 @@ impl Dx12AaaaPipeline {
                 _pad: 0,
             };
             barrier_fn(list4, 1, addr_of!(out_to_uav));
+            if prev_hist_in_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE {
+                let b_in = D3d12ResourceBarrier {
+                    ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    flags: 0,
+                    p_resource: hist_in_res as *mut ComObj,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: prev_hist_in_state,
+                    state_after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    _pad: 0,
+                };
+                barrier_fn(list4, 1, addr_of!(b_in));
+            }
+            if prev_hist_out_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                let b_out = D3d12ResourceBarrier {
+                    ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    flags: 0,
+                    p_resource: hist_out_res as *mut ComObj,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: prev_hist_out_state,
+                    state_after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    _pad: 0,
+                };
+                barrier_fn(list4, 1, addr_of!(b_out));
+            }
+            self.history_states[hist_in_idx] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            self.history_states[hist_out_idx] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
             for &(mesh_idx, _, _) in &deform_batch {
                 if let Some(blas) = self.blas_entries.get(mesh_idx) {
@@ -1937,7 +2151,12 @@ impl Dx12AaaaPipeline {
             set_uav(list4, 7, self.out_uav_va);
             set_srv(list4, 8, self.pbr_atlas_srv_va);
             set_srv(list4, 9, self.ui_atlas_srv_va);
+            set_srv(list4, 10, hist_in_va);
+            set_uav(list4, 11, hist_out_va);
             dispatch(list4, self.width.div_ceil(8), self.height.div_ceil(8), 1);
+            if !slot_qh.is_null() {
+                end_query(list4, slot_qh, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            }
 
             if run_gpu_ui {
                 let uav_b = D3d12ResourceBarrier {
@@ -1958,6 +2177,9 @@ impl Dx12AaaaPipeline {
                 set_srv(list4, 5, ui_ov_va);
                 set_uav(list4, 7, self.out_uav_va);
                 dispatch(list4, self.width.div_ceil(16), self.height.div_ceil(16), 1);
+            }
+            if !slot_qh.is_null() {
+                end_query(list4, slot_qh, D3D12_QUERY_TYPE_TIMESTAMP, 2);
             }
 
             let to_copy = D3d12ResourceBarrier {
@@ -2045,6 +2267,19 @@ impl Dx12AaaaPipeline {
                 }
             }
 
+            if !slot_qh.is_null() && !slot_qrb.is_null() {
+                end_query(list4, slot_qh, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+                resolve_query(
+                    list4,
+                    slot_qh,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    0,
+                    DX12_PASS_TIMESTAMP_COUNT,
+                    slot_qrb,
+                    0,
+                );
+            }
+
             let lc: ListCloseFn = vtbl_fn(list4, 9);
             let _ = lc(list4);
             let exec: ExecListsFn = vtbl_fn(queue, 10);
@@ -2073,6 +2308,15 @@ impl Dx12AaaaPipeline {
         let mut rgba_out: Option<Vec<u8>> = None;
         if need_readback_copy {
             guard.wait_fence_value(frame_fence)?;
+            if self.ring_slots[slot_idx].query_heap != 0 {
+                if let Some(timings) = Self::resolve_query_rb(
+                    self.ring_slots[slot_idx].query_rb_res,
+                    self.timestamp_freq_hz,
+                ) {
+                    self.last_gpu_timings = timings;
+                }
+                self.ring_slots[slot_idx].query_ready = false;
+            }
             let mut pixels = vec![0u8; out_bytes as usize];
             // SAFETY: Fence `frame_fence` has completed; maps `out_rb_res` and reads back `RGBA8`.
             unsafe {
@@ -2091,9 +2335,12 @@ impl Dx12AaaaPipeline {
             if readback_rgba {
                 rgba_out = Some(pixels);
             }
+        } else if self.ring_slots[slot_idx].query_heap != 0 {
+            self.ring_slots[slot_idx].query_ready = true;
         }
         drop(guard);
 
+        self.history_parity ^= 1;
         self.frames_rendered += 1;
         Ok(rgba_out)
     }
@@ -2116,6 +2363,8 @@ impl Drop for Dx12AaaaPipeline {
                 com_release(slot.upload_res as *mut ComObj);
                 com_release(slot.tlas_res as *mut ComObj);
                 com_release(slot.tlas_scr_res as *mut ComObj);
+                com_release(slot.query_rb_res as *mut ComObj);
+                com_release(slot.query_heap as *mut ComObj);
                 com_release(slot.cmd_alloc as *mut ComObj);
             }
             for b in &self.blas_entries {
@@ -2138,6 +2387,8 @@ impl Drop for Dx12AaaaPipeline {
             com_release(self.tris_srv_res as *mut ComObj);
             com_release(self.out_uav_res as *mut ComObj);
             com_release(self.out_rb_res as *mut ComObj);
+            com_release(self.history_bufs[0].0 as *mut ComObj);
+            com_release(self.history_bufs[1].0 as *mut ComObj);
             com_release(self.ui_pso as *mut ComObj);
             com_release(self.pso as *mut ComObj);
             com_release(self.root_sig as *mut ComObj);
