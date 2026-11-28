@@ -2024,8 +2024,8 @@ mod tests {
                     )
                     .unwrap();
 
-                // Append a small occluded triangle beneath `floor_mesh` (`y = 0`) right on the
-                // camera's central view ray to validate temporal Reverse-Z `Hi-Z` GPU occlusion culling (`REN-M01`)!
+                // Append an occluded triangle beneath `floor_mesh` (`y = 0`) AND an off-frustum
+                // meshlet behind the camera (`z = +9.0`) to validate GPU meshlet frustum + temporal `Hi-Z` culling (`REN-M01`)!
                 let streamed_tri = GpuRtMeshAsset {
                     positions: vec![
                         [-0.15, -0.90, -2.4],
@@ -2037,15 +2037,21 @@ mod tests {
                     indices: vec![0, 1, 2],
                 };
                 modern_pipe
-                    .append_meshes(&[streamed_tri], &[false])
+                    .append_meshes(&[streamed_tri.clone(), streamed_tri], &[false, false])
                     .unwrap();
-                assert_eq!(modern_pipe.mesh_count(), 3);
+                assert_eq!(modern_pipe.mesh_count(), 4);
+                assert!(modern_pipe.meshlet_count() >= 4);
 
                 let mut mod_inst_hiz = aaaa_inst.to_vec();
                 let id_3x4 = [
                     [1.0, 0.0, 0.0, 0.0],
                     [0.0, 1.0, 0.0, 0.0],
                     [0.0, 0.0, 1.0, 0.0],
+                ];
+                let behind_cam_3x4 = [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 12.0],
                 ];
                 for inst in &mut mod_inst_hiz {
                     inst.prev_transform_3x4 = inst.transform_3x4;
@@ -2058,6 +2064,15 @@ mod tests {
                     force_opaque: true,
                     transform_3x4: id_3x4,
                     prev_transform_3x4: id_3x4,
+                });
+                mod_inst_hiz.push(GpuRtMeshInstance {
+                    mesh_index: 3,
+                    material_index: 0,
+                    custom_id: 10,
+                    cast_shadows: false,
+                    force_opaque: true,
+                    transform_3x4: behind_cam_3x4,
+                    prev_transform_3x4: behind_cam_3x4,
                 });
                 let mut coherent_uni = resized_uni;
                 coherent_uni.counts_and_flags[3] &= !GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
@@ -2078,7 +2093,7 @@ mod tests {
                     })
                     .unwrap();
                 assert_eq!(modern_pipe.gpu_skin_dispatches_executed(), 1);
-                // Coherent frame 2 culls occluded geometry via `gHiZMip1` on the GPU:
+                // Coherent frame 2 culls off-frustum & occluded meshlets via GPU cluster culling + `gHiZMip1`:
                 let _ = modern_pipe
                     .render_frame(&AaaaFrameDesc {
                         uniforms: &coherent_uni,
@@ -2097,7 +2112,12 @@ mod tests {
                 let occ_cnt = modern_pipe.readback_occluded_tris().unwrap();
                 assert!(
                     occ_cnt >= 1,
-                    "expected temporal Hi-Z to cull occluded triangle"
+                    "expected temporal Hi-Z to cull occluded meshlet/triangle"
+                );
+                let culled_mls = modern_pipe.readback_culled_meshlets().unwrap();
+                assert!(
+                    culled_mls >= 2,
+                    "expected GPU meshlet culler to reject off-frustum + Hi-Z occluded meshlets (got {culled_mls})"
                 );
                 let aaaa_timings = aaaa_pipe.last_gpu_timings();
                 assert!(

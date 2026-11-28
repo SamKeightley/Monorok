@@ -58,7 +58,8 @@ const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x0000_0800;
 const VK_SUBOPTIMAL_KHR: i32 = 1_000_001_003;
 
 const MAX_MODERN_INSTANCES: usize = 8_192;
-const MAX_MODERN_DRAW_TRIS: usize = 131_072;
+const MAX_MODERN_MESHLET_JOBS: usize = 65_536;
+const MAX_MODERN_PROJ_TRIS: u64 = 262_144;
 const MAX_MODERN_LIGHTS: usize = 256;
 const MAX_MODERN_STAMPS: usize = 64;
 const MAX_MODERN_UI_QUADS: usize = 4_096;
@@ -67,6 +68,7 @@ const MAX_MODERN_OVERLAY_BYTES: usize = 32 + 1_920 * 1_080 * 4;
 const MODERN_MAX_TILE_TRIS: u64 = 512;
 const MODERN_MAX_OVERFLOW_TRIS: u64 = 16_384;
 const GPU_PROJECTED_TRI_BYTES: u64 = 80;
+const MODERN_MESHLET_MAX_TRIS: usize = 64;
 
 fn modern_tile_bins_byte_size(width: u32, height: u32) -> u64 {
     let num_tiles = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
@@ -110,13 +112,71 @@ const _: () = assert!(size_of::<GpuModernVertex>() == 32);
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
-struct GpuModernDrawTri {
-    instance_idx: u32,
-    i0: u32,
-    i1: u32,
-    i2: u32,
+struct GpuModernMeshlet {
+    bound_sphere: [f32; 4],
+    first_index: u32,
+    tri_count: u32,
+    is_deformable: u32,
+    pad0: u32,
 }
-const _: () = assert!(size_of::<GpuModernDrawTri>() == 16);
+const _: () = assert!(size_of::<GpuModernMeshlet>() == 32);
+
+fn build_meshlets_into(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    first_vertex: u32,
+    is_deformable: bool,
+    out_indices: &mut Vec<u32>,
+    out_meshlets: &mut Vec<GpuModernMeshlet>,
+) -> (u32, u32) {
+    let first_meshlet = out_meshlets.len() as u32;
+    let total_tris = indices.len() / 3;
+    if total_tris == 0 || positions.is_empty() {
+        return (first_meshlet, 0);
+    }
+    let pos_len = positions.len();
+    for tri_chunk in indices.chunks(MODERN_MESHLET_MAX_TRIS * 3) {
+        let tri_cnt = (tri_chunk.len() / 3) as u32;
+        if tri_cnt == 0 {
+            continue;
+        }
+        let first_idx = out_indices.len() as u32;
+        let mut min_p = [f32::INFINITY; 3];
+        let mut max_p = [f32::NEG_INFINITY; 3];
+        for &raw_vi in tri_chunk.iter().take((tri_cnt as usize) * 3) {
+            let clamped_vi = (raw_vi as usize).min(pos_len - 1);
+            let p = positions[clamped_vi];
+            for k in 0..3 {
+                min_p[k] = min_p[k].min(p[k]);
+                max_p[k] = max_p[k].max(p[k]);
+            }
+            out_indices.push(first_vertex + (clamped_vi as u32));
+        }
+        let center = [
+            f32::midpoint(min_p[0], max_p[0]),
+            f32::midpoint(min_p[1], max_p[1]),
+            f32::midpoint(min_p[2], max_p[2]),
+        ];
+        let mut max_r_sq = 0.0_f32;
+        for &raw_vi in tri_chunk.iter().take((tri_cnt as usize) * 3) {
+            let p = positions[(raw_vi as usize).min(pos_len - 1)];
+            let dx = p[0] - center[0];
+            let dy = p[1] - center[1];
+            let dz = p[2] - center[2];
+            max_r_sq = max_r_sq.max(dx * dx + dy * dy + dz * dz);
+        }
+        let radius = max_r_sq.sqrt() + 1e-4;
+        out_meshlets.push(GpuModernMeshlet {
+            bound_sphere: [center[0], center[1], center[2], radius],
+            first_index: first_idx,
+            tri_count: tri_cnt,
+            is_deformable: u32::from(is_deformable),
+            pad0: 0,
+        });
+    }
+    let count = (out_meshlets.len() as u32).saturating_sub(first_meshlet);
+    (first_meshlet, count)
+}
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -134,9 +194,10 @@ const _: () = assert!(size_of::<GpuModernInstance>() == 96);
 struct ModernMeshSlice {
     first_vertex: u32,
     vertex_count: u32,
+    first_meshlet: u32,
+    meshlet_count: u32,
     deformable: bool,
     uvs: Vec<[f32; 2]>,
-    indices: Vec<u32>,
 }
 
 struct PersistentUploadBuf {
@@ -178,7 +239,7 @@ struct ModernRingSlot {
     ui_set: VkDescriptorSet,
     skin_set: VkDescriptorSet,
     uni_upload: PersistentUploadBuf,
-    tris_upload: PersistentUploadBuf,
+    jobs_upload: PersistentUploadBuf,
     inst_upload: PersistentUploadBuf,
     lights_upload: PersistentUploadBuf,
     stamps_upload: PersistentUploadBuf,
@@ -247,15 +308,23 @@ pub struct VulkanModernRasterPipeline {
     ui_atlas_h: u32,
     ui_atlas_tile_px: u32,
     total_packed_verts: u32,
+    total_packed_indices: u32,
+    total_packed_meshlets: u32,
     mesh_slices: Vec<ModernMeshSlice>,
     pending_deform_updates: Vec<(u32, Vec<u8>)>,
     queued_tile_updates: Vec<QueuedTileUpdate>,
     queued_ui_tile_updates: Vec<QueuedTileUpdate>,
-    draw_tris_scratch: Vec<GpuModernDrawTri>,
+    meshlet_jobs_scratch: Vec<[u32; 2]>,
     gpu_instances_scratch: Vec<GpuModernInstance>,
     verts_buf: VkBuffer,
     verts_mem: VkDeviceMemory,
     verts_size: u64,
+    indices_buf: VkBuffer,
+    indices_mem: VkDeviceMemory,
+    indices_size: u64,
+    meshlets_buf: VkBuffer,
+    meshlets_mem: VkDeviceMemory,
+    meshlets_size: u64,
     mats_upload: PersistentUploadBuf,
     mats_size: u64,
     depth_buf: VkBuffer,
@@ -398,6 +467,8 @@ impl VulkanModernRasterPipeline {
         let guard = hw_arc.lock().map_err(|_| RhiError::BackendInitFailed)?;
 
         let mut packed_verts = Vec::new();
+        let mut packed_indices: Vec<u32> = Vec::new();
+        let mut packed_meshlets: Vec<GpuModernMeshlet> = Vec::new();
         let mut mesh_slices = Vec::with_capacity(desc.meshes.len());
         let mut max_deform_verts = 0usize;
         for (mi, mesh) in desc.meshes.iter().enumerate() {
@@ -417,22 +488,45 @@ impl VulkanModernRasterPipeline {
                     v: uv[1],
                 });
             }
+            let (first_meshlet, meshlet_count) = build_meshlets_into(
+                &mesh.positions,
+                &mesh.indices,
+                first_vertex,
+                is_def,
+                &mut packed_indices,
+                &mut packed_meshlets,
+            );
             mesh_slices.push(ModernMeshSlice {
                 first_vertex,
                 vertex_count: v_cnt as u32,
+                first_meshlet,
+                meshlet_count,
                 deformable: is_def,
                 uvs: mesh.uvs.clone(),
-                indices: mesh.indices.clone(),
             });
         }
         let interactive_slack = desc.width >= 640 || desc.pbr_atlas_rgba8.is_empty();
         let total_packed_verts = packed_verts.len() as u32;
+        let total_packed_indices = packed_indices.len() as u32;
+        let total_packed_meshlets = packed_meshlets.len() as u32;
         if packed_verts.is_empty() {
             packed_verts.push(GpuModernVertex {
                 position: [0.0; 3],
                 u: 0.0,
                 normal: [0.0, 1.0, 0.0],
                 v: 0.0,
+            });
+        }
+        if packed_indices.is_empty() {
+            packed_indices.extend_from_slice(&[0, 0, 0]);
+        }
+        if packed_meshlets.is_empty() {
+            packed_meshlets.push(GpuModernMeshlet {
+                bound_sphere: [0.0, 0.0, 0.0, 0.01],
+                first_index: 0,
+                tri_count: 0,
+                is_deformable: 0,
+                pad0: 0,
             });
         }
 
@@ -446,6 +540,30 @@ impl VulkanModernRasterPipeline {
             verts_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             Some(verts_bytes),
+            false,
+        )?;
+        let indices_bytes = as_pod_bytes(&packed_indices);
+        let indices_size = if interactive_slack {
+            (indices_bytes.len() as u64 * 2).max(16 * 1024 * 1024)
+        } else {
+            (indices_bytes.len() as u64 + 131_072).max(131_072)
+        };
+        let (indices_buf, indices_mem) = guard.create_device_local_buffer(
+            indices_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            Some(indices_bytes),
+            false,
+        )?;
+        let meshlets_bytes = as_pod_bytes(&packed_meshlets);
+        let meshlets_size = if interactive_slack {
+            (meshlets_bytes.len() as u64 * 2).max(2 * 1024 * 1024)
+        } else {
+            (meshlets_bytes.len() as u64 + 65_536).max(65_536)
+        };
+        let (meshlets_buf, meshlets_mem) = guard.create_device_local_buffer(
+            meshlets_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            Some(meshlets_bytes),
             false,
         )?;
 
@@ -465,9 +583,9 @@ impl VulkanModernRasterPipeline {
         let vis64_size = (pixel_count * 8).max(16);
         let hiz_size = (half_count * 4).max(16);
         let proj_tris_cap = if interactive_slack {
-            (MAX_MODERN_DRAW_TRIS as u64) * 2
+            MAX_MODERN_PROJ_TRIS
         } else {
-            16_384 * 2
+            32_768
         };
         let proj_tris_size = proj_tris_cap * GPU_PROJECTED_TRI_BYTES;
         let modern_tile_bins_size = modern_tile_bins_byte_size(desc.width, desc.height);
@@ -576,6 +694,8 @@ impl VulkanModernRasterPipeline {
             sbo_binding(12),
             sbo_binding(13),
             sbo_binding(14),
+            sbo_binding(15),
+            sbo_binding(16),
         ];
 
         let ui_bindings = [
@@ -767,9 +887,13 @@ impl VulkanModernRasterPipeline {
                     size_of::<ModernGpuUniforms>(),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 )?,
-                tris_upload: create_persistent_upload(
+                jobs_upload: create_persistent_upload(
                     &guard,
-                    MAX_MODERN_DRAW_TRIS * size_of::<GpuModernDrawTri>(),
+                    (if interactive_slack {
+                        MAX_MODERN_MESHLET_JOBS
+                    } else {
+                        4_096
+                    }) * size_of::<[u32; 2]>(),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 )?,
                 inst_upload: create_persistent_upload(
@@ -842,15 +966,23 @@ impl VulkanModernRasterPipeline {
             ui_atlas_h,
             ui_atlas_tile_px,
             total_packed_verts,
+            total_packed_indices,
+            total_packed_meshlets,
             mesh_slices,
             pending_deform_updates: Vec::new(),
             queued_tile_updates: Vec::new(),
             queued_ui_tile_updates: Vec::new(),
-            draw_tris_scratch: Vec::with_capacity(1_024),
+            meshlet_jobs_scratch: Vec::with_capacity(512),
             gpu_instances_scratch: Vec::with_capacity(256),
             verts_buf,
             verts_mem,
             verts_size,
+            indices_buf,
+            indices_mem,
+            indices_size,
+            meshlets_buf,
+            meshlets_mem,
+            meshlets_size,
             mats_upload,
             mats_size: mats_cap as u64,
             depth_buf,
@@ -964,9 +1096,9 @@ impl VulkanModernRasterPipeline {
                     range: self.verts_size,
                 },
                 VkDescriptorBufferInfo {
-                    buffer: slot.tris_upload.buf,
+                    buffer: slot.jobs_upload.buf,
                     offset: 0,
-                    range: slot.tris_upload.cap_bytes as u64,
+                    range: slot.jobs_upload.cap_bytes as u64,
                 },
                 VkDescriptorBufferInfo {
                     buffer: slot.inst_upload.buf,
@@ -1018,10 +1150,20 @@ impl VulkanModernRasterPipeline {
                     offset: 0,
                     range: self.modern_tile_bins_size,
                 },
+                VkDescriptorBufferInfo {
+                    buffer: self.indices_buf,
+                    offset: 0,
+                    range: self.indices_size,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: self.meshlets_buf,
+                    offset: 0,
+                    range: self.meshlets_size,
+                },
             ];
 
-            let sbo_bindings_idx = [0u32, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14];
-            let mut writes = Vec::with_capacity(26);
+            let sbo_bindings_idx = [0u32, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16];
+            let mut writes = Vec::with_capacity(28);
             for (bi, &binding) in sbo_bindings_idx.iter().enumerate() {
                 writes.push(VkWriteDescriptorSet {
                     s_type: STYPE_WRITE_DESCRIPTOR_SET,
@@ -1197,6 +1339,11 @@ impl VulkanModernRasterPipeline {
     }
 
     #[must_use]
+    pub const fn meshlet_count(&self) -> usize {
+        self.total_packed_meshlets as usize
+    }
+
+    #[must_use]
     pub const fn pbr_tile_capacity(&self) -> u32 {
         let g = self.atlas_w / self.atlas_tile_px;
         if g > 1 {
@@ -1330,7 +1477,11 @@ impl VulkanModernRasterPipeline {
             return Ok(());
         }
         let base_vtx = self.total_packed_verts;
+        let base_idx = self.total_packed_indices;
+        let base_ml = self.total_packed_meshlets;
         let mut new_verts: Vec<GpuModernVertex> = Vec::new();
+        let mut new_indices: Vec<u32> = Vec::new();
+        let mut new_meshlets: Vec<GpuModernMeshlet> = Vec::new();
         let mut new_slices: Vec<ModernMeshSlice> = Vec::with_capacity(meshes.len());
         let mut max_new_deform = 0usize;
 
@@ -1338,7 +1489,8 @@ impl VulkanModernRasterPipeline {
             if mesh.positions.len() < 3 || mesh.indices.len() < 3 || mesh.indices.len() % 3 != 0 {
                 return Err(RhiError::InvalidDescriptorSlot);
             }
-            if deformable_flags.get(mi).copied().unwrap_or(false) {
+            let is_def = deformable_flags.get(mi).copied().unwrap_or(false);
+            if is_def {
                 max_new_deform = max_new_deform.max(mesh.positions.len());
             }
             let first_vertex = base_vtx + (new_verts.len() as u32);
@@ -1353,19 +1505,40 @@ impl VulkanModernRasterPipeline {
                     v: uv[1],
                 });
             }
+            let (rel_first_ml, ml_cnt) = build_meshlets_into(
+                &mesh.positions,
+                &mesh.indices,
+                first_vertex,
+                is_def,
+                &mut new_indices,
+                &mut new_meshlets,
+            );
             new_slices.push(ModernMeshSlice {
                 first_vertex,
                 vertex_count: v_cnt as u32,
-                deformable: deformable_flags.get(mi).copied().unwrap_or(false),
+                first_meshlet: base_ml + rel_first_ml,
+                meshlet_count: ml_cnt,
+                deformable: is_def,
                 uvs: mesh.uvs.clone(),
-                indices: mesh.indices.clone(),
             });
+        }
+        for ml in &mut new_meshlets {
+            ml.first_index += base_idx;
         }
 
         let vtx_dst_off = u64::from(base_vtx) * (size_of::<GpuModernVertex>() as u64);
+        let idx_dst_off = u64::from(base_idx) * 4;
+        let ml_dst_off = u64::from(base_ml) * (size_of::<GpuModernMeshlet>() as u64);
         let vtx_bytes = as_pod_bytes(&new_verts);
+        let idx_bytes = as_pod_bytes(&new_indices);
+        let ml_bytes = as_pod_bytes(&new_meshlets);
         let vtx_byte_len = vtx_bytes.len() as u64;
-        if vtx_dst_off + vtx_byte_len > self.verts_size {
+        let idx_byte_len = idx_bytes.len() as u64;
+        let ml_byte_len = ml_bytes.len() as u64;
+        if vtx_dst_off + vtx_byte_len > self.verts_size
+            || idx_dst_off + idx_byte_len > self.indices_size
+            || ml_dst_off + ml_byte_len > self.meshlets_size
+        {
             return Err(RhiError::OutOfDeviceMemory);
         }
         if max_new_deform > 0 {
@@ -1381,6 +1554,14 @@ impl VulkanModernRasterPipeline {
             }
         }
 
+        let mut combined_stage =
+            Vec::with_capacity(vtx_bytes.len() + idx_bytes.len() + ml_bytes.len());
+        combined_stage.extend_from_slice(vtx_bytes);
+        let idx_src_off = combined_stage.len() as u64;
+        combined_stage.extend_from_slice(idx_bytes);
+        let ml_src_off = combined_stage.len() as u64;
+        combined_stage.extend_from_slice(ml_bytes);
+
         let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         if self.last_submitted_timeline > 0 {
             let wait = VkSemaphoreWaitInfo {
@@ -1391,23 +1572,33 @@ impl VulkanModernRasterPipeline {
                 p_semaphores: addr_of!(guard.timeline_semaphore),
                 p_values: addr_of!(self.last_submitted_timeline),
             };
-            // SAFETY: Synchronizes with any in-flight queue submission before copying appended vertices.
+            // SAFETY: Synchronizes with any in-flight queue submission before copying appended geometry.
             unsafe {
                 let _ =
                     (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
             }
         }
         let (stage_buf, stage_mem) = guard.create_host_buffer(
-            vtx_byte_len.max(16),
+            (combined_stage.len() as u64).max(16),
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            Some(vtx_bytes),
+            Some(&combined_stage),
         )?;
-        let copy = VkBufferCopy {
+        let c_vtx = VkBufferCopy {
             src_offset: 0,
             dst_offset: vtx_dst_off,
             size: vtx_byte_len,
         };
-        // SAFETY: Uploads appended vertices into pre-allocated slack inside `self.verts_buf`.
+        let c_idx = VkBufferCopy {
+            src_offset: idx_src_off,
+            dst_offset: idx_dst_off,
+            size: idx_byte_len,
+        };
+        let c_ml = VkBufferCopy {
+            src_offset: ml_src_off,
+            dst_offset: ml_dst_off,
+            size: ml_byte_len,
+        };
+        // SAFETY: Uploads appended vertices, pre-biased indices, and 64-tri meshlets into `DEVICE_LOCAL` slack.
         unsafe {
             let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
             let begin = VkCommandBufferBeginInfo {
@@ -1417,13 +1608,33 @@ impl VulkanModernRasterPipeline {
                 p_inheritance_info: null(),
             };
             let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
-            (guard.dev_fns.cmd_copy_buffer)(
-                guard.command_buffer,
-                stage_buf,
-                self.verts_buf,
-                1,
-                addr_of!(copy),
-            );
+            if vtx_byte_len > 0 {
+                (guard.dev_fns.cmd_copy_buffer)(
+                    guard.command_buffer,
+                    stage_buf,
+                    self.verts_buf,
+                    1,
+                    addr_of!(c_vtx),
+                );
+            }
+            if idx_byte_len > 0 {
+                (guard.dev_fns.cmd_copy_buffer)(
+                    guard.command_buffer,
+                    stage_buf,
+                    self.indices_buf,
+                    1,
+                    addr_of!(c_idx),
+                );
+            }
+            if ml_byte_len > 0 {
+                (guard.dev_fns.cmd_copy_buffer)(
+                    guard.command_buffer,
+                    stage_buf,
+                    self.meshlets_buf,
+                    1,
+                    addr_of!(c_ml),
+                );
+            }
             let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
             let submit = VkSubmitInfo {
                 s_type: STYPE_SUBMIT_INFO,
@@ -1444,6 +1655,8 @@ impl VulkanModernRasterPipeline {
         drop(guard);
 
         self.total_packed_verts = base_vtx + (new_verts.len() as u32);
+        self.total_packed_indices = base_idx + (new_indices.len() as u32);
+        self.total_packed_meshlets = base_ml + (new_meshlets.len() as u32);
         self.mesh_slices.extend(new_slices);
         Ok(())
     }
@@ -1651,9 +1864,22 @@ impl VulkanModernRasterPipeline {
     /// # Errors
     /// Returns [`RhiError`] if staging allocation or synchronization fails.
     pub fn readback_occluded_tris(&self) -> Result<u32, RhiError> {
+        self.readback_tile_bin_header_word(1)
+    }
+
+    /// Reads back the number of `64`-triangle meshlet clusters rejected by GPU frustum + temporal
+    /// `Hi-Z` bounding-sphere culling during the most recent frame (`REN-M01`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if staging allocation or synchronization fails.
+    pub fn readback_culled_meshlets(&self) -> Result<u32, RhiError> {
+        self.readback_tile_bin_header_word(2)
+    }
+
+    fn readback_tile_bin_header_word(&self, word_after_num_tiles: u64) -> Result<u32, RhiError> {
         let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         let num_tiles = u64::from(self.width.div_ceil(16)) * u64::from(self.height.div_ceil(16));
-        let counter_off = (num_tiles + 1) * 4;
+        let counter_off = (num_tiles + word_after_num_tiles) * 4;
         let (stage_b, stage_m) =
             guard.create_host_buffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
         // SAFETY: Copies the 4-byte `gModernTileBins[numTiles + 1]` counter to host staging and reads it.
@@ -1929,16 +2155,22 @@ impl VulkanModernRasterPipeline {
             }
         }
 
-        let max_draw_tris = ((self.proj_tris_size / (2 * GPU_PROJECTED_TRI_BYTES)) as usize)
-            .min(MAX_MODERN_DRAW_TRIS);
+        let max_meshlet_jobs = (self.ring_slots[slot_idx].jobs_upload.cap_bytes
+            / size_of::<[u32; 2]>())
+        .min(MAX_MODERN_MESHLET_JOBS);
+        let max_proj_tris =
+            ((self.proj_tris_size / GPU_PROJECTED_TRI_BYTES) as u32).clamp(1_024, 0x00FF_FFFF);
         self.gpu_instances_scratch.clear();
-        self.draw_tris_scratch.clear();
+        self.meshlet_jobs_scratch.clear();
         let mut any_dynamic_moved =
             !self.pending_deform_updates.is_empty() || !self.queued_skin_jobs.is_empty();
         for inst in frame.instances.iter().take(MAX_MODERN_INSTANCES) {
             let Some(slice) = self.mesh_slices.get(inst.mesh_index as usize) else {
                 continue;
             };
+            if slice.meshlet_count == 0 {
+                continue;
+            }
             if inst.transform_3x4 != inst.prev_transform_3x4 {
                 any_dynamic_moved = true;
             }
@@ -1962,16 +2194,12 @@ impl VulkanModernRasterPipeline {
                     if inst.force_opaque { 0.0 } else { 1.0 },
                 ],
             });
-            for idx_tri in slice.indices.chunks_exact(3) {
-                if self.draw_tris_scratch.len() >= max_draw_tris {
+            for mli in 0..slice.meshlet_count {
+                if self.meshlet_jobs_scratch.len() >= max_meshlet_jobs {
                     break;
                 }
-                self.draw_tris_scratch.push(GpuModernDrawTri {
-                    instance_idx: inst_idx,
-                    i0: slice.first_vertex + idx_tri[0],
-                    i1: slice.first_vertex + idx_tri[1],
-                    i2: slice.first_vertex + idx_tri[2],
-                });
+                self.meshlet_jobs_scratch
+                    .push([inst_idx, slice.first_meshlet + mli]);
             }
         }
 
@@ -2064,7 +2292,7 @@ impl VulkanModernRasterPipeline {
         frame_uni.counts_and_flags[3] =
             (frame_uni.counts_and_flags[3] & 0xFFFF) | ((self.atlas_tile_px & 0x7FFF) << 16);
 
-        let draw_tri_count = self.draw_tris_scratch.len() as u32;
+        let meshlet_job_count = self.meshlet_jobs_scratch.len() as u32;
         let dx = frame_uni.camera_eye_fov[0] - self.prev_cam_eye_fov[0];
         let dy = frame_uni.camera_eye_fov[1] - self.prev_cam_eye_fov[1];
         let dz = frame_uni.camera_eye_fov[2] - self.prev_cam_eye_fov[2];
@@ -2082,10 +2310,10 @@ impl VulkanModernRasterPipeline {
             prev_cam_right_pad: self.prev_cam_right_pad,
             prev_cam_up_pad: self.prev_cam_up_pad,
             modern_counts: [
-                draw_tri_count,
+                meshlet_job_count,
                 packed_inst_and_hiz,
                 u32::from(swapchain_is_bgra && acquired_idx.is_some()),
-                self.atlas_mip_levels,
+                (self.atlas_mip_levels & 0xFF) | (max_proj_tris << 8),
             ],
         };
 
@@ -2135,8 +2363,8 @@ impl VulkanModernRasterPipeline {
             self.gpu_skin_dispatches_executed += self.skin_jobs_scratch.len() as u64;
         }
         slot.uni_upload.write_bytes(as_pod_bytes(&[modern_uni]));
-        slot.tris_upload
-            .write_bytes(as_pod_bytes(&self.draw_tris_scratch));
+        slot.jobs_upload
+            .write_bytes(as_pod_bytes(&self.meshlet_jobs_scratch));
         slot.inst_upload
             .write_bytes(as_pod_bytes(&self.gpu_instances_scratch));
         slot.lights_upload.write_bytes(as_pod_bytes(
@@ -2335,7 +2563,7 @@ impl VulkanModernRasterPipeline {
                 0,
                 null(),
             );
-            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, (num_tiles + 3).div_ceil(256), 1, 1);
+            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, (num_tiles + 5).div_ceil(256), 1, 1);
 
             (guard.dev_fns.cmd_pipeline_barrier)(
                 slot.cmd_buf,
@@ -2350,14 +2578,14 @@ impl VulkanModernRasterPipeline {
                 null(),
             );
 
-            if draw_tri_count > 0 {
-                // Pass 1: Sutherland-Hodgman near-plane clip, sub-pixel edge setup & exact `16x16` tile binning
+            if meshlet_job_count > 0 {
+                // Pass 1: GPU 64-tri Meshlet Frustum/Hi-Z Culling + Near-Plane Clip + `16x16` Tile Binning
                 (guard.dev_fns.cmd_bind_pipeline)(
                     slot.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     self.depth_pso.pipeline,
                 );
-                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, draw_tri_count.div_ceil(64), 1, 1);
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, meshlet_job_count, 1, 1);
 
                 (guard.dev_fns.cmd_pipeline_barrier)(
                     slot.cmd_buf,
@@ -2780,7 +3008,7 @@ impl VulkanModernRasterPipeline {
             frame_uni.camera_up_time[2],
             0.0,
         ];
-        self.prev_hiz_ready = draw_tri_count > 0;
+        self.prev_hiz_ready = meshlet_job_count > 0;
         self.frames_rendered += 1;
         Ok(maybe_rgba)
     }
@@ -2798,7 +3026,7 @@ impl Drop for VulkanModernRasterPipeline {
             for slot in &self.ring_slots {
                 for up in [
                     Some(&slot.uni_upload),
-                    Some(&slot.tris_upload),
+                    Some(&slot.jobs_upload),
                     Some(&slot.inst_upload),
                     Some(&slot.lights_upload),
                     Some(&slot.stamps_upload),
@@ -2912,6 +3140,8 @@ impl Drop for VulkanModernRasterPipeline {
 
             for (buf, mem) in [
                 (self.verts_buf, self.verts_mem),
+                (self.indices_buf, self.indices_mem),
+                (self.meshlets_buf, self.meshlets_mem),
                 (self.depth_buf, self.depth_mem),
                 (self.vis64_buf, self.vis64_mem),
                 (self.hiz_buf, self.hiz_mem),

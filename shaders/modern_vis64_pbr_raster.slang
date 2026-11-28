@@ -49,7 +49,7 @@ struct ModernGpuUniforms
     float4 prevCamFwdAspect;  // xyz = prevCameraForward, w = prevAspect
     float4 prevCamRightPad;   // xyz = prevCameraRight, w = 0
     float4 prevCamUpPad;      // xyz = prevCameraUp, w = 0
-    uint4 modernCounts;       // x = drawTriCount, y = instanceCount | (prevHiZValid << 31), z = bgraSwizzle, w = atlasMipCount
+    uint4 modernCounts;       // x = meshletJobCount, y = instanceCount | (prevHiZValid << 31), z = bgraSwizzle, w = (atlasMipCount & 0xFF) | (maxProjTris << 8)
 };
 
 struct GpuModernVertex
@@ -60,12 +60,13 @@ struct GpuModernVertex
     float v;
 };
 
-struct GpuModernDrawTri
+struct GpuModernMeshlet
 {
-    uint instanceIdx;
-    uint i0;
-    uint i1;
-    uint i2;
+    float4 boundSphere; // xyz = localCenter, w = localRadius
+    uint firstIndex;    // first u32 index in gIndices
+    uint triCount;      // 1..=64
+    uint isDeformable;  // 1 = skip static local-sphere cull
+    uint pad0;
 };
 
 struct GpuModernInstance
@@ -126,7 +127,7 @@ StructuredBuffer<ModernGpuUniforms> gModernUniforms;
 StructuredBuffer<GpuModernVertex> gVertices;
 
 [[vk::binding(2, 0)]]
-StructuredBuffer<GpuModernDrawTri> gDrawTris;
+StructuredBuffer<uint2> gMeshletJobs;
 
 [[vk::binding(3, 0)]]
 StructuredBuffer<GpuModernInstance> gInstances;
@@ -163,6 +164,39 @@ RWStructuredBuffer<GpuModernProjectedTri> gProjectedTris;
 
 [[vk::binding(14, 0)]]
 RWStructuredBuffer<uint> gModernTileBins;
+
+[[vk::binding(15, 0)]]
+StructuredBuffer<uint> gIndices;
+
+[[vk::binding(16, 0)]]
+StructuredBuffer<GpuModernMeshlet> gMeshlets;
+
+void fetchModernDrawTriangle(uint drawTriIdx, out uint outInstIdx, out uint outI0, out uint outI1, out uint outI2)
+{
+    uint jobIdx = drawTriIdx >> 6u;
+    uint localTri = drawTriIdx & 63u;
+    uint2 job = gMeshletJobs[jobIdx];
+    outInstIdx = job.x;
+    GpuModernMeshlet ml = gMeshlets[job.y];
+    uint idxBase = ml.firstIndex + localTri * 3u;
+    outI0 = gIndices[idxBase + 0u];
+    outI1 = gIndices[idxBase + 1u];
+    outI2 = gIndices[idxBase + 2u];
+}
+
+float computeInstanceMaxScale(GpuModernInstance inst)
+{
+    float3 c0 = float3(inst.modelRow0.x, inst.modelRow1.x, inst.modelRow2.x);
+    float3 c1 = float3(inst.modelRow0.y, inst.modelRow1.y, inst.modelRow2.y);
+    float3 c2 = float3(inst.modelRow0.z, inst.modelRow1.z, inst.modelRow2.z);
+    float c01 = abs(dot(c0, c1));
+    float c02 = abs(dot(c0, c2));
+    float c12 = abs(dot(c1, c2));
+    float r0 = dot(c0, c0) + c01 + c02;
+    float r1 = dot(c1, c1) + c01 + c12;
+    float r2 = dot(c2, c2) + c02 + c12;
+    return sqrt(max(max(r0, max(r1, r2)), 1e-6));
+}
 
 struct ClipCamVert
 {
@@ -258,7 +292,7 @@ float4 sampleAtlasTileLod(uint tileIdx, float2 uv, float lod)
     uint safeTilePx = max(16u, (packedTilePx > 0u) ? packedTilePx : 32u);
     uint gridDim = max(2u, texW / safeTilePx);
     float invGrid = 1.0 / float(gridDim);
-    float clampedLod = clamp(lod, 0.0, float(max(1u, mu.modernCounts.w) - 1u));
+    float clampedLod = clamp(lod, 0.0, float(max(1u, mu.modernCounts.w & 0xFFu) - 1u));
     float mipScale = exp2(clampedLod);
     float halfTexelAtMip = (0.65 * mipScale) / max(float(texW), 64.0);
     float pad = min(0.25 * invGrid, max(0.004 * invGrid, halfTexelAtMip));
@@ -295,7 +329,7 @@ void csClearModernVisBuffers(uint3 dtid : SV_DispatchThreadID)
     uint tilesX = (u.countsAndFlags.x + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
     uint tilesY = (u.countsAndFlags.y + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
     uint numTiles = tilesX * tilesY;
-    if (dtid.x <= numTiles + 2u)
+    if (dtid.x <= numTiles + 4u)
     {
         gModernTileBins[dtid.x] = 0u;
     }
@@ -303,11 +337,13 @@ void csClearModernVisBuffers(uint3 dtid : SV_DispatchThreadID)
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void csRasterDepthPrepass(uint3 dtid : SV_DispatchThreadID)
+void csRasterDepthPrepass(
+    uint3 groupId : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
 {
     ModernGpuUniforms mu = gModernUniforms[0];
-    uint drawTriIdx = dtid.x;
-    if (drawTriIdx >= mu.modernCounts.x)
+    uint jobIdx = groupId.x;
+    if (jobIdx >= mu.modernCounts.x)
     {
         return;
     }
@@ -324,12 +360,108 @@ void csRasterDepthPrepass(uint3 dtid : SV_DispatchThreadID)
     uint numTiles = tilesX * tilesY;
     uint listsBase = numTiles + 16u;
     uint overflowBase = listsBase + numTiles * MODERN_MAX_TILE_TRIS;
+    uint maxProjTris = max(1024u, mu.modernCounts.w >> 8u);
 
-    GpuModernDrawTri tri = gDrawTris[drawTriIdx];
-    GpuModernInstance inst = gInstances[tri.instanceIdx];
-    GpuModernVertex v0 = gVertices[tri.i0];
-    GpuModernVertex v1 = gVertices[tri.i1];
-    GpuModernVertex v2 = gVertices[tri.i2];
+    uint2 job = gMeshletJobs[jobIdx];
+    GpuModernInstance inst = gInstances[job.x];
+    GpuModernMeshlet ml = gMeshlets[job.y];
+    if (ml.triCount == 0u)
+    {
+        return;
+    }
+
+    // Wave-Uniform 64-Triangle Meshlet Bounding-Sphere Frustum + Temporal Hi-Z Culling (`REN-M01`):
+    if (ml.isDeformable == 0u)
+    {
+        float3 worldCenter = transformPoint3x4(inst, ml.boundSphere.xyz);
+        float worldR = ml.boundSphere.w * computeInstanceMaxScale(inst);
+        float3 camC = worldToCameraBasis(u, worldCenter);
+        float tanY = max(u.cameraEyeFov.w, 1e-3);
+        float tanX = max(tanY * max(u.cameraForwardAspect.w, 1e-3), 1e-3);
+        float secX = sqrt(1.0 + tanX * tanX);
+        float secY = sqrt(1.0 + tanY * tanY);
+
+        bool inFrustum = (camC.z + worldR >= NEAR_CLIP_Z)
+            && (camC.z * tanX + worldR * secX >= abs(camC.x))
+            && (camC.z * tanY + worldR * secY >= abs(camC.y));
+        if (!inFrustum)
+        {
+            if (gtid.x == 0u)
+            {
+                uint prevCulled = 0u;
+                InterlockedAdd(gModernTileBins[numTiles + 2u], 1u, prevCulled);
+            }
+            return;
+        }
+
+        if ((mu.modernCounts.y & 0x80000000u) != 0u)
+        {
+            float3 relP = worldCenter - mu.prevCamEyeFov.xyz;
+            float pCx = dot(relP, mu.prevCamRightPad.xyz);
+            float pCy = dot(relP, mu.prevCamUpPad.xyz);
+            float pCz = dot(relP, mu.prevCamFwdAspect.xyz);
+            float closestZ = pCz - worldR;
+            float farZ = pCz + worldR;
+            if (closestZ > NEAR_CLIP_Z)
+            {
+                float pFovTan = max(mu.prevCamEyeFov.w, 1e-3);
+                float pAspect = max(mu.prevCamFwdAspect.w, 1e-3);
+                float xMinN = ((pCx - worldR) / (((pCx - worldR) >= 0.0) ? farZ : closestZ)) / (pFovTan * pAspect);
+                float xMaxN = ((pCx + worldR) / (((pCx + worldR) >= 0.0) ? closestZ : farZ)) / (pFovTan * pAspect);
+                float yMinN = ((pCy - worldR) / (((pCy - worldR) >= 0.0) ? farZ : closestZ)) / pFovTan;
+                float yMaxN = ((pCy + worldR) / (((pCy + worldR) >= 0.0) ? closestZ : farZ)) / pFovTan;
+                float sMinX = floor((xMinN * 0.5 + 0.5) * float(width));
+                float sMaxX = ceil((xMaxN * 0.5 + 0.5) * float(width));
+                float sMinY = floor((0.5 - yMaxN * 0.5) * float(height));
+                float sMaxY = ceil((0.5 - yMinN * 0.5) * float(height));
+                if (sMinX >= 0.0 && sMinY >= 0.0 && sMaxX < float(width) && sMaxY < float(height))
+                {
+                    uint hizW = max(1u, width >> 1u);
+                    uint hizH = max(1u, height >> 1u);
+                    uint hx0 = uint(sMinX) >> 1u;
+                    uint hx1 = min(uint(sMaxX) >> 1u, hizW - 1u);
+                    uint hy0 = uint(sMinY) >> 1u;
+                    uint hy1 = min(uint(sMaxY) >> 1u, hizH - 1u);
+                    if ((hx1 - hx0 + 1u) * (hy1 - hy0 + 1u) <= 64u)
+                    {
+                        float occMin = 1.0;
+                        [loop]
+                        for (uint hy = hy0; hy <= hy1; ++hy)
+                        {
+                            [loop]
+                            for (uint hx = hx0; hx <= hx1; ++hx)
+                            {
+                                occMin = min(occMin, gHiZMip1[hy * hizW + hx]);
+                            }
+                        }
+                        float sphereMaxNormInvZ = NEAR_CLIP_Z / closestZ;
+                        if (occMin > 0.0 && sphereMaxNormInvZ + 2e-4 < occMin)
+                        {
+                            if (gtid.x == 0u)
+                            {
+                                uint p0 = 0u;
+                                uint p1 = 0u;
+                                InterlockedAdd(gModernTileBins[numTiles + 2u], 1u, p0);
+                                InterlockedAdd(gModernTileBins[numTiles + 1u], ml.triCount, p1);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    uint localTri = gtid.x;
+    if (localTri >= ml.triCount)
+    {
+        return;
+    }
+    uint drawTriIdx = (jobIdx << 6u) | localTri;
+    uint idxBase = ml.firstIndex + localTri * 3u;
+    GpuModernVertex v0 = gVertices[gIndices[idxBase + 0u]];
+    GpuModernVertex v1 = gVertices[gIndices[idxBase + 1u]];
+    GpuModernVertex v2 = gVertices[gIndices[idxBase + 2u]];
 
     float3 w0 = transformPoint3x4(inst, v0.position);
     float3 w1 = transformPoint3x4(inst, v1.position);
@@ -458,7 +590,12 @@ void csRasterDepthPrepass(uint3 dtid : SV_DispatchThreadID)
         proj.baryBC = float4(cB.bary.y, cB.bary.z, cC.bary.y, cC.bary.z);
         proj.alphaCutParams = float4(alphaCutoff, uvScale, mat.baseColor.a, asfloat(mat.tiles.x));
 
-        uint subTriId = (drawTriIdx << 1u) | (s & 1u);
+        uint subTriId = 0u;
+        InterlockedAdd(gModernTileBins[numTiles + 3u], 1u, subTriId);
+        if (subTriId >= maxProjTris)
+        {
+            continue;
+        }
         gProjectedTris[subTriId] = proj;
 
         uint tMinX = minX / MODERN_TILE_PX;
@@ -561,10 +698,14 @@ void evaluateProjectedSubTri(
     if ((packedMeta & 0x80000000u) != 0u)
     {
         float origBaryX = max(0.0, 1.0 - origBaryY - origBaryZ);
-        GpuModernDrawTri dtri = gDrawTris[drawTriIdx];
-        GpuModernVertex v0 = gVertices[dtri.i0];
-        GpuModernVertex v1 = gVertices[dtri.i1];
-        GpuModernVertex v2 = gVertices[dtri.i2];
+        uint cutInstIdx = 0u;
+        uint cutI0 = 0u;
+        uint cutI1 = 0u;
+        uint cutI2 = 0u;
+        fetchModernDrawTriangle(drawTriIdx, cutInstIdx, cutI0, cutI1, cutI2);
+        GpuModernVertex v0 = gVertices[cutI0];
+        GpuModernVertex v1 = gVertices[cutI1];
+        GpuModernVertex v2 = gVertices[cutI2];
         float2 uv = (float2(v0.u, v0.v) * origBaryX
                    + float2(v1.u, v1.v) * origBaryY
                    + float2(v2.u, v2.v) * origBaryZ) * proj.alphaCutParams.y;
@@ -873,11 +1014,15 @@ void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
         float baryV = float((vis.y >> 16u) & 0xFFFFu) / 65535.0;
         float baryW = max(0.0, 1.0 - baryU - baryV);
 
-        GpuModernDrawTri tri = gDrawTris[drawTriIdx];
-        GpuModernInstance inst = gInstances[tri.instanceIdx];
-        GpuModernVertex v0 = gVertices[tri.i0];
-        GpuModernVertex v1 = gVertices[tri.i1];
-        GpuModernVertex v2 = gVertices[tri.i2];
+        uint hitInstIdx = 0u;
+        uint hitI0 = 0u;
+        uint hitI1 = 0u;
+        uint hitI2 = 0u;
+        fetchModernDrawTriangle(drawTriIdx, hitInstIdx, hitI0, hitI1, hitI2);
+        GpuModernInstance inst = gInstances[hitInstIdx];
+        GpuModernVertex v0 = gVertices[hitI0];
+        GpuModernVertex v1 = gVertices[hitI1];
+        GpuModernVertex v2 = gVertices[hitI2];
 
         float3 localPos = v0.position * baryW + v1.position * baryU + v2.position * baryV;
         float3 localNrm = v0.normal * baryW + v1.normal * baryU + v2.normal * baryV;
