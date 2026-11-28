@@ -13,10 +13,12 @@ use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
     GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
-    GpuPhysicsSurfaceStamp, RhiError,
+    GpuFrameTimings, GpuPhysicsSurfaceStamp, RhiError,
 };
 
-use crate::vk_aaaa::{AaaaFrameDesc, FRAMES_IN_FLIGHT};
+use crate::vk_aaaa::{
+    resolve_slot_gpu_timings, AaaaFrameDesc, FRAMES_IN_FLIGHT, PASS_TIMESTAMP_COUNT,
+};
 use crate::vk_common::{
     compile_cached_pso, update_mipmapped_rgba8_atlas_tile, upload_mipmapped_rgba8_sampled_atlas,
     upload_rgba8_sampled_atlas, upload_sparse_tiled_rgba8_atlas, CachedComputePso,
@@ -27,23 +29,24 @@ use crate::vk_hal::imp::{
     VkDescriptorPool, VkDescriptorPoolCreateInfo, VkDescriptorPoolSize, VkDescriptorSet,
     VkDescriptorSetAllocateInfo, VkDescriptorSetLayoutBinding, VkDeviceMemory, VkExtent3D, VkImage,
     VkImageMemoryBarrier, VkImageSubresourceRange, VkImageView, VkMemoryBarrier, VkPresentInfoKHR,
-    VkSampler, VkSemaphoreWaitInfo, VkSubmitInfo, VkTimelineSemaphoreSubmitInfo,
-    VkWriteDescriptorSet, VulkanHardwareRuntime, STYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-    STYPE_COMMAND_BUFFER_BEGIN_INFO, STYPE_COMMAND_POOL_CREATE_INFO,
-    STYPE_DESCRIPTOR_POOL_CREATE_INFO, STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-    STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_BARRIER, STYPE_PRESENT_INFO_KHR,
-    STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO, STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-    STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-    VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
-    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST, VK_IMAGE_ASPECT_COLOR_BIT,
-    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED,
-    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHADER_STAGE_COMPUTE_BIT, VK_SUCCESS,
+    VkQueryPool, VkQueryPoolCreateInfo, VkSampler, VkSemaphoreWaitInfo, VkSubmitInfo,
+    VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet, VulkanHardwareRuntime,
+    STYPE_COMMAND_BUFFER_ALLOCATE_INFO, STYPE_COMMAND_BUFFER_BEGIN_INFO,
+    STYPE_COMMAND_POOL_CREATE_INFO, STYPE_DESCRIPTOR_POOL_CREATE_INFO,
+    STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_BARRIER,
+    STYPE_PRESENT_INFO_KHR, STYPE_QUERY_POOL_CREATE_INFO, STYPE_SEMAPHORE_WAIT_INFO,
+    STYPE_SUBMIT_INFO, STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, STYPE_WRITE_DESCRIPTOR_SET,
+    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    VK_COMMAND_BUFFER_LEVEL_PRIMARY, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+    VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST,
+    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_BIND_POINT_COMPUTE,
+    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_QUERY_TYPE_TIMESTAMP,
+    VK_SHADER_STAGE_COMPUTE_BIT, VK_SUCCESS,
 };
 use crate::vk_rt::{
     inverse_transpose_3x3_rows, VkBufferImageCopy, VkImageSubresourceLayers, VkOffset3D,
@@ -187,6 +190,8 @@ struct ModernRingSlot {
     skin_jobs_upload: PersistentUploadBuf,
     skin_bones_upload: PersistentUploadBuf,
     deform_vtx_upload: Option<PersistentUploadBuf>,
+    query_pool: VkQueryPool,
+    query_ready: bool,
     in_flight_timeline: u64,
 }
 
@@ -313,6 +318,7 @@ pub struct VulkanModernRasterPipeline {
     resizes_executed: u64,
     last_submitted_timeline: u64,
     timeline_seq: u64,
+    last_gpu_timings: GpuFrameTimings,
 }
 
 impl std::fmt::Debug for VulkanModernRasterPipeline {
@@ -667,8 +673,26 @@ impl VulkanModernRasterPipeline {
                 queue_family_index: guard.queue_family_index,
             };
 
-            // SAFETY: Allocates per-frame command pool, primary command buffer, descriptor pool, and sets.
+            let mut query_pool: VkQueryPool = 0;
+
+            // SAFETY: Allocates per-frame command pool, primary command buffer, timestamp pool, descriptor pool, and sets.
             unsafe {
+                if guard.capabilities.timestamp_queries {
+                    let qp_ci = VkQueryPoolCreateInfo {
+                        s_type: STYPE_QUERY_POOL_CREATE_INFO,
+                        p_next: null(),
+                        flags: 0,
+                        query_type: VK_QUERY_TYPE_TIMESTAMP,
+                        query_count: PASS_TIMESTAMP_COUNT,
+                        pipeline_statistics: 0,
+                    };
+                    let _ = (guard.dev_fns.create_query_pool)(
+                        guard.device,
+                        addr_of!(qp_ci),
+                        null(),
+                        addr_of_mut!(query_pool),
+                    );
+                }
                 if (guard.dev_fns.create_command_pool)(
                     guard.device,
                     addr_of!(cp_ci),
@@ -799,6 +823,8 @@ impl VulkanModernRasterPipeline {
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 )?,
                 deform_vtx_upload,
+                query_pool,
+                query_ready: false,
                 in_flight_timeline: 0,
             });
         }
@@ -887,6 +913,10 @@ impl VulkanModernRasterPipeline {
             resizes_executed: 0,
             last_submitted_timeline: 0,
             timeline_seq: base_timeline,
+            last_gpu_timings: GpuFrameTimings {
+                modern_tier_active: true,
+                ..GpuFrameTimings::default()
+            },
         };
         pipe.write_all_ring_descriptors()?;
         Ok(pipe)
@@ -1154,6 +1184,11 @@ impl VulkanModernRasterPipeline {
     #[must_use]
     pub const fn resizes_executed(&self) -> u64 {
         self.resizes_executed
+    }
+
+    #[must_use]
+    pub const fn last_gpu_timings(&self) -> GpuFrameTimings {
+        self.last_gpu_timings
     }
 
     #[must_use]
@@ -1742,6 +1777,10 @@ impl VulkanModernRasterPipeline {
             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             None,
         )?;
+        for slot in &mut self.ring_slots {
+            slot.in_flight_timeline = 0;
+            slot.query_ready = false;
+        }
         self.width = new_width;
         self.height = new_height;
         self.prev_hiz_ready = false;
@@ -1879,6 +1918,14 @@ impl VulkanModernRasterPipeline {
             unsafe {
                 let _ =
                     (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+                if self.ring_slots[slot_idx].query_ready {
+                    if let Some(timings) =
+                        resolve_slot_gpu_timings(&guard, self.ring_slots[slot_idx].query_pool, true)
+                    {
+                        self.last_gpu_timings = timings;
+                    }
+                    self.ring_slots[slot_idx].query_ready = false;
+                }
             }
         }
 
@@ -2158,6 +2205,7 @@ impl VulkanModernRasterPipeline {
         } else {
             Vec::new()
         };
+        let mut sync_timings = None;
 
         // SAFETY: Records and submits the 7-kernel GPU Modern rasterizer + swapchain blit command buffer.
         let submit_status = unsafe {
@@ -2169,6 +2217,20 @@ impl VulkanModernRasterPipeline {
                 p_inheritance_info: null(),
             };
             let _ = (guard.dev_fns.begin_command_buffer)(slot.cmd_buf, addr_of!(begin));
+            if slot.query_pool != 0 {
+                (guard.dev_fns.cmd_reset_query_pool)(
+                    slot.cmd_buf,
+                    slot.query_pool,
+                    0,
+                    PASS_TIMESTAMP_COUNT,
+                );
+                (guard.dev_fns.cmd_write_timestamp)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    slot.query_pool,
+                    0,
+                );
+            }
 
             if let Some((first_v, ref bytes)) = self.pending_deform_updates.pop() {
                 if let Some(ref def_up) = slot.deform_vtx_upload {
@@ -2318,6 +2380,14 @@ impl VulkanModernRasterPipeline {
                 self.vis64_pso.pipeline,
             );
             (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles_x, tiles_y, 1);
+            if slot.query_pool != 0 {
+                (guard.dev_fns.cmd_write_timestamp)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    slot.query_pool,
+                    1,
+                );
+            }
 
             (guard.dev_fns.cmd_pipeline_barrier)(
                 slot.cmd_buf,
@@ -2341,6 +2411,14 @@ impl VulkanModernRasterPipeline {
             let hiz_gx = (self.width.max(2) >> 1).div_ceil(8);
             let hiz_gy = (self.height.max(2) >> 1).div_ceil(8);
             (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, hiz_gx, hiz_gy, 1);
+            if slot.query_pool != 0 {
+                (guard.dev_fns.cmd_write_timestamp)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    slot.query_pool,
+                    2,
+                );
+            }
 
             // Pass 4: Full `Visibility64` PBR + Contact Shadows + Fog + AgX shade pass
             (guard.dev_fns.cmd_bind_pipeline)(
@@ -2354,6 +2432,14 @@ impl VulkanModernRasterPipeline {
                 self.height.div_ceil(8),
                 1,
             );
+            if slot.query_pool != 0 {
+                (guard.dev_fns.cmd_write_timestamp)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    slot.query_pool,
+                    3,
+                );
+            }
 
             if has_ui_or_overlay {
                 (guard.dev_fns.cmd_pipeline_barrier)(
@@ -2531,6 +2617,14 @@ impl VulkanModernRasterPipeline {
                 }
             }
 
+            if slot.query_pool != 0 {
+                (guard.dev_fns.cmd_write_timestamp)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    slot.query_pool,
+                    4,
+                );
+            }
             let _ = (guard.dev_fns.end_command_buffer)(slot.cmd_buf);
 
             let prev_tl = self.last_submitted_timeline;
@@ -2613,6 +2707,9 @@ impl VulkanModernRasterPipeline {
                 };
                 let _ =
                     (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+                if slot.query_pool != 0 && sr == VK_SUCCESS {
+                    sync_timings = resolve_slot_gpu_timings(&guard, slot.query_pool, true);
+                }
                 let mut mapped: *mut c_void = null_mut();
                 if (guard.dev_fns.map_memory)(
                     guard.device,
@@ -2634,6 +2731,13 @@ impl VulkanModernRasterPipeline {
             }
             sr
         };
+
+        if let Some(timings) = sync_timings {
+            self.last_gpu_timings = timings;
+        }
+        self.ring_slots[slot_idx].query_ready = submit_status == VK_SUCCESS
+            && !need_cpu_copy
+            && self.ring_slots[slot_idx].query_pool != 0;
 
         if submit_status == VK_ERROR_DEVICE_LOST {
             return Err(RhiError::DeviceLost);
@@ -2718,6 +2822,9 @@ impl Drop for VulkanModernRasterPipeline {
                 }
                 if slot.desc_pool != 0 {
                     (guard.dev_fns.destroy_descriptor_pool)(guard.device, slot.desc_pool, null());
+                }
+                if slot.query_pool != 0 {
+                    (guard.dev_fns.destroy_query_pool)(guard.device, slot.query_pool, null());
                 }
                 if slot.cmd_pool != 0 {
                     (guard.dev_fns.destroy_command_pool)(guard.device, slot.cmd_pool, null());

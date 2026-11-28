@@ -91,9 +91,9 @@ pub(crate) mod imp {
     pub(crate) const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x0000_0040;
     pub(crate) const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x0000_1000;
 
-    const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
-    const VK_QUERY_RESULT_64_BIT: u32 = 0x0000_0001;
-    const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x0000_0002;
+    pub(crate) const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
+    pub(crate) const VK_QUERY_RESULT_64_BIT: u32 = 0x0000_0001;
+    pub(crate) const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x0000_0002;
 
     const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
     const VK_PRESENT_MODE_MAILBOX_KHR: u32 = 1;
@@ -107,7 +107,7 @@ pub(crate) mod imp {
     pub(crate) const STYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
     const STYPE_FENCE_CREATE_INFO: u32 = 8;
     const STYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
-    const STYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
+    pub(crate) const STYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
     pub(crate) const STYPE_BUFFER_CREATE_INFO: u32 = 12;
     pub(crate) const STYPE_IMAGE_CREATE_INFO: u32 = 14;
     pub(crate) const STYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
@@ -189,6 +189,27 @@ pub(crate) mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct VkPhysicalDeviceLimitsPrefix {
+        u32_group_0: [u32; 11],
+        buffer_image_granularity: u64,
+        sparse_address_space_size: u64,
+        u32_group_1: [u32; 51],
+        f32_group_0: [f32; 2],
+        max_viewports: u32,
+        max_viewport_dimensions: [u32; 2],
+        viewport_bounds_range: [f32; 2],
+        viewport_sub_pixel_bits: u32,
+        min_memory_map_alignment: usize,
+        u64_alignments: [u64; 3],
+        texel_offsets: [i32; 4],
+        interp_offsets: [f32; 2],
+        u32_group_2: [u32; 15],
+        timestamp_compute_and_graphics: u32,
+        timestamp_period: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct VkPhysicalDeviceHeader {
         api_version: u32,
         driver_version: u32,
@@ -197,8 +218,9 @@ pub(crate) mod imp {
         device_type: u32,
         device_name: [u8; 256],
         pipeline_cache_uuid: [u8; 16],
-        // Remaining `VkPhysicalDeviceLimits` + `SparseProperties` pad generously to 1024 bytes.
-        padding_limits_and_sparse: [u8; 1024],
+        limits_prefix: VkPhysicalDeviceLimitsPrefix,
+        // Remaining `VkPhysicalDeviceLimits` + `SparseProperties` pad generously.
+        padding_limits_and_sparse: [u8; 640],
     }
 
     #[repr(C)]
@@ -964,14 +986,15 @@ pub(crate) mod imp {
             u32,
             *const crate::vk_rt::VkBufferImageCopy,
         ),
-        create_query_pool: unsafe extern "system" fn(
+        pub(crate) create_query_pool: unsafe extern "system" fn(
             VkDevice,
             *const VkQueryPoolCreateInfo,
             *const c_void,
             *mut VkQueryPool,
         ) -> VkResult,
-        destroy_query_pool: unsafe extern "system" fn(VkDevice, VkQueryPool, *const c_void),
-        get_query_pool_results: unsafe extern "system" fn(
+        pub(crate) destroy_query_pool:
+            unsafe extern "system" fn(VkDevice, VkQueryPool, *const c_void),
+        pub(crate) get_query_pool_results: unsafe extern "system" fn(
             VkDevice,
             VkQueryPool,
             u32,
@@ -981,8 +1004,10 @@ pub(crate) mod imp {
             u64,
             u32,
         ) -> VkResult,
-        cmd_reset_query_pool: unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32),
-        cmd_write_timestamp: unsafe extern "system" fn(VkCommandBuffer, u32, VkQueryPool, u32),
+        pub(crate) cmd_reset_query_pool:
+            unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32),
+        pub(crate) cmd_write_timestamp:
+            unsafe extern "system" fn(VkCommandBuffer, u32, VkQueryPool, u32),
         create_swapchain_khr: Option<
             unsafe extern "system" fn(
                 VkDevice,
@@ -1013,13 +1038,13 @@ pub(crate) mod imp {
     }
 
     #[repr(C)]
-    struct VkQueryPoolCreateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
-        query_type: u32,
-        query_count: u32,
-        pipeline_statistics: u32,
+    pub(crate) struct VkQueryPoolCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
+        pub(crate) query_type: u32,
+        pub(crate) query_count: u32,
+        pub(crate) pipeline_statistics: u32,
     }
 
     pub(crate) struct SwapchainState {
@@ -1058,6 +1083,7 @@ pub(crate) mod imp {
         pub(crate) vendor_id: u32,
         pub(crate) device_id: u32,
         pub(crate) driver_version: u32,
+        pub(crate) timestamp_period_ns: f32,
         pub(crate) last_gpu_timestamp_ticks: u64,
         pub(crate) capabilities: DeviceCapabilities,
         pub(crate) validation_enabled: bool,
@@ -1721,6 +1747,13 @@ pub(crate) mod imp {
                 vendor_id: chosen_props.vendor_id,
                 device_id: chosen_props.device_id,
                 driver_version: chosen_props.driver_version,
+                timestamp_period_ns: if chosen_props.limits_prefix.timestamp_period.is_finite()
+                    && chosen_props.limits_prefix.timestamp_period > 0.0
+                {
+                    chosen_props.limits_prefix.timestamp_period
+                } else {
+                    1.0
+                },
                 last_gpu_timestamp_ticks: 0,
                 capabilities,
                 validation_enabled,
@@ -3156,6 +3189,7 @@ mod imp {
         pub(crate) vendor_id: u32,
         pub(crate) device_id: u32,
         pub(crate) driver_version: u32,
+        pub(crate) timestamp_period_ns: f32,
         pub(crate) last_gpu_timestamp_ticks: u64,
         pub(crate) capabilities: DeviceCapabilities,
         pub(crate) validation_enabled: bool,

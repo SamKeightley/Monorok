@@ -504,6 +504,28 @@ impl WindowedPersistentGpuCache {
         self.modern_frames_rendered
     }
 
+    /// Returns the most recent non-blocking GPU pass timestamp breakdown + culling/LOD telemetry (`PROF-002`, `TOOL-005`).
+    #[must_use]
+    pub fn last_gpu_timings(&self) -> monorok_core::GpuFrameTimings {
+        let mut t = if self.built_modern_mode {
+            self.modern_pipeline.as_ref().map_or_else(
+                || monorok_core::GpuFrameTimings {
+                    modern_tier_active: true,
+                    ..monorok_core::GpuFrameTimings::default()
+                },
+                monorok_rhi_vk::VulkanModernRasterPipeline::last_gpu_timings,
+            )
+        } else {
+            self.pipeline.as_ref().map_or_else(
+                monorok_core::GpuFrameTimings::default,
+                monorok_rhi_vk::VulkanAaaaPipeline::last_gpu_timings,
+            )
+        };
+        t.culled_primitives = self.culled_instances_last_frame;
+        t.lod_switches = self.lod_switches_last_frame;
+        t
+    }
+
     /// Recompiles all Vulkan `.slang` compute entry points from [`engine_shaders_dir`] and drops
     /// cached GPU pipelines so modified `.slang` files hot-reload live without restarting (`SHD-003`).
     pub fn reload_shaders(&mut self, vk_gpu: &monorok_rhi_vk::Vulkan13Device) -> bool {
@@ -1778,6 +1800,22 @@ impl WindowedPersistentGpuCache {
     }
 }
 
+#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+enum Dx12StoreRef<'a> {
+    Shared(&'a monorok_scene::EngineAssetStore),
+    Mut(&'a mut monorok_scene::EngineAssetStore),
+}
+
+#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+impl Dx12StoreRef<'_> {
+    const fn as_ref(&self) -> &monorok_scene::EngineAssetStore {
+        match self {
+            Self::Shared(s) => s,
+            Self::Mut(s) => s,
+        }
+    }
+}
+
 /// Persistent DirectX 12 Ultimate + DXR 1.1 AAAA GPU pipeline cache (`Dx12AaaaPipeline` + SM 6.6 `DXIL`)
 /// providing cross-backend AAAA hardware ray-tracing parity with [`WindowedPersistentGpuCache`] (`GPU-002`).
 #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
@@ -1942,7 +1980,7 @@ impl Dx12PersistentGpuCache {
         self.render_aaaa_frame_internal(
             dx12_gpu,
             world,
-            store,
+            Dx12StoreRef::Shared(store),
             env,
             None,
             width,
@@ -1960,7 +1998,7 @@ impl Dx12PersistentGpuCache {
         &mut self,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
         world: &monorok_ecs::World,
-        store: &monorok_scene::EngineAssetStore,
+        mut store_arg: Dx12StoreRef<'_>,
         env: &monorok_scene::SceneEnvironment,
         ui_desc: Option<&monorok_rhi_dx12::Dx12UiCompositeDesc<'_>>,
         width: u32,
@@ -1986,9 +2024,10 @@ impl Dx12PersistentGpuCache {
             }
         }
 
-        let topology_changed = self.built_generation != store.topology_generation();
+        let topology_changed = self.built_generation != store_arg.as_ref().topology_generation();
         let mut need_full_rebuild = self.pipeline.is_none();
         if !need_full_rebuild && topology_changed {
+            let store = store_arg.as_ref();
             let can_append = self.mesh_id_meta.iter().all(|(&id, &(vc, ic))| {
                 store
                     .meshes()
@@ -2027,6 +2066,7 @@ impl Dx12PersistentGpuCache {
         }
 
         if need_full_rebuild {
+            let store = store_arg.as_ref();
             let mut gpu_meshes = Vec::with_capacity(store.mesh_count());
             self.mesh_id_to_slot.clear();
             self.mesh_id_meta.clear();
@@ -2060,84 +2100,96 @@ impl Dx12PersistentGpuCache {
         }
 
         if let Some(ref mut pipe) = self.pipeline {
-            if store.textures().len() < self.tex_uploaded_count {
-                self.tex_uploaded_count = 0;
-            }
             let pbr_cap = pipe.pbr_tile_capacity() as usize;
-            for (tex_idx, tex) in store
-                .textures()
-                .iter()
-                .enumerate()
-                .skip(self.tex_uploaded_count)
+            let ui_cap = pipe.ui_tile_capacity() as usize;
             {
-                let tile_idx = 7 + tex_idx;
-                if tile_idx >= pbr_cap {
-                    break;
+                let store = store_arg.as_ref();
+                if store.textures().len() < self.tex_uploaded_count {
+                    self.tex_uploaded_count = 0;
                 }
-                let _ =
-                    pipe.upload_pbr_atlas_tile(tile_idx as u32, tex.width, tex.height, &tex.rgba8);
-            }
-            self.tex_uploaded_count = store.textures().len();
+                for (tex_idx, tex) in store
+                    .textures()
+                    .iter()
+                    .enumerate()
+                    .skip(self.tex_uploaded_count)
+                {
+                    let tile_idx = 7 + tex_idx;
+                    if tile_idx >= pbr_cap {
+                        break;
+                    }
+                    let _ = pipe.upload_pbr_atlas_tile(
+                        tile_idx as u32,
+                        tex.width,
+                        tex.height,
+                        &tex.rgba8,
+                    );
+                }
+                self.tex_uploaded_count = store.textures().len();
 
-            store.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
-            for &dirty_tex in &self.dirty_ids_scratch {
-                let tile_idx = 7 + (dirty_tex as usize);
-                if tile_idx < pbr_cap {
-                    if let Some(tex) = store.textures().get(dirty_tex as usize) {
-                        let _ = pipe.upload_pbr_atlas_tile(
-                            tile_idx as u32,
-                            tex.width,
-                            tex.height,
-                            &tex.rgba8,
+                if store.ui_texture_count() < self.ui_tex_uploaded_count {
+                    self.ui_tex_uploaded_count = 0;
+                }
+                for (slot, tex) in store
+                    .ui_textures()
+                    .iter()
+                    .enumerate()
+                    .take(ui_cap)
+                    .skip(self.ui_tex_uploaded_count)
+                {
+                    let _ =
+                        pipe.upload_ui_atlas_tile(slot as u32, tex.width, tex.height, &tex.rgba8);
+                }
+                self.ui_tex_uploaded_count = store.ui_texture_count();
+            }
+
+            if let Dx12StoreRef::Mut(ref mut store_mut) = store_arg {
+                store_mut.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
+                for &dirty_tex in &self.dirty_ids_scratch {
+                    let tile_idx = 7 + (dirty_tex as usize);
+                    if tile_idx < pbr_cap {
+                        if let Some(tex) = store_mut.textures().get(dirty_tex as usize) {
+                            let _ = pipe.upload_pbr_atlas_tile(
+                                tile_idx as u32,
+                                tex.width,
+                                tex.height,
+                                &tex.rgba8,
+                            );
+                        }
+                    }
+                }
+
+                store_mut.drain_dirty_ui_textures_into(&mut self.dirty_ids_scratch);
+                for &dirty_ui in &self.dirty_ids_scratch {
+                    if (dirty_ui as usize) < ui_cap {
+                        if let Some(tex) = store_mut.ui_textures().get(dirty_ui as usize) {
+                            let _ = pipe
+                                .upload_ui_atlas_tile(dirty_ui, tex.width, tex.height, &tex.rgba8);
+                        }
+                    }
+                }
+
+                store_mut.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
+                for &dirty_id in &self.dirty_ids_scratch {
+                    if let (Some(&slot), Some(m)) = (
+                        self.mesh_id_to_slot.get(&dirty_id),
+                        store_mut.meshes().get(&dirty_id),
+                    ) {
+                        let prev_pos = store_mut
+                            .prev_deformable_positions(dirty_id)
+                            .unwrap_or(&m.positions);
+                        let _ = pipe.update_deformable_mesh(
+                            slot as usize,
+                            &m.positions,
+                            prev_pos,
+                            &m.normals,
                         );
                     }
                 }
-            }
-
-            if store.ui_texture_count() < self.ui_tex_uploaded_count {
-                self.ui_tex_uploaded_count = 0;
-            }
-            let ui_cap = pipe.ui_tile_capacity() as usize;
-            for (slot, tex) in store
-                .ui_textures()
-                .iter()
-                .enumerate()
-                .take(ui_cap)
-                .skip(self.ui_tex_uploaded_count)
-            {
-                let _ = pipe.upload_ui_atlas_tile(slot as u32, tex.width, tex.height, &tex.rgba8);
-            }
-            self.ui_tex_uploaded_count = store.ui_texture_count();
-
-            store.drain_dirty_ui_textures_into(&mut self.dirty_ids_scratch);
-            for &dirty_ui in &self.dirty_ids_scratch {
-                if (dirty_ui as usize) < ui_cap {
-                    if let Some(tex) = store.ui_textures().get(dirty_ui as usize) {
-                        let _ =
-                            pipe.upload_ui_atlas_tile(dirty_ui, tex.width, tex.height, &tex.rgba8);
-                    }
-                }
-            }
-
-            store.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
-            for &dirty_id in &self.dirty_ids_scratch {
-                if let (Some(&slot), Some(m)) = (
-                    self.mesh_id_to_slot.get(&dirty_id),
-                    store.meshes().get(&dirty_id),
-                ) {
-                    let prev_pos = store
-                        .prev_deformable_positions(dirty_id)
-                        .unwrap_or(&m.positions);
-                    let _ = pipe.update_deformable_mesh(
-                        slot as usize,
-                        &m.positions,
-                        prev_pos,
-                        &m.normals,
-                    );
-                }
+                let _ = store_mut.take_materials_dirty();
             }
         }
-        let _ = store.take_materials_dirty();
+
+        let store = store_arg.as_ref();
 
         let pbr_tile_cap = self
             .pipeline
@@ -2560,17 +2612,17 @@ impl Dx12PersistentGpuCache {
             &mut self.ui_glyphs_bytes_scratch,
         );
 
-        let (ov_w, ov_h, ov_dst, ov_lb, ov_bytes): (u32, u32, [u32; 4], bool, &[u8]) =
+        let (ov_w, ov_h, ov_dst, ov_lb, ov_bytes): (u32, u32, [u32; 4], bool, Vec<u8>) =
             if let Some(ov) = store.overlay_rgba8() {
                 (
                     ov.width,
                     ov.height,
                     ov.dst_rect,
                     ov.letterbox_bars,
-                    &ov.rgba8,
+                    ov.rgba8.clone(),
                 )
             } else {
-                (0, 0, [0; 4], false, &[])
+                (0, 0, [0; 4], false, Vec::new())
             };
 
         let q_bytes = std::mem::take(&mut self.ui_quads_bytes_scratch);
@@ -2584,13 +2636,13 @@ impl Dx12PersistentGpuCache {
             overlay_height: ov_h,
             overlay_dst_rect: ov_dst,
             overlay_letterbox: ov_lb,
-            overlay_rgba8: ov_bytes,
+            overlay_rgba8: &ov_bytes,
         };
 
         let res = self.render_aaaa_frame_internal(
             dx12_gpu,
             world,
-            store,
+            Dx12StoreRef::Mut(store),
             env,
             Some(&detached_ui),
             width,

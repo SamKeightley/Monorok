@@ -1,7 +1,7 @@
 //! Live In-Window `F12` Studio Inspector, 3D `W`/`E`/`R` Gizmo Ray-Dragger, `F11`/`F9` `PIE`
 //! `WorldSnapshot` Pause/Restore, and CPU Frame-Time Flamebar HUD (`TOOL-003`..`TOOL-005`).
 
-use monorok_core::{world_to_screen_px, Quat, Vec2, Vec3, ViewportRay};
+use monorok_core::{world_to_screen_px, GpuFrameTimings, Quat, Vec2, Vec3, ViewportRay};
 #[cfg(feature = "ui")]
 use monorok_core::{Color, Rect};
 use monorok_ecs::{Entity, World, WorldSnapshot};
@@ -71,6 +71,7 @@ pub struct LiveInspectorOverlay {
     pub active_axis: LiveGizmoAxis,
     pub selected_entity: Option<Entity>,
     pub hot_reloads_applied: u64,
+    pub gpu_timings: GpuFrameTimings,
     pie_checkpoint: Option<WorldSnapshot>,
     frame_times_ms: [f32; 60],
     frame_cursor: usize,
@@ -86,6 +87,7 @@ impl Default for LiveInspectorOverlay {
             active_axis: LiveGizmoAxis::None,
             selected_entity: None,
             hot_reloads_applied: 0,
+            gpu_timings: GpuFrameTimings::default(),
             pie_checkpoint: None,
             frame_times_ms: [0.0; 60],
             frame_cursor: 0,
@@ -103,6 +105,11 @@ impl LiveInspectorOverlay {
     #[must_use]
     pub const fn has_pie_checkpoint(&self) -> bool {
         self.pie_checkpoint.is_some()
+    }
+
+    /// Updates the live GPU pass timestamp & culling telemetry displayed by [`Self::draw_hud_and_gizmos`].
+    pub const fn set_gpu_timings(&mut self, timings: GpuFrameTimings) {
+        self.gpu_timings = timings;
     }
 
     /// Captures an in-memory [`WorldSnapshot`] for instant `PIE` rollback (`F9`).
@@ -386,10 +393,10 @@ impl LiveInspectorOverlay {
             }
         }
 
-        let panel_w = 308.0_f32.min((vp.x - 24.0).max(160.0));
+        let panel_w = 340.0_f32.min((vp.x - 24.0).max(160.0));
         let panel_x = (vp.x - panel_w - 12.0).max(8.0);
-        let panel = Rect::new(panel_x, 12.0, panel_w, 168.0);
-        canvas.rounded_rect(panel, 8.0, Color::new(0.06, 0.08, 0.12, 0.86));
+        let panel = Rect::new(panel_x, 12.0, panel_w, 214.0);
+        canvas.rounded_rect(panel, 8.0, Color::new(0.06, 0.08, 0.12, 0.88));
         canvas.rounded_rect_stroke(panel, 8.0, 1.5, Color::new(0.28, 0.62, 0.95, 0.85));
 
         let status = if self.pie_paused {
@@ -410,7 +417,7 @@ impl LiveInspectorOverlay {
                 world.entity_count(),
                 self.hot_reloads_applied
             ),
-            Vec2::new(panel_x + 10.0, 40.0),
+            Vec2::new(panel_x + 10.0, 39.0),
             12.0,
             Color::new(0.70, 0.84, 0.98, 0.95),
         );
@@ -422,7 +429,7 @@ impl LiveInspectorOverlay {
                         "SEL #{}: ({:.2}, {:.2}, {:.2})",
                         sel.index, tr.position.x, tr.position.y, tr.position.z
                     ),
-                    Vec2::new(panel_x + 10.0, 60.0),
+                    Vec2::new(panel_x + 10.0, 58.0),
                     12.0,
                     Color::new(1.0, 0.86, 0.36, 0.98),
                 );
@@ -430,16 +437,73 @@ impl LiveInspectorOverlay {
         } else {
             canvas.text(
                 "LMB: Pick Entity | W/E/R: Gizmo Mode",
-                Vec2::new(panel_x + 10.0, 60.0),
+                Vec2::new(panel_x + 10.0, 58.0),
                 12.0,
                 Color::new(0.62, 0.68, 0.76, 0.92),
             );
         }
 
-        // 60-sample rolling CPU frame-time flamebar (`<= 16.6 ms` budget reference line)
+        // Hardware GPU pass timestamp breakdown + stacked pass flamebar (`PROF-002`, `TOOL-005`)
+        let gt = self.gpu_timings;
+        let (p0_lbl, p1_lbl) = if gt.modern_tier_active {
+            ("VIS", "HIZ")
+        } else {
+            ("RT", "SVGF")
+        };
+        canvas.text(
+            format!(
+                "GPU {:.2}ms | {p0_lbl} {:.2} | {p1_lbl} {:.2} | POST {:.2} | UI {:.2}",
+                gt.total_gpu_ms,
+                gt.primary_or_vis_ms,
+                gt.denoise_or_hiz_ms,
+                gt.post_or_shade_ms,
+                gt.ui_composite_ms
+            ),
+            Vec2::new(panel_x + 10.0, 77.0),
+            11.0,
+            Color::new(0.48, 0.94, 0.76, 0.96),
+        );
+        canvas.text(
+            format!(
+                "TIER: {} | CULLED: {} | LOD SW: {}",
+                if gt.modern_tier_active {
+                    "MODERN VIS64"
+                } else {
+                    "HIGH-END RT"
+                },
+                gt.culled_primitives,
+                gt.lod_switches
+            ),
+            Vec2::new(panel_x + 10.0, 94.0),
+            11.0,
+            Color::new(0.76, 0.82, 0.94, 0.94),
+        );
+
         let graph_x = panel_x + 10.0;
-        let graph_y = 86.0;
         let graph_w = panel_w - 20.0;
+        let gpu_bar_y = 112.0;
+        let gpu_bar_h = 8.0;
+        canvas.rect(
+            Rect::new(graph_x, gpu_bar_y, graph_w, gpu_bar_h),
+            Color::new(0.03, 0.04, 0.07, 0.92),
+        );
+        let gpu_denom = gt.total_gpu_ms.max(16.67);
+        let mut x_cur = graph_x;
+        for (ms_part, seg_col) in [
+            (gt.primary_or_vis_ms, Color::new(0.24, 0.74, 0.98, 0.95)),
+            (gt.denoise_or_hiz_ms, Color::new(0.68, 0.44, 0.98, 0.95)),
+            (gt.post_or_shade_ms, Color::new(0.98, 0.68, 0.22, 0.95)),
+            (gt.ui_composite_ms, Color::new(0.26, 0.92, 0.56, 0.95)),
+        ] {
+            let w_px = ((ms_part.max(0.0) / gpu_denom) * graph_w).min(graph_x + graph_w - x_cur);
+            if w_px >= 0.5 {
+                canvas.rect(Rect::new(x_cur, gpu_bar_y, w_px, gpu_bar_h), seg_col);
+                x_cur += w_px;
+            }
+        }
+
+        // 60-sample rolling CPU frame-time flamebar (`<= 16.6 ms` budget reference line)
+        let graph_y = 126.0;
         let graph_h = 68.0;
         canvas.rect(
             Rect::new(graph_x, graph_y, graph_w, graph_h),
@@ -545,6 +609,17 @@ mod tests {
 
         #[cfg(feature = "ui")]
         {
+            overlay.set_gpu_timings(GpuFrameTimings {
+                total_gpu_ms: 4.20,
+                primary_or_vis_ms: 2.10,
+                denoise_or_hiz_ms: 0.95,
+                post_or_shade_ms: 0.80,
+                ui_composite_ms: 0.35,
+                culled_primitives: 14,
+                lod_switches: 3,
+                modern_tier_active: false,
+            });
+            assert!((overlay.gpu_timings.total_gpu_ms - 4.20).abs() < 1e-4);
             let mut c2d = monorok_2d::Canvas2D::new();
             overlay.draw_hud_and_gizmos(&mut c2d, &world, &env, (800, 600));
             assert!(!c2d.is_empty());

@@ -43,6 +43,7 @@ pub use gpu_runtime::Dx12PersistentGpuCache;
 #[cfg(all(feature = "backend-vulkan", feature = "shaders", target_os = "windows"))]
 pub use gpu_runtime::WindowedPersistentGpuCache;
 pub use gpu_runtime::{cull_spheres_perspective_simd4, engine_shaders_dir};
+pub use monorok_core::GpuFrameTimings;
 pub use monorok_scene::{
     EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
     SceneEnvironment, SurfaceInteractionStamp,
