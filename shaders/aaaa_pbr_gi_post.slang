@@ -1414,10 +1414,26 @@ float3 shadeSecondaryHit(
     float2 uv = (float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * bary.x + float2(v2.u, v2.v) * bary.y) * max(0.05, mat.roughUvCutoffCoat.y);
     float3 albedo = mat.baseColor.xyz * sampleMaterialTex(mat.tiles.x, uv, texW, tilePx, mipLod).xyz;
 
+    float3 secObjN = cross(v1.position - v0.position, v2.position - v0.position);
+    float3 secFaceN = float3(
+        dot(meta.normalRow0.xyz, secObjN),
+        dot(meta.normalRow1.xyz, secObjN),
+        dot(meta.normalRow2.xyz, secObjN)
+    );
     float3 nWorld = interpolateWorldNormal(instIdx, primIdx, bary);
-    if (dot(nWorld, -inRayDir) < 0.0)
+    secFaceN = (dot(secFaceN, secFaceN) > 1e-12) ? normalize(secFaceN) : nWorld;
+    if (dot(secFaceN, -inRayDir) < 0.0)
+    {
+        secFaceN = -secFaceN;
+    }
+    if (dot(nWorld, secFaceN) < 0.0)
     {
         nWorld = -nWorld;
+    }
+    float secViewDot = dot(nWorld, -inRayDir);
+    if (secViewDot < 0.02)
+    {
+        nWorld = normalize(nWorld + (-inRayDir) * (0.02 - secViewDot));
     }
     albedo = evalTerrainSplatAlbedo(mat, albedo, uv, hitPos, nWorld, texW, tilePx, 0.08 * exp2(mipLod));
     float rough = clamp(mat.roughUvCutoffCoat.x, 0.04, 1.0);
@@ -1426,14 +1442,19 @@ float3 shadeSecondaryHit(
     float filmNm;
     float disp;
     unpackMaterialOptics(mat, irid, filmNm, disp);
-    float3 biasPos = hitPos + nWorld * 0.025;
+    float3 biasPos = hitPos + normalize(secFaceN * 0.78 + nWorld * 0.22) * 0.028;
 
     float3 hdr = mat.emissiveMetallic.xyz;
     if (sunScale > 0.001)
     {
-        float3 sunTr = traceShadowTransmittance(biasPos, toSun, 180.0, texW, tilePx);
-        float3 bsdf = evalDisneyMultiLobeBsdf(nWorld, -inRayDir, toSun, albedo, metal, rough, 0.0, 0.2, 0.0, 0.5, 0.0, irid, filmNm);
-        hdr += bsdf * sunColor * sunScale * sunTr;
+        float secFaceSun = dot(secFaceN, toSun);
+        float secTermFade = smoothstep(-0.02, 0.06, secFaceSun);
+        if (secTermFade > 0.001)
+        {
+            float3 sunTr = traceShadowTransmittance(biasPos, toSun, 180.0, texW, tilePx);
+            float3 bsdf = evalDisneyMultiLobeBsdf(nWorld, -inRayDir, toSun, albedo, metal, rough, 0.0, 0.2, 0.0, 0.5, 0.0, irid, filmNm);
+            hdr += bsdf * sunColor * sunScale * sunTr * secTermFade;
+        }
     }
 
     uint secLights = min(lightCount, 3u);
@@ -1453,10 +1474,21 @@ float3 shadeSecondaryHit(
         }
     }
 
-    // Smooth analytical sky/ground hemisphere bounce + bilinear photon caustics (scaled by skyIntensity so indoor/night reflections stay dark!).
+    // Smooth analytical sky/ground hemisphere bounce + bilinear photon caustics (matching outdoor weather sky when hemiBoost > 0!).
+    uint secFlags = gUniforms[0].countsAndFlags.w & 0xFFFFu;
+    uint secWeatherMode = (secFlags >> 6u) & 7u;
+    float secWeatherInt = float((secFlags >> 9u) & 0x7Fu) / 127.0;
+    float secTimeSec = gUniforms[0].cameraUpTime.w;
     float secSkyInt = clamp(gUniforms[0].fogParams.w, 0.02, 1.35);
+    float secHemiBoost = gUniforms[0].colorGradeParams.w;
     float hemiUp = clamp(nWorld.y * 0.5 + 0.5, 0.0, 1.0);
     float3 skyHemi = lerp(float3(0.024, 0.022, 0.020), float3(0.068, 0.085, 0.120), hemiUp) * secSkyInt;
+    if (secHemiBoost > 0.001)
+    {
+        float3 envDir = normalize(float3(nWorld.x * 0.35, max(0.25, nWorld.y * 0.65 + 0.35), nWorld.z * 0.35));
+        float openScale = 0.88 + max(0.0, secHemiBoost) * 0.52 * (0.42 + 0.58 * hemiUp);
+        skyHemi = evalPhysicalSky(envDir, toSun, sunColor, secSkyInt, secWeatherMode, secWeatherInt, secTimeSec) * openScale;
+    }
     float3 sunBounce = sunColor * (sunScale * 0.06) * max(0.0, dot(nWorld, float3(-toSun.x, abs(toSun.y) * 0.35, -toSun.z)));
     float3 secCaustics = queryCausticPhotonGrid(hitPos);
     hdr += albedo * (1.0 - metal) * (skyHemi + sunBounce + secCaustics / PI);
@@ -1802,11 +1834,28 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         );
         reprojectionWorldPos = prevSurfaceWorldPos;
 
+        float3 dp1 = v1.position - v0.position;
+        float3 dp2 = v2.position - v0.position;
+        float3 objFaceN = cross(dp1, dp2);
+        float3 nFace = float3(
+            dot(meta.normalRow0.xyz, objFaceN),
+            dot(meta.normalRow1.xyz, objFaceN),
+            dot(meta.normalRow2.xyz, objFaceN)
+        );
         float3 nGeom = interpolateWorldNormal(instIdx, primIdx, bary);
-        bool frontFace = dot(nGeom, -rayDir) >= 0.0;
-        if (!frontFace)
+        nFace = (dot(nFace, nFace) > 1e-12) ? normalize(nFace) : nGeom;
+        if (dot(nFace, -rayDir) < 0.0)
+        {
+            nFace = -nFace;
+        }
+        if (dot(nGeom, nFace) < 0.0)
         {
             nGeom = -nGeom;
+        }
+        float geomViewDot = dot(nGeom, -rayDir);
+        if (geomViewDot < 0.02)
+        {
+            nGeom = normalize(nGeom + (-rayDir) * (0.02 - geomViewDot));
         }
 
         GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
@@ -1819,19 +1868,6 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         float3 refUp = (abs(nGeom.y) < 0.98) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
         float3 tangent = normalize(cross(refUp, nGeom));
         float3 bitangent = cross(nGeom, tangent);
-        float3 dp1 = v1.position - v0.position;
-        float3 dp2 = v2.position - v0.position;
-        float3 objFaceN = cross(dp1, dp2);
-        float3 nFace = float3(
-            dot(meta.normalRow0.xyz, objFaceN),
-            dot(meta.normalRow1.xyz, objFaceN),
-            dot(meta.normalRow2.xyz, objFaceN)
-        );
-        nFace = (dot(nFace, nFace) > 1e-12) ? normalize(nFace) : nGeom;
-        if (dot(nFace, nGeom) < 0.0)
-        {
-            nFace = -nFace;
-        }
         float2 duv1 = float2(v1.u - v0.u, v1.v - v0.v);
         float2 duv2 = float2(v2.u - v0.u, v2.v - v0.v);
         float uvDet = duv1.x * duv2.y - duv1.y * duv2.x;
@@ -2057,13 +2093,14 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             float3 refrDir1 = refract(rayDir, nMicro, 1.0 / ior);
             refrDir1 = (dot(refrDir1, refrDir1) < 1e-4) ? reflDir : normalize(refrDir1);
 
+            uint transMask = isWaterSurface ? 0x02u : 0x03u;
             RayDesc insideRay;
-            insideRay.Origin = hitPos - nGeom * 0.018;
+            insideRay.Origin = isWaterSurface ? (hitPos + nGeom * 0.004) : (hitPos - nGeom * 0.018);
             insideRay.Direction = refrDir1;
-            insideRay.TMin = 0.015;
+            insideRay.TMin = isWaterSurface ? 0.0005 : 0.015;
             insideRay.TMax = 30.0;
             RayQuery<RAY_FLAG_FORCE_OPAQUE> rqInside;
-            rqInside.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, insideRay);
+            rqInside.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, transMask, insideRay);
             while (rqInside.Proceed()) {}
 
             float3 exitOrigin = insideRay.Origin;
@@ -2073,7 +2110,6 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             float3 beerAbsorption = float3(1.0, 1.0, 1.0);
             bool hitClosedGlassExit = false;
             float shoreFade = 1.0;
-            float shoreFoam = 0.0;
 
             if (rqInside.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
@@ -2100,16 +2136,17 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                     exitDirB = (dot(candB, candB) < 1e-4) ? exitDirG : normalize(candB);
                     exitOrigin = exitPos + exitDirG * 0.025;
                 }
-                else if (ior < 1.38)
+                else if (isWaterSurface)
                 {
-                    // Single-surface water plane (`IOR ~ 1.33`): Beer-Lambert underwater murk + soft shoreline fade & foam!
+                    // Single-surface water plane (`IOR ~ 1.33`): Beer-Lambert underwater murk + smooth shoreline fade!
                     float waterDepth = max(0.0, hitPos.y - exitPos.y);
-                    shoreFade = smoothstep(0.0, 0.34, waterDepth);
+                    shoreFade = smoothstep(0.0, 0.38, waterDepth);
+                    float waterTravel = max(0.0, tInside - 0.004 / max(0.25, -refrDir1.y));
                     float3 sigmaWater = (float3(1.0, 1.0, 1.0) - clamp(albedo, float3(0.01, 0.01, 0.01), float3(1.0, 1.0, 1.0))) * 0.65;
-                    beerAbsorption = lerp(float3(1.0, 1.0, 1.0), exp(-sigmaWater * min(tInside, 8.0)), shoreFade);
-                    float foamBand = smoothstep(0.006, 0.035, waterDepth) * (1.0 - smoothstep(0.04, 0.16, waterDepth));
-                    float foamWave = 0.5 + 0.5 * sin(hitPos.x * 9.5 + timeSec * 1.8) * cos(hitPos.z * 8.7 - timeSec * 1.45);
-                    shoreFoam = foamBand * smoothstep(0.48, 0.88, foamWave) * 0.22;
+                    beerAbsorption = lerp(float3(1.0, 1.0, 1.0), exp(-sigmaWater * min(waterTravel, 8.0)), shoreFade);
+                    exitDirG = normalize(lerp(rayDir, refrDir1, shoreFade));
+                    exitDirR = exitDirG;
+                    exitDirB = exitDirG;
                 }
             }
 
@@ -2130,10 +2167,10 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             RayDesc transRay;
             transRay.Origin = exitOrigin;
             transRay.Direction = exitDirG;
-            transRay.TMin = 0.015;
+            transRay.TMin = isWaterSurface ? 0.0005 : 0.015;
             transRay.TMax = 450.0;
             RayQuery<RAY_FLAG_FORCE_OPAQUE> rqTrans;
-            rqTrans.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, transRay);
+            rqTrans.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, transMask, transRay);
             while (rqTrans.Proceed()) {}
             transRadiance = (rqTrans.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                 ? shadeSecondaryOrGlassHit(
@@ -2190,12 +2227,10 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
 
             float effFresnel = fresnel * shoreFade;
             float transmissionWeight = lerp(1.0, clamp(1.0 - mat.baseColor.w, 0.0, 1.0), shoreFade);
-            float3 foamTint = (float3(0.62, 0.68, 0.74) * skyIntensity + sunColor * (sunScale * 0.35)) * shoreFoam;
             finalRadiance = reflRadiance * effFresnel * thinFilmTint
                 + transRadiance * beerAbsorption * (1.0 - effFresnel) * transmissionWeight
                 + albedo * (1.0 - transmissionWeight) * (0.25 * shoreFade)
                 + glassSpec * shoreFade
-                + foamTint
                 + mat.emissiveMetallic.xyz;
             outRough = max(0.03, roughness * 0.5);
         }
