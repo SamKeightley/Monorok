@@ -2245,7 +2245,8 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 }
                 if (hemiBoost > 0.001)
                 {
-                    giSampleIrr += float3(0.22, 0.25, 0.30) * (skyIntensity * 0.014 * min(hemiBoost, 1.0) * giAo);
+                    float indoorAmbScale = max(skyIntensity, 0.22) * (0.045 + 0.045 * min(hemiBoost, 1.0)) * giAo;
+                    giSampleIrr += float3(0.24, 0.26, 0.30) * indoorAmbScale;
                 }
             }
             else
@@ -2694,9 +2695,9 @@ void csResolveLuminanceHistogram(uint groupIndex : SV_GroupIndex)
         float baseEv = u.cameraRightExposure.w;
         float rawEv = (avgLog + 1.35) + (baseEv - 0.45);
         // Bounded Unreal-style `[minEv, maxEv]` eye-adaptation window around `baseEv`:
-        // adapts ~3x brighter inside dark buildings over ~1.1 s without washing out pitch-black bunkers,
+        // adapts up to ~5.5x brighter inside dark buildings over ~1.1 s without washing out shadows,
         // and adapts crisply back down over ~0.35 s when stepping out into sunlight!
-        float targetEv = clamp(rawEv, baseEv - 1.55, baseEv + 1.35);
+        float targetEv = clamp(rawEv, baseEv - 2.35, baseEv + 1.35);
         float4 expState = gExposureState[0];
         float curTime = u.cameraUpTime.w;
         float dt = (expState.z > 0.5 && curTime > expState.y)
