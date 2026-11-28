@@ -293,6 +293,33 @@ impl RawInputState {
         self.cursor_inside = false;
     }
 
+    /// Returns a copy with client-space `cursor_position` and `InputEvent::CursorMoved` coordinates
+    /// mapped from `(client_w, client_h)` into internal render viewport `(view_w, view_h)` so UI
+    /// hit-testing stays pixel-exact when hardware `vkCmdBlitImage` upscaling is active.
+    #[must_use]
+    pub fn scaled_to_viewport(
+        &self,
+        client_w: u32,
+        client_h: u32,
+        view_w: u32,
+        view_h: u32,
+    ) -> Self {
+        let mut out = self.clone();
+        if client_w == 0 || client_h == 0 || (client_w == view_w && client_h == view_h) {
+            return out;
+        }
+        let sx = (view_w.max(1) as f32) / (client_w as f32);
+        let sy = (view_h.max(1) as f32) / (client_h as f32);
+        out.cursor_position = (out.cursor_position.0 * sx, out.cursor_position.1 * sy);
+        for ev in &mut out.events {
+            if let InputEvent::CursorMoved { x, y } = ev {
+                *x *= sx;
+                *y *= sy;
+            }
+        }
+        out
+    }
+
     pub fn add_mouse_wheel(&mut self, wheel_y: f32) {
         if wheel_y.abs() > 0.0 {
             self.mouse_wheel_y += wheel_y;

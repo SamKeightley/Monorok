@@ -31,23 +31,27 @@ use crate::vk_hal::imp::{
     VkCommandPool, VkCommandPoolCreateInfo, VkDescriptorBufferInfo, VkDescriptorImageInfo,
     VkDescriptorPool, VkDescriptorPoolCreateInfo, VkDescriptorPoolSize, VkDescriptorSet,
     VkDescriptorSetAllocateInfo, VkDescriptorSetLayout, VkDescriptorSetLayoutBinding,
-    VkDescriptorSetLayoutCreateInfo, VkDeviceMemory, VkExtent3D, VkImage, VkImageMemoryBarrier,
-    VkImageSubresourceRange, VkImageView, VkMemoryBarrier, VkPresentInfoKHR, VkQueryPool,
+    VkDescriptorSetLayoutCreateInfo, VkDeviceMemory, VkExtent3D, VkImage, VkImageBlit,
+    VkImageCreateInfo, VkImageMemoryBarrier, VkImageSubresourceRange, VkImageView,
+    VkMemoryAllocateInfo, VkMemoryBarrier, VkMemoryRequirements, VkPresentInfoKHR, VkQueryPool,
     VkQueryPoolCreateInfo, VkSampler, VkSemaphoreWaitInfo, VkSubmitInfo,
     VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet, VulkanHardwareRuntime,
     STYPE_COMMAND_BUFFER_ALLOCATE_INFO, STYPE_COMMAND_BUFFER_BEGIN_INFO,
     STYPE_COMMAND_POOL_CREATE_INFO, STYPE_DESCRIPTOR_POOL_CREATE_INFO,
     STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-    STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_BARRIER, STYPE_PRESENT_INFO_KHR,
-    STYPE_QUERY_POOL_CREATE_INFO, STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO,
-    STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT,
-    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    STYPE_IMAGE_CREATE_INFO, STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_ALLOCATE_INFO,
+    STYPE_MEMORY_BARRIER, STYPE_PRESENT_INFO_KHR, STYPE_QUERY_POOL_CREATE_INFO,
+    STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO, STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+    STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+    VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
     VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
-    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST, VK_IMAGE_ASPECT_COLOR_BIT,
-    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST, VK_FILTER_LINEAR,
+    VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
     VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_QUERY_RESULT_64_BIT, VK_QUERY_TYPE_TIMESTAMP,
@@ -396,6 +400,8 @@ pub struct VulkanAaaaPipeline {
     final_rgba_buf: VkBuffer,
     final_rgba_mem: VkDeviceMemory,
     final_rgba_size: u64,
+    present_blit_img: VkImage,
+    present_blit_mem: VkDeviceMemory,
     readback_stage_buf: VkBuffer,
     readback_stage_mem: VkDeviceMemory,
     pbr_atlas_img: VkImage,
@@ -472,6 +478,64 @@ fn alloc_persistent_upload(
         dev_addr,
         cap_bytes,
     })
+}
+
+fn create_present_blit_image(
+    hw: &VulkanHardwareRuntime,
+    width: u32,
+    height: u32,
+) -> Result<(VkImage, VkDeviceMemory), RhiError> {
+    let img_ci = VkImageCreateInfo {
+        s_type: STYPE_IMAGE_CREATE_INFO,
+        p_next: null(),
+        flags: 0,
+        image_type: 1,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        extent: VkExtent3D {
+            width: width.max(1),
+            height: height.max(1),
+            depth: 1,
+        },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: 1,
+        tiling: 0,
+        usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        sharing_mode: 0,
+        queue_family_index_count: 0,
+        p_queue_family_indices: null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let mut img: VkImage = 0;
+    let mut mem: VkDeviceMemory = 0;
+    // SAFETY: Allocates a `DEVICE_LOCAL` 2D `R8G8B8A8_UNORM` intermediate image for `vkCmdBlitImage` swapchain upscaling.
+    unsafe {
+        if (hw.dev_fns.create_image)(hw.device, addr_of!(img_ci), null(), addr_of_mut!(img))
+            != VK_SUCCESS
+        {
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+        let mut reqs = VkMemoryRequirements::default();
+        (hw.dev_fns.get_image_memory_requirements)(hw.device, img, addr_of_mut!(reqs));
+        let Some(mem_ty) = hw.find_device_or_host_mem_type(reqs.memory_type_bits) else {
+            (hw.dev_fns.destroy_image)(hw.device, img, null());
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+        let alloc_ci = VkMemoryAllocateInfo {
+            s_type: STYPE_MEMORY_ALLOCATE_INFO,
+            p_next: null(),
+            allocation_size: reqs.size,
+            memory_type_index: mem_ty,
+        };
+        if (hw.dev_fns.allocate_memory)(hw.device, addr_of!(alloc_ci), null(), addr_of_mut!(mem))
+            != VK_SUCCESS
+        {
+            (hw.dev_fns.destroy_image)(hw.device, img, null());
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+        let _ = (hw.dev_fns.bind_image_memory)(hw.device, img, mem, 0);
+    }
+    Ok((img, mem))
 }
 
 impl VulkanAaaaPipeline {
@@ -690,6 +754,8 @@ impl VulkanAaaaPipeline {
             None,
             false,
         )?;
+        let (present_blit_img, present_blit_mem) =
+            create_present_blit_image(&guard, desc.width, desc.height)?;
         let (readback_stage_buf, readback_stage_mem) =
             guard.create_host_buffer(final_rgba_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
 
@@ -1367,6 +1433,8 @@ impl VulkanAaaaPipeline {
             final_rgba_buf,
             final_rgba_mem,
             final_rgba_size,
+            present_blit_img,
+            present_blit_mem,
             readback_stage_buf,
             readback_stage_mem,
             pbr_atlas_img,
@@ -1458,6 +1526,12 @@ impl VulkanAaaaPipeline {
                     (guard.dev_fns.free_memory)(guard.device, mem, null());
                 }
             }
+            if self.present_blit_img != 0 {
+                (guard.dev_fns.destroy_image)(guard.device, self.present_blit_img, null());
+            }
+            if self.present_blit_mem != 0 {
+                (guard.dev_fns.free_memory)(guard.device, self.present_blit_mem, null());
+            }
         }
         for slot in &mut self.ring_slots {
             slot.in_flight_timeline = 0;
@@ -1538,6 +1612,8 @@ impl VulkanAaaaPipeline {
             None,
             false,
         )?;
+        let (present_blit_img, present_blit_mem) =
+            create_present_blit_image(&guard, width, height)?;
         let (readback_stage_buf, readback_stage_mem) =
             guard.create_host_buffer(final_rgba_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
         drop(guard);
@@ -1561,6 +1637,8 @@ impl VulkanAaaaPipeline {
         self.final_rgba_buf = final_rgba_buf;
         self.final_rgba_mem = final_rgba_mem;
         self.final_rgba_size = final_rgba_size;
+        self.present_blit_img = present_blit_img;
+        self.present_blit_mem = present_blit_mem;
         self.readback_stage_buf = readback_stage_buf;
         self.readback_stage_mem = readback_stage_mem;
         self.resizes_executed += 1;
@@ -2919,12 +2997,23 @@ impl VulkanAaaaPipeline {
             }
         }
 
-        let can_direct_blit = frame.present_to_swapchain
-            && guard
-                .swapchain
-                .as_ref()
-                .is_some_and(|sc| sc.extent.width == self.width && sc.extent.height == self.height);
-        let swapchain_is_bgra = can_direct_blit
+        let (can_direct_copy, can_scaled_blit) = if frame.present_to_swapchain {
+            if let Some(sc) = guard.swapchain.as_ref() {
+                let same_size = sc.extent.width == self.width && sc.extent.height == self.height;
+                let scaled_ok = !same_size
+                    && sc.extent.width > 0
+                    && sc.extent.height > 0
+                    && self.present_blit_img != 0
+                    && guard.dev_fns.cmd_blit_image.is_some();
+                (same_size, scaled_ok)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+        let can_direct_blit = can_direct_copy || can_scaled_blit;
+        let swapchain_is_bgra = can_direct_copy
             && guard
                 .swapchain
                 .as_ref()
@@ -4578,6 +4667,8 @@ impl VulkanAaaaPipeline {
                         );
 
                         let sc_img = sc.images[img_idx as usize];
+                        let sc_w = sc.extent.width;
+                        let sc_h = sc.extent.height;
                         present_sem = sc.render_done_semaphores[img_idx as usize];
                         acquired_idx = Some(img_idx);
 
@@ -4587,6 +4678,12 @@ impl VulkanAaaaPipeline {
                             src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
                             dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
                         };
+                        let subres_layers = VkImageSubresourceLayers {
+                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        };
                         let range = VkImageSubresourceRange {
                             aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                             base_mip_level: 0,
@@ -4594,28 +4691,11 @@ impl VulkanAaaaPipeline {
                             base_array_layer: 0,
                             layer_count: 1,
                         };
-                        let img_to_dst = VkImageMemoryBarrier {
-                            s_type: STYPE_IMAGE_MEMORY_BARRIER,
-                            p_next: null(),
-                            src_access_mask: 0,
-                            dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
-                            new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            src_queue_family_index: u32::MAX,
-                            dst_queue_family_index: u32::MAX,
-                            image: sc_img,
-                            subresource_range: range,
-                        };
                         let copy_region = VkBufferImageCopy {
                             buffer_offset: 0,
                             buffer_row_length: 0,
                             buffer_image_height: 0,
-                            image_subresource: VkImageSubresourceLayers {
-                                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                                mip_level: 0,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            },
+                            image_subresource: subres_layers,
                             image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
                             image_extent: VkExtent3D {
                                 width: self.width,
@@ -4636,27 +4716,147 @@ impl VulkanAaaaPipeline {
                             subresource_range: range,
                         };
 
-                        (guard.dev_fns.cmd_pipeline_barrier)(
-                            slot.cmd_buf,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            0,
-                            1,
-                            addr_of!(buf_to_transfer).cast::<c_void>(),
-                            0,
-                            null(),
-                            1,
-                            addr_of!(img_to_dst),
-                        );
-                        (guard.dev_fns.cmd_copy_buffer_to_image)(
-                            slot.cmd_buf,
-                            self.final_rgba_buf,
-                            sc_img,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            1,
-                            addr_of!(copy_region),
-                        );
+                        if can_scaled_blit {
+                            if let Some(blit_fn) = guard.dev_fns.cmd_blit_image {
+                                let blit_to_dst = VkImageMemoryBarrier {
+                                    s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                                    p_next: null(),
+                                    src_access_mask: 0,
+                                    dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                                    new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    src_queue_family_index: u32::MAX,
+                                    dst_queue_family_index: u32::MAX,
+                                    image: self.present_blit_img,
+                                    subresource_range: range,
+                                };
+                                (guard.dev_fns.cmd_pipeline_barrier)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                        | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    0,
+                                    1,
+                                    addr_of!(buf_to_transfer).cast::<c_void>(),
+                                    0,
+                                    null(),
+                                    1,
+                                    addr_of!(blit_to_dst),
+                                );
+                                (guard.dev_fns.cmd_copy_buffer_to_image)(
+                                    slot.cmd_buf,
+                                    self.final_rgba_buf,
+                                    self.present_blit_img,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    1,
+                                    addr_of!(copy_region),
+                                );
+
+                                let pre_blit_barriers = [
+                                    VkImageMemoryBarrier {
+                                        s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                                        p_next: null(),
+                                        src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
+                                        old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        src_queue_family_index: u32::MAX,
+                                        dst_queue_family_index: u32::MAX,
+                                        image: self.present_blit_img,
+                                        subresource_range: range,
+                                    },
+                                    VkImageMemoryBarrier {
+                                        s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                                        p_next: null(),
+                                        src_access_mask: 0,
+                                        dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                                        new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        src_queue_family_index: u32::MAX,
+                                        dst_queue_family_index: u32::MAX,
+                                        image: sc_img,
+                                        subresource_range: range,
+                                    },
+                                ];
+                                (guard.dev_fns.cmd_pipeline_barrier)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT
+                                        | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    0,
+                                    0,
+                                    null(),
+                                    0,
+                                    null(),
+                                    pre_blit_barriers.len() as u32,
+                                    pre_blit_barriers.as_ptr(),
+                                );
+                                let blit_region = VkImageBlit {
+                                    src_subresource: subres_layers,
+                                    src_offsets: [
+                                        VkOffset3D { x: 0, y: 0, z: 0 },
+                                        VkOffset3D {
+                                            x: self.width as i32,
+                                            y: self.height as i32,
+                                            z: 1,
+                                        },
+                                    ],
+                                    dst_subresource: subres_layers,
+                                    dst_offsets: [
+                                        VkOffset3D { x: 0, y: 0, z: 0 },
+                                        VkOffset3D {
+                                            x: sc_w as i32,
+                                            y: sc_h as i32,
+                                            z: 1,
+                                        },
+                                    ],
+                                };
+                                blit_fn(
+                                    slot.cmd_buf,
+                                    self.present_blit_img,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    sc_img,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    1,
+                                    addr_of!(blit_region),
+                                    VK_FILTER_LINEAR,
+                                );
+                            }
+                        } else {
+                            let img_to_dst = VkImageMemoryBarrier {
+                                s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                                p_next: null(),
+                                src_access_mask: 0,
+                                dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                                old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                                new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                src_queue_family_index: u32::MAX,
+                                dst_queue_family_index: u32::MAX,
+                                image: sc_img,
+                                subresource_range: range,
+                            };
+                            (guard.dev_fns.cmd_pipeline_barrier)(
+                                slot.cmd_buf,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                    | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                0,
+                                1,
+                                addr_of!(buf_to_transfer).cast::<c_void>(),
+                                0,
+                                null(),
+                                1,
+                                addr_of!(img_to_dst),
+                            );
+                            (guard.dev_fns.cmd_copy_buffer_to_image)(
+                                slot.cmd_buf,
+                                self.final_rgba_buf,
+                                sc_img,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                1,
+                                addr_of!(copy_region),
+                            );
+                        }
                         (guard.dev_fns.cmd_pipeline_barrier)(
                             slot.cmd_buf,
                             VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -4974,6 +5174,7 @@ impl Drop for VulkanAaaaPipeline {
                     self.msdf_atlas_img,
                     self.msdf_atlas_mem,
                 ),
+                (0, 0, self.present_blit_img, self.present_blit_mem),
             ] {
                 if samp != 0 {
                     (guard.dev_fns.destroy_sampler)(guard.device, samp, null());
