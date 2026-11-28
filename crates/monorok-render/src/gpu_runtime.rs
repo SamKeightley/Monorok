@@ -246,7 +246,7 @@ fn encode_store_gpu_materials(
                     mask_tile_plus_1,
                     mat.splat_detail_scale.max(0.05),
                     mat.splat_uv_per_metre.max(0.0),
-                    0.0,
+                    f32::from(mat.particle_blend_mode),
                 ],
             }
         })
@@ -764,7 +764,10 @@ impl WindowedPersistentGpuCache {
                         let mut cutout_meshes = std::collections::BTreeSet::new();
                         for (_, r) in world.renderables.iter() {
                             let m_idx = (r.material_slot as usize).min(max_mat_idx);
-                            if mats.get(m_idx).is_some_and(|m| m.alpha_cutoff > 0.0) {
+                            if mats
+                                .get(m_idx)
+                                .is_some_and(|m| m.alpha_cutoff > 0.0 || m.particle_blend_mode != 0)
+                            {
                                 cutout_meshes.insert(r.meshlet_asset_id);
                             }
                         }
@@ -867,7 +870,10 @@ impl WindowedPersistentGpuCache {
             let mut cutout_meshes = std::collections::BTreeSet::new();
             for (_, r) in world.renderables.iter() {
                 let m_idx = (r.material_slot as usize).min(max_mat_idx);
-                if mats.get(m_idx).is_some_and(|m| m.alpha_cutoff > 0.0) {
+                if mats
+                    .get(m_idx)
+                    .is_some_and(|m| m.alpha_cutoff > 0.0 || m.particle_blend_mode != 0)
+                {
                     cutout_meshes.insert(r.meshlet_asset_id);
                 }
             }
@@ -1367,11 +1373,13 @@ impl WindowedPersistentGpuCache {
                 }
                 if !refitted_on_gpu {
                     if let Some(ref mut pipe) = self.pipeline {
-                        let _ = pipe.refit_deformable_blas_with_prev(
+                        let _ = pipe.refit_deformable_blas_with_attributes(
                             slot as usize,
                             &m.positions,
                             prev_pos,
                             &m.normals,
+                            Some(&m.uvs),
+                            store.deformable_vertex_colors(dirty_id),
                         );
                     }
                     if let Some(ref mut mpipe) = self.modern_pipeline {
@@ -1485,7 +1493,7 @@ impl WindowedPersistentGpuCache {
                     let mat_idx = r.material_slot.min(max_mat);
                     let force_opaque = mats_slice
                         .get(mat_idx as usize)
-                        .is_none_or(|mat| mat.alpha_cutoff <= 0.0);
+                        .is_none_or(|mat| mat.alpha_cutoff <= 0.0 && mat.particle_blend_mode == 0);
                     self.instances_scratch
                         .push(monorok_rhi_vk::GpuRtMeshInstance {
                             mesh_index: mesh_slot,

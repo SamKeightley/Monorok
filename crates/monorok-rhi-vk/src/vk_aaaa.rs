@@ -93,7 +93,7 @@ struct AaaaPackedVertex {
     normal: [f32; 3],
     v: f32,
     prev_position: [f32; 3],
-    pad0: f32,
+    packed_color: u32,
 }
 const _: () = assert!(size_of::<AaaaPackedVertex>() == 48);
 
@@ -356,6 +356,7 @@ pub struct VulkanAaaaPipeline {
     sky_clouds_ready: bool,
     blas_entries: Vec<PersistentBlasEntry>,
     blas_opaque_flags: Vec<bool>,
+    mat_is_particle: Vec<bool>,
     blas_deform_offsets: Vec<(usize, usize)>,
     deform_scratch_buf: VkBuffer,
     deform_scratch_mem: VkDeviceMemory,
@@ -593,7 +594,7 @@ impl VulkanAaaaPipeline {
                     normal: nrm,
                     v: uv[1],
                     prev_position: pos,
-                    pad0: 0.0,
+                    packed_color: 0,
                 });
             }
             for tri in mesh.indices.chunks_exact(3) {
@@ -1423,6 +1424,11 @@ impl VulkanAaaaPipeline {
             sky_clouds_ready: false,
             blas_entries,
             blas_opaque_flags,
+            mat_is_particle: desc
+                .materials
+                .iter()
+                .map(|m| m.splat_params[3] >= 0.5)
+                .collect(),
             blas_deform_offsets,
             deform_scratch_buf,
             deform_scratch_mem,
@@ -2377,7 +2383,7 @@ impl VulkanAaaaPipeline {
                     normal: nrm,
                     v: uv[1],
                     prev_position: pos,
-                    pad0: 0.0,
+                    packed_color: 0,
                 });
             }
             for tri in mesh.indices.chunks_exact(3) {
@@ -2579,6 +2585,9 @@ impl VulkanAaaaPipeline {
         let bytes =
             unsafe { std::slice::from_raw_parts(materials.as_ptr().cast::<u8>(), byte_len) };
         self.mats_upload.write_bytes(bytes);
+        self.mat_is_particle.clear();
+        self.mat_is_particle
+            .extend(materials.iter().map(|m| m.splat_params[3] >= 0.5));
         Ok(())
     }
 
@@ -2691,6 +2700,30 @@ impl VulkanAaaaPipeline {
         prev_positions: &[[f32; 3]],
         new_normals: &[[f32; 3]],
     ) -> Result<u64, RhiError> {
+        self.refit_deformable_blas_with_attributes(
+            mesh_index,
+            new_positions,
+            prev_positions,
+            new_normals,
+            None,
+            None,
+        )
+    }
+
+    /// Stages an in-place hardware `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` refit on a
+    /// deformable/sprite `BLAS` with optional per-vertex flipbook `new_uvs` and `packed_colors`.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if `mesh_index` is invalid, static, or vertex count mismatches.
+    pub fn refit_deformable_blas_with_attributes(
+        &mut self,
+        mesh_index: usize,
+        new_positions: &[[f32; 3]],
+        prev_positions: &[[f32; 3]],
+        new_normals: &[[f32; 3]],
+        new_uvs: Option<&[[f32; 2]]>,
+        packed_colors: Option<&[u32]>,
+    ) -> Result<u64, RhiError> {
         let Some(entry) = self.blas_entries.get(mesh_index) else {
             return Err(RhiError::InvalidDescriptorSlot);
         };
@@ -2720,14 +2753,17 @@ impl VulkanAaaaPipeline {
             for (i, &pos) in new_positions.iter().enumerate() {
                 let prev_pos = prev_positions.get(i).copied().unwrap_or(pos);
                 let nrm = new_normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
-                let uv = entry.uvs[i];
+                let uv = new_uvs
+                    .and_then(|u| u.get(i).copied())
+                    .unwrap_or(entry.uvs[i]);
+                let packed_color = packed_colors.and_then(|c| c.get(i).copied()).unwrap_or(0);
                 let packed = AaaaPackedVertex {
                     position: pos,
                     u: uv[0],
                     normal: nrm,
                     v: uv[1],
                     prev_position: prev_pos,
-                    pad0: 0.0,
+                    packed_color,
                 };
                 copy_nonoverlapping(
                     addr_of!(packed).cast::<u8>(),
@@ -2777,9 +2813,20 @@ impl VulkanAaaaPipeline {
             let blas_entry = &self.blas_entries[inst.mesh_index as usize];
             let (normal_row0, normal_row1, normal_row2) =
                 inverse_transpose_3x3_rows(inst.transform_3x4);
-            let vis_mask: u32 = if inst.cast_shadows { 0x03 } else { 0x01 };
+            let is_particle = self
+                .mat_is_particle
+                .get(inst.material_index as usize)
+                .copied()
+                .unwrap_or(false);
+            let vis_mask: u32 = if is_particle {
+                0x04
+            } else if inst.cast_shadows {
+                0x03
+            } else {
+                0x01
+            };
             let inst_flags: u32 = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR
-                | if inst.force_opaque {
+                | if !is_particle && inst.force_opaque {
                     VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR
                 } else {
                     VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR
