@@ -1318,6 +1318,33 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
     ray.Direction = dir;
     ray.TMin = 0.015;
     ray.TMax = max(0.02, tMax);
+    bool causticsActive = (uint(round(max(0.0, gUniforms[0].skyParams0.w))) & 4u) != 0u;
+    if (!causticsActive)
+    {
+        // Fast hardware first-hit shadow termination when no dielectric glass/caustic caster is active!
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqFast;
+        rqFast.TraceRayInline(gSceneTlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, ray);
+        while (rqFast.Proceed())
+        {
+            if (rqFast.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                if (evalAlphaCutoutPasses(
+                        rqFast.CandidateInstanceID(),
+                        rqFast.CandidatePrimitiveIndex(),
+                        rqFast.CandidateTriangleBarycentrics(),
+                        texW,
+                        tilePx
+                    ))
+                {
+                    rqFast.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        return (rqFast.CommittedStatus() == COMMITTED_NOTHING)
+            ? float3(1.0, 1.0, 1.0)
+            : float3(0.0, 0.0, 0.0);
+    }
+
     RayQuery<RAY_FLAG_NONE> rq;
     rq.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, ray);
     while (rq.Proceed())
@@ -1485,7 +1512,8 @@ float3 shadeSecondaryHit(
         skyHemi = weatherSky * (0.45 + 0.55 * hemiUp) * (1.0 + min(secHemiBoost, 1.0) * 0.65);
     }
     float3 sunBounce = sunColor * (sunScale * 0.06) * max(0.0, dot(nWorld, float3(-toSun.x, abs(toSun.y) * 0.35, -toSun.z)));
-    float3 secCaustics = queryCausticPhotonGrid(hitPos);
+    bool secHasCaustics = (uint(round(max(0.0, gUniforms[0].skyParams0.w))) & 4u) != 0u;
+    float3 secCaustics = secHasCaustics ? queryCausticPhotonGrid(hitPos) : float3(0.0, 0.0, 0.0);
     hdr += albedo * (1.0 - metal) * (skyHemi + sunBounce + secCaustics / PI);
     hdr += evalAcousticWavefrontGlow(hitPos);
     return hdr;
@@ -2255,8 +2283,9 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 }
             }
 
-            // Add real Snell-refracted & mirror-reflected Light-Space Photon Caustics (`Pass 0`)!
-            float3 photonCaustics = queryCausticPhotonGrid(hitPos);
+            // Add real Snell-refracted & mirror-reflected Light-Space Photon Caustics (`Pass 0`) when active!
+            bool hasCaustics = (uint(round(max(0.0, u.skyParams0.w))) & 4u) != 0u;
+            float3 photonCaustics = hasCaustics ? queryCausticPhotonGrid(hitPos) : float3(0.0, 0.0, 0.0);
             directHdr += (albedo * (1.0 - metallic) / PI) * photonCaustics;
 
             if (lightCount > 0u)
@@ -2375,7 +2404,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             giRay.Origin = rayOriginBias;
             giRay.Direction = giDir;
             giRay.TMin = 0.02;
-            giRay.TMax = 48.0;
+            giRay.TMax = 32.0;
             RayQuery<RAY_FLAG_FORCE_OPAQUE> rqGi;
             rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x02u, giRay);
             while (rqGi.Proceed()) {}

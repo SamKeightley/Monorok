@@ -275,6 +275,17 @@ fn encode_store_gpu_materials(
         .collect()
 }
 
+#[cfg(all(
+    feature = "backend-vulkan",
+    feature = "shaders",
+    any(target_os = "windows", target_os = "linux")
+))]
+const IDENTITY_3X4: [[f32; 4]; 3] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+];
+
 /// Persistent hardware ray-traced GPU pipeline cache (`VulkanAaaaPipeline` + compiled SPIR-V + MSDF atlas).
 #[cfg(all(
     feature = "backend-vulkan",
@@ -310,6 +321,7 @@ pub struct WindowedPersistentGpuCache {
     pipeline: Option<monorok_rhi_vk::VulkanAaaaPipeline>,
     modern_pipeline: Option<monorok_rhi_vk::VulkanModernRasterPipeline>,
     mesh_id_to_slot: BTreeMap<u32, u32>,
+    mesh_slot_vec: Vec<u32>,
     mesh_id_meta: BTreeMap<u32, (usize, usize, bool)>,
     tex_slot_to_tile: Vec<u32>,
     skin_bind_cache: BTreeMap<u32, Vec<monorok_rhi::GpuBindSkinVertex>>,
@@ -335,6 +347,7 @@ pub struct WindowedPersistentGpuCache {
     direct_instances_scratch: Vec<monorok_scene::DirectGpuInstanceDesc>,
     cull_spheres_scratch: Vec<[f32; 4]>,
     cull_vis_scratch: Vec<bool>,
+    interp_transforms_scratch: Vec<(monorok_ecs::Transform, monorok_ecs::Transform)>,
     built_generation: u64,
     built_extent: (u32, u32),
     built_modern_mode: bool,
@@ -548,6 +561,7 @@ impl WindowedPersistentGpuCache {
             pipeline: None,
             modern_pipeline: None,
             mesh_id_to_slot: BTreeMap::new(),
+            mesh_slot_vec: Vec::new(),
             mesh_id_meta: BTreeMap::new(),
             tex_slot_to_tile: Vec::new(),
             skin_bind_cache: BTreeMap::new(),
@@ -573,6 +587,7 @@ impl WindowedPersistentGpuCache {
             direct_instances_scratch: Vec::with_capacity(256),
             cull_spheres_scratch: Vec::with_capacity(256),
             cull_vis_scratch: Vec::with_capacity(256),
+            interp_transforms_scratch: Vec::with_capacity(256),
             built_generation: 0,
             built_extent: (0, 0),
             built_modern_mode: false,
@@ -851,7 +866,13 @@ impl WindowedPersistentGpuCache {
                             let base_slot = mpipe.mesh_count() as u32;
                             if mpipe.append_meshes(&new_meshes, &new_deform).is_ok() {
                                 for (idx, (mesh_id, meta)) in new_ids.into_iter().enumerate() {
-                                    self.mesh_id_to_slot.insert(mesh_id, base_slot + idx as u32);
+                                    let slot = base_slot + idx as u32;
+                                    self.mesh_id_to_slot.insert(mesh_id, slot);
+                                    let id_usize = mesh_id as usize;
+                                    if id_usize >= self.mesh_slot_vec.len() {
+                                        self.mesh_slot_vec.resize(id_usize + 1, u32::MAX);
+                                    }
+                                    self.mesh_slot_vec[id_usize] = slot;
                                     self.mesh_id_meta.insert(mesh_id, meta);
                                 }
                             } else {
@@ -947,7 +968,13 @@ impl WindowedPersistentGpuCache {
                                 .is_ok()
                             {
                                 for (idx, (mesh_id, meta)) in new_ids.into_iter().enumerate() {
-                                    self.mesh_id_to_slot.insert(mesh_id, base_slot + idx as u32);
+                                    let slot = base_slot + idx as u32;
+                                    self.mesh_id_to_slot.insert(mesh_id, slot);
+                                    let id_usize = mesh_id as usize;
+                                    if id_usize >= self.mesh_slot_vec.len() {
+                                        self.mesh_slot_vec.resize(id_usize + 1, u32::MAX);
+                                    }
+                                    self.mesh_slot_vec[id_usize] = slot;
                                     self.mesh_id_meta.insert(mesh_id, meta);
                                 }
                             } else {
@@ -1229,6 +1256,14 @@ impl WindowedPersistentGpuCache {
                     }
                 }
                 self.pipeline = created;
+            }
+            self.mesh_slot_vec.fill(u32::MAX);
+            for (&mesh_id, &slot) in &id_map {
+                let id_usize = mesh_id as usize;
+                if id_usize >= self.mesh_slot_vec.len() {
+                    self.mesh_slot_vec.resize(id_usize + 1, u32::MAX);
+                }
+                self.mesh_slot_vec[id_usize] = slot;
             }
             self.mesh_id_to_slot = id_map;
             self.mesh_id_meta = meta_map;
@@ -1545,9 +1580,13 @@ impl WindowedPersistentGpuCache {
         store.drain_xray_particle_dispatches_into(&mut self.xray_dispatches_scratch);
         if !self.xray_dispatches_scratch.is_empty() {
             if let Some(ref mut pipe) = self.pipeline {
+                let slot_vec = &self.mesh_slot_vec;
                 for mut disp in self.xray_dispatches_scratch.drain(..) {
                     disp.quad_spans.retain_mut(|sp| {
-                        if let Some(&slot) = self.mesh_id_to_slot.get(&sp.mesh_id_or_slot) {
+                        if let Some(&slot) = slot_vec
+                            .get(sp.mesh_id_or_slot as usize)
+                            .filter(|&&s| s != u32::MAX)
+                        {
                             sp.mesh_id_or_slot = slot;
                             true
                         } else {
@@ -1555,7 +1594,10 @@ impl WindowedPersistentGpuCache {
                         }
                     });
                     disp.pool_clears.retain_mut(|clr| {
-                        if let Some(&slot) = self.mesh_id_to_slot.get(&clr.mesh_id_or_slot) {
+                        if let Some(&slot) = slot_vec
+                            .get(clr.mesh_id_or_slot as usize)
+                            .filter(|&&s| s != u32::MAX)
+                        {
                             clr.mesh_id_or_slot = slot;
                             true
                         } else {
@@ -1572,7 +1614,9 @@ impl WindowedPersistentGpuCache {
         store.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
         for &dirty_id in &self.dirty_ids_scratch {
             if let (Some(&slot), Some(m)) = (
-                self.mesh_id_to_slot.get(&dirty_id),
+                self.mesh_slot_vec
+                    .get(dirty_id as usize)
+                    .filter(|&&s| s != u32::MAX),
                 store.meshes().get(&dirty_id),
             ) {
                 let prev_pos = store
@@ -1699,12 +1743,13 @@ impl WindowedPersistentGpuCache {
         let max_mat = (mats_slice.len().saturating_sub(1)) as u32;
         self.instances_scratch.clear();
         self.cull_spheres_scratch.clear();
+        self.interp_transforms_scratch.clear();
 
         for (e, r) in world.renderables.iter() {
             if r.visible && !r.culled {
                 if let Some(&curr_tr) = world.transforms.get(e) {
                     let prev_tr = world.previous_transforms.get(e).map_or(curr_tr, |pt| pt.0);
-                    let interp_tr = if alpha >= 0.999_9 {
+                    let interp_tr = if alpha >= 0.999_9 || curr_tr == prev_tr {
                         curr_tr
                     } else {
                         prev_tr.interpolate(&curr_tr, alpha)
@@ -1713,8 +1758,13 @@ impl WindowedPersistentGpuCache {
                     if store.gpu_skin_stream(r.meshlet_asset_id).is_some() {
                         local_r += 1.75;
                     }
-                    self.cull_spheres_scratch
-                        .push(transform_local_sphere(&interp_tr, local_c, local_r));
+                    let sph = if interp_tr == monorok_ecs::Transform::IDENTITY {
+                        [local_c.x, local_c.y, local_c.z, local_r]
+                    } else {
+                        transform_local_sphere(&interp_tr, local_c, local_r)
+                    };
+                    self.cull_spheres_scratch.push(sph);
+                    self.interp_transforms_scratch.push((interp_tr, prev_tr));
                 }
             }
         }
@@ -1733,67 +1783,86 @@ impl WindowedPersistentGpuCache {
         let mut cand_idx = 0usize;
         let mut culled_cnt = 0u32;
         let mut lod_switches = 0u32;
+        let slot_vec = &self.mesh_slot_vec;
         for (e, r) in world.renderables.iter() {
-            if r.visible && !r.culled {
-                if let Some(&curr_tr) = world.transforms.get(e) {
-                    let in_frustum = self.cull_vis_scratch.get(cand_idx).copied().unwrap_or(true);
-                    let sph = self
-                        .cull_spheres_scratch
-                        .get(cand_idx)
-                        .copied()
-                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                    cand_idx += 1;
-                    let cam_dist =
-                        (monorok_math::Vec3::new(sph[0], sph[1], sph[2]) - env.camera_eye).length();
-                    let keep_rt_shadow =
-                        !want_modern && r.cast_shadows && cam_dist <= 58.0 + sph[3];
-                    if !in_frustum && !keep_rt_shadow {
-                        culled_cnt += 1;
-                        continue;
-                    }
-
-                    let prev_tr = world.previous_transforms.get(e).map_or(curr_tr, |pt| pt.0);
-                    let interp_tr = if alpha >= 0.999_9 {
-                        curr_tr
-                    } else {
-                        prev_tr.interpolate(&curr_tr, alpha)
-                    };
-                    let m = interp_tr.to_matrix();
-                    let pm = prev_tr.to_matrix();
-                    let resolved_mesh_id =
-                        store.resolve_mesh_lod(r.meshlet_asset_id, (cam_dist - sph[3]).max(0.0));
-                    if resolved_mesh_id != r.meshlet_asset_id {
-                        lod_switches += 1;
-                    }
-                    let mesh_slot = self
-                        .mesh_id_to_slot
-                        .get(&resolved_mesh_id)
-                        .or_else(|| self.mesh_id_to_slot.get(&r.meshlet_asset_id))
-                        .copied()
-                        .unwrap_or(0);
-                    let mat_idx = r.material_slot.min(max_mat);
-                    let force_opaque = mats_slice
-                        .get(mat_idx as usize)
-                        .is_none_or(|mat| mat.alpha_cutoff <= 0.0 && mat.particle_blend_mode == 0);
-                    self.instances_scratch
-                        .push(monorok_rhi_vk::GpuRtMeshInstance {
-                            mesh_index: mesh_slot,
-                            material_index: mat_idx,
-                            custom_id: e.index.saturating_add(1),
-                            cast_shadows: r.cast_shadows,
-                            force_opaque,
-                            transform_3x4: [
-                                [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
-                                [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
-                                [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
-                            ],
-                            prev_transform_3x4: [
-                                [pm.cols[0][0], pm.cols[1][0], pm.cols[2][0], pm.cols[3][0]],
-                                [pm.cols[0][1], pm.cols[1][1], pm.cols[2][1], pm.cols[3][1]],
-                                [pm.cols[0][2], pm.cols[1][2], pm.cols[2][2], pm.cols[3][2]],
-                            ],
-                        });
+            if r.visible && !r.culled && world.transforms.get(e).is_some() {
+                let in_frustum = self.cull_vis_scratch.get(cand_idx).copied().unwrap_or(true);
+                let sph = self
+                    .cull_spheres_scratch
+                    .get(cand_idx)
+                    .copied()
+                    .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let (interp_tr, prev_tr) = self
+                    .interp_transforms_scratch
+                    .get(cand_idx)
+                    .copied()
+                    .unwrap_or((
+                        monorok_ecs::Transform::IDENTITY,
+                        monorok_ecs::Transform::IDENTITY,
+                    ));
+                cand_idx += 1;
+                let cam_dist =
+                    (monorok_math::Vec3::new(sph[0], sph[1], sph[2]) - env.camera_eye).length();
+                let keep_rt_shadow = !want_modern && r.cast_shadows && cam_dist <= 58.0 + sph[3];
+                if !in_frustum && !keep_rt_shadow {
+                    culled_cnt += 1;
+                    continue;
                 }
+
+                let (transform_3x4, prev_transform_3x4) = if interp_tr
+                    == monorok_ecs::Transform::IDENTITY
+                    && prev_tr == monorok_ecs::Transform::IDENTITY
+                {
+                    (IDENTITY_3X4, IDENTITY_3X4)
+                } else {
+                    let m = interp_tr.to_matrix();
+                    let cur_3x4 = [
+                        [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
+                        [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
+                        [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
+                    ];
+                    let prv_3x4 = if prev_tr == interp_tr {
+                        cur_3x4
+                    } else {
+                        let pm = prev_tr.to_matrix();
+                        [
+                            [pm.cols[0][0], pm.cols[1][0], pm.cols[2][0], pm.cols[3][0]],
+                            [pm.cols[0][1], pm.cols[1][1], pm.cols[2][1], pm.cols[3][1]],
+                            [pm.cols[0][2], pm.cols[1][2], pm.cols[2][2], pm.cols[3][2]],
+                        ]
+                    };
+                    (cur_3x4, prv_3x4)
+                };
+                let resolved_mesh_id =
+                    store.resolve_mesh_lod(r.meshlet_asset_id, (cam_dist - sph[3]).max(0.0));
+                if resolved_mesh_id != r.meshlet_asset_id {
+                    lod_switches += 1;
+                }
+                let mesh_slot = slot_vec
+                    .get(resolved_mesh_id as usize)
+                    .copied()
+                    .filter(|&s| s != u32::MAX)
+                    .or_else(|| {
+                        slot_vec
+                            .get(r.meshlet_asset_id as usize)
+                            .copied()
+                            .filter(|&s| s != u32::MAX)
+                    })
+                    .unwrap_or(0);
+                let mat_idx = r.material_slot.min(max_mat);
+                let force_opaque = mats_slice
+                    .get(mat_idx as usize)
+                    .is_none_or(|mat| mat.alpha_cutoff <= 0.0 && mat.particle_blend_mode == 0);
+                self.instances_scratch
+                    .push(monorok_rhi_vk::GpuRtMeshInstance {
+                        mesh_index: mesh_slot,
+                        material_index: mat_idx,
+                        custom_id: e.index.saturating_add(1),
+                        cast_shadows: r.cast_shadows,
+                        force_opaque,
+                        transform_3x4,
+                        prev_transform_3x4,
+                    });
             }
         }
         self.culled_instances_last_frame = culled_cnt;
@@ -1810,7 +1879,11 @@ impl WindowedPersistentGpuCache {
             &mut self.direct_instances_scratch,
         );
         for d in &self.direct_instances_scratch {
-            if let Some(&mesh_slot) = self.mesh_id_to_slot.get(&d.mesh_asset_id) {
+            if let Some(&mesh_slot) = self
+                .mesh_slot_vec
+                .get(d.mesh_asset_id as usize)
+                .filter(|&&s| s != u32::MAX)
+            {
                 let mat_idx = d.material_slot.min(max_mat);
                 self.instances_scratch.push(monorok_rhi::GpuRtMeshInstance {
                     mesh_index: mesh_slot,

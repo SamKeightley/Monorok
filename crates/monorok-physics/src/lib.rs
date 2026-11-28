@@ -397,6 +397,9 @@ pub struct PhysicsWorld {
     pub position_iterations: usize,
     pub substeps: usize,
     pub sleep_frames_threshold: u16,
+    /// When `false`, skips per-step `O(N_bodies)` FNV-1a world hashing in [`Self::step_deterministic`]
+    /// and [`Self::step_deterministic_parallel`] when deterministic replay audit hashes are unused.
+    pub compute_state_hash: bool,
     bodies: Arena<RigidBodyState>,
     convex_hulls: Vec<ConvexHullCollider>,
     compounds: Vec<CompoundCollider>,
@@ -480,6 +483,7 @@ impl PhysicsWorld {
             position_iterations: 2,
             substeps: 1,
             sleep_frames_threshold: 30,
+            compute_state_hash: true,
             bodies: Arena::new(),
             convex_hulls: Vec::new(),
             compounds: Vec::new(),
@@ -2404,16 +2408,16 @@ impl PhysicsWorld {
     #[allow(clippy::too_many_lines)]
     fn step_internal(&mut self, dt: f32, pool: Option<&JobPool>) -> StepTelemetry {
         self.handles_scratch.clear();
-        self.handles_scratch
-            .extend(self.bodies.iter().map(|(h, _)| h));
-        self.curr_contacts.clear();
-
-        for &h in &self.handles_scratch {
-            if let Some(body) = self.bodies.get_mut(h) {
-                body.prev_position = body.position;
-                body.prev_orientation = body.orientation;
+        self.dynamic_handles_scratch.clear();
+        for (h, body) in self.bodies.iter_mut() {
+            body.prev_position = body.position;
+            body.prev_orientation = body.orientation;
+            if body.inv_mass > 0.0 {
+                self.handles_scratch.push(h);
+                self.dynamic_handles_scratch.push(h);
             }
         }
+        self.curr_contacts.clear();
 
         let sub_count = self.substeps.max(1);
         let sub_dt = dt / (sub_count as f32);
@@ -2429,12 +2433,6 @@ impl PhysicsWorld {
         self.rebuild_broadphase();
 
         // Atomic Jolt per-island sleep/wake evaluation in place!
-        self.dynamic_handles_scratch.clear();
-        for &h in &self.handles_scratch {
-            if self.bodies.get(h).is_some_and(|b| b.inv_mass > 0.0) {
-                self.dynamic_handles_scratch.push(h);
-            }
-        }
         let sleep_thresh = self.sleep_frames_threshold;
         {
             let final_islands = {
@@ -2477,13 +2475,10 @@ impl PhysicsWorld {
 
         let mut active_bodies = 0;
         let mut sleeping_bodies = 0;
-        for &h in &self.handles_scratch {
+        for &h in &self.dynamic_handles_scratch {
             if let Some(body) = self.bodies.get_mut(h) {
                 body.external_force = Vec3::ZERO;
                 body.external_torque = Vec3::ZERO;
-                if body.inv_mass == 0.0 {
-                    continue;
-                }
                 if body.sleeping {
                     sleeping_bodies += 1;
                 } else {
@@ -2494,12 +2489,17 @@ impl PhysicsWorld {
 
         self.emit_contact_lifecycle_events();
         self.frame += 1;
+        let state_hash = if self.compute_state_hash {
+            self.state_hash()
+        } else {
+            0
+        };
         StepTelemetry {
             frame: self.frame,
             active_bodies,
             sleeping_bodies,
             contacts_solved: self.manifolds_scratch.len() as u32,
-            state_hash: self.state_hash(),
+            state_hash,
         }
     }
 

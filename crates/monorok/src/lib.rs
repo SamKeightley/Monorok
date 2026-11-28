@@ -1977,7 +1977,10 @@ impl Engine {
 
 #[cfg(feature = "backend-vulkan")]
 fn clamp_interactive_render_extent(sw: u32, sh: u32) -> (u32, u32) {
-    const MAX_INTERACTIVE_PIXELS: u64 = 1_244_160;
+    // Support full native 1:1 swapchain + UI resolution up to 4K UHD (`3840×2160`);
+    // 3D ray-tracing resolution scaling is handled cleanly via `set_render_scale` + FSR 1.0 EASU/RCAS
+    // before Pass 3 composites native-pixel UI, HUD, and MSDF text.
+    const MAX_INTERACTIVE_PIXELS: u64 = 3_840 * 2_160;
     let w = sw.max(64);
     let h = sh.max(64);
     let px = u64::from(w) * u64::from(h);
