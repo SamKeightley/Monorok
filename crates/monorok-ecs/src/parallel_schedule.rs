@@ -8,9 +8,10 @@ use monorok_core::{
 };
 
 use crate::{
-    AcousticOcclusionSystem, ArchetypeMask, CapturePreviousTransformSystem, Entity, PhysicsBody,
-    PhysicsIntegrationSystem, PreviousTransform, RenderCullAndSortSystem, Renderable,
-    RigidBodyMode, Transform, Velocity, World,
+    AcousticOcclusionSystem, ArchetypeMask, CapturePreviousTransformSystem, Entity,
+    HierarchyPropagateSystem, LocalTransform, Parent, PhysicsBody, PhysicsIntegrationSystem,
+    PreviousTransform, RenderCullAndSortSystem, Renderable, RigidBodyMode, Transform, Velocity,
+    World,
 };
 
 /// Canonical component column IDs for automatic `TaskGraph` hazard analysis (`RAW`, `WAR`, `WAW`).
@@ -30,6 +31,7 @@ impl EcsColumnId {
     pub const CUSTOM: u64 = 10;
     pub const RESOURCES: u64 = 11;
     pub const EVENTS: u64 = 12;
+    pub const LOCAL_TRANSFORM: u64 = 13;
 }
 
 /// Thread-local output delta produced by a [`ParallelWaveSystem`] executing concurrently on a
@@ -109,6 +111,75 @@ impl ParallelWaveSystem for CapturePreviousTransformSystem {
             delta
                 .previous_transforms
                 .push((entity, PreviousTransform(tr)));
+        }
+        delta
+    }
+}
+
+impl ParallelWaveSystem for HierarchyPropagateSystem {
+    fn name(&self) -> &'static str {
+        "HierarchyPropagateSystem"
+    }
+
+    fn accesses(&self) -> &'static [ComponentAccess] {
+        const ACCESS: [ComponentAccess; 3] = [
+            ComponentAccess::read(EcsColumnId::HIERARCHY),
+            ComponentAccess::read(EcsColumnId::LOCAL_TRANSFORM),
+            ComponentAccess::write(EcsColumnId::TRANSFORM),
+        ];
+        &ACCESS
+    }
+
+    fn evaluate_wave(&self, world: &World, _dt: f32) -> ParallelWaveDelta {
+        let mut delta = ParallelWaveDelta::default();
+        if world.local_transforms.is_empty() {
+            return delta;
+        }
+        let mut resolved: BTreeMap<u32, Transform> = BTreeMap::new();
+        let mut stack = Vec::new();
+        let max_hops = world.entity_count().max(1);
+        for (leaf, _) in world.local_transforms.iter() {
+            if !world.is_alive(leaf) || resolved.contains_key(&leaf.index) {
+                continue;
+            }
+            stack.clear();
+            let mut cur = leaf;
+            let mut hops = 0usize;
+            while world.is_alive(cur) && !resolved.contains_key(&cur.index) && hops <= max_hops {
+                stack.push(cur);
+                hops += 1;
+                if let Some(Parent(p)) = world.parents.get(cur).copied() {
+                    if p != cur && world.is_alive(p) {
+                        cur = p;
+                        continue;
+                    }
+                }
+                break;
+            }
+            while let Some(node) = stack.pop() {
+                if let Some(Parent(p)) = world.parents.get(node).copied() {
+                    if world.is_alive(p) {
+                        if let Some(&LocalTransform(local)) = world.local_transforms.get(node) {
+                            let parent_world = resolved
+                                .get(&p.index)
+                                .copied()
+                                .or_else(|| world.transforms.get(p).copied())
+                                .unwrap_or(Transform::IDENTITY);
+                            let world_tr = parent_world.mul_transform(&local);
+                            resolved.insert(node.index, world_tr);
+                            delta.transforms.push((node, world_tr));
+                        }
+                        continue;
+                    }
+                }
+                if let Some(&LocalTransform(local)) = world.local_transforms.get(node) {
+                    let root_tr = world.transforms.get(node).copied().unwrap_or(local);
+                    resolved.insert(node.index, root_tr);
+                    if !world.transforms.contains(node) {
+                        delta.transforms.push((node, local));
+                    }
+                }
+            }
         }
         delta
     }
