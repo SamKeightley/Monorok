@@ -539,7 +539,7 @@ impl VulkanAaaaPipeline {
 
         let interactive_slack = desc.width >= 640;
         let deform_scratch_cap = if interactive_slack {
-            max_deform_scratch.max(2 * 1024 * 1024)
+            (max_deform_scratch * 2).max(4 * 1024 * 1024)
         } else {
             max_deform_scratch
         };
@@ -935,12 +935,12 @@ impl VulkanAaaaPipeline {
             (single_tile_mip_cap * 4).clamp(512 * 1024, 8 * 1024 * 1024)
         };
         let deform_pos_cap = if interactive_slack {
-            deform_pos_total_bytes.max(6 * 1024 * 1024)
+            deform_pos_total_bytes + 12 * 1024 * 1024
         } else {
             deform_pos_total_bytes
         };
         let deform_ssbo_cap = if interactive_slack {
-            deform_ssbo_total_bytes.max(24 * 1024 * 1024)
+            deform_ssbo_total_bytes + 40 * 1024 * 1024
         } else {
             deform_ssbo_total_bytes
         };
@@ -959,7 +959,7 @@ impl VulkanAaaaPipeline {
             Some(alloc_persistent_upload(
                 &guard,
                 if interactive_slack {
-                    12 * 1024 * 1024
+                    (deform_ssbo_total_bytes * 2 + 40 * 1024 * 1024).max(64 * 1024 * 1024)
                 } else {
                     (deform_ssbo_total_bytes * 2).max(64 * 1024)
                 },

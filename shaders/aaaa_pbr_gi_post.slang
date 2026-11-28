@@ -2171,7 +2171,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             giRay.Origin = rayOriginBias;
             giRay.Direction = giDir;
             giRay.TMin = 0.02;
-            giRay.TMax = 120.0;
+            giRay.TMax = 64.0;
             RayQuery<RAY_FLAG_NONE> rqGi;
             rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, giRay);
             while (rqGi.Proceed())
@@ -2197,7 +2197,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
             if (rqGi.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
                 float giHitT = rqGi.CommittedRayT();
-                giAo = clamp(0.28 + 0.72 * smoothstep(0.0, 3.2, giHitT), 0.28, 1.0);
+                giAo = clamp(0.32 + 0.68 * smoothstep(0.0, 2.8, giHitT), 0.32, 1.0);
                 float3 bouncePos = rayOriginBias + giDir * giHitT;
                 uint bInst = rqGi.CommittedInstanceID();
                 uint bPrim = rqGi.CommittedPrimitiveIndex();
@@ -2216,11 +2216,12 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 {
                     bnWorld = -bnWorld;
                 }
-                uint bCell = hashCascadedSharcCell(bouncePos, bnWorld, camEye, blueU.x - 0.5);
+                uint bCell = hashCascadedSharcCell(bouncePos, bnWorld, camEye, 0.0);
+                uint bTagKey = (pcgHash(asuint(floor(bouncePos.x * 0.5)) * 73856093u ^ asuint(floor(bouncePos.y * 0.5)) * 19349663u ^ asuint(floor(bouncePos.z * 0.5)) * 83492791u) & 0x7FFu) + 2u;
                 float4 cachedBounce = gRadianceCache[bCell];
-                if (cachedBounce.w > 0.5)
+                if (abs(cachedBounce.w - float(bTagKey)) < 0.25)
                 {
-                    giSampleIrr = cachedBounce.xyz * giAo;
+                    giSampleIrr = min(cachedBounce.xyz, float3(2.5, 2.5, 2.5)) * giAo;
                 }
                 else
                 {
@@ -2232,7 +2233,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                         bSunRay.Origin = bouncePos + bnWorld * 0.05;
                         bSunRay.Direction = toSun;
                         bSunRay.TMin = 0.02;
-                        bSunRay.TMax = 120.0;
+                        bSunRay.TMax = 80.0;
                         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBSun;
                         rqBSun.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, bSunRay);
                         while (rqBSun.Proceed()) {}
@@ -2260,7 +2261,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                             bounceDirect += bAlbedo * (bnDotL * (1.0 / PI)) * bliRad;
                         }
                     }
-                    giSampleIrr = bounceDirect * giAo;
+                    giSampleIrr = min(bounceDirect, float3(2.5, 2.5, 2.5)) * giAo;
                 }
                 if (hemiBoost > 0.001)
                 {
@@ -2287,17 +2288,17 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 float openSkyScale = 0.90 + max(0.0, hemiBoost) * 0.55 * hemiUp;
                 giSampleIrr = evalPhysicalSky(giDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec) * openSkyScale;
             }
-            giSampleIrr = min(giSampleIrr, float3(4.0, 4.0, 4.0));
+            // Soft-shoulder firefly compression on 1-SPP indirect rays (prevents indoor doorway sky rays from injecting 100x speckle spikes!)
+            float giRawLuma = dot(giSampleIrr, float3(0.2126, 0.7152, 0.0722));
+            if (giRawLuma > 0.85)
+            {
+                float compLuma = 0.85 + (giRawLuma - 0.85) / (1.0 + (giRawLuma - 0.85) * 0.95);
+                giSampleIrr *= compLuma / giRawLuma;
+            }
+            giSampleIrr = min(giSampleIrr, float3(2.4, 2.4, 2.4));
 
-            // Binder et al. tangent-plane jittered + cascade-dithered SHARC lookup (eliminates discrete cell & cascade boundaries!)
-            float2 sharcJit = (ignBlue2d(px + 11u, py + 23u, frameIdx) - float2(0.5, 0.5)) * max(0.04, hitDist * 0.012);
-            float3 jitteredWorldPos = hitPos + tangent * sharcJit.x + bitangent * sharcJit.y;
-            uint primaryCell = hashCascadedSharcCell(jitteredWorldPos, nGeom, camEye, blueU.y - 0.5);
-            float4 prevCache = gRadianceCache[primaryCell];
-            float3 sharcIrr = (prevCache.w > 0.5) ? lerp(giSampleIrr, prevCache.xyz, 0.68) : giSampleIrr;
-
-            // Spatiotemporal ReSTIR GI Reservoir reuse (`prevViewProj` + `prevSurfaceWorldPos`, Ouyang et al. HPG 2021, M <= 12 cap!)
-            float3 resolvedGiIrr = sharcIrr;
+            // Unbiased equal-weight temporal GI accumulation (zero luma self-weighting lock-in & zero untagged SHARC primary speckle!)
+            float3 resolvedGiIrr = giSampleIrr;
             float nextM = 1.0;
             if ((flags & 1u) == 0u)
             {
@@ -2309,14 +2310,15 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                     if (prevCoord.x >= 0 && prevCoord.y >= 0 && prevCoord.x < int(width) && prevCoord.y < int(height))
                     {
                         float4 prevRes = gReservoirIn[uint(prevCoord.y) * width + uint(prevCoord.x)];
-                        float prevM = min(prevRes.w, 12.0);
+                        float prevM = min(prevRes.w, 20.0);
                         if (prevM > 0.5)
                         {
-                            float wCurr = max(1e-3, dot(sharcIrr, float3(0.2126, 0.7152, 0.0722)));
-                            float wPrev = max(1e-3, dot(prevRes.xyz, float3(0.2126, 0.7152, 0.0722))) * prevM;
-                            float totalW = wCurr + wPrev;
-                            resolvedGiIrr = (prevRes.xyz * wPrev + sharcIrr * wCurr) / max(totalW, 1e-4);
-                            nextM = min(prevM + 1.0, 12.0);
+                            float prevLuma = dot(prevRes.xyz, float3(0.2126, 0.7152, 0.0722));
+                            float maxSpike = max(prevLuma * 3.5 + 0.18, 0.35);
+                            float currLuma = dot(giSampleIrr, float3(0.2126, 0.7152, 0.0722));
+                            float3 clampedSample = (currLuma > maxSpike) ? (giSampleIrr * (maxSpike / currLuma)) : giSampleIrr;
+                            nextM = min(prevM + 1.0, 20.0);
+                            resolvedGiIrr = lerp(prevRes.xyz, clampedSample, 1.0 / nextM);
                         }
                     }
                 }
@@ -2326,18 +2328,24 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
 
             if (((px + frameIdx) & 3u) == 0u && ((py + (frameIdx >> 2u)) & 3u) == 0u)
             {
-                float3 surfaceExitant = min(directHdr + mat.emissiveMetallic.xyz + indirectDiffuse * 0.5, float3(16.0, 16.0, 16.0));
-                float3 nextCache = (prevCache.w > 0.5) ? lerp(prevCache.xyz, surfaceExitant, 0.22) : surfaceExitant;
-                gRadianceCache[primaryCell] = float4(nextCache, 1.0);
+                uint primaryCell = hashCascadedSharcCell(hitPos, nGeom, camEye, 0.0);
+                uint pTagKey = (pcgHash(asuint(floor(hitPos.x * 0.5)) * 73856093u ^ asuint(floor(hitPos.y * 0.5)) * 19349663u ^ asuint(floor(hitPos.z * 0.5)) * 83492791u) & 0x7FFu) + 2u;
+                float4 prevCache = gRadianceCache[primaryCell];
+                float3 surfaceExitant = min(directHdr + mat.emissiveMetallic.xyz + indirectDiffuse * 0.5, float3(4.0, 4.0, 4.0));
+                float3 nextCache = (abs(prevCache.w - float(pTagKey)) < 0.25) ? lerp(prevCache.xyz, surfaceExitant, 0.22) : surfaceExitant;
+                gRadianceCache[primaryCell] = float4(nextCache, float(pTagKey));
             }
 
             // Multi-Bounce Reflections + `ReBLUR` Virtual-Point Specular Reprojection (`Zhdan, RT Gems II Ch. 49`)!
+            // Restricted to genuinely glossy/metallic/coated surfaces (`effSpecRough < 0.28 || metallic > 0.28`)
+            // so matte concrete/wood/plaster never wastes millions of rays or injects 1-SPP reflection speckle!
             float3 indirectSpec = float3(0.0, 0.0, 0.0);
             float effSpecRough = (clearcoat > 0.25) ? min(roughness, clearcoatRough) : roughness;
-            if ((flags & 4u) != 0u && (effSpecRough < 0.68 || metallic > 0.15 || clearcoat > 0.1))
+            if ((flags & 4u) != 0u && (effSpecRough < 0.28 || metallic > 0.28 || clearcoat > 0.12))
             {
+                float2 specBlue = ignBlue2d(px + 37u, py + 53u, frameIdx);
                 float2 rJit = (effSpecRough > 0.055)
-                    ? float2(rand01(rngSeed) - 0.5, rand01(rngSeed) - 0.5) * (effSpecRough * effSpecRough * 0.60)
+                    ? (specBlue - float2(0.5, 0.5)) * (effSpecRough * effSpecRough * 0.45)
                     : float2(0.0, 0.0);
                 float3 hRefl = normalize(nWorld + tangent * rJit.x + bitangent * rJit.y);
                 float3 reflDir = reflect(rayDir, hRefl);
@@ -2347,25 +2355,10 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                     reflRay.Origin = rayOriginBias;
                     reflRay.Direction = reflDir;
                     reflRay.TMin = 0.02;
-                    reflRay.TMax = 120.0;
-                    RayQuery<RAY_FLAG_NONE> rqRefl;
-                    rqRefl.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, reflRay);
-                    while (rqRefl.Proceed())
-                    {
-                        if (rqRefl.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-                        {
-                            if (evalAlphaCutoutPasses(
-                                    rqRefl.CandidateInstanceID(),
-                                    rqRefl.CandidatePrimitiveIndex(),
-                                    rqRefl.CandidateTriangleBarycentrics(),
-                                    texW,
-                                    tilePx
-                                ))
-                            {
-                                rqRefl.CommitNonOpaqueTriangleHit();
-                            }
-                        }
-                    }
+                    reflRay.TMax = lerp(75.0, 24.0, clamp(effSpecRough * 2.5, 0.0, 1.0));
+                    RayQuery<RAY_FLAG_FORCE_OPAQUE> rqRefl;
+                    rqRefl.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x02u, reflRay);
+                    while (rqRefl.Proceed()) {}
 
                     float3 reflLi = float3(0.0, 0.0, 0.0);
                     float specHitDist = 40.0;
@@ -2497,10 +2490,10 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         float heightFalloff = max(0.005, u.fogParams.x);
         float phaseG = clamp(u.fogParams.y, -0.9, 0.9);
         float godRayScale = max(0.0, u.fogParams.z);
-        float marchMax = min(hitDist, 42.0);
-        const uint STEPS = (fogDensity >= 0.010) ? 12u : 5u;
+        float marchMax = min(hitDist, 36.0);
+        const uint STEPS = (fogDensity >= 0.012) ? 4u : 3u;
         float dt = marchMax / float(STEPS);
-        float jitterT = rand01(rngSeed);
+        float jitterT = ignBlue2d(px + 19u, py + 41u, frameIdx).x;
 
         float transmittance = 1.0;
         float3 fogScatter = float3(0.0, 0.0, 0.0);
@@ -2516,13 +2509,21 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 float stepExt = localDensity * dt;
                 float stepTrans = exp(-stepExt);
 
-                float3 sunVisTr = float3(1.0, 1.0, 1.0);
+                float sunVis = 1.0;
                 if ((flags & 8u) != 0u && godRayScale > 0.01 && sunScale > 0.01)
                 {
-                    sunVisTr = traceShadowTransmittance(samplePos, toSun, 120.0, texW, tilePx);
+                    RayDesc fSunRay;
+                    fSunRay.Origin = samplePos;
+                    fSunRay.Direction = toSun;
+                    fSunRay.TMin = 0.05;
+                    fSunRay.TMax = 90.0;
+                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqFSun;
+                    rqFSun.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, fSunRay);
+                    while (rqFSun.Proceed()) {}
+                    sunVis = (rqFSun.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
                 }
-                float3 inScatter = sunColor * sunVisTr * (sunScale * sunPhase * godRayScale)
-                    + float3(0.16, 0.22, 0.34) * (skyIntensity * 0.25);
+                float3 inScatter = sunColor * (sunVis * sunScale * sunPhase * godRayScale)
+                    + float3(0.16, 0.22, 0.34) * (skyIntensity * 0.25 * (0.25 + 0.75 * sunVis));
 
                 uint volLights = min(lightCount, 3u);
                 for (uint vli = 0u; vli < volLights; ++vli)
@@ -2961,7 +2962,9 @@ void csAaaaSvgfAtrousWavelet(
     float centerRough = centerNR.w;
     float centerLuma = dot(centerRad, float3(0.2126, 0.7152, 0.0722));
     float sharpMirrorSuppress = smoothstep(0.032, 0.095, centerRough);
-    float phiL = lerp(1.35, 4.4, centerRough) * max(centerStd, 0.035) + 0.025;
+    // Demodulated irradiance on diffuse walls has zero texture detail to blur, so allow wide,
+    // silky-smooth GI filtering across coplanar surfaces while `wN` + `wZ` protect crisp corners!
+    float phiL = lerp(1.6, 9.0, centerRough) * max(centerStd, 0.08) + lerp(0.04, 0.28, centerRough);
 
     float sumW = 0.0;
     float sumVar = 0.0;
@@ -3134,9 +3137,9 @@ void csAaaaSvgfTemporalAndCinematicPost(
 
             float qIrrLuma = dot(qIrr, float3(0.2126, 0.7152, 0.0722));
             float kSpatial = (dx == 0 && dy == 0) ? (wx * wy) : (wx * wy * sharpMirrorSuppress);
-            float wN = centerHit ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 28.0) : 1.0;
+            float wN = centerHit ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 24.0) : 1.0;
             float wZ = exp(-abs(centerDepth - qDepth) / max(0.07 * centerDepth, 0.04));
-            float lumaPhi = max(0.06, centerLuma * lerp(0.40, 1.25, centerRough) + 0.04);
+            float lumaPhi = max(0.18, centerLuma * lerp(0.55, 2.4, centerRough) + lerp(0.05, 0.26, centerRough));
             float wL = exp(-abs(centerLuma - qIrrLuma) / lumaPhi);
             float w = kSpatial * wN * wZ * wL;
             sumW += w;
