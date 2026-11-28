@@ -2241,12 +2241,44 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                             bounceDirect += bAlbedo * bnSun * sunColor * (sunScale * 0.30);
                         }
                     }
+                    uint bounceLightCap = min(lightCount, 64u);
+                    for (uint bli = 0u; bli < bounceLightCap; ++bli)
+                    {
+                        GpuAaaaPunctualLight blt = gLights[bli];
+                        float3 bToLt = blt.posRange.xyz - bouncePos;
+                        float bRange = max(0.05, blt.posRange.w);
+                        if (dot(bToLt, bToLt) >= bRange * bRange)
+                        {
+                            continue;
+                        }
+                        float3 blDir;
+                        float blDist;
+                        float3 bliRad = evaluateLightAttenuation(blt, bouncePos, blDir, blDist);
+                        float bnDotL = max(0.0, dot(bnWorld, blDir));
+                        if (bnDotL > 0.001)
+                        {
+                            bounceDirect += bAlbedo * (bnDotL * (1.0 / PI)) * bliRad;
+                        }
+                    }
                     giSampleIrr = bounceDirect * giAo;
                 }
                 if (hemiBoost > 0.001)
                 {
-                    float indoorAmbScale = max(skyIntensity, 0.22) * (0.045 + 0.045 * min(hemiBoost, 1.0)) * giAo;
-                    giSampleIrr += float3(0.24, 0.26, 0.30) * indoorAmbScale;
+                    float3 skyBounceTint = lerp(
+                        float3(0.26, 0.28, 0.33),
+                        evalPhysicalSky(
+                            normalize(float3(giDir.x, max(0.25, abs(giDir.y)), giDir.z)),
+                            toSun,
+                            sunColor,
+                            skyIntensity,
+                            weatherMode,
+                            weatherInt,
+                            timeSec
+                        ),
+                        0.35
+                    );
+                    float indoorAmbScale = max(skyIntensity, 0.30) * (0.11 + 0.10 * min(hemiBoost, 1.0)) * giAo;
+                    giSampleIrr += skyBounceTint * indoorAmbScale;
                 }
             }
             else
@@ -2599,8 +2631,8 @@ RWStructuredBuffer<uint> gLumHistogram;
 [[vk::binding(7, 0)]]
 RWStructuredBuffer<float4> gAtrousBuffer;
 
-static const float HIST_MIN_LOG_LUMA = -8.0;
-static const float HIST_RANGE_LOG_LUMA = 20.0;
+static const float HIST_MIN_LOG_LUMA = -10.5;
+static const float HIST_RANGE_LOG_LUMA = 22.5;
 
 groupshared uint sLocalHist[256];
 
@@ -2623,7 +2655,7 @@ void csBuildLuminanceHistogram(
         float3 rad = gs.radianceAndDepth.xyz * unpackGbufferDemodFactor(gs.worldPosAndHit.w);
         float luma = dot(rad, float3(0.2126, 0.7152, 0.0722));
         uint bin = 0u;
-        if (luma > 1e-4)
+        if (luma > 1e-5)
         {
             float normLog = clamp((log2(luma) - HIST_MIN_LOG_LUMA) / HIST_RANGE_LOG_LUMA, 0.0, 1.0);
             bin = min(255u, uint(round(normLog * 254.0)) + 1u);
@@ -2693,18 +2725,18 @@ void csResolveLuminanceHistogram(uint groupIndex : SV_GroupIndex)
 
         float avgLog = (weightAccum > 0.5) ? (weightedLogSum / weightAccum) : -1.0;
         float baseEv = u.cameraRightExposure.w;
-        float rawEv = (avgLog + 1.35) + (baseEv - 0.45);
+        float rawEv = (avgLog + 1.15) + (baseEv - 0.45);
         // Bounded Unreal-style `[minEv, maxEv]` eye-adaptation window around `baseEv`:
-        // adapts up to ~5.5x brighter inside dark buildings over ~1.1 s without washing out shadows,
-        // and adapts crisply back down over ~0.35 s when stepping out into sunlight!
-        float targetEv = clamp(rawEv, baseEv - 2.35, baseEv + 1.35);
+        // adapts up to ~8x brighter inside dark buildings over ~0.9 s without washing out shadows,
+        // and adapts crisply back down over ~0.3 s when stepping out into sunlight!
+        float targetEv = clamp(rawEv, baseEv - 3.45, baseEv + 1.35);
         float4 expState = gExposureState[0];
         float curTime = u.cameraUpTime.w;
         float dt = (expState.z > 0.5 && curTime > expState.y)
             ? clamp(curTime - expState.y, 1.0 / 240.0, 0.10)
             : (1.0 / 60.0);
         float prevEv = (expState.z > 0.5 && (flags & 1u) == 0u) ? expState.x : targetEv;
-        float speed = (targetEv >= prevEv) ? 3.2 : 1.35;
+        float speed = (targetEv >= prevEv) ? 3.5 : 1.65;
         float alphaExp = 1.0 - exp(-speed * dt);
         float nextEv = prevEv + (targetEv - prevEv) * alphaExp;
         gExposureState[0] = float4(nextEv, curTime, 1.0, targetEv);
