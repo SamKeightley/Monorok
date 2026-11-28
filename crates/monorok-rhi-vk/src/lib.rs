@@ -28,6 +28,8 @@ pub use vk_aaaa::{
 #[cfg(target_os = "windows")]
 pub use vk_common::{build_default_pbr_atlas_rgba8, PbrAtlasPacker};
 #[cfg(target_os = "windows")]
+pub use vk_gpu_skin_bc7::VulkanBc7MaterialArray;
+#[cfg(target_os = "windows")]
 pub use vk_modern_raster::{ModernRasterInitDesc, VulkanModernRasterPipeline};
 
 use std::sync::{Arc, Mutex};
@@ -305,6 +307,31 @@ impl Vulkan13Device {
             (guard.dev_fns.free_memory)(guard.device, mem, std::ptr::null());
         }
         Ok(bytes)
+    }
+
+    /// Allocates a persistent `DEVICE_LOCAL` `VK_FORMAT_BC7_UNORM_BLOCK` (`4x` VRAM-compressed)
+    /// `2D_ARRAY` material texture array supporting incremental per-layer streaming (`AST-003`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if Vulkan hardware is disconnected or `BC7` image allocation fails.
+    #[cfg(target_os = "windows")]
+    pub fn create_bc7_material_array(
+        &mut self,
+        base_width: u32,
+        base_height: u32,
+        mip_levels: u32,
+        max_layers: u32,
+    ) -> Result<VulkanBc7MaterialArray, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        VulkanBc7MaterialArray::create(
+            Arc::clone(hw),
+            base_width,
+            base_height,
+            mip_levels,
+            max_layers,
+        )
     }
 
     /// Executes `shaders/gpu_skinning.slang` (`csSkinVertices` + `csDownsampleHiZMip`) on live
@@ -1816,6 +1843,38 @@ mod tests {
                     .validate_bc7_bindless_2d_array(8, 8, &bc7_layers)
                     .unwrap();
                 assert!(bc7_vram > 0);
+                let mut bc7_ring = gpu.create_bc7_material_array(8, 8, 2, 8).unwrap();
+                bc7_ring.upload_layer_mips(0, &bc7_layers[0]).unwrap();
+                bc7_ring.upload_layer_mips(1, &bc7_layers[1]).unwrap();
+                assert_eq!(bc7_ring.uploaded_layers(), 2);
+                assert!(bc7_ring.vram_bytes() > 0);
+
+                // Validate zero-stall inline mesh + BLAS streaming on `VulkanAaaaPipeline` (`0` `vkQueueWaitIdle`!)
+                let streamed_aaaa_tri = GpuRtMeshAsset {
+                    positions: vec![[-0.2, 0.2, -2.2], [0.2, 0.2, -2.2], [0.0, 0.5, -2.2]],
+                    normals: vec![[0.0, 0.0, 1.0]; 3],
+                    uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+                    indices: vec![0, 1, 2],
+                };
+                aaaa_pipe
+                    .append_meshes(&[streamed_aaaa_tri], &[false], &[true])
+                    .unwrap();
+                let _ = aaaa_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &resized_uni,
+                        instances: &aaaa_inst,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: false,
+                    })
+                    .unwrap();
+                assert_eq!(aaaa_pipe.mesh_streams_executed(), 1);
 
                 let skin_slang = shaders_dir.join("gpu_skinning.slang");
                 let skin_spv = compiler
@@ -2093,6 +2152,7 @@ mod tests {
                     })
                     .unwrap();
                 assert_eq!(modern_pipe.gpu_skin_dispatches_executed(), 1);
+                assert_eq!(modern_pipe.mesh_streams_executed(), 1);
                 // Coherent frame 2 culls off-frustum & occluded meshlets via GPU cluster culling + `gHiZMip1`:
                 let _ = modern_pipe
                     .render_frame(&AaaaFrameDesc {

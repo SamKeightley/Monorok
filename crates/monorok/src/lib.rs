@@ -655,6 +655,12 @@ impl EngineContext {
         self.assets.set_fsr_sharpness(sharpness);
     }
 
+    /// Sets the per-frame GPU texture/material streaming upload byte budget (`AST-009`).
+    pub fn set_streaming_upload_budget_bytes(&mut self, bytes_per_frame: usize) {
+        self.assets
+            .set_streaming_upload_budget_bytes(bytes_per_frame);
+    }
+
     /// Spawns a dynamic omnidirectional [`PointLight`] entity consumed by GPU `ReSTIR DI` & volumetrics (`REN-003`, `REN-M04`).
     pub fn spawn_point_light(&mut self, position: Vec3, light: PointLight) -> Entity {
         let entity = self.world.spawn();

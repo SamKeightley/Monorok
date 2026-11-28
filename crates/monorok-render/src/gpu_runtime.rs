@@ -286,6 +286,8 @@ pub struct WindowedPersistentGpuCache {
     skin_bind_cache: BTreeMap<u32, Vec<monorok_rhi::GpuBindSkinVertex>>,
     ui_tex_uploaded_count: usize,
     hires_tex_uploaded_count: usize,
+    bc7_uploaded_count: usize,
+    bc7_array: Option<monorok_rhi_vk::VulkanBc7MaterialArray>,
     instances_scratch: Vec<monorok_rhi_vk::GpuRtMeshInstance>,
     lights_scratch: Vec<monorok_rhi_vk::GpuAaaaPunctualLight>,
     stamps_scratch: Vec<monorok_rhi_vk::GpuPhysicsSurfaceStamp>,
@@ -462,6 +464,8 @@ impl WindowedPersistentGpuCache {
             skin_bind_cache: BTreeMap::new(),
             ui_tex_uploaded_count: 0,
             hires_tex_uploaded_count: 0,
+            bc7_uploaded_count: 0,
+            bc7_array: None,
             instances_scratch: Vec::with_capacity(256),
             lights_scratch: Vec::with_capacity(32),
             stamps_scratch: Vec::with_capacity(32),
@@ -843,51 +847,18 @@ impl WindowedPersistentGpuCache {
                 tex_slot_to_tile.push(packer.add_rgba8_texture(tex.width, tex.height, &tex.rgba8));
             }
 
-            if store.bc7_material_array_enabled() && !store.textures().is_empty() {
-                let bc7_dim = 16u32;
-                let mut layers_mips = Vec::with_capacity(store.textures().len().min(32));
-                for tex in store.textures().iter().take(32) {
-                    let mut base_rgba = vec![255u8; (bc7_dim * bc7_dim * 4) as usize];
-                    let sw = tex.width.max(1);
-                    let sh = tex.height.max(1);
-                    for y in 0..bc7_dim {
-                        for x in 0..bc7_dim {
-                            let sx = (x * sw / bc7_dim).min(sw - 1);
-                            let sy = (y * sh / bc7_dim).min(sh - 1);
-                            let s_off = ((sy * sw + sx) * 4) as usize;
-                            let d_off = ((y * bc7_dim + x) * 4) as usize;
-                            if s_off + 4 <= tex.rgba8.len() {
-                                base_rgba[d_off..d_off + 4]
-                                    .copy_from_slice(&tex.rgba8[s_off..s_off + 4]);
-                            }
-                        }
-                    }
-                    let mut bc7_chain = Vec::new();
-                    if let Ok(mips_rgba) =
-                        monorok_codecs::generate_rgba8_mip_chain(bc7_dim, bc7_dim, &base_rgba)
-                    {
-                        for mip in mips_rgba {
-                            let (mw, mh) = (mip.width, mip.height);
-                            if mw >= 4 && mh >= 4 && mw % 4 == 0 && mh % 4 == 0 {
-                                if let Ok(bc7) =
-                                    monorok_codecs::compress_rgba8_to_bc7_mode6(mw, mh, &mip.rgba)
-                                {
-                                    bc7_chain.push((mw, mh, bc7));
-                                }
-                            }
-                        }
-                    }
-                    if !bc7_chain.is_empty() {
-                        layers_mips.push(bc7_chain);
-                    }
+            if store.bc7_material_array_enabled() {
+                if self.bc7_array.is_none() {
+                    self.bc7_array = vk_gpu.create_bc7_material_array(16, 16, 3, 64).ok();
                 }
-                if !layers_mips.is_empty() {
-                    if let Ok(vram) =
-                        vk_gpu.validate_bc7_bindless_2d_array(bc7_dim, bc7_dim, &layers_mips)
-                    {
-                        self.bc7_array_vram_bytes = vram;
-                    }
+                self.bc7_uploaded_count = 0;
+                if let Some(ref arr) = self.bc7_array {
+                    self.bc7_array_vram_bytes = arr.vram_bytes();
                 }
+            } else {
+                self.bc7_array = None;
+                self.bc7_uploaded_count = 0;
+                self.bc7_array_vram_bytes = 0;
             }
             self.skin_bind_cache.clear();
 
@@ -1087,7 +1058,70 @@ impl WindowedPersistentGpuCache {
             return AaaaFrameOutcome::Unavailable;
         }
 
-        // Stream any newly registered or updated `1024×1024` UI sprite/font sheets inline!
+        // Stream newly registered or updated `1024×1024` UI sprite/font sheets, `512×512` `gHiResPbrArray`
+        // layers, and `BC7_UNORM_BLOCK` bindless material layers within `store.streaming_upload_budget_bytes()`!
+        let frame_stream_budget = store.streaming_upload_budget_bytes();
+        let mut streamed_bytes_this_frame = 0usize;
+
+        if store.bc7_material_array_enabled() {
+            if self.bc7_array.is_none() {
+                self.bc7_array = vk_gpu.create_bc7_material_array(16, 16, 3, 64).ok();
+            }
+            if let Some(ref mut bc7_arr) = self.bc7_array {
+                self.bc7_array_vram_bytes = bc7_arr.vram_bytes();
+                let max_l = bc7_arr.max_layers() as usize;
+                if store.textures().len() < self.bc7_uploaded_count {
+                    self.bc7_uploaded_count = 0;
+                }
+                let end_bc7 = store.textures().len().min(max_l);
+                while self.bc7_uploaded_count < end_bc7 {
+                    if streamed_bytes_this_frame > 0
+                        && streamed_bytes_this_frame + 1_024 > frame_stream_budget
+                    {
+                        break;
+                    }
+                    let slot = self.bc7_uploaded_count;
+                    self.bc7_uploaded_count += 1;
+                    let tex = &store.textures()[slot];
+                    let bc7_dim = 16u32;
+                    let mut base_rgba = vec![255u8; (bc7_dim * bc7_dim * 4) as usize];
+                    let sw = tex.width.max(1);
+                    let sh = tex.height.max(1);
+                    for y in 0..bc7_dim {
+                        for x in 0..bc7_dim {
+                            let sx = (x * sw / bc7_dim).min(sw - 1);
+                            let sy = (y * sh / bc7_dim).min(sh - 1);
+                            let s_off = ((sy * sw + sx) * 4) as usize;
+                            let d_off = ((y * bc7_dim + x) * 4) as usize;
+                            if s_off + 4 <= tex.rgba8.len() {
+                                base_rgba[d_off..d_off + 4]
+                                    .copy_from_slice(&tex.rgba8[s_off..s_off + 4]);
+                            }
+                        }
+                    }
+                    let mut bc7_chain = Vec::with_capacity(3);
+                    if let Ok(mips_rgba) =
+                        monorok_codecs::generate_rgba8_mip_chain(bc7_dim, bc7_dim, &base_rgba)
+                    {
+                        for mip in mips_rgba {
+                            let (mw, mh) = (mip.width, mip.height);
+                            if mw >= 4 && mh >= 4 && mw % 4 == 0 && mh % 4 == 0 {
+                                if let Ok(bc7) =
+                                    monorok_codecs::compress_rgba8_to_bc7_mode6(mw, mh, &mip.rgba)
+                                {
+                                    bc7_chain.push((mw, mh, bc7));
+                                }
+                            }
+                        }
+                    }
+                    if bc7_chain.len() == 3 {
+                        let _ = bc7_arr.upload_layer_mips(slot as u32, &bc7_chain);
+                        streamed_bytes_this_frame += 512;
+                    }
+                }
+            }
+        }
+
         let ui_cap = if want_modern {
             self.modern_pipeline
                 .as_ref()
@@ -1102,13 +1136,15 @@ impl WindowedPersistentGpuCache {
         }
         if store.ui_texture_count() > self.ui_tex_uploaded_count {
             let end = store.ui_texture_count().min(ui_cap);
-            for (slot, tex) in store
-                .ui_textures()
-                .iter()
-                .enumerate()
-                .take(end)
-                .skip(self.ui_tex_uploaded_count)
-            {
+            while self.ui_tex_uploaded_count < end {
+                let slot = self.ui_tex_uploaded_count;
+                let tex = &store.ui_textures()[slot];
+                let est_bytes = tex.rgba8.len();
+                if streamed_bytes_this_frame > 0
+                    && streamed_bytes_this_frame + est_bytes > frame_stream_budget
+                {
+                    break;
+                }
                 if let Some(ref mut pipe) = self.pipeline {
                     let _ = pipe.queue_ui_atlas_tile_update(
                         slot as u32,
@@ -1125,8 +1161,9 @@ impl WindowedPersistentGpuCache {
                         &tex.rgba8,
                     );
                 }
+                streamed_bytes_this_frame += est_bytes;
+                self.ui_tex_uploaded_count += 1;
             }
-            self.ui_tex_uploaded_count = store.ui_texture_count();
         }
         store.drain_dirty_ui_textures_into(&mut self.dirty_ids_scratch);
         for &dirty_ui_slot in &self.dirty_ids_scratch {
@@ -1163,21 +1200,24 @@ impl WindowedPersistentGpuCache {
             }
             if store.hires_3d_texture_count() > self.hires_tex_uploaded_count {
                 let end = store.hires_3d_texture_count().min(hires_cap as usize);
-                for (slot, tex) in store
-                    .hires_3d_textures()
-                    .iter()
-                    .enumerate()
-                    .take(end)
-                    .skip(self.hires_tex_uploaded_count)
-                {
+                while self.hires_tex_uploaded_count < end {
+                    let slot = self.hires_tex_uploaded_count;
+                    let tex = &store.hires_3d_textures()[slot];
+                    let est_bytes = tex.rgba8.len();
+                    if streamed_bytes_this_frame > 0
+                        && streamed_bytes_this_frame + est_bytes > frame_stream_budget
+                    {
+                        break;
+                    }
                     let _ = pipe.queue_hires_3d_layer_update(
                         slot as u32,
                         tex.width,
                         tex.height,
                         &tex.rgba8,
                     );
+                    streamed_bytes_this_frame += est_bytes;
+                    self.hires_tex_uploaded_count += 1;
                 }
-                self.hires_tex_uploaded_count = store.hires_3d_texture_count();
             }
             if store.sky_cubemap_strip(0).is_none() || store.sky_cubemap_strip(1).is_none() {
                 pipe.clear_sky_cubemaps();
