@@ -3126,6 +3126,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn zero_alloc_parallel_islands_clipped_hull_manifold_and_angular_ccd_work() {
         // 1. 4-point clipped GJK/EPA `ConvexHull` manifold keeps a flat convex block level!
         let mut hull_world = PhysicsWorld::new();
