@@ -329,6 +329,20 @@ void shadeOneQuad(
 
         float2 localUv = clamp(localPt / size, float2(0.0, 0.0), float2(1.0, 1.0));
         uint spriteFlags = uint(max(0.0, round(q.cornerBorderPad.y)));
+        if ((spriteFlags & 8u) != 0u)
+        {
+            float2 halfRad = max(size * 0.5, float2(0.5, 0.5));
+            float2 normP = (localPt - halfRad) / halfRad;
+            float rNorm = length(normP);
+            float pxRadius = min(halfRad.x, halfRad.y);
+            float sdCircle = (rNorm - 1.0) * pxRadius;
+            float circleCov = clamp(0.5 - sdCircle, 0.0, 1.0);
+            if (circleCov <= 0.0)
+            {
+                return;
+            }
+            edgeCov *= circleCov;
+        }
         uint uvTurn = (spriteFlags >> 1u) & 3u;
         if (uvTurn == 1u)
         {
@@ -346,7 +360,11 @@ void shadeOneQuad(
         float2 subUv = lerp(q.borderRgba.xy, q.borderRgba.zw, localUv);
         uint tileIdx = uint(max(0.0, round(q.cornerBorderPad.w)));
         float4 texel;
-        if (tileIdx >= UI_HIRES_TILE_OFFSET && hiResTexW >= UI_HIRES_TILE_PX * 2u)
+        if ((spriteFlags & 8u) != 0u && (subUv.x < 0.0 || subUv.x > 1.0 || subUv.y < 0.0 || subUv.y > 1.0))
+        {
+            texel = float4(0.035, 0.042, 0.045, 1.0) * q.fillRgba;
+        }
+        else if (tileIdx >= UI_HIRES_TILE_OFFSET && hiResTexW >= UI_HIRES_TILE_PX * 2u)
         {
             float2 hiUv = resolveSpriteAtlasUv(tileIdx - UI_HIRES_TILE_OFFSET, subUv, hiResTexW, UI_HIRES_TILE_PX);
             texel = gUiHiResAtlas.SampleLevel(gLinearSampler, hiUv, 0.0) * q.fillRgba;

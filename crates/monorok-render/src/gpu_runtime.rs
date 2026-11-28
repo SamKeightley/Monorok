@@ -1380,7 +1380,10 @@ impl WindowedPersistentGpuCache {
                     } else {
                         prev_tr.interpolate(&curr_tr, alpha)
                     };
-                    let (local_c, local_r) = store.mesh_bounding_sphere(r.meshlet_asset_id);
+                    let (local_c, mut local_r) = store.mesh_bounding_sphere(r.meshlet_asset_id);
+                    if store.gpu_skin_stream(r.meshlet_asset_id).is_some() {
+                        local_r += 1.75;
+                    }
                     self.cull_spheres_scratch
                         .push(transform_local_sphere(&interp_tr, local_c, local_r));
                 }
@@ -1531,7 +1534,7 @@ impl WindowedPersistentGpuCache {
                 let _ = sb.build_batches();
                 for s in sb.sorted_sprites() {
                     self.ui_quads_scratch
-                        .push(monorok_2d::GpuUiQuadCmd::textured_sprite_ex(
+                        .push(monorok_2d::GpuUiQuadCmd::textured_sprite_clipped(
                             [s.position.x, s.position.y, s.size.x, s.size.y],
                             [s.uv_min.x, s.uv_min.y, s.uv_max.x, s.uv_max.y],
                             [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
@@ -1539,6 +1542,7 @@ impl WindowedPersistentGpuCache {
                             s.rotation_rad,
                             s.uv_turn,
                             s.additive,
+                            s.circular_clip,
                         ));
                 }
                 sb.clear();
@@ -2605,7 +2609,7 @@ impl Dx12PersistentGpuCache {
             let _ = sb.build_batches();
             for s in sb.sorted_sprites() {
                 self.ui_quads_scratch
-                    .push(monorok_2d::GpuUiQuadCmd::textured_sprite_ex(
+                    .push(monorok_2d::GpuUiQuadCmd::textured_sprite_clipped(
                         [s.position.x, s.position.y, s.size.x, s.size.y],
                         [s.uv_min.x, s.uv_min.y, s.uv_max.x, s.uv_max.y],
                         [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
@@ -2613,6 +2617,7 @@ impl Dx12PersistentGpuCache {
                         s.rotation_rad,
                         s.uv_turn,
                         s.additive,
+                        s.circular_clip,
                     ));
             }
             sb.clear();

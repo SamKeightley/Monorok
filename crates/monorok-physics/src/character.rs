@@ -168,26 +168,44 @@ impl CharacterController {
             }
         }
 
-        // 2. Vertical motion & downward ground probe + moving platform velocity lookup.
-        pos.y += desired_delta.y;
+        // 2. Vertical motion & swept downward ground probe + moving platform velocity lookup.
         let foot_distance = self.half_height + self.radius;
         let mut grounded = stepped_up;
         let mut ground_body = None;
         let mut ground_velocity = Vec3::ZERO;
 
-        if let Some(ground_hit) = world.cast_ray_filtered(
-            pos,
-            Vec3::NEG_Y,
-            foot_distance + self.skin_width + 0.08,
-            filter,
-        ) {
-            if ground_hit.normal.y >= self.max_slope_cos && desired_delta.y <= 0.0 {
-                pos.y = ground_hit.point.y + foot_distance;
-                grounded = true;
-                ground_body = Some(ground_hit.body);
-                if let Some(b) = world.body(ground_hit.body) {
-                    ground_velocity = b.velocity;
+        if desired_delta.y > 1e-5 {
+            if let Some(ceil_hit) =
+                world.cast_shape_filtered(pos, sweep_capsule, Vec3::Y, desired_delta.y, filter)
+            {
+                pos.y += (ceil_hit.distance - self.skin_width).max(0.0);
+            } else {
+                pos.y += desired_delta.y;
+            }
+        } else {
+            let down_step = (-desired_delta.y).max(0.0);
+            let probe_origin = pos + Vec3::Y * 0.25;
+            let probe_dist = 0.25 + down_step + foot_distance + self.skin_width + 0.08;
+            if let Some(ground_hit) =
+                world.cast_ray_filtered(probe_origin, Vec3::NEG_Y, probe_dist, filter)
+            {
+                if ground_hit.normal.y >= self.max_slope_cos {
+                    let candidate_y = ground_hit.point.y + foot_distance;
+                    if pos.y + desired_delta.y <= candidate_y + 0.08 {
+                        pos.y = candidate_y;
+                        grounded = true;
+                        ground_body = Some(ground_hit.body);
+                        if let Some(b) = world.body(ground_hit.body) {
+                            ground_velocity = b.velocity;
+                        }
+                    } else {
+                        pos.y += desired_delta.y;
+                    }
+                } else {
+                    pos.y += desired_delta.y;
                 }
+            } else {
+                pos.y += desired_delta.y;
             }
         }
 

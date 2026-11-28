@@ -177,6 +177,7 @@ pub fn expand_nine_slice_sprites(
         rotation_rad: 0.0,
         uv_turn: 0,
         additive: false,
+        circular_clip: false,
     }; 9];
 
     for row in 0..3 {
@@ -197,6 +198,7 @@ pub fn expand_nine_slice_sprites(
                 rotation_rad: 0.0,
                 uv_turn: 0,
                 additive: false,
+                circular_clip: false,
             };
         }
     }
