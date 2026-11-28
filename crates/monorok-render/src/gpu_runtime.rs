@@ -301,6 +301,7 @@ pub struct WindowedPersistentGpuCache {
     modern_skin_batch_spirv: Option<Vec<u8>>,
     hiz_spirv: Option<Vec<u8>>,
     fsr_spirv: Option<Vec<u8>>,
+    gpu_vfx_spirvs: Option<[Vec<u8>; 3]>,
     xray_particle_spirvs: Option<[Vec<u8>; 7]>,
     msdf_atlas_w: u32,
     msdf_atlas_h: u32,
@@ -325,6 +326,7 @@ pub struct WindowedPersistentGpuCache {
     ui_quads_bytes_scratch: Vec<u8>,
     ui_glyphs_bytes_scratch: Vec<u8>,
     dirty_ids_scratch: Vec<u32>,
+    gpu_vfx_cmds_scratch: Vec<monorok_rhi_vk::GpuVfxEmitterCmd>,
     xray_dispatches_scratch: Vec<monorok_rhi_vk::GpuXrayParticleDispatch>,
     prev_view_proj: Option<monorok_math::Mat4>,
     prev_camera_eye: Option<monorok_math::Vec3>,
@@ -474,6 +476,20 @@ impl WindowedPersistentGpuCache {
             None
         };
 
+        let vfx_path = shaders_dir.join("vfx_particles.slang");
+        let gpu_vfx_spirvs = if vfx_path.is_file() {
+            match (
+                compile_entry(&mut sc, &vfx_path, "csClearGpuVfxBins"),
+                compile_entry(&mut sc, &vfx_path, "csStepAndCollideGpuVfxPool"),
+                compile_entry(&mut sc, &vfx_path, "csCompositeGpuVfxTiled"),
+            ) {
+                (Some(v0), Some(v1), Some(v2)) => Some([v0, v1, v2]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let xray_part_path = shaders_dir.join("xray_particles_gpu.slang");
         let xray_particle_spirvs = if has_rt && xray_part_path.is_file() {
             match (
@@ -494,7 +510,7 @@ impl WindowedPersistentGpuCache {
             None
         };
 
-        let expected_hits = if has_rt { 30 } else { 17 };
+        let expected_hits = if has_rt { 33 } else { 20 };
         if ui_bin_spirv.is_some() && sc.cache_hits().saturating_sub(hits_before) < expected_hits {
             let _ = sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
         }
@@ -523,6 +539,7 @@ impl WindowedPersistentGpuCache {
             modern_skin_batch_spirv,
             hiz_spirv,
             fsr_spirv,
+            gpu_vfx_spirvs,
             xray_particle_spirvs,
             msdf_atlas_w,
             msdf_atlas_h,
@@ -547,6 +564,7 @@ impl WindowedPersistentGpuCache {
             ui_quads_bytes_scratch: Vec::with_capacity(256 * 64),
             ui_glyphs_bytes_scratch: Vec::with_capacity(1024 * 48),
             dirty_ids_scratch: Vec::with_capacity(16),
+            gpu_vfx_cmds_scratch: Vec::new(),
             xray_dispatches_scratch: Vec::new(),
             prev_view_proj: None,
             prev_camera_eye: None,
@@ -639,6 +657,7 @@ impl WindowedPersistentGpuCache {
         self.modern_skin_batch_spirv = fresh.modern_skin_batch_spirv;
         self.hiz_spirv = fresh.hiz_spirv;
         self.fsr_spirv = fresh.fsr_spirv;
+        self.gpu_vfx_spirvs = fresh.gpu_vfx_spirvs;
         self.xray_particle_spirvs = fresh.xray_particle_spirvs;
         self.pipeline = None;
         self.modern_pipeline = None;
@@ -1055,6 +1074,9 @@ impl WindowedPersistentGpuCache {
                         if let Some(ref fsr_spv) = self.fsr_spirv {
                             let _ = mpipe.enable_fsr_upscaler(fsr_spv);
                         }
+                        if let Some([ref v0, ref v1, ref v2]) = self.gpu_vfx_spirvs {
+                            let _ = mpipe.enable_gpu_vfx_pool(v0, v1, v2);
+                        }
                     }
                     self.modern_pipeline = created;
                 }
@@ -1111,6 +1133,9 @@ impl WindowedPersistentGpuCache {
                     }
                     if let Some(ref fsr_spv) = self.fsr_spirv {
                         let _ = pipe.enable_fsr_upscaler(fsr_spv);
+                    }
+                    if let Some([ref v0, ref v1, ref v2]) = self.gpu_vfx_spirvs {
+                        let _ = pipe.enable_gpu_vfx_pool(v0, v1, v2);
                     }
                     if let Some(ref xspv) = self.xray_particle_spirvs {
                         let refs = [
@@ -1183,6 +1208,16 @@ impl WindowedPersistentGpuCache {
                     .as_ref()
                     .is_some_and(monorok_rhi_vk::VulkanAaaaPipeline::has_xray_gpu_particles),
         );
+        let gpu_vfx_ready = if want_modern {
+            self.modern_pipeline
+                .as_ref()
+                .is_some_and(monorok_rhi_vk::VulkanModernRasterPipeline::has_gpu_vfx_pool)
+        } else {
+            self.pipeline
+                .as_ref()
+                .is_some_and(monorok_rhi_vk::VulkanAaaaPipeline::has_gpu_vfx_pool)
+        };
+        store.set_gpu_vfx_engaged(gpu_vfx_ready);
 
         if want_modern && self.modern_pipeline.is_none() {
             return AaaaFrameOutcome::Unavailable;
@@ -1811,10 +1846,33 @@ impl WindowedPersistentGpuCache {
             (qc, gc)
         };
 
+        if gpu_vfx_ready {
+            let (vfx_dt, vfx_limit, vfx_reset) =
+                store.drain_gpu_vfx_emitter_cmds_into(&mut self.gpu_vfx_cmds_scratch);
+            if want_modern {
+                if let Some(ref mut mpipe) = self.modern_pipeline {
+                    mpipe.queue_gpu_vfx_emitters(
+                        &self.gpu_vfx_cmds_scratch,
+                        vfx_dt,
+                        vfx_limit,
+                        vfx_reset,
+                    );
+                }
+            } else if let Some(ref mut pipe) = self.pipeline {
+                pipe.queue_gpu_vfx_emitters(
+                    &self.gpu_vfx_cmds_scratch,
+                    vfx_dt,
+                    vfx_limit,
+                    vfx_reset,
+                );
+            }
+        }
+
         if self.instances_scratch.is_empty()
             && ui_quad_count == 0
             && ui_glyph_count == 0
             && store.overlay_rgba8().is_none()
+            && !(gpu_vfx_ready && store.vfx_emitter_count() > 0)
         {
             return AaaaFrameOutcome::Unavailable;
         }

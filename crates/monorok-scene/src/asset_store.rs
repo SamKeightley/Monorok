@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 
 use monorok_core::{
     ArtStyleMode, CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip,
-    DisplayTonemap, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
+    DisplayTonemap, GpuVfxEmitterCmd, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
     GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, WeatherMode,
+    GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
 };
 use monorok_math::Vec3;
 
@@ -1241,6 +1242,10 @@ struct RuntimeVfxEmitterState {
     particles: Vec<LiveSceneParticle>,
     spawn_accum: f32,
     rng_state: u64,
+    gpu_pool_first: u32,
+    gpu_pool_cap: u32,
+    gpu_spawn_cursor: u32,
+    pending_gpu_spawns: u32,
 }
 
 impl RuntimeVfxEmitterState {
@@ -1326,6 +1331,10 @@ pub struct EngineAssetStore {
     active_terrain: Option<RuntimeTerrainDesc>,
     foliage_layers: Vec<(RuntimeFoliageLayerDesc, Vec<FoliageBladeSeed>)>,
     vfx_emitters: Vec<RuntimeVfxEmitterState>,
+    gpu_vfx_pool_cursor: u32,
+    gpu_vfx_last_dt_sec: f32,
+    gpu_vfx_engaged: bool,
+    gpu_vfx_pool_reset_pending: bool,
     use_gpu_compute_skinning: bool,
     use_bc7_material_array: bool,
     force_modern_raster_tier: bool,
@@ -1396,6 +1405,10 @@ impl Default for EngineAssetStore {
             active_terrain: None,
             foliage_layers: Vec::new(),
             vfx_emitters: Vec::new(),
+            gpu_vfx_pool_cursor: 0,
+            gpu_vfx_last_dt_sec: 0.0,
+            gpu_vfx_engaged: false,
+            gpu_vfx_pool_reset_pending: true,
             use_gpu_compute_skinning: true,
             use_bc7_material_array: true,
             force_modern_raster_tier: false,
@@ -2397,13 +2410,28 @@ impl EngineAssetStore {
         }
     }
 
-    /// Spawns a live 3D GPU-instanced curl-noise VFX emitter (`0` ECS entities) and returns its `emitter_id`.
+    /// Spawns a live 3D GPU-instanced or `65K`-pool GPU-compute curl-noise VFX emitter (`0` ECS entities)
+    /// and returns its `emitter_id`.
     pub fn spawn_vfx_emitter(&mut self, desc: RuntimeVfxEmitterDesc) -> u32 {
-        if !self.meshes.contains_key(&Self::VFX_QUAD_MESH_ID) {
+        if !self.gpu_vfx_engaged && !self.meshes.contains_key(&Self::VFX_QUAD_MESH_ID) {
             self.insert_mesh(Self::VFX_QUAD_MESH_ID, Self::build_vfx_quad_mesh());
         }
         let id = self.vfx_emitters.len() as u32;
-        let cap = desc.max_particles.clamp(1, 2_048) as usize;
+        let gpu_pool_cap = desc.max_particles.clamp(1, GPU_VFX_POOL_CAPACITY);
+        let gpu_pool_first =
+            if self.gpu_vfx_pool_cursor.saturating_add(gpu_pool_cap) <= GPU_VFX_POOL_CAPACITY {
+                let first = self.gpu_vfx_pool_cursor;
+                self.gpu_vfx_pool_cursor += gpu_pool_cap;
+                first
+            } else {
+                self.gpu_vfx_pool_cursor = gpu_pool_cap.min(GPU_VFX_POOL_CAPACITY);
+                0
+            };
+        let cpu_cap = if self.gpu_vfx_engaged {
+            0
+        } else {
+            desc.max_particles.clamp(1, 2_048) as usize
+        };
         let rng_state = if desc.seed == 0 {
             0x9E37_79B9_7F4A_7C15 ^ u64::from(id + 1)
         } else {
@@ -2411,18 +2439,34 @@ impl EngineAssetStore {
         };
         self.vfx_emitters.push(RuntimeVfxEmitterState {
             desc,
-            particles: Vec::with_capacity(cap),
+            particles: Vec::with_capacity(cpu_cap),
             spawn_accum: 0.0,
             rng_state,
+            gpu_pool_first,
+            gpu_pool_cap,
+            gpu_spawn_cursor: 0,
+            pending_gpu_spawns: 0,
         });
         id
     }
 
-    /// Emits an immediate burst of `count` 3D particles from `emitter_id`.
+    /// Emits an immediate burst of `count` 3D particles from `emitter_id` (`O(1)` when persistent GPU VFX is active!).
     pub fn emit_vfx_burst(&mut self, emitter_id: u32, count: usize) -> usize {
+        let gpu_active = self.gpu_vfx_engaged;
         self.vfx_emitters
             .get_mut(emitter_id as usize)
-            .map_or(0, |em| em.emit_burst(count))
+            .map_or(0, |em| {
+                let req = (count as u32).min(em.gpu_pool_cap);
+                em.pending_gpu_spawns = em
+                    .pending_gpu_spawns
+                    .saturating_add(req)
+                    .min(em.gpu_pool_cap);
+                if gpu_active {
+                    req as usize
+                } else {
+                    em.emit_burst(count)
+                }
+            })
     }
 
     /// Updates the world-space emission origin of `emitter_id` (e.g. attached to a moving projectile).
@@ -2437,24 +2481,164 @@ impl EngineAssetStore {
 
     pub fn clear_vfx_emitters(&mut self) {
         self.vfx_emitters.clear();
+        self.gpu_vfx_pool_cursor = 0;
+        self.gpu_vfx_pool_reset_pending = true;
+    }
+
+    /// Marks whether a hardware `65K`-particle `DEVICE_LOCAL` GPU compute VFX pool is active,
+    /// bypassing all per-particle CPU simulation and billboard instance generation (`SHD-004`).
+    pub fn set_gpu_vfx_engaged(&mut self, engaged: bool) {
+        if self.gpu_vfx_engaged != engaged {
+            self.gpu_vfx_engaged = engaged;
+            if engaged {
+                for em in &mut self.vfx_emitters {
+                    if !em.particles.is_empty() {
+                        em.pending_gpu_spawns = em
+                            .pending_gpu_spawns
+                            .saturating_add(em.particles.len() as u32)
+                            .min(em.gpu_pool_cap);
+                        em.particles.clear();
+                    }
+                }
+            } else if !self.vfx_emitters.is_empty()
+                && !self.meshes.contains_key(&Self::VFX_QUAD_MESH_ID)
+            {
+                self.insert_mesh(Self::VFX_QUAD_MESH_ID, Self::build_vfx_quad_mesh());
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn gpu_vfx_engaged(&self) -> bool {
+        self.gpu_vfx_engaged
+    }
+
+    #[must_use]
+    pub fn vfx_emitter_count(&self) -> usize {
+        self.vfx_emitters.len()
     }
 
     #[must_use]
     pub fn active_vfx_particle_count(&self) -> usize {
-        self.vfx_emitters.iter().map(|e| e.particles.len()).sum()
+        if self.gpu_vfx_engaged {
+            self.vfx_emitters
+                .iter()
+                .map(|e| (e.pending_gpu_spawns.max(e.gpu_spawn_cursor)) as usize)
+                .sum()
+        } else {
+            self.vfx_emitters.iter().map(|e| e.particles.len()).sum()
+        }
     }
 
-    /// Steps all active 3D VFX emitters with divergence-free trigonometric curl noise, gravity,
-    /// drag, and floor-bounce physics (`0` heap allocations in steady state, `GEN-008`).
+    /// Drains per-emitter GPU compute commands (`O(emitters)`, `<= 64`) for persistent `65K` VRAM simulation.
+    /// Returns `(dt_sec, active_pool_limit, reset_pool)`.
+    pub fn drain_gpu_vfx_emitter_cmds_into(
+        &mut self,
+        out: &mut Vec<GpuVfxEmitterCmd>,
+    ) -> (f32, u32, bool) {
+        out.clear();
+        let dt = self.gpu_vfx_last_dt_sec;
+        self.gpu_vfx_last_dt_sec = 0.0;
+        let reset = self.gpu_vfx_pool_reset_pending;
+        self.gpu_vfx_pool_reset_pending = false;
+        let mut active_limit = 0u32;
+        let max_mat = self.materials.len().saturating_sub(1);
+
+        for (ei, em) in self
+            .vfx_emitters
+            .iter_mut()
+            .take(MAX_GPU_VFX_EMITTERS)
+            .enumerate()
+        {
+            let cap = em.gpu_pool_cap.max(1);
+            let spawn_cnt = em.pending_gpu_spawns.min(cap);
+            let cursor = em.gpu_spawn_cursor % cap;
+            em.gpu_spawn_cursor = (cursor + spawn_cnt) % cap;
+            em.pending_gpu_spawns = 0;
+            active_limit = active_limit.max(em.gpu_pool_first.saturating_add(cap));
+
+            let mat = self
+                .materials
+                .get((em.desc.material_slot as usize).min(max_mat))
+                .copied()
+                .unwrap_or_default();
+            let dir0 = em.desc.emit_direction.normalize_or_zero();
+            let dir = if dir0 == Vec3::ZERO { Vec3::Y } else { dir0 };
+            let blend_mode = u32::from(
+                mat.particle_blend_mode >= 2
+                    || (mat.emissive[0] + mat.emissive[1] + mat.emissive[2]) > 0.25,
+            );
+            let seed = if em.desc.seed == 0 {
+                0xA53C_9E41u32.wrapping_add((ei as u32) * 0x9E37_79B9)
+            } else {
+                em.desc.seed
+            };
+            out.push(GpuVfxEmitterCmd {
+                origin_spread: [
+                    em.desc.origin.x,
+                    em.desc.origin.y,
+                    em.desc.origin.z,
+                    em.desc.spread_cone_rad.max(0.0),
+                ],
+                dir_speed_min: [dir.x, dir.y, dir.z, em.desc.initial_speed_min],
+                gravity_speed_max: [
+                    em.desc.gravity.x,
+                    em.desc.gravity.y,
+                    em.desc.gravity.z,
+                    em.desc.initial_speed_max,
+                ],
+                physics_params: [
+                    em.desc.drag.max(0.0),
+                    em.desc.curl_strength,
+                    em.desc.curl_frequency.max(0.01),
+                    em.desc.restitution.clamp(0.0, 1.0),
+                ],
+                life_size_floor: [
+                    em.desc.lifetime_sec.max(0.05),
+                    em.desc.start_size.max(0.005),
+                    em.desc.end_size.max(0.002),
+                    em.desc.floor_y.unwrap_or(-1.0e9),
+                ],
+                tint_rgba: [
+                    (mat.base_color[0] + mat.emissive[0]).max(0.02),
+                    (mat.base_color[1] + mat.emissive[1]).max(0.02),
+                    (mat.base_color[2] + mat.emissive[2]).max(0.02),
+                    mat.base_color[3].clamp(0.05, 1.0),
+                ],
+                pool_range: [em.gpu_pool_first, cap, cursor, spawn_cnt],
+                stretch_seed_blend: [
+                    em.desc.velocity_stretch.max(0.0).to_bits(),
+                    seed,
+                    blend_mode,
+                    3,
+                ],
+            });
+        }
+        (dt, active_limit.min(GPU_VFX_POOL_CAPACITY), reset)
+    }
+
+    /// Steps all active 3D VFX emitters (`O(emitters)` with `0` per-particle CPU loops when
+    /// [`Self::gpu_vfx_engaged`] is active; deterministic CPU curl-noise fallback when headless, `GEN-008`).
     pub fn step_vfx_emitters(&mut self, dt_sec: f32) {
         let dt = dt_sec.clamp(0.0, 0.1);
         if dt <= 0.0 {
             return;
         }
+        self.gpu_vfx_last_dt_sec = (self.gpu_vfx_last_dt_sec + dt).min(0.25);
         for em in &mut self.vfx_emitters {
             em.spawn_accum += em.desc.spawn_rate_hz.max(0.0) * dt;
             let to_spawn = em.spawn_accum.floor() as usize;
             em.spawn_accum -= to_spawn as f32;
+            if self.gpu_vfx_engaged {
+                if to_spawn > 0 {
+                    em.pending_gpu_spawns = em
+                        .pending_gpu_spawns
+                        .saturating_add(to_spawn as u32)
+                        .min(em.gpu_pool_cap);
+                }
+                em.particles.clear();
+                continue;
+            }
             if to_spawn > 0 {
                 let _ = em.emit_burst(to_spawn);
             }
@@ -2583,7 +2767,7 @@ impl EngineAssetStore {
             }
         }
 
-        if !self.vfx_emitters.is_empty() && out.len() < max_instances {
+        if !self.gpu_vfx_engaged && !self.vfx_emitters.is_empty() && out.len() < max_instances {
             let view_fwd = if fwd == Vec3::ZERO { Vec3::NEG_Z } else { fwd };
             let cam_right = {
                 let r = view_fwd.cross(Vec3::Y).normalize_or_zero();
@@ -2859,5 +3043,35 @@ mod tests {
         assert!(direct
             .iter()
             .any(|d| d.mesh_asset_id == EngineAssetStore::VFX_QUAD_MESH_ID));
+
+        // Verify 65K GPU VFX pool engagement bypasses CPU per-particle loops & CPU instance expansion!
+        let mut gpu_store = EngineAssetStore::default();
+        gpu_store.set_gpu_vfx_engaged(true);
+        let mut big_desc = RuntimeVfxEmitterDesc::sparks(Vec3::new(0.0, 2.0, -3.0), 1);
+        big_desc.max_particles = 65_536;
+        let big_em = gpu_store.spawn_vfx_emitter(big_desc);
+        assert_eq!(gpu_store.emit_vfx_burst(big_em, 50_000), 50_000);
+        gpu_store.step_vfx_emitters(1.0 / 60.0);
+        direct.clear();
+        gpu_store.emit_terrain_and_foliage_instances(
+            Vec3::new(0.0, 1.5, 2.0),
+            Vec3::NEG_Z,
+            0.032,
+            0.016,
+            512,
+            &mut direct,
+        );
+        assert!(
+            direct.is_empty(),
+            "expected zero CPU DirectGpuInstanceDesc expansion when GPU VFX pool is engaged"
+        );
+        let mut cmds = Vec::new();
+        let (dt_drained, pool_limit, reset_flag) =
+            gpu_store.drain_gpu_vfx_emitter_cmds_into(&mut cmds);
+        assert!(dt_drained > 0.0);
+        assert_eq!(pool_limit, 65_536);
+        assert!(reset_flag);
+        assert_eq!(cmds.len(), 1);
+        assert!(cmds[0].pool_range[3] >= 50_000);
     }
 }

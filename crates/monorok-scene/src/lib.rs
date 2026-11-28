@@ -15,9 +15,10 @@ pub use asset_store::{
     RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment, SurfaceInteractionStamp,
 };
 pub use monorok_core::{
-    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip,
+    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuVfxEmitterCmd,
     GpuXrayParticleCollisionTables, GpuXrayParticleDispatch, GpuXrayParticlePoolClear,
-    GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables,
+    GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, GPU_VFX_POOL_CAPACITY,
+    MAX_GPU_VFX_EMITTERS,
 };
 pub use serialization::{
     decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload,
