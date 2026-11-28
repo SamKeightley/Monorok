@@ -2896,7 +2896,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                                     }
                                 }
                             }
-                            float3 decalLit = decalBase * incidentLight + pMat.emissiveMetallic.xyz;
+                            float3 decalLit = decalBase * incidentLight;
                             if (pMat.roughUvCutoffCoat.x < 0.42)
                             {
                                 // Wet specular glint on glossy decals (fresh blood splatters)!
