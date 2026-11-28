@@ -271,6 +271,7 @@ pub struct WindowedPersistentGpuCache {
     ui_spirv: Option<Vec<u8>>,
     skin_spirv: Option<Vec<u8>>,
     skin_batch_spirv: Option<Vec<u8>>,
+    modern_skin_batch_spirv: Option<Vec<u8>>,
     hiz_spirv: Option<Vec<u8>>,
     msdf_atlas_w: u32,
     msdf_atlas_h: u32,
@@ -401,17 +402,19 @@ impl WindowedPersistentGpuCache {
         };
 
         let skin_path = shaders_dir.join("gpu_skinning.slang");
-        let (skin_spirv, skin_batch_spirv, hiz_spirv) = if skin_path.is_file() {
-            (
-                compile_entry(&mut sc, &skin_path, "csSkinVertices"),
-                compile_entry(&mut sc, &skin_path, "csSkinVerticesBatch"),
-                compile_entry(&mut sc, &skin_path, "csDownsampleHiZMip"),
-            )
-        } else {
-            (None, None, None)
-        };
+        let (skin_spirv, skin_batch_spirv, modern_skin_batch_spirv, hiz_spirv) =
+            if skin_path.is_file() {
+                (
+                    compile_entry(&mut sc, &skin_path, "csSkinVertices"),
+                    compile_entry(&mut sc, &skin_path, "csSkinVerticesBatch"),
+                    compile_entry(&mut sc, &skin_path, "csSkinModernVerticesBatch"),
+                    compile_entry(&mut sc, &skin_path, "csDownsampleHiZMip"),
+                )
+            } else {
+                (None, None, None, None)
+            };
 
-        let expected_hits = if has_rt { 16 } else { 10 };
+        let expected_hits = if has_rt { 17 } else { 11 };
         if ui_bin_spirv.is_some() && sc.cache_hits().saturating_sub(hits_before) < expected_hits {
             let _ = sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
         }
@@ -436,6 +439,7 @@ impl WindowedPersistentGpuCache {
             ui_spirv,
             skin_spirv,
             skin_batch_spirv,
+            modern_skin_batch_spirv,
             hiz_spirv,
             msdf_atlas_w,
             msdf_atlas_h,
@@ -522,6 +526,7 @@ impl WindowedPersistentGpuCache {
         self.ui_spirv = fresh.ui_spirv;
         self.skin_spirv = fresh.skin_spirv;
         self.skin_batch_spirv = fresh.skin_batch_spirv;
+        self.modern_skin_batch_spirv = fresh.modern_skin_batch_spirv;
         self.hiz_spirv = fresh.hiz_spirv;
         self.pipeline = None;
         self.modern_pipeline = None;
@@ -934,9 +939,12 @@ impl WindowedPersistentGpuCache {
                             msdf_atlas_rgba8: &self.msdf_atlas_rgba,
                         })
                         .ok();
-                    if interactive {
-                        if let Some(ref mut mpipe) = created {
+                    if let Some(ref mut mpipe) = created {
+                        if interactive {
                             let _ = mpipe.upload_pbr_tiles_batch(packer.tiles());
+                        }
+                        if let Some(ref msb) = self.modern_skin_batch_spirv {
+                            let _ = mpipe.enable_gpu_skinning(msb);
                         }
                     }
                     self.modern_pipeline = created;
@@ -1240,28 +1248,40 @@ impl WindowedPersistentGpuCache {
                                     self.gpu_skin_dispatches += 1;
                                     refitted_on_gpu = true;
                                 }
-                            } else if let (Some(skin_spv), Some(hiz_spv)) =
-                                (self.skin_spirv.as_deref(), self.hiz_spirv.as_deref())
-                            {
-                                if let Ok((gpu_pos, _)) = vk_gpu.execute_gpu_skinning_and_hiz_pass(
-                                    skin_spv,
-                                    hiz_spv,
-                                    bind_verts,
-                                    &stream.curr_bones,
-                                    &stream.prev_bones,
-                                    &[1.0; 4],
-                                    2,
-                                    2,
-                                ) {
-                                    if let Some(ref mut mpipe) = self.modern_pipeline {
+                            } else if let Some(ref mut mpipe) = self.modern_pipeline {
+                                if mpipe.has_gpu_skinning()
+                                    && mpipe
+                                        .register_mesh_skin_bind(slot as usize, bind_verts)
+                                        .is_ok()
+                                    && mpipe
+                                        .queue_gpu_skin_dispatch(slot as usize, &stream.curr_bones)
+                                        .is_ok()
+                                {
+                                    self.gpu_skin_dispatches += 1;
+                                    refitted_on_gpu = true;
+                                } else if let (Some(skin_spv), Some(hiz_spv)) =
+                                    (self.skin_spirv.as_deref(), self.hiz_spirv.as_deref())
+                                {
+                                    if let Ok((gpu_pos, _)) = vk_gpu
+                                        .execute_gpu_skinning_and_hiz_pass(
+                                            skin_spv,
+                                            hiz_spv,
+                                            bind_verts,
+                                            &stream.curr_bones,
+                                            &stream.prev_bones,
+                                            &[1.0; 4],
+                                            2,
+                                            2,
+                                        )
+                                    {
                                         let _ = mpipe.update_deformable_mesh(
                                             slot as usize,
                                             &gpu_pos,
                                             &m.normals,
                                         );
+                                        self.gpu_skin_dispatches += 1;
+                                        refitted_on_gpu = true;
                                     }
-                                    self.gpu_skin_dispatches += 1;
-                                    refitted_on_gpu = true;
                                 }
                             }
                         }

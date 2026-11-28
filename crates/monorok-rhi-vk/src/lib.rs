@@ -1925,6 +1925,7 @@ mod tests {
                         monorok_shader::ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
+                let prism_pos_clone = deform_prism.positions.clone();
                 let mut modern_pipe = gpu
                     .create_modern_raster_pipeline(&ModernRasterInitDesc {
                         clear_spirv: &mc.bytecode,
@@ -1944,7 +1945,7 @@ mod tests {
                         width: 96,
                         height: 54,
                         meshes: &[floor_mesh, deform_prism],
-                        deformable_flags: &[false, false],
+                        deformable_flags: &[false, true],
                         materials: &[clearcoat_gold],
                         pbr_atlas_w: pbr_w,
                         pbr_atlas_h: pbr_h,
@@ -1980,9 +1981,57 @@ mod tests {
                     .any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20));
                 assert_eq!(modern_pipe.mesh_count(), 2);
                 assert!(modern_pipe.ui_tile_capacity() >= 4);
+
+                // Verify zero-readback `csSkinModernVerticesBatch` inline GPU skinning on `Modern` tier!
+                let mod_skin_spv = compiler
+                    .compile_file(
+                        &skin_slang,
+                        Some(&shaders_dir),
+                        "csSkinModernVerticesBatch",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                modern_pipe
+                    .enable_gpu_skinning(&mod_skin_spv.bytecode)
+                    .unwrap();
+                assert!(modern_pipe.has_gpu_skinning());
+                let prism_bind_verts: Vec<GpuBindSkinVertex> = prism_pos_clone
+                    .iter()
+                    .copied()
+                    .map(|pos| GpuBindSkinVertex {
+                        position: pos,
+                        u: 0.5,
+                        normal: [0.0, 1.0, 0.0],
+                        v: 0.5,
+                        bone_indices: [0, 0, 0, 0],
+                        bone_weights: [1.0, 0.0, 0.0, 0.0],
+                    })
+                    .collect();
+                modern_pipe
+                    .register_mesh_skin_bind(1, &prism_bind_verts)
+                    .unwrap();
+                modern_pipe
+                    .queue_gpu_skin_dispatch(
+                        1,
+                        &[[
+                            [1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                            [0.0, 0.1, 0.0, 1.0],
+                        ]],
+                    )
+                    .unwrap();
+
+                // Append a small occluded triangle beneath `floor_mesh` (`y = 0`) right on the
+                // camera's central view ray to validate temporal Reverse-Z `Hi-Z` GPU occlusion culling (`REN-M01`)!
                 let streamed_tri = GpuRtMeshAsset {
-                    positions: vec![[-1.0, 0.2, -1.0], [1.0, 0.2, -1.0], [0.0, 1.5, -1.0]],
-                    normals: vec![[0.0, 0.0, 1.0]; 3],
+                    positions: vec![
+                        [-0.15, -0.90, -2.4],
+                        [0.15, -0.90, -2.4],
+                        [0.0, -0.75, -2.4],
+                    ],
+                    normals: vec![[0.0, 1.0, 0.0]; 3],
                     uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
                     indices: vec![0, 1, 2],
                 };
@@ -1990,6 +2039,65 @@ mod tests {
                     .append_meshes(&[streamed_tri], &[false])
                     .unwrap();
                 assert_eq!(modern_pipe.mesh_count(), 3);
+
+                let mut mod_inst_hiz = aaaa_inst.to_vec();
+                let id_3x4 = [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ];
+                for inst in &mut mod_inst_hiz {
+                    inst.prev_transform_3x4 = inst.transform_3x4;
+                }
+                mod_inst_hiz.push(GpuRtMeshInstance {
+                    mesh_index: 2,
+                    material_index: 0,
+                    custom_id: 9,
+                    cast_shadows: false,
+                    force_opaque: true,
+                    transform_3x4: id_3x4,
+                    prev_transform_3x4: id_3x4,
+                });
+                let mut coherent_uni = resized_uni;
+                coherent_uni.counts_and_flags[3] &= !GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
+                // Warmup pass executes GPU batch skinning and builds coherent `gHiZMip1`:
+                let _ = modern_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &coherent_uni,
+                        instances: &mod_inst_hiz,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: false,
+                    })
+                    .unwrap();
+                assert_eq!(modern_pipe.gpu_skin_dispatches_executed(), 1);
+                // Coherent frame 2 culls occluded geometry via `gHiZMip1` on the GPU:
+                let _ = modern_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &coherent_uni,
+                        instances: &mod_inst_hiz,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: false,
+                    })
+                    .unwrap();
+                let occ_cnt = modern_pipe.readback_occluded_tris().unwrap();
+                assert!(
+                    occ_cnt >= 1,
+                    "expected temporal Hi-Z to cull occluded triangle"
+                );
                 modern_pipe
                     .queue_ui_atlas_tile_update(0, 4, 4, &[255u8; 64])
                     .unwrap();

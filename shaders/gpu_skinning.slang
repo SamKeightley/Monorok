@@ -268,3 +268,66 @@ void csDualBufferSkinning(uint3 dispatchThreadId : SV_DispatchThreadID)
     float motionLen = length(currWorld - prevWorld);
     gMotionMicrometresOut[vIdx] = uint(round(motionLen * 1000.0));
 }
+
+// ============================================================================
+// Zero-Readback Multi-Mesh Inline `Modern`-Tier GPU Skinning (`csSkinModernVerticesBatch`)
+// ============================================================================
+
+struct GpuModernSkinnedVertex
+{
+    float3 position;
+    float u;
+    float3 normal;
+    float v;
+};
+
+[[vk::binding(0, 0)]] StructuredBuffer<GpuSkinBatchJob> gModernBatchSkinJobs;
+[[vk::binding(1, 0)]] StructuredBuffer<GpuBindSkinVertex> gModernBatchBindVerts;
+[[vk::binding(2, 0)]] StructuredBuffer<column_major float4x4> gModernBatchCurrBones;
+[[vk::binding(3, 0)]] RWStructuredBuffer<GpuModernSkinnedVertex> gModernBatchOutVerts;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csSkinModernVerticesBatch(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID)
+{
+    uint jobIdx = gid.y;
+    GpuSkinBatchJob job0 = gModernBatchSkinJobs[0];
+    if (jobIdx >= job0.jobCount)
+    {
+        return;
+    }
+    GpuSkinBatchJob job = gModernBatchSkinJobs[jobIdx];
+    uint vi = tid.x;
+    if (vi >= job.vertexCount)
+    {
+        return;
+    }
+
+    GpuBindSkinVertex bv = gModernBatchBindVerts[job.firstBindVert + vi];
+    float3 currPos = float3(0.0, 0.0, 0.0);
+    float3 currNrm = float3(0.0, 0.0, 0.0);
+    uint maxBone = max(1u, job.boneCount) - 1u;
+
+    [unroll]
+    for (int lane = 0; lane < 4; ++lane)
+    {
+        float w = bv.boneWeights[lane];
+        if (w > 1e-6)
+        {
+            uint bi = job.firstBone + min(bv.boneIndices[lane], maxBone);
+            float4x4 mCurr = gModernBatchCurrBones[bi];
+            currPos += mul(mCurr, float4(bv.position, 1.0)).xyz * w;
+            currNrm += mul((float3x3)mCurr, bv.normal) * w;
+        }
+    }
+
+    float nLen = length(currNrm);
+    float3 safeNrm = (nLen > 1e-6) ? (currNrm / nLen) : float3(0.0, 1.0, 0.0);
+
+    GpuModernSkinnedVertex outV;
+    outV.position = currPos;
+    outV.u = bv.u;
+    outV.normal = safeNrm;
+    outV.v = bv.v;
+    gModernBatchOutVerts[job.firstPackedVert + vi] = outV;
+}
