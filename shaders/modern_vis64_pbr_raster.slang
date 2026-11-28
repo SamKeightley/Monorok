@@ -45,7 +45,11 @@ struct GpuAaaaFrameUniforms
 struct ModernGpuUniforms
 {
     GpuAaaaFrameUniforms frame;
-    uint4 modernCounts; // x = drawTriCount, y = instanceCount, z = bgraSwizzle, w = atlasMipCount
+    float4 prevCamEyeFov;     // xyz = prevCameraEye, w = prevFovTanHalf
+    float4 prevCamFwdAspect;  // xyz = prevCameraForward, w = prevAspect
+    float4 prevCamRightPad;   // xyz = prevCameraRight, w = 0
+    float4 prevCamUpPad;      // xyz = prevCameraUp, w = 0
+    uint4 modernCounts;       // x = drawTriCount, y = instanceCount | (prevHiZValid << 31), z = bgraSwizzle, w = atlasMipCount
 };
 
 struct GpuModernVertex
@@ -266,6 +270,23 @@ float4 sampleAtlasTileLod(uint tileIdx, float2 uv, float lod)
     return gPbrAtlas.SampleLevel(gLinearSampler, atlasUv, clampedLod);
 }
 
+float2 projectPrevCamToScreenPx(ModernGpuUniforms mu, uint width, uint height, float3 worldPos, out float outCamZ)
+{
+    float3 rel = worldPos - mu.prevCamEyeFov.xyz;
+    float cx = dot(rel, mu.prevCamRightPad.xyz);
+    float cy = dot(rel, mu.prevCamUpPad.xyz);
+    float cz = dot(rel, mu.prevCamFwdAspect.xyz);
+    outCamZ = cz;
+    float invZ = 1.0 / max(cz, NEAR_CLIP_Z);
+    float fovTan = max(mu.prevCamEyeFov.w, 1e-3);
+    float aspect = max(mu.prevCamFwdAspect.w, 1e-3);
+    float ndcX = cx * invZ / (fovTan * aspect);
+    float ndcY = cy * invZ / fovTan;
+    return float2(
+        (ndcX * 0.5 + 0.5) * float(width),
+        (0.5 - ndcY * 0.5) * float(height));
+}
+
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void csClearModernVisBuffers(uint3 dtid : SV_DispatchThreadID)
@@ -274,7 +295,7 @@ void csClearModernVisBuffers(uint3 dtid : SV_DispatchThreadID)
     uint tilesX = (u.countsAndFlags.x + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
     uint tilesY = (u.countsAndFlags.y + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
     uint numTiles = tilesX * tilesY;
-    if (dtid.x <= numTiles)
+    if (dtid.x <= numTiles + 2u)
     {
         gModernTileBins[dtid.x] = 0u;
     }
@@ -310,12 +331,65 @@ void csRasterDepthPrepass(uint3 dtid : SV_DispatchThreadID)
     GpuModernVertex v1 = gVertices[tri.i1];
     GpuModernVertex v2 = gVertices[tri.i2];
 
+    float3 w0 = transformPoint3x4(inst, v0.position);
+    float3 w1 = transformPoint3x4(inst, v1.position);
+    float3 w2 = transformPoint3x4(inst, v2.position);
+
+    // Conservative Temporal Reverse-Z `Hi-Z` Occlusion Culling (`REN-M01`):
+    // Rejects triangles strictly behind all overlapping `2x2` pixels of Frame `N - 1`'s `gHiZMip1`.
+    if ((mu.modernCounts.y & 0x80000000u) != 0u)
+    {
+        float pZ0 = 0.0;
+        float pZ1 = 0.0;
+        float pZ2 = 0.0;
+        float2 pp0 = projectPrevCamToScreenPx(mu, width, height, w0, pZ0);
+        float2 pp1 = projectPrevCamToScreenPx(mu, width, height, w1, pZ1);
+        float2 pp2 = projectPrevCamToScreenPx(mu, width, height, w2, pZ2);
+        if (pZ0 > NEAR_CLIP_Z && pZ1 > NEAR_CLIP_Z && pZ2 > NEAR_CLIP_Z)
+        {
+            float pMinX = floor(min(pp0.x, min(pp1.x, pp2.x)));
+            float pMaxX = ceil(max(pp0.x, max(pp1.x, pp2.x)));
+            float pMinY = floor(min(pp0.y, min(pp1.y, pp2.y)));
+            float pMaxY = ceil(max(pp0.y, max(pp1.y, pp2.y)));
+            if (pMinX >= 0.0 && pMinY >= 0.0 && pMaxX < float(width) && pMaxY < float(height))
+            {
+                uint hizW = max(1u, width >> 1u);
+                uint hizH = max(1u, height >> 1u);
+                uint hx0 = uint(pMinX) >> 1u;
+                uint hx1 = min(uint(pMaxX) >> 1u, hizW - 1u);
+                uint hy0 = uint(pMinY) >> 1u;
+                uint hy1 = min(uint(pMaxY) >> 1u, hizH - 1u);
+                if ((hx1 - hx0 + 1u) * (hy1 - hy0 + 1u) <= 64u)
+                {
+                    float occMinNormInvZ = 1.0;
+                    [loop]
+                    for (uint hy = hy0; hy <= hy1; ++hy)
+                    {
+                        [loop]
+                        for (uint hx = hx0; hx <= hx1; ++hx)
+                        {
+                            occMinNormInvZ = min(occMinNormInvZ, gHiZMip1[hy * hizW + hx]);
+                        }
+                    }
+                    float triClosestZ = min(pZ0, min(pZ1, pZ2));
+                    float triMaxNormInvZ = NEAR_CLIP_Z / max(triClosestZ, NEAR_CLIP_Z);
+                    if (occMinNormInvZ > 0.0 && triMaxNormInvZ + 2e-4 < occMinNormInvZ)
+                    {
+                        uint prevOcc = 0u;
+                        InterlockedAdd(gModernTileBins[numTiles + 1u], 1u, prevOcc);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     ClipCamVert rawV[3];
-    rawV[0].camPos = worldToCameraBasis(u, transformPoint3x4(inst, v0.position));
+    rawV[0].camPos = worldToCameraBasis(u, w0);
     rawV[0].bary = float3(1.0, 0.0, 0.0);
-    rawV[1].camPos = worldToCameraBasis(u, transformPoint3x4(inst, v1.position));
+    rawV[1].camPos = worldToCameraBasis(u, w1);
     rawV[1].bary = float3(0.0, 1.0, 0.0);
-    rawV[2].camPos = worldToCameraBasis(u, transformPoint3x4(inst, v2.position));
+    rawV[2].camPos = worldToCameraBasis(u, w2);
     rawV[2].bary = float3(0.0, 0.0, 1.0);
 
     ClipCamVert clipped[4];
@@ -438,14 +512,22 @@ void csRasterDepthPrepass(uint3 dtid : SV_DispatchThreadID)
 }
 
 groupshared GpuModernProjectedTri sModernTriBatch[MODERN_LDS_BATCH];
+groupshared uint sTileMinDepthBits;
 
 void evaluateProjectedSubTri(
     GpuModernProjectedTri proj,
     float2 p,
+    uint tileMinDepthBits,
     inout uint bestDepthBits,
     inout uint bestTriPlus1,
     inout uint bestBaryPacked)
 {
+    uint triMaxBits = asuint(max(proj.pC_invZAB.z, max(proj.pC_invZAB.w, proj.invZC_baryA_meta.x)));
+    if (triMaxBits < tileMinDepthBits)
+    {
+        return;
+    }
+
     float2 d = p - proj.pC_invZAB.xy;
     float lA = d.x * proj.gradAB.x + d.y * proj.gradAB.y;
     float lB = d.x * proj.gradAB.z + d.y * proj.gradAB.w;
@@ -536,6 +618,7 @@ void csRasterVis64Write(
     uint bestDepthBits = 0u;
     uint bestTriPlus1 = 0u;
     uint bestBaryPacked = 0u;
+    uint tileMinDepthBits = 0u;
 
     [loop]
     for (uint batchBase = 0u; batchBase < binnedCount; batchBase += MODERN_LDS_BATCH)
@@ -546,6 +629,10 @@ void csRasterVis64Write(
             uint subTriId = gModernTileBins[tileListOff + batchBase + groupIndex];
             sModernTriBatch[groupIndex] = gProjectedTris[subTriId];
         }
+        if (groupIndex == 0u)
+        {
+            sTileMinDepthBits = 0xFFFFFFFFu;
+        }
         GroupMemoryBarrierWithGroupSync();
 
         if (activePx)
@@ -553,10 +640,19 @@ void csRasterVis64Write(
             [loop]
             for (uint bi = 0u; bi < batchLen; ++bi)
             {
-                evaluateProjectedSubTri(sModernTriBatch[bi], p, bestDepthBits, bestTriPlus1, bestBaryPacked);
+                evaluateProjectedSubTri(
+                    sModernTriBatch[bi],
+                    p,
+                    tileMinDepthBits,
+                    bestDepthBits,
+                    bestTriPlus1,
+                    bestBaryPacked);
             }
+            uint prevMin = 0u;
+            InterlockedMin(sTileMinDepthBits, bestDepthBits, prevMin);
         }
         GroupMemoryBarrierWithGroupSync();
+        tileMinDepthBits = sTileMinDepthBits;
     }
 
     if (rawCount > MODERN_MAX_TILE_TRIS && activePx)
@@ -567,7 +663,13 @@ void csRasterVis64Write(
         for (uint oi = 0u; oi < ovCount; ++oi)
         {
             uint subTriId = gModernTileBins[overflowBase + oi];
-            evaluateProjectedSubTri(gProjectedTris[subTriId], p, bestDepthBits, bestTriPlus1, bestBaryPacked);
+            evaluateProjectedSubTri(
+                gProjectedTris[subTriId],
+                p,
+                tileMinDepthBits,
+                bestDepthBits,
+                bestTriPlus1,
+                bestBaryPacked);
         }
     }
 
@@ -607,6 +709,29 @@ void csBuildModernHiZMip(uint3 dtid : SV_DispatchThreadID)
     gHiZMip1[dtid.y * dstW + dtid.x] = minInvZ;
 }
 
+uint modernPcgHash(uint v)
+{
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float modernValueNoise2D(float2 p)
+{
+    int2 ip = int2(floor(p));
+    float2 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    uint hx0 = uint(ip.x);
+    uint hx1 = uint(ip.x + 1);
+    uint hy0 = uint(ip.y) * 4099u;
+    uint hy1 = uint(ip.y + 1) * 4099u;
+    float v00 = float(modernPcgHash(hx0 ^ hy0) & 0xFFFFu) / 65535.0;
+    float v10 = float(modernPcgHash(hx1 ^ hy0) & 0xFFFFu) / 65535.0;
+    float v01 = float(modernPcgHash(hx0 ^ hy1) & 0xFFFFu) / 65535.0;
+    float v11 = float(modernPcgHash(hx1 ^ hy1) & 0xFFFFu) / 65535.0;
+    return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
+}
+
 float3 evalProceduralSky(GpuAaaaFrameUniforms u, float3 rayDir)
 {
     float3 toSun = normalize(u.sunDirLux.xyz);
@@ -615,6 +740,18 @@ float3 evalProceduralSky(GpuAaaaFrameUniforms u, float3 rayDir)
     float3 zenith = float3(0.11, 0.24, 0.55) * u.fogParams.w;
     float3 horizon = lerp(float3(0.42, 0.52, 0.68), u.sunColorFogDensity.xyz * 0.55, pow(max(toSun.y * 0.5 + 0.5, 0.0), 1.5)) * u.fogParams.w;
     float3 sky = lerp(horizon, zenith, pow(upAmt, 0.65));
+    sky *= max(u.skyTintCloudsRot.xyz, float3(0.0, 0.0, 0.0));
+    if (u.cloudsColorAlpha.w > 1e-3 && rayDir.y > 0.02)
+    {
+        float ca = cos(u.skyTintCloudsRot.w);
+        float sa = sin(u.skyTintCloudsRot.w);
+        float2 domeUv = rayDir.xz / max(rayDir.y + 0.22, 0.15);
+        float2 rotUv = float2(domeUv.x * ca - domeUv.y * sa, domeUv.x * sa + domeUv.y * ca);
+        float2 cUv = rotUv * 1.65 + u.cloudsOffsetPad.xy * 4.0;
+        float fbm = 0.62 * modernValueNoise2D(cUv) + 0.38 * modernValueNoise2D(cUv * 2.13 + float2(7.3, 3.1));
+        float cloudCov = smoothstep(0.42, 0.82, fbm) * clamp(u.cloudsColorAlpha.w, 0.0, 1.0) * smoothstep(0.02, 0.20, rayDir.y);
+        sky = lerp(sky, u.cloudsColorAlpha.xyz * max(u.fogParams.w, 0.25), cloudCov);
+    }
     sky += u.sunColorFogDensity.xyz * (pow(sunAmt, 384.0) * 6.5 + pow(sunAmt, 16.0) * 0.25) * u.sunDirLux.w;
     return max(sky, float3(0.0, 0.0, 0.0));
 }
@@ -886,6 +1023,28 @@ void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
     ldr *= vig;
 
     float3 srgb = pow(clamp(ldr, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    float ppeGrayAmt = clamp(u.ppeColorBaseGray.w, 0.0, 1.0);
+    if (ppeGrayAmt > 1e-4)
+    {
+        float ppeLuma = dot(srgb, u.ppeColorGrayDualityH.xyz);
+        srgb = lerp(srgb, float3(ppeLuma, ppeLuma, ppeLuma), ppeGrayAmt);
+    }
+    if (u.ppeNoiseBlur.x > 0.001)
+    {
+        float nFps = max(1.0, u.ppeNoiseBlur.z);
+        float nGrain = max(1.0, u.ppeNoiseBlur.y);
+        uint nStep = uint(max(0.0, floor(u.cameraUpTime.w * nFps)));
+        uint gx = uint(floor(float(dtid.x) / nGrain));
+        uint gy = uint(floor(float(dtid.y) / nGrain));
+        uint nSeed = modernPcgHash((gy * 4099u + gx) ^ (nStep * 1597334677u));
+        float nVal = float(nSeed & 0xFFFFu) / 65535.0;
+        srgb = lerp(srgb, float3(nVal, nVal, nVal), clamp(u.ppeNoiseBlur.x * 0.45, 0.0, 0.85));
+    }
+    float3 ppeMul = (dot(u.ppeColorBaseGray.xyz, u.ppeColorBaseGray.xyz) > 1e-5)
+        ? (u.ppeColorBaseGray.xyz * 2.0)
+        : float3(1.0, 1.0, 1.0);
+    srgb = clamp(srgb * ppeMul + u.ppeColorAddDualityV.xyz, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+
     uint r8 = uint(clamp(srgb.r * 255.0 + 0.5, 0.0, 255.0));
     uint g8 = uint(clamp(srgb.g * 255.0 + 0.5, 0.0, 255.0));
     uint b8 = uint(clamp(srgb.b * 255.0 + 0.5, 0.0, 255.0));

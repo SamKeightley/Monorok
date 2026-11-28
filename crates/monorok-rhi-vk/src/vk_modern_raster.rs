@@ -12,7 +12,8 @@ use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, RhiError,
+    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
+    GpuPhysicsSurfaceStamp, RhiError,
 };
 
 use crate::vk_aaaa::{AaaaFrameDesc, FRAMES_IN_FLIGHT};
@@ -73,8 +74,26 @@ fn modern_tile_bins_byte_size(width: u32, height: u32) -> u64 {
 #[derive(Clone, Copy)]
 struct ModernGpuUniforms {
     frame: GpuAaaaFrameUniforms,
+    prev_cam_eye_fov: [f32; 4],
+    prev_cam_fwd_aspect: [f32; 4],
+    prev_cam_right_pad: [f32; 4],
+    prev_cam_up_pad: [f32; 4],
     modern_counts: [u32; 4],
 }
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct GpuModernSkinBatchJob {
+    first_bind_vert: u32,
+    vertex_count: u32,
+    first_bone: u32,
+    bone_count: u32,
+    first_packed_vert: u32,
+    first_deform_vert: u32,
+    job_count: u32,
+    pad0: u32,
+}
+const _: () = assert!(size_of::<GpuModernSkinBatchJob>() == 32);
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -112,6 +131,7 @@ const _: () = assert!(size_of::<GpuModernInstance>() == 96);
 struct ModernMeshSlice {
     first_vertex: u32,
     vertex_count: u32,
+    deformable: bool,
     uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
 }
@@ -125,15 +145,23 @@ struct PersistentUploadBuf {
 
 impl PersistentUploadBuf {
     fn write_bytes(&self, src: &[u8]) {
-        if self.mapped_addr == 0 || src.is_empty() {
+        self.write_at(0, src);
+    }
+
+    fn write_at(&self, byte_offset: usize, src: &[u8]) {
+        if self.mapped_addr == 0 || src.is_empty() || byte_offset >= self.cap_bytes {
             return;
         }
-        let len = src.len().min(self.cap_bytes);
+        let len = src.len().min(self.cap_bytes - byte_offset);
         if len > 0 {
-            // SAFETY: `mapped_addr` points to a persistently mapped `HOST_COHERENT` region of `cap_bytes`
-            // synchronized via `ModernRingSlot::in_flight_timeline`.
+            // SAFETY: `mapped_addr + byte_offset .. + len` lies inside the persistently mapped
+            // `HOST_COHERENT` region of `cap_bytes` synchronized via `ModernRingSlot::in_flight_timeline`.
             unsafe {
-                copy_nonoverlapping(src.as_ptr(), self.mapped_addr as *mut u8, len);
+                copy_nonoverlapping(
+                    src.as_ptr(),
+                    (self.mapped_addr + byte_offset) as *mut u8,
+                    len,
+                );
             }
         }
     }
@@ -145,6 +173,7 @@ struct ModernRingSlot {
     desc_pool: VkDescriptorPool,
     modern_set: VkDescriptorSet,
     ui_set: VkDescriptorSet,
+    skin_set: VkDescriptorSet,
     uni_upload: PersistentUploadBuf,
     tris_upload: PersistentUploadBuf,
     inst_upload: PersistentUploadBuf,
@@ -155,6 +184,8 @@ struct ModernRingSlot {
     ui_g_upload: PersistentUploadBuf,
     overlay_upload: PersistentUploadBuf,
     tile_upload: PersistentUploadBuf,
+    skin_jobs_upload: PersistentUploadBuf,
+    skin_bones_upload: PersistentUploadBuf,
     deform_vtx_upload: Option<PersistentUploadBuf>,
     in_flight_timeline: u64,
 }
@@ -264,6 +295,19 @@ pub struct VulkanModernRasterPipeline {
     shade_pso: CachedComputePso,
     ui_bin_pso: CachedComputePso,
     ui_pso: CachedComputePso,
+    skin_pso: Option<CachedComputePso>,
+    skin_bind_upload: PersistentUploadBuf,
+    skin_bind_cursor: u32,
+    mesh_skin_ranges: std::collections::BTreeMap<usize, (u32, u32)>,
+    queued_skin_jobs: Vec<(usize, Vec<[[f32; 4]; 4]>)>,
+    skin_jobs_scratch: Vec<GpuModernSkinBatchJob>,
+    skin_bones_scratch: Vec<[[f32; 4]; 4]>,
+    gpu_skin_dispatches_executed: u64,
+    prev_cam_eye_fov: [f32; 4],
+    prev_cam_fwd_aspect: [f32; 4],
+    prev_cam_right_pad: [f32; 4],
+    prev_cam_up_pad: [f32; 4],
+    prev_hiz_ready: bool,
     ring_slots: Vec<ModernRingSlot>,
     frames_rendered: u64,
     resizes_executed: u64,
@@ -370,6 +414,7 @@ impl VulkanModernRasterPipeline {
             mesh_slices.push(ModernMeshSlice {
                 first_vertex,
                 vertex_count: v_cnt as u32,
+                deformable: is_def,
                 uvs: mesh.uvs.clone(),
                 indices: mesh.indices.clone(),
             });
@@ -441,7 +486,7 @@ impl VulkanModernRasterPipeline {
         )?;
         let (modern_tile_bins_buf, modern_tile_bins_mem) = guard.create_device_local_buffer(
             modern_tile_bins_size,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             None,
             false,
         )?;
@@ -577,6 +622,11 @@ impl VulkanModernRasterPipeline {
             compile_cached_pso(&guard, desc.ui_bin_spirv, desc.ui_bin_entry, &ui_bindings)?;
         let ui_pso = compile_cached_pso(&guard, desc.ui_spirv, desc.ui_entry, &ui_bindings)?;
 
+        let skin_bind_cap = max_deform_verts.max(if interactive_slack { 32_768 } else { 1_024 })
+            * size_of::<GpuBindSkinVertex>();
+        let skin_bind_upload =
+            create_persistent_upload(&guard, skin_bind_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?;
+
         let tile_stage_cap = (desc.pbr_atlas_tile_px.max(16) as usize)
             * (desc.pbr_atlas_tile_px.max(16) as usize)
             * 8;
@@ -591,7 +641,7 @@ impl VulkanModernRasterPipeline {
             let pool_sizes = [
                 VkDescriptorPoolSize {
                     ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                    descriptor_count: 24,
+                    descriptor_count: 32,
                 },
                 VkDescriptorPoolSize {
                     ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -606,7 +656,7 @@ impl VulkanModernRasterPipeline {
                 s_type: STYPE_DESCRIPTOR_POOL_CREATE_INFO,
                 p_next: null(),
                 flags: 0,
-                max_sets: 2,
+                max_sets: 4,
                 pool_size_count: pool_sizes.len() as u32,
                 p_pool_sizes: pool_sizes.as_ptr(),
             };
@@ -687,6 +737,7 @@ impl VulkanModernRasterPipeline {
                 desc_pool,
                 modern_set,
                 ui_set,
+                skin_set: 0,
                 uni_upload: create_persistent_upload(
                     &guard,
                     size_of::<ModernGpuUniforms>(),
@@ -736,6 +787,16 @@ impl VulkanModernRasterPipeline {
                     &guard,
                     tile_stage_cap,
                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                )?,
+                skin_jobs_upload: create_persistent_upload(
+                    &guard,
+                    64 * size_of::<GpuModernSkinBatchJob>(),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                )?,
+                skin_bones_upload: create_persistent_upload(
+                    &guard,
+                    1_024 * 64,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 )?,
                 deform_vtx_upload,
                 in_flight_timeline: 0,
@@ -808,6 +869,19 @@ impl VulkanModernRasterPipeline {
             shade_pso,
             ui_bin_pso,
             ui_pso,
+            skin_pso: None,
+            skin_bind_upload,
+            skin_bind_cursor: 0,
+            mesh_skin_ranges: std::collections::BTreeMap::new(),
+            queued_skin_jobs: Vec::new(),
+            skin_jobs_scratch: Vec::with_capacity(16),
+            skin_bones_scratch: Vec::with_capacity(256),
+            gpu_skin_dispatches_executed: 0,
+            prev_cam_eye_fov: [0.0; 4],
+            prev_cam_fwd_aspect: [0.0, 0.0, -1.0, 1.0],
+            prev_cam_right_pad: [1.0, 0.0, 0.0, 0.0],
+            prev_cam_up_pad: [0.0, 1.0, 0.0, 0.0],
+            prev_hiz_ready: false,
             ring_slots,
             frames_rendered: 0,
             resizes_executed: 0,
@@ -1247,6 +1321,7 @@ impl VulkanModernRasterPipeline {
             new_slices.push(ModernMeshSlice {
                 first_vertex,
                 vertex_count: v_cnt as u32,
+                deformable: deformable_flags.get(mi).copied().unwrap_or(false),
                 uvs: mesh.uvs.clone(),
                 indices: mesh.indices.clone(),
             });
@@ -1370,6 +1445,235 @@ impl VulkanModernRasterPipeline {
         Ok(())
     }
 
+    /// Compiles and attaches `csSkinModernVerticesBatch` (`shaders/gpu_skinning.slang`) for
+    /// zero-readback inline GPU skeletal skinning directly into `verts_buf` (`ANIM-003`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if SPIR-V compilation or descriptor allocation fails.
+    pub fn enable_gpu_skinning(&mut self, modern_skin_spirv: &[u8]) -> Result<(), RhiError> {
+        if self.skin_pso.is_some() {
+            return Ok(());
+        }
+        let skin_bindings = [
+            sbo_binding(0),
+            sbo_binding(1),
+            sbo_binding(2),
+            sbo_binding(3),
+        ];
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let pso = compile_cached_pso(
+            &guard,
+            modern_skin_spirv,
+            "csSkinModernVerticesBatch",
+            &skin_bindings,
+        )?;
+        for slot in &mut self.ring_slots {
+            let mut set: VkDescriptorSet = 0;
+            let ds_ai = VkDescriptorSetAllocateInfo {
+                s_type: STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                p_next: null(),
+                descriptor_pool: slot.desc_pool,
+                descriptor_set_count: 1,
+                p_set_layouts: addr_of!(pso.dsl),
+            };
+            // SAFETY: Allocates `skin_set` from `slot.desc_pool` (`max_sets = 4`) and binds the 4 SBOs.
+            unsafe {
+                if (guard.dev_fns.allocate_descriptor_sets)(
+                    guard.device,
+                    addr_of!(ds_ai),
+                    addr_of_mut!(set),
+                ) != VK_SUCCESS
+                {
+                    return Err(RhiError::BackendInitFailed);
+                }
+                let bufs = [
+                    VkDescriptorBufferInfo {
+                        buffer: slot.skin_jobs_upload.buf,
+                        offset: 0,
+                        range: slot.skin_jobs_upload.cap_bytes as u64,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: self.skin_bind_upload.buf,
+                        offset: 0,
+                        range: self.skin_bind_upload.cap_bytes as u64,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: slot.skin_bones_upload.buf,
+                        offset: 0,
+                        range: slot.skin_bones_upload.cap_bytes as u64,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: self.verts_buf,
+                        offset: 0,
+                        range: self.verts_size,
+                    },
+                ];
+                let mut writes = Vec::with_capacity(4);
+                for (bi, b_info) in bufs.iter().enumerate() {
+                    writes.push(VkWriteDescriptorSet {
+                        s_type: STYPE_WRITE_DESCRIPTOR_SET,
+                        p_next: null(),
+                        dst_set: set,
+                        dst_binding: bi as u32,
+                        dst_array_element: 0,
+                        descriptor_count: 1,
+                        descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        p_image_info: null(),
+                        p_buffer_info: addr_of!(*b_info),
+                        p_texel_buffer_view: null(),
+                    });
+                }
+                (guard.dev_fns.update_descriptor_sets)(
+                    guard.device,
+                    writes.len() as u32,
+                    writes.as_ptr(),
+                    0,
+                    null(),
+                );
+            }
+            slot.skin_set = set;
+        }
+        drop(guard);
+        self.skin_pso = Some(pso);
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn has_gpu_skinning(&self) -> bool {
+        self.skin_pso.is_some()
+    }
+
+    #[must_use]
+    pub const fn gpu_skin_dispatches_executed(&self) -> u64 {
+        self.gpu_skin_dispatches_executed
+    }
+
+    /// Uploads static bind-pose vertices + bone weights for deformable `mesh_index` once into
+    /// persistent GPU memory (`ANIM-003`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if `mesh_index` is invalid, static, or `skin_bind_upload` is full.
+    pub fn register_mesh_skin_bind(
+        &mut self,
+        mesh_index: usize,
+        bind_verts: &[GpuBindSkinVertex],
+    ) -> Result<(), RhiError> {
+        if self.mesh_skin_ranges.contains_key(&mesh_index) {
+            return Ok(());
+        }
+        let Some(slice) = self.mesh_slices.get(mesh_index) else {
+            return Err(RhiError::InvalidDescriptorSlot);
+        };
+        if !slice.deformable || bind_verts.len() != slice.vertex_count as usize {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        let byte_off = (self.skin_bind_cursor as usize) * size_of::<GpuBindSkinVertex>();
+        let bytes = as_pod_bytes(bind_verts);
+        if byte_off + bytes.len() > self.skin_bind_upload.cap_bytes {
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+        self.skin_bind_upload.write_at(byte_off, bytes);
+        let first_bv = self.skin_bind_cursor;
+        self.skin_bind_cursor += bind_verts.len() as u32;
+        self.mesh_skin_ranges
+            .insert(mesh_index, (first_bv, bind_verts.len() as u32));
+        Ok(())
+    }
+
+    /// Queues a zero-readback inline GPU skinning dispatch for `mesh_index` to run before Pass 0
+    /// inside the next [`Self::render_frame`] command buffer (`ANIM-003`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if `mesh_index` is unregistered or `curr_bones` is empty.
+    pub fn queue_gpu_skin_dispatch(
+        &mut self,
+        mesh_index: usize,
+        curr_bones: &[[[f32; 4]; 4]],
+    ) -> Result<(), RhiError> {
+        if !self.has_gpu_skinning()
+            || !self.mesh_skin_ranges.contains_key(&mesh_index)
+            || curr_bones.is_empty()
+        {
+            return Err(RhiError::InvalidDescriptorSlot);
+        }
+        if let Some(existing) = self
+            .queued_skin_jobs
+            .iter_mut()
+            .find(|(idx, _)| *idx == mesh_index)
+        {
+            existing.1.clear();
+            existing.1.extend_from_slice(curr_bones);
+        } else {
+            self.queued_skin_jobs
+                .push((mesh_index, curr_bones.to_vec()));
+        }
+        Ok(())
+    }
+
+    /// Reads back the number of triangles conservatively rejected by temporal `Hi-Z` occlusion
+    /// culling during the most recent frame (`REN-M01`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if staging allocation or synchronization fails.
+    pub fn readback_occluded_tris(&self) -> Result<u32, RhiError> {
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let num_tiles = u64::from(self.width.div_ceil(16)) * u64::from(self.height.div_ceil(16));
+        let counter_off = (num_tiles + 1) * 4;
+        let (stage_b, stage_m) =
+            guard.create_host_buffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
+        // SAFETY: Copies the 4-byte `gModernTileBins[numTiles + 1]` counter to host staging and reads it.
+        unsafe {
+            let _ = (guard.dev_fns.device_wait_idle)(guard.device);
+            let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+            let begin = VkCommandBufferBeginInfo {
+                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+            let c0 = VkBufferCopy {
+                src_offset: counter_off,
+                dst_offset: 0,
+                size: 4,
+            };
+            (guard.dev_fns.cmd_copy_buffer)(
+                guard.command_buffer,
+                self.modern_tile_bins_buf,
+                stage_b,
+                1,
+                addr_of!(c0),
+            );
+            let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+            let submit = VkSubmitInfo {
+                s_type: STYPE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: addr_of!(guard.command_buffer),
+                signal_semaphore_count: 0,
+                p_signal_semaphores: null(),
+            };
+            let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+            let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+
+            let mut val = 0u32;
+            let mut ptr: *mut c_void = null_mut();
+            if (guard.dev_fns.map_memory)(guard.device, stage_m, 0, 4, 0, addr_of_mut!(ptr))
+                == VK_SUCCESS
+                && !ptr.is_null()
+            {
+                val = *ptr.cast::<u32>();
+                (guard.dev_fns.unmap_memory)(guard.device, stage_m);
+            }
+            (guard.dev_fns.destroy_buffer)(guard.device, stage_b, null());
+            (guard.dev_fns.free_memory)(guard.device, stage_m, null());
+            Ok(val)
+        }
+    }
+
     /// Resizes resolution-dependent `Visibility64`, `Depth`, `Hi-Z`, `UI Bins`, and `Final RGBA`
     /// VRAM buffers in-place without rebuilding meshes, atlases, or compute PSOs.
     ///
@@ -1421,7 +1725,7 @@ impl VulkanModernRasterPipeline {
             guard.create_device_local_buffer(self.hiz_size, dev_rw, None, false)?;
         (self.modern_tile_bins_buf, self.modern_tile_bins_mem) = guard.create_device_local_buffer(
             self.modern_tile_bins_size,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             None,
             false,
         )?;
@@ -1440,6 +1744,7 @@ impl VulkanModernRasterPipeline {
         )?;
         self.width = new_width;
         self.height = new_height;
+        self.prev_hiz_ready = false;
         self.resizes_executed += 1;
         drop(guard);
         self.write_all_ring_descriptors()
@@ -1581,10 +1886,15 @@ impl VulkanModernRasterPipeline {
             .min(MAX_MODERN_DRAW_TRIS);
         self.gpu_instances_scratch.clear();
         self.draw_tris_scratch.clear();
+        let mut any_dynamic_moved =
+            !self.pending_deform_updates.is_empty() || !self.queued_skin_jobs.is_empty();
         for inst in frame.instances.iter().take(MAX_MODERN_INSTANCES) {
             let Some(slice) = self.mesh_slices.get(inst.mesh_index as usize) else {
                 continue;
             };
+            if inst.transform_3x4 != inst.prev_transform_3x4 {
+                any_dynamic_moved = true;
+            }
             let inst_idx = self.gpu_instances_scratch.len() as u32;
             let n_rows = inverse_transpose_3x3_rows(inst.transform_3x4);
             self.gpu_instances_scratch.push(GpuModernInstance {
@@ -1708,17 +2018,75 @@ impl VulkanModernRasterPipeline {
             (frame_uni.counts_and_flags[3] & 0xFFFF) | ((self.atlas_tile_px & 0x7FFF) << 16);
 
         let draw_tri_count = self.draw_tris_scratch.len() as u32;
+        let dx = frame_uni.camera_eye_fov[0] - self.prev_cam_eye_fov[0];
+        let dy = frame_uni.camera_eye_fov[1] - self.prev_cam_eye_fov[1];
+        let dz = frame_uni.camera_eye_fov[2] - self.prev_cam_eye_fov[2];
+        let cam_same_eye = (dx * dx + dy * dy + dz * dz) <= 1e-6;
+        let prev_hiz_coherent = self.prev_hiz_ready
+            && !any_dynamic_moved
+            && cam_same_eye
+            && (frame_uni.counts_and_flags[3] & GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET) == 0;
+        let packed_inst_and_hiz = (self.gpu_instances_scratch.len() as u32 & 0x7FFF_FFFF)
+            | if prev_hiz_coherent { 0x8000_0000 } else { 0 };
         let modern_uni = ModernGpuUniforms {
             frame: frame_uni,
+            prev_cam_eye_fov: self.prev_cam_eye_fov,
+            prev_cam_fwd_aspect: self.prev_cam_fwd_aspect,
+            prev_cam_right_pad: self.prev_cam_right_pad,
+            prev_cam_up_pad: self.prev_cam_up_pad,
             modern_counts: [
                 draw_tri_count,
-                self.gpu_instances_scratch.len() as u32,
+                packed_inst_and_hiz,
                 u32::from(swapchain_is_bgra && acquired_idx.is_some()),
                 self.atlas_mip_levels,
             ],
         };
 
+        self.skin_jobs_scratch.clear();
+        self.skin_bones_scratch.clear();
+        let mut max_skin_verts = 0u32;
+        if self.skin_pso.is_some() && !self.queued_skin_jobs.is_empty() {
+            let max_jobs = 64usize;
+            let max_bones = 1_024usize;
+            for (mesh_idx, bones) in std::mem::take(&mut self.queued_skin_jobs) {
+                if self.skin_jobs_scratch.len() >= max_jobs
+                    || self.skin_bones_scratch.len() + bones.len() > max_bones
+                {
+                    break;
+                }
+                if let (Some(&(first_bv, v_cnt)), Some(slice)) = (
+                    self.mesh_skin_ranges.get(&mesh_idx),
+                    self.mesh_slices.get(mesh_idx),
+                ) {
+                    let first_bone = self.skin_bones_scratch.len() as u32;
+                    self.skin_bones_scratch.extend_from_slice(&bones);
+                    max_skin_verts = max_skin_verts.max(v_cnt);
+                    self.skin_jobs_scratch.push(GpuModernSkinBatchJob {
+                        first_bind_vert: first_bv,
+                        vertex_count: v_cnt,
+                        first_bone,
+                        bone_count: bones.len() as u32,
+                        first_packed_vert: slice.first_vertex,
+                        first_deform_vert: 0,
+                        job_count: 0,
+                        pad0: 0,
+                    });
+                }
+            }
+            let jc = self.skin_jobs_scratch.len() as u32;
+            for j in &mut self.skin_jobs_scratch {
+                j.job_count = jc;
+            }
+        }
+
         let slot = &mut self.ring_slots[slot_idx];
+        if !self.skin_jobs_scratch.is_empty() {
+            slot.skin_jobs_upload
+                .write_bytes(as_pod_bytes(&self.skin_jobs_scratch));
+            slot.skin_bones_upload
+                .write_bytes(as_pod_bytes(&self.skin_bones_scratch));
+            self.gpu_skin_dispatches_executed += self.skin_jobs_scratch.len() as u64;
+        }
         slot.uni_upload.write_bytes(as_pod_bytes(&[modern_uni]));
         slot.tris_upload
             .write_bytes(as_pod_bytes(&self.draw_tris_scratch));
@@ -1847,11 +2215,49 @@ impl VulkanModernRasterPipeline {
                 dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
             };
 
+            if !self.skin_jobs_scratch.is_empty() && max_skin_verts > 0 && slot.skin_set != 0 {
+                if let Some(ref skin_pso) = self.skin_pso {
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        skin_pso.pipeline,
+                    );
+                    (guard.dev_fns.cmd_bind_descriptor_sets)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        skin_pso.pipe_layout,
+                        0,
+                        1,
+                        addr_of!(slot.skin_set),
+                        0,
+                        null(),
+                    );
+                    (guard.dev_fns.cmd_dispatch)(
+                        slot.cmd_buf,
+                        max_skin_verts.div_ceil(64),
+                        self.skin_jobs_scratch.len() as u32,
+                        1,
+                    );
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(rw_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+                }
+            }
+
             let tiles_x = self.width.div_ceil(16);
             let tiles_y = self.height.div_ceil(16);
             let num_tiles = tiles_x * tiles_y;
 
-            // Pass 0: Clear `16x16` per-tile triangle bin counters (`O(tiles)`)
+            // Pass 0: Clear `16x16` per-tile triangle bin & `Hi-Z` occlusion counters (`O(tiles)`)
             (guard.dev_fns.cmd_bind_pipeline)(
                 slot.cmd_buf,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1867,7 +2273,7 @@ impl VulkanModernRasterPipeline {
                 0,
                 null(),
             );
-            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, (num_tiles + 1).div_ceil(256), 1, 1);
+            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, (num_tiles + 3).div_ceil(256), 1, 1);
 
             (guard.dev_fns.cmd_pipeline_barrier)(
                 slot.cmd_buf,
@@ -2256,6 +2662,21 @@ impl VulkanModernRasterPipeline {
         };
         drop(guard);
 
+        self.prev_cam_eye_fov = frame_uni.camera_eye_fov;
+        self.prev_cam_fwd_aspect = frame_uni.camera_forward_aspect;
+        self.prev_cam_right_pad = [
+            frame_uni.camera_right_exposure[0],
+            frame_uni.camera_right_exposure[1],
+            frame_uni.camera_right_exposure[2],
+            0.0,
+        ];
+        self.prev_cam_up_pad = [
+            frame_uni.camera_up_time[0],
+            frame_uni.camera_up_time[1],
+            frame_uni.camera_up_time[2],
+            0.0,
+        ];
+        self.prev_hiz_ready = draw_tri_count > 0;
         self.frames_rendered += 1;
         Ok(maybe_rgba)
     }
@@ -2282,6 +2703,8 @@ impl Drop for VulkanModernRasterPipeline {
                     Some(&slot.ui_g_upload),
                     Some(&slot.overlay_upload),
                     Some(&slot.tile_upload),
+                    Some(&slot.skin_jobs_upload),
+                    Some(&slot.skin_bones_upload),
                     slot.deform_vtx_upload.as_ref(),
                 ]
                 .into_iter()
@@ -2300,11 +2723,28 @@ impl Drop for VulkanModernRasterPipeline {
                     (guard.dev_fns.destroy_command_pool)(guard.device, slot.cmd_pool, null());
                 }
             }
-            if self.mats_upload.mapped_addr != 0 {
-                (guard.dev_fns.unmap_memory)(guard.device, self.mats_upload.mem);
+            for up in [&self.mats_upload, &self.skin_bind_upload] {
+                if up.mapped_addr != 0 {
+                    (guard.dev_fns.unmap_memory)(guard.device, up.mem);
+                }
+                (guard.dev_fns.destroy_buffer)(guard.device, up.buf, null());
+                (guard.dev_fns.free_memory)(guard.device, up.mem, null());
             }
-            (guard.dev_fns.destroy_buffer)(guard.device, self.mats_upload.buf, null());
-            (guard.dev_fns.free_memory)(guard.device, self.mats_upload.mem, null());
+
+            if let Some(ref sp) = self.skin_pso {
+                if sp.pipeline != 0 {
+                    (guard.dev_fns.destroy_pipeline)(guard.device, sp.pipeline, null());
+                }
+                if sp.pipe_layout != 0 {
+                    (guard.dev_fns.destroy_pipeline_layout)(guard.device, sp.pipe_layout, null());
+                }
+                if sp.dsl != 0 {
+                    (guard.dev_fns.destroy_descriptor_set_layout)(guard.device, sp.dsl, null());
+                }
+                if sp.shader_mod != 0 {
+                    (guard.dev_fns.destroy_shader_module)(guard.device, sp.shader_mod, null());
+                }
+            }
 
             for pso in [
                 &self.clear_pso,
