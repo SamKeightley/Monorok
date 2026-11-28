@@ -293,6 +293,7 @@ pub struct WindowedPersistentGpuCache {
     modern_vis64_spirv: Option<Vec<u8>>,
     modern_hiz_spirv: Option<Vec<u8>>,
     modern_shade_spirv: Option<Vec<u8>>,
+    modern_two_phase_spirvs: Option<[Vec<u8>; 5]>,
     ui_bin_spirv: Option<Vec<u8>>,
     ui_spirv: Option<Vec<u8>>,
     skin_spirv: Option<Vec<u8>>,
@@ -429,16 +430,28 @@ impl WindowedPersistentGpuCache {
             modern_vis64_spirv,
             modern_hiz_spirv,
             modern_shade_spirv,
+            modern_two_phase_spirvs,
         ) = if mod_path.is_file() {
+            let tp = match (
+                compile_entry(&mut sc, &mod_path, "csClassifyMeshletsPhase1"),
+                compile_entry(&mut sc, &mod_path, "csBinCompactedPhase1"),
+                compile_entry(&mut sc, &mod_path, "csClearPhase2TileBins"),
+                compile_entry(&mut sc, &mod_path, "csRetestAndBinPhase2"),
+                compile_entry(&mut sc, &mod_path, "csRasterVis64MergePhase2"),
+            ) {
+                (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4)) => Some([s0, s1, s2, s3, s4]),
+                _ => None,
+            };
             (
                 compile_entry(&mut sc, &mod_path, "csClearModernVisBuffers"),
                 compile_entry(&mut sc, &mod_path, "csRasterDepthPrepass"),
                 compile_entry(&mut sc, &mod_path, "csRasterVis64Write"),
                 compile_entry(&mut sc, &mod_path, "csBuildModernHiZMip"),
                 compile_entry(&mut sc, &mod_path, "csShadeModernVis64PbrAndPost"),
+                tp,
             )
         } else {
-            (None, None, None, None, None)
+            (None, None, None, None, None, None)
         };
 
         let skin_path = shaders_dir.join("gpu_skinning.slang");
@@ -481,7 +494,7 @@ impl WindowedPersistentGpuCache {
             None
         };
 
-        let expected_hits = if has_rt { 25 } else { 12 };
+        let expected_hits = if has_rt { 30 } else { 17 };
         if ui_bin_spirv.is_some() && sc.cache_hits().saturating_sub(hits_before) < expected_hits {
             let _ = sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
         }
@@ -502,6 +515,7 @@ impl WindowedPersistentGpuCache {
             modern_vis64_spirv,
             modern_hiz_spirv,
             modern_shade_spirv,
+            modern_two_phase_spirvs,
             ui_bin_spirv,
             ui_spirv,
             skin_spirv,
@@ -617,6 +631,7 @@ impl WindowedPersistentGpuCache {
         self.modern_vis64_spirv = fresh.modern_vis64_spirv;
         self.modern_hiz_spirv = fresh.modern_hiz_spirv;
         self.modern_shade_spirv = fresh.modern_shade_spirv;
+        self.modern_two_phase_spirvs = fresh.modern_two_phase_spirvs;
         self.ui_bin_spirv = fresh.ui_bin_spirv;
         self.ui_spirv = fresh.ui_spirv;
         self.skin_spirv = fresh.skin_spirv;
@@ -1028,6 +1043,11 @@ impl WindowedPersistentGpuCache {
                     if let Some(ref mut mpipe) = created {
                         if interactive {
                             let _ = mpipe.upload_pbr_tiles_batch(packer.tiles());
+                        }
+                        if let Some(ref tp) = self.modern_two_phase_spirvs {
+                            let _ = mpipe.enable_two_phase_indirect_culling(
+                                &tp[0], &tp[1], &tp[2], &tp[3], &tp[4],
+                            );
                         }
                         if let Some(ref msb) = self.modern_skin_batch_spirv {
                             let _ = mpipe.enable_gpu_skinning(msb);

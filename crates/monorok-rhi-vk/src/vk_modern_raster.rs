@@ -37,16 +37,18 @@ use crate::vk_hal::imp::{
     STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
     STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_BARRIER, STYPE_PRESENT_INFO_KHR,
     STYPE_QUERY_POOL_CREATE_INFO, STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO,
-    STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT,
-    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
-    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST, VK_IMAGE_ASPECT_COLOR_BIT,
-    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED,
-    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, STYPE_WRITE_DESCRIPTOR_SET,
+    VK_ACCESS_INDIRECT_COMMAND_READ_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+    VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    VK_COMMAND_BUFFER_LEVEL_PRIMARY, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+    VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST,
+    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_BIND_POINT_COMPUTE,
+    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_QUERY_TYPE_TIMESTAMP, VK_SHADER_STAGE_COMPUTE_BIT,
     VK_SUCCESS,
 };
@@ -60,7 +62,8 @@ const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x0000_0800;
 const VK_SUBOPTIMAL_KHR: i32 = 1_000_001_003;
 
 const MAX_MODERN_INSTANCES: usize = 8_192;
-const MAX_MODERN_MESHLET_JOBS: usize = 65_536;
+const MAX_MODERN_MESHLET_JOBS: usize = 65_535;
+const MODERN_INDIRECT_QUEUE_WORDS: u64 = 16 + 2 * 65_536;
 const MAX_MODERN_PROJ_TRIS: u64 = 262_144;
 const MAX_MODERN_LIGHTS: usize = 256;
 const MAX_MODERN_STAMPS: usize = 64;
@@ -356,6 +359,9 @@ pub struct VulkanModernRasterPipeline {
     modern_tile_bins_buf: VkBuffer,
     modern_tile_bins_mem: VkDeviceMemory,
     modern_tile_bins_size: u64,
+    indirect_buf: VkBuffer,
+    indirect_mem: VkDeviceMemory,
+    indirect_size: u64,
     ui_bins_buf: VkBuffer,
     ui_bins_mem: VkDeviceMemory,
     ui_bins_size: u64,
@@ -385,6 +391,7 @@ pub struct VulkanModernRasterPipeline {
     shade_pso: CachedComputePso,
     ui_bin_pso: CachedComputePso,
     ui_pso: CachedComputePso,
+    two_phase_psos: Option<[CachedComputePso; 5]>,
     skin_pso: Option<CachedComputePso>,
     fsr_dsl: VkDescriptorSetLayout,
     fsr_pso: Option<CachedComputePso>,
@@ -398,6 +405,7 @@ pub struct VulkanModernRasterPipeline {
     skin_jobs_scratch: Vec<GpuModernSkinBatchJob>,
     skin_bones_scratch: Vec<[[f32; 4]; 4]>,
     gpu_skin_dispatches_executed: u64,
+    indirect_dispatches_executed: u64,
     prev_cam_eye_fov: [f32; 4],
     prev_cam_fwd_aspect: [f32; 4],
     prev_cam_right_pad: [f32; 4],
@@ -636,6 +644,15 @@ impl VulkanModernRasterPipeline {
             None,
             false,
         )?;
+        let indirect_size = MODERN_INDIRECT_QUEUE_WORDS * 4;
+        let (indirect_buf, indirect_mem) = guard.create_device_local_buffer(
+            indirect_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+                | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            None,
+            false,
+        )?;
         let (ui_bins_buf, ui_bins_mem) = guard.create_device_local_buffer(
             ui_bins_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -724,6 +741,7 @@ impl VulkanModernRasterPipeline {
             sbo_binding(14),
             sbo_binding(15),
             sbo_binding(16),
+            sbo_binding(17),
         ];
 
         let ui_bindings = [
@@ -814,22 +832,22 @@ impl VulkanModernRasterPipeline {
             let pool_sizes = [
                 VkDescriptorPoolSize {
                     ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                    descriptor_count: 38,
+                    descriptor_count: 52,
                 },
                 VkDescriptorPoolSize {
                     ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                    descriptor_count: 6,
+                    descriptor_count: 8,
                 },
                 VkDescriptorPoolSize {
                     ty: VK_DESCRIPTOR_TYPE_SAMPLER,
-                    descriptor_count: 4,
+                    descriptor_count: 6,
                 },
             ];
             let dp_ci = VkDescriptorPoolCreateInfo {
                 s_type: STYPE_DESCRIPTOR_POOL_CREATE_INFO,
                 p_next: null(),
                 flags: 0,
-                max_sets: 5,
+                max_sets: 6,
                 pool_size_count: pool_sizes.len() as u32,
                 p_pool_sizes: pool_sizes.as_ptr(),
             };
@@ -1056,6 +1074,9 @@ impl VulkanModernRasterPipeline {
             modern_tile_bins_buf,
             modern_tile_bins_mem,
             modern_tile_bins_size,
+            indirect_buf,
+            indirect_mem,
+            indirect_size,
             ui_bins_buf,
             ui_bins_mem,
             ui_bins_size,
@@ -1085,6 +1106,7 @@ impl VulkanModernRasterPipeline {
             shade_pso,
             ui_bin_pso,
             ui_pso,
+            two_phase_psos: None,
             skin_pso: None,
             fsr_dsl,
             fsr_pso: None,
@@ -1098,6 +1120,7 @@ impl VulkanModernRasterPipeline {
             skin_jobs_scratch: Vec::with_capacity(16),
             skin_bones_scratch: Vec::with_capacity(256),
             gpu_skin_dispatches_executed: 0,
+            indirect_dispatches_executed: 0,
             prev_cam_eye_fov: [0.0; 4],
             prev_cam_fwd_aspect: [0.0, 0.0, -1.0, 1.0],
             prev_cam_right_pad: [1.0, 0.0, 0.0, 0.0],
@@ -1224,9 +1247,14 @@ impl VulkanModernRasterPipeline {
                     offset: 0,
                     range: self.meshlets_size,
                 },
+                VkDescriptorBufferInfo {
+                    buffer: self.indirect_buf,
+                    offset: 0,
+                    range: self.indirect_size,
+                },
             ];
 
-            let sbo_bindings_idx = [0u32, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16];
+            let sbo_bindings_idx = [0u32, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16, 17];
             let mut writes = Vec::with_capacity(32);
             for (bi, &binding) in sbo_bindings_idx.iter().enumerate() {
                 writes.push(VkWriteDescriptorSet {
@@ -1456,6 +1484,109 @@ impl VulkanModernRasterPipeline {
         drop(guard);
         self.fsr_pso = Some(pso);
         Ok(())
+    }
+
+    /// Compiles and attaches the 5-kernel GPU `vkCmdDispatchIndirect` compaction + Two-Phase
+    /// disocclusion-free `Hi-Z` culling pipeline (`REN-M01`, `D-033`):
+    /// 1. `csClassifyMeshletsPhase1`
+    /// 2. `csBinCompactedPhase1` (`vkCmdDispatchIndirect` @ offset `0`)
+    /// 3. `csClearPhase2TileBins`
+    /// 4. `csRetestAndBinPhase2` (`vkCmdDispatchIndirect` @ offset `16`)
+    /// 5. `csRasterVis64MergePhase2`
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if SPIR-V compilation fails.
+    pub fn enable_two_phase_indirect_culling(
+        &mut self,
+        classify_spv: &[u8],
+        bin_p1_spv: &[u8],
+        clear_p2_spv: &[u8],
+        retest_p2_spv: &[u8],
+        merge_p2_spv: &[u8],
+    ) -> Result<(), RhiError> {
+        if self.two_phase_psos.is_some() {
+            return Ok(());
+        }
+        let modern_bindings = [
+            sbo_binding(0),
+            sbo_binding(1),
+            sbo_binding(2),
+            sbo_binding(3),
+            sbo_binding(4),
+            sbo_binding(5),
+            sbo_binding(6),
+            VkDescriptorSetLayoutBinding {
+                binding: 7,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 8,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
+            sbo_binding(9),
+            sbo_binding(10),
+            sbo_binding(11),
+            sbo_binding(12),
+            sbo_binding(13),
+            sbo_binding(14),
+            sbo_binding(15),
+            sbo_binding(16),
+            sbo_binding(17),
+        ];
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let p0 = compile_cached_pso(
+            &guard,
+            classify_spv,
+            "csClassifyMeshletsPhase1",
+            &modern_bindings,
+        )?;
+        let p1 = compile_cached_pso(&guard, bin_p1_spv, "csBinCompactedPhase1", &modern_bindings)?;
+        let p2 = compile_cached_pso(
+            &guard,
+            clear_p2_spv,
+            "csClearPhase2TileBins",
+            &modern_bindings,
+        )?;
+        let p3 = compile_cached_pso(
+            &guard,
+            retest_p2_spv,
+            "csRetestAndBinPhase2",
+            &modern_bindings,
+        )?;
+        let p4 = compile_cached_pso(
+            &guard,
+            merge_p2_spv,
+            "csRasterVis64MergePhase2",
+            &modern_bindings,
+        )?;
+        drop(guard);
+        self.two_phase_psos = Some([p0, p1, p2, p3, p4]);
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn has_two_phase_indirect_culling(&self) -> bool {
+        self.two_phase_psos.is_some()
+    }
+
+    #[must_use]
+    pub const fn indirect_dispatches_executed(&self) -> u64 {
+        self.indirect_dispatches_executed
+    }
+
+    /// Reads back the number of Phase 2 temporal-occluded meshlets rescued in the same frame after
+    /// re-testing against current-frame `Hi-Z` (`REN-M01`, `D-033`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if staging allocation or synchronization fails.
+    pub fn readback_disoccluded_meshlets(&self) -> Result<u32, RhiError> {
+        self.readback_tile_bin_header_word(4)
     }
 
     /// Sets the dynamic 3D render resolution scale (`0.50..=1.0`) and `RCAS` sharpness (`0.0..=1.0`)
@@ -2224,7 +2355,7 @@ impl VulkanModernRasterPipeline {
             // SAFETY: Waits for the previous frame that used `slot_idx` (`N - 2`) to finish before writing its upload buffers.
             unsafe {
                 let _ =
-                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 15_000_000_000);
                 if self.ring_slots[slot_idx].query_ready {
                     if let Some(timings) =
                         resolve_slot_gpu_timings(&guard, self.ring_slots[slot_idx].query_pool, true)
@@ -2400,8 +2531,7 @@ impl VulkanModernRasterPipeline {
         let cam_same_eye = (dx * dx + dy * dy + dz * dz) <= 1e-6;
         let prev_hiz_coherent = self.prev_hiz_ready
             && !scale_changed
-            && !any_dynamic_moved
-            && cam_same_eye
+            && (self.two_phase_psos.is_some() || (!any_dynamic_moved && cam_same_eye))
             && (frame_uni.counts_and_flags[3] & GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET) == 0;
         let packed_inst_and_hiz = (self.gpu_instances_scratch.len() as u32 & 0x7FFF_FFFF)
             | if prev_hiz_coherent { 0x8000_0000 } else { 0 };
@@ -2773,14 +2903,231 @@ impl VulkanModernRasterPipeline {
                 null(),
             );
 
-            if meshlet_job_count > 0 {
-                // Pass 1: GPU 64-tri Meshlet Frustum/Hi-Z Culling + Near-Plane Clip + `16x16` Tile Binning
+            let hiz_gx = (render_w.max(2) >> 1).div_ceil(8);
+            let hiz_gy = (render_h.max(2) >> 1).div_ceil(8);
+            if let Some(ref tp) = self.two_phase_psos {
+                let indirect_barrier = VkMemoryBarrier {
+                    s_type: STYPE_MEMORY_BARRIER,
+                    p_next: null(),
+                    src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_INDIRECT_COMMAND_READ_BIT
+                        | VK_ACCESS_SHADER_READ_BIT
+                        | VK_ACCESS_SHADER_WRITE_BIT,
+                };
+                if meshlet_job_count > 0 {
+                    // Stage 1A: Classify meshlets into Phase 1 visible (@0) & Phase 2 candidate (@16) queues
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        tp[0].pipeline,
+                    );
+                    (guard.dev_fns.cmd_dispatch)(
+                        slot.cmd_buf,
+                        meshlet_job_count.div_ceil(64),
+                        1,
+                        1,
+                    );
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(indirect_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+
+                    // Stage 1B: Hardware `vkCmdDispatchIndirect` bins ONLY Phase 1 surviving meshlets
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        tp[1].pipeline,
+                    );
+                    (guard.dev_fns.cmd_dispatch_indirect)(slot.cmd_buf, self.indirect_buf, 0);
+                    self.indirect_dispatches_executed += 1;
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(rw_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+                }
+
+                // Stage 1C: Rasterize Phase 1 `Visibility64` + Reverse-Z depth
                 (guard.dev_fns.cmd_bind_pipeline)(
                     slot.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.depth_pso.pipeline,
+                    self.vis64_pso.pipeline,
                 );
-                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, meshlet_job_count, 1, 1);
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles_x, tiles_y, 1);
+                let run_phase2 = meshlet_job_count > 0 && prev_hiz_coherent;
+                if slot.query_pool != 0 && !run_phase2 {
+                    (guard.dev_fns.cmd_write_timestamp)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        slot.query_pool,
+                        1,
+                    );
+                }
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    1,
+                    addr_of!(rw_barrier).cast::<c_void>(),
+                    0,
+                    null(),
+                    0,
+                    null(),
+                );
+
+                // Stage 1D: Build current-frame `gHiZMip1` from Phase 1 occluders
+                (guard.dev_fns.cmd_bind_pipeline)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.hiz_pso.pipeline,
+                );
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, hiz_gx, hiz_gy, 1);
+
+                if run_phase2 {
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(rw_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+                    // Stage 2A: Reset per-tile counts while preserving telemetry & `subTriId` cursor
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        tp[2].pipeline,
+                    );
+                    (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, (num_tiles + 1).div_ceil(256), 1, 1);
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(indirect_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+
+                    // Stage 2B: `vkCmdDispatchIndirect` re-tests temporal-occluded candidates against current `gHiZMip1`
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        tp[3].pipeline,
+                    );
+                    (guard.dev_fns.cmd_dispatch_indirect)(slot.cmd_buf, self.indirect_buf, 16);
+                    self.indirect_dispatches_executed += 1;
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(rw_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+
+                    // Stage 2C: Merge disoccluded Phase 2 triangles into `gBestDepthBits` + `gVis64Buffer`
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        tp[4].pipeline,
+                    );
+                    (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles_x, tiles_y, 1);
+                    if slot.query_pool != 0 {
+                        (guard.dev_fns.cmd_write_timestamp)(
+                            slot.cmd_buf,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            slot.query_pool,
+                            1,
+                        );
+                    }
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(rw_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+
+                    // Stage 2D: Refresh `gHiZMip1` with disoccluded geometry
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        self.hiz_pso.pipeline,
+                    );
+                    (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, hiz_gx, hiz_gy, 1);
+                }
+            } else {
+                if meshlet_job_count > 0 {
+                    // Pass 1: GPU 64-tri Meshlet Frustum/Hi-Z Culling + Near-Plane Clip + `16x16` Tile Binning
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        self.depth_pso.pipeline,
+                    );
+                    (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, meshlet_job_count, 1, 1);
+
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(rw_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+                }
+
+                // Pass 2: `[numthreads(16, 16, 1)]` LDS SIMT tile `Visibility64` + Reverse-Z rasterizer (`0` global depth atomics!)
+                (guard.dev_fns.cmd_bind_pipeline)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.vis64_pso.pipeline,
+                );
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles_x, tiles_y, 1);
+                if slot.query_pool != 0 {
+                    (guard.dev_fns.cmd_write_timestamp)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        slot.query_pool,
+                        1,
+                    );
+                }
 
                 (guard.dev_fns.cmd_pipeline_barrier)(
                     slot.cmd_buf,
@@ -2794,24 +3141,23 @@ impl VulkanModernRasterPipeline {
                     0,
                     null(),
                 );
-            }
 
-            // Pass 2: `[numthreads(16, 16, 1)]` LDS SIMT tile `Visibility64` + Reverse-Z rasterizer (`0` global depth atomics!)
-            (guard.dev_fns.cmd_bind_pipeline)(
-                slot.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.vis64_pso.pipeline,
-            );
-            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles_x, tiles_y, 1);
+                // Pass 3: Reverse-Z `Hi-Z` mip builder
+                (guard.dev_fns.cmd_bind_pipeline)(
+                    slot.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.hiz_pso.pipeline,
+                );
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, hiz_gx, hiz_gy, 1);
+            }
             if slot.query_pool != 0 {
                 (guard.dev_fns.cmd_write_timestamp)(
                     slot.cmd_buf,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     slot.query_pool,
-                    1,
+                    2,
                 );
             }
-
             (guard.dev_fns.cmd_pipeline_barrier)(
                 slot.cmd_buf,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -2824,24 +3170,6 @@ impl VulkanModernRasterPipeline {
                 0,
                 null(),
             );
-
-            // Pass 3: Reverse-Z `Hi-Z` mip builder
-            (guard.dev_fns.cmd_bind_pipeline)(
-                slot.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.hiz_pso.pipeline,
-            );
-            let hiz_gx = (render_w.max(2) >> 1).div_ceil(8);
-            let hiz_gy = (render_h.max(2) >> 1).div_ceil(8);
-            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, hiz_gx, hiz_gy, 1);
-            if slot.query_pool != 0 {
-                (guard.dev_fns.cmd_write_timestamp)(
-                    slot.cmd_buf,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    slot.query_pool,
-                    2,
-                );
-            }
 
             // Pass 4: Full `Visibility64` PBR + Contact Shadows + Fog + AgX shade pass
             (guard.dev_fns.cmd_bind_pipeline)(
@@ -3166,7 +3494,7 @@ impl VulkanModernRasterPipeline {
                     p_values: addr_of!(sig_val),
                 };
                 let _ =
-                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 15_000_000_000);
                 if slot.query_pool != 0 && sr == VK_SUCCESS {
                     sync_timings = resolve_slot_gpu_timings(&guard, slot.query_pool, true);
                 }
@@ -3318,6 +3646,30 @@ impl Drop for VulkanModernRasterPipeline {
             if self.fsr_dsl != 0 {
                 (guard.dev_fns.destroy_descriptor_set_layout)(guard.device, self.fsr_dsl, null());
             }
+            if let Some(ref tp) = self.two_phase_psos {
+                for pso in tp {
+                    if pso.pipeline != 0 {
+                        (guard.dev_fns.destroy_pipeline)(guard.device, pso.pipeline, null());
+                    }
+                    if pso.pipe_layout != 0 {
+                        (guard.dev_fns.destroy_pipeline_layout)(
+                            guard.device,
+                            pso.pipe_layout,
+                            null(),
+                        );
+                    }
+                    if pso.dsl != 0 {
+                        (guard.dev_fns.destroy_descriptor_set_layout)(
+                            guard.device,
+                            pso.dsl,
+                            null(),
+                        );
+                    }
+                    if pso.shader_mod != 0 {
+                        (guard.dev_fns.destroy_shader_module)(guard.device, pso.shader_mod, null());
+                    }
+                }
+            }
             for opt_pso in [self.skin_pso.as_ref(), self.fsr_pso.as_ref()]
                 .into_iter()
                 .flatten()
@@ -3410,6 +3762,7 @@ impl Drop for VulkanModernRasterPipeline {
                 (self.hiz_buf, self.hiz_mem),
                 (self.proj_tris_buf, self.proj_tris_mem),
                 (self.modern_tile_bins_buf, self.modern_tile_bins_mem),
+                (self.indirect_buf, self.indirect_mem),
                 (self.ui_bins_buf, self.ui_bins_mem),
                 (self.final_rgba_buf, self.final_rgba_mem),
                 (self.scaled_rgba_buf, self.scaled_rgba_mem),

@@ -119,6 +119,8 @@ static const uint MODERN_TILE_PX = 16u;
 static const uint MODERN_MAX_TILE_TRIS = 512u;
 static const uint MODERN_MAX_OVERFLOW_TRIS = 16384u;
 static const uint MODERN_LDS_BATCH = 32u;
+static const uint MODERN_INDIRECT_QUEUE_CAP = 65535u;
+static const uint MODERN_PHASE2_QUEUE_BASE = 16u + 65536u;
 
 [[vk::binding(0, 0)]]
 StructuredBuffer<ModernGpuUniforms> gModernUniforms;
@@ -170,6 +172,9 @@ StructuredBuffer<uint> gIndices;
 
 [[vk::binding(16, 0)]]
 StructuredBuffer<GpuModernMeshlet> gMeshlets;
+
+[[vk::binding(17, 0)]]
+RWStructuredBuffer<uint> gIndirectAndQueues;
 
 void fetchModernDrawTriangle(uint drawTriIdx, out uint outInstIdx, out uint outI0, out uint outI1, out uint outI2)
 {
@@ -329,130 +334,100 @@ void csClearModernVisBuffers(uint3 dtid : SV_DispatchThreadID)
     uint tilesX = (u.countsAndFlags.x + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
     uint tilesY = (u.countsAndFlags.y + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
     uint numTiles = tilesX * tilesY;
-    if (dtid.x <= numTiles + 4u)
+    if (dtid.x <= numTiles + 5u)
+    {
+        gModernTileBins[dtid.x] = 0u;
+    }
+    if (dtid.x < 12u)
+    {
+        // [0..2] = VkDispatchIndirectCommand Phase 1 (x=0, y=1, z=1)
+        // [4..6] = VkDispatchIndirectCommand Phase 2 (x=0, y=1, z=1)
+        uint val = (dtid.x == 1u || dtid.x == 2u || dtid.x == 5u || dtid.x == 6u) ? 1u : 0u;
+        gIndirectAndQueues[dtid.x] = val;
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void csClearPhase2TileBins(uint3 dtid : SV_DispatchThreadID)
+{
+    GpuAaaaFrameUniforms u = gModernUniforms[0].frame;
+    uint tilesX = (u.countsAndFlags.x + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint tilesY = (u.countsAndFlags.y + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint numTiles = tilesX * tilesY;
+    // Zero per-tile counts + overflow counter ONLY, preserving `numTiles + 1..5` telemetry & `subTriId` cursor!
+    if (dtid.x <= numTiles)
     {
         gModernTileBins[dtid.x] = 0u;
     }
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void csRasterDepthPrepass(
-    uint3 groupId : SV_GroupID,
-    uint3 gtid : SV_GroupThreadID)
+bool isSphereOccludedAgainstHiZ(
+    float3 camCenter,
+    float worldR,
+    float fovTan,
+    float aspect,
+    uint width,
+    uint height)
 {
-    ModernGpuUniforms mu = gModernUniforms[0];
-    uint jobIdx = groupId.x;
-    if (jobIdx >= mu.modernCounts.x)
+    float closestZ = camCenter.z - worldR;
+    float farZ = camCenter.z + worldR;
+    if (closestZ <= NEAR_CLIP_Z)
     {
-        return;
+        return false;
     }
-    GpuAaaaFrameUniforms u = mu.frame;
-    uint width = u.countsAndFlags.x;
-    uint height = u.countsAndFlags.y;
-    if (width == 0u || height == 0u)
+    float xMinN = ((camCenter.x - worldR) / (((camCenter.x - worldR) >= 0.0) ? farZ : closestZ)) / (fovTan * aspect);
+    float xMaxN = ((camCenter.x + worldR) / (((camCenter.x + worldR) >= 0.0) ? closestZ : farZ)) / (fovTan * aspect);
+    float yMinN = ((camCenter.y - worldR) / (((camCenter.y - worldR) >= 0.0) ? farZ : closestZ)) / fovTan;
+    float yMaxN = ((camCenter.y + worldR) / (((camCenter.y + worldR) >= 0.0) ? closestZ : farZ)) / fovTan;
+    float sMinX = floor((xMinN * 0.5 + 0.5) * float(width));
+    float sMaxX = ceil((xMaxN * 0.5 + 0.5) * float(width));
+    float sMinY = floor((0.5 - yMaxN * 0.5) * float(height));
+    float sMaxY = ceil((0.5 - yMinN * 0.5) * float(height));
+    if (sMinX < 0.0 || sMinY < 0.0 || sMaxX >= float(width) || sMaxY >= float(height))
     {
-        return;
+        return false;
     }
-
-    uint tilesX = (width + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
-    uint tilesY = (height + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
-    uint numTiles = tilesX * tilesY;
-    uint listsBase = numTiles + 16u;
-    uint overflowBase = listsBase + numTiles * MODERN_MAX_TILE_TRIS;
-    uint maxProjTris = max(1024u, mu.modernCounts.w >> 8u);
-
-    uint2 job = gMeshletJobs[jobIdx];
-    GpuModernInstance inst = gInstances[job.x];
-    GpuModernMeshlet ml = gMeshlets[job.y];
-    if (ml.triCount == 0u)
+    uint hizW = max(1u, width >> 1u);
+    uint hizH = max(1u, height >> 1u);
+    uint hx0 = uint(sMinX) >> 1u;
+    uint hx1 = min(uint(sMaxX) >> 1u, hizW - 1u);
+    uint hy0 = uint(sMinY) >> 1u;
+    uint hy1 = min(uint(sMaxY) >> 1u, hizH - 1u);
+    if ((hx1 - hx0 + 1u) * (hy1 - hy0 + 1u) > 64u)
     {
-        return;
+        return false;
     }
-
-    // Wave-Uniform 64-Triangle Meshlet Bounding-Sphere Frustum + Temporal Hi-Z Culling (`REN-M01`):
-    if (ml.isDeformable == 0u)
+    float occMin = 1.0;
+    [loop]
+    for (uint hy = hy0; hy <= hy1; ++hy)
     {
-        float3 worldCenter = transformPoint3x4(inst, ml.boundSphere.xyz);
-        float worldR = ml.boundSphere.w * computeInstanceMaxScale(inst);
-        float3 camC = worldToCameraBasis(u, worldCenter);
-        float tanY = max(u.cameraEyeFov.w, 1e-3);
-        float tanX = max(tanY * max(u.cameraForwardAspect.w, 1e-3), 1e-3);
-        float secX = sqrt(1.0 + tanX * tanX);
-        float secY = sqrt(1.0 + tanY * tanY);
-
-        bool inFrustum = (camC.z + worldR >= NEAR_CLIP_Z)
-            && (camC.z * tanX + worldR * secX >= abs(camC.x))
-            && (camC.z * tanY + worldR * secY >= abs(camC.y));
-        if (!inFrustum)
+        [loop]
+        for (uint hx = hx0; hx <= hx1; ++hx)
         {
-            if (gtid.x == 0u)
-            {
-                uint prevCulled = 0u;
-                InterlockedAdd(gModernTileBins[numTiles + 2u], 1u, prevCulled);
-            }
-            return;
-        }
-
-        if ((mu.modernCounts.y & 0x80000000u) != 0u)
-        {
-            float3 relP = worldCenter - mu.prevCamEyeFov.xyz;
-            float pCx = dot(relP, mu.prevCamRightPad.xyz);
-            float pCy = dot(relP, mu.prevCamUpPad.xyz);
-            float pCz = dot(relP, mu.prevCamFwdAspect.xyz);
-            float closestZ = pCz - worldR;
-            float farZ = pCz + worldR;
-            if (closestZ > NEAR_CLIP_Z)
-            {
-                float pFovTan = max(mu.prevCamEyeFov.w, 1e-3);
-                float pAspect = max(mu.prevCamFwdAspect.w, 1e-3);
-                float xMinN = ((pCx - worldR) / (((pCx - worldR) >= 0.0) ? farZ : closestZ)) / (pFovTan * pAspect);
-                float xMaxN = ((pCx + worldR) / (((pCx + worldR) >= 0.0) ? closestZ : farZ)) / (pFovTan * pAspect);
-                float yMinN = ((pCy - worldR) / (((pCy - worldR) >= 0.0) ? farZ : closestZ)) / pFovTan;
-                float yMaxN = ((pCy + worldR) / (((pCy + worldR) >= 0.0) ? closestZ : farZ)) / pFovTan;
-                float sMinX = floor((xMinN * 0.5 + 0.5) * float(width));
-                float sMaxX = ceil((xMaxN * 0.5 + 0.5) * float(width));
-                float sMinY = floor((0.5 - yMaxN * 0.5) * float(height));
-                float sMaxY = ceil((0.5 - yMinN * 0.5) * float(height));
-                if (sMinX >= 0.0 && sMinY >= 0.0 && sMaxX < float(width) && sMaxY < float(height))
-                {
-                    uint hizW = max(1u, width >> 1u);
-                    uint hizH = max(1u, height >> 1u);
-                    uint hx0 = uint(sMinX) >> 1u;
-                    uint hx1 = min(uint(sMaxX) >> 1u, hizW - 1u);
-                    uint hy0 = uint(sMinY) >> 1u;
-                    uint hy1 = min(uint(sMaxY) >> 1u, hizH - 1u);
-                    if ((hx1 - hx0 + 1u) * (hy1 - hy0 + 1u) <= 64u)
-                    {
-                        float occMin = 1.0;
-                        [loop]
-                        for (uint hy = hy0; hy <= hy1; ++hy)
-                        {
-                            [loop]
-                            for (uint hx = hx0; hx <= hx1; ++hx)
-                            {
-                                occMin = min(occMin, gHiZMip1[hy * hizW + hx]);
-                            }
-                        }
-                        float sphereMaxNormInvZ = NEAR_CLIP_Z / closestZ;
-                        if (occMin > 0.0 && sphereMaxNormInvZ + 2e-4 < occMin)
-                        {
-                            if (gtid.x == 0u)
-                            {
-                                uint p0 = 0u;
-                                uint p1 = 0u;
-                                InterlockedAdd(gModernTileBins[numTiles + 2u], 1u, p0);
-                                InterlockedAdd(gModernTileBins[numTiles + 1u], ml.triCount, p1);
-                            }
-                            return;
-                        }
-                    }
-                }
-            }
+            occMin = min(occMin, gHiZMip1[hy * hizW + hx]);
         }
     }
+    float sphereMaxNormInvZ = NEAR_CLIP_Z / closestZ;
+    return (occMin > 0.0) && (sphereMaxNormInvZ + 2e-4 < occMin);
+}
 
-    uint localTri = gtid.x;
+void clipAndBinMeshletTriangle(
+    ModernGpuUniforms mu,
+    GpuAaaaFrameUniforms u,
+    uint width,
+    uint height,
+    uint tilesX,
+    uint numTiles,
+    uint listsBase,
+    uint overflowBase,
+    uint maxProjTris,
+    uint jobIdx,
+    GpuModernInstance inst,
+    GpuModernMeshlet ml,
+    uint localTri,
+    bool testPrevHiZ)
+{
     if (localTri >= ml.triCount)
     {
         return;
@@ -467,9 +442,7 @@ void csRasterDepthPrepass(
     float3 w1 = transformPoint3x4(inst, v1.position);
     float3 w2 = transformPoint3x4(inst, v2.position);
 
-    // Conservative Temporal Reverse-Z `Hi-Z` Occlusion Culling (`REN-M01`):
-    // Rejects triangles strictly behind all overlapping `2x2` pixels of Frame `N - 1`'s `gHiZMip1`.
-    if ((mu.modernCounts.y & 0x80000000u) != 0u)
+    if (testPrevHiZ && (mu.modernCounts.y & 0x80000000u) != 0u)
     {
         float pZ0 = 0.0;
         float pZ1 = 0.0;
@@ -648,6 +621,275 @@ void csRasterDepthPrepass(
     }
 }
 
+// Stage 1A (1 thread per meshlet job!): Frustum-culls in current camera `u` and partitions in-frustum
+// meshlets into Phase 1 visible queue (`VkDispatchIndirectCommand` @ word 0) vs Phase 2 temporal-occluded
+// candidate queue (`VkDispatchIndirectCommand` @ word 4).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csClassifyMeshletsPhase1(uint3 dtid : SV_DispatchThreadID)
+{
+    ModernGpuUniforms mu = gModernUniforms[0];
+    uint jobIdx = dtid.x;
+    if (jobIdx >= mu.modernCounts.x)
+    {
+        return;
+    }
+    GpuAaaaFrameUniforms u = mu.frame;
+    uint width = u.countsAndFlags.x;
+    uint height = u.countsAndFlags.y;
+    if (width == 0u || height == 0u)
+    {
+        return;
+    }
+    uint tilesX = (width + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint tilesY = (height + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint numTiles = tilesX * tilesY;
+
+    uint2 job = gMeshletJobs[jobIdx];
+    GpuModernInstance inst = gInstances[job.x];
+    GpuModernMeshlet ml = gMeshlets[job.y];
+    if (ml.triCount == 0u)
+    {
+        return;
+    }
+
+    if (ml.isDeformable == 0u)
+    {
+        float3 worldCenter = transformPoint3x4(inst, ml.boundSphere.xyz);
+        float worldR = ml.boundSphere.w * computeInstanceMaxScale(inst);
+        float3 camC = worldToCameraBasis(u, worldCenter);
+        float tanY = max(u.cameraEyeFov.w, 1e-3);
+        float tanX = max(tanY * max(u.cameraForwardAspect.w, 1e-3), 1e-3);
+        float secX = sqrt(1.0 + tanX * tanX);
+        float secY = sqrt(1.0 + tanY * tanY);
+
+        bool inFrustum = (camC.z + worldR >= NEAR_CLIP_Z)
+            && (camC.z * tanX + worldR * secX >= abs(camC.x))
+            && (camC.z * tanY + worldR * secY >= abs(camC.y));
+        if (!inFrustum)
+        {
+            uint prevCulled = 0u;
+            InterlockedAdd(gModernTileBins[numTiles + 2u], 1u, prevCulled);
+            return;
+        }
+
+        if ((mu.modernCounts.y & 0x80000000u) != 0u)
+        {
+            float3 relP = worldCenter - mu.prevCamEyeFov.xyz;
+            float3 prevCamC = float3(
+                dot(relP, mu.prevCamRightPad.xyz),
+                dot(relP, mu.prevCamUpPad.xyz),
+                dot(relP, mu.prevCamFwdAspect.xyz));
+            if (isSphereOccludedAgainstHiZ(
+                    prevCamC,
+                    worldR,
+                    max(mu.prevCamEyeFov.w, 1e-3),
+                    max(mu.prevCamFwdAspect.w, 1e-3),
+                    width,
+                    height))
+            {
+                uint candSlot = 0u;
+                InterlockedAdd(gIndirectAndQueues[4], 1u, candSlot);
+                if (candSlot < MODERN_INDIRECT_QUEUE_CAP)
+                {
+                    gIndirectAndQueues[MODERN_PHASE2_QUEUE_BASE + candSlot] = jobIdx;
+                }
+                return;
+            }
+        }
+    }
+
+    uint visSlot = 0u;
+    InterlockedAdd(gIndirectAndQueues[0], 1u, visSlot);
+    if (visSlot < MODERN_INDIRECT_QUEUE_CAP)
+    {
+        gIndirectAndQueues[16u + visSlot] = jobIdx;
+    }
+}
+
+// Stage 1B (`vkCmdDispatchIndirect` @ offset 0): Clips & bins ONLY Phase 1 surviving meshlets!
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csBinCompactedPhase1(
+    uint3 groupId : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    uint count = min(gIndirectAndQueues[0], MODERN_INDIRECT_QUEUE_CAP);
+    if (groupId.x >= count)
+    {
+        return;
+    }
+    ModernGpuUniforms mu = gModernUniforms[0];
+    GpuAaaaFrameUniforms u = mu.frame;
+    uint width = u.countsAndFlags.x;
+    uint height = u.countsAndFlags.y;
+    uint tilesX = (width + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint tilesY = (height + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint numTiles = tilesX * tilesY;
+    uint listsBase = numTiles + 16u;
+    uint overflowBase = listsBase + numTiles * MODERN_MAX_TILE_TRIS;
+    uint maxProjTris = max(1024u, mu.modernCounts.w >> 8u);
+
+    uint jobIdx = gIndirectAndQueues[16u + groupId.x];
+    uint2 job = gMeshletJobs[jobIdx];
+    GpuModernInstance inst = gInstances[job.x];
+    GpuModernMeshlet ml = gMeshlets[job.y];
+    clipAndBinMeshletTriangle(
+        mu, u, width, height, tilesX, numTiles, listsBase, overflowBase, maxProjTris,
+        jobIdx, inst, ml, gtid.x, false);
+}
+
+// Stage 2B (`vkCmdDispatchIndirect` @ offset 16): Re-tests temporal-occluded candidates against
+// CURRENT-FRAME `gHiZMip1` built from Phase 1 occluders, rescuing disoccluded geometry in the SAME frame!
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csRetestAndBinPhase2(
+    uint3 groupId : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    uint count = min(gIndirectAndQueues[4], MODERN_INDIRECT_QUEUE_CAP);
+    if (groupId.x >= count)
+    {
+        return;
+    }
+    ModernGpuUniforms mu = gModernUniforms[0];
+    GpuAaaaFrameUniforms u = mu.frame;
+    uint width = u.countsAndFlags.x;
+    uint height = u.countsAndFlags.y;
+    uint tilesX = (width + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint tilesY = (height + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint numTiles = tilesX * tilesY;
+    uint listsBase = numTiles + 16u;
+    uint overflowBase = listsBase + numTiles * MODERN_MAX_TILE_TRIS;
+    uint maxProjTris = max(1024u, mu.modernCounts.w >> 8u);
+
+    uint jobIdx = gIndirectAndQueues[MODERN_PHASE2_QUEUE_BASE + groupId.x];
+    uint2 job = gMeshletJobs[jobIdx];
+    GpuModernInstance inst = gInstances[job.x];
+    GpuModernMeshlet ml = gMeshlets[job.y];
+
+    float3 worldCenter = transformPoint3x4(inst, ml.boundSphere.xyz);
+    float worldR = ml.boundSphere.w * computeInstanceMaxScale(inst);
+    float3 currCamC = worldToCameraBasis(u, worldCenter);
+    if (isSphereOccludedAgainstHiZ(
+            currCamC,
+            worldR,
+            max(u.cameraEyeFov.w, 1e-3),
+            max(u.cameraForwardAspect.w, 1e-3),
+            width,
+            height))
+    {
+        if (gtid.x == 0u)
+        {
+            uint p0 = 0u;
+            uint p1 = 0u;
+            InterlockedAdd(gModernTileBins[numTiles + 2u], 1u, p0);
+            InterlockedAdd(gModernTileBins[numTiles + 1u], ml.triCount, p1);
+        }
+        return;
+    }
+
+    // Disoccluded in current frame! Rescue immediately with zero 1-frame popping:
+    if (gtid.x == 0u)
+    {
+        uint prevDis = 0u;
+        InterlockedAdd(gModernTileBins[numTiles + 4u], 1u, prevDis);
+    }
+    clipAndBinMeshletTriangle(
+        mu, u, width, height, tilesX, numTiles, listsBase, overflowBase, maxProjTris,
+        jobIdx, inst, ml, gtid.x, false);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csRasterDepthPrepass(
+    uint3 groupId : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    ModernGpuUniforms mu = gModernUniforms[0];
+    uint jobIdx = groupId.x;
+    if (jobIdx >= mu.modernCounts.x)
+    {
+        return;
+    }
+    GpuAaaaFrameUniforms u = mu.frame;
+    uint width = u.countsAndFlags.x;
+    uint height = u.countsAndFlags.y;
+    if (width == 0u || height == 0u)
+    {
+        return;
+    }
+
+    uint tilesX = (width + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint tilesY = (height + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
+    uint numTiles = tilesX * tilesY;
+    uint listsBase = numTiles + 16u;
+    uint overflowBase = listsBase + numTiles * MODERN_MAX_TILE_TRIS;
+    uint maxProjTris = max(1024u, mu.modernCounts.w >> 8u);
+
+    uint2 job = gMeshletJobs[jobIdx];
+    GpuModernInstance inst = gInstances[job.x];
+    GpuModernMeshlet ml = gMeshlets[job.y];
+    if (ml.triCount == 0u)
+    {
+        return;
+    }
+
+    if (ml.isDeformable == 0u)
+    {
+        float3 worldCenter = transformPoint3x4(inst, ml.boundSphere.xyz);
+        float worldR = ml.boundSphere.w * computeInstanceMaxScale(inst);
+        float3 camC = worldToCameraBasis(u, worldCenter);
+        float tanY = max(u.cameraEyeFov.w, 1e-3);
+        float tanX = max(tanY * max(u.cameraForwardAspect.w, 1e-3), 1e-3);
+        float secX = sqrt(1.0 + tanX * tanX);
+        float secY = sqrt(1.0 + tanY * tanY);
+
+        bool inFrustum = (camC.z + worldR >= NEAR_CLIP_Z)
+            && (camC.z * tanX + worldR * secX >= abs(camC.x))
+            && (camC.z * tanY + worldR * secY >= abs(camC.y));
+        if (!inFrustum)
+        {
+            if (gtid.x == 0u)
+            {
+                uint prevCulled = 0u;
+                InterlockedAdd(gModernTileBins[numTiles + 2u], 1u, prevCulled);
+            }
+            return;
+        }
+
+        if ((mu.modernCounts.y & 0x80000000u) != 0u)
+        {
+            float3 relP = worldCenter - mu.prevCamEyeFov.xyz;
+            float3 prevCamC = float3(
+                dot(relP, mu.prevCamRightPad.xyz),
+                dot(relP, mu.prevCamUpPad.xyz),
+                dot(relP, mu.prevCamFwdAspect.xyz));
+            if (isSphereOccludedAgainstHiZ(
+                    prevCamC,
+                    worldR,
+                    max(mu.prevCamEyeFov.w, 1e-3),
+                    max(mu.prevCamFwdAspect.w, 1e-3),
+                    width,
+                    height))
+            {
+                if (gtid.x == 0u)
+                {
+                    uint p0 = 0u;
+                    uint p1 = 0u;
+                    InterlockedAdd(gModernTileBins[numTiles + 2u], 1u, p0);
+                    InterlockedAdd(gModernTileBins[numTiles + 1u], ml.triCount, p1);
+                }
+                return;
+            }
+        }
+    }
+
+    clipAndBinMeshletTriangle(
+        mu, u, width, height, tilesX, numTiles, listsBase, overflowBase, maxProjTris,
+        jobIdx, inst, ml, gtid.x, true);
+}
+
 groupshared GpuModernProjectedTri sModernTriBatch[MODERN_LDS_BATCH];
 groupshared uint sTileMinDepthBits;
 
@@ -723,12 +965,11 @@ void evaluateProjectedSubTri(
     bestBaryPacked = bU | (bV << 16u);
 }
 
-[shader("compute")]
-[numthreads(16, 16, 1)]
-void csRasterVis64Write(
-    uint3 groupId : SV_GroupID,
-    uint3 dtid : SV_DispatchThreadID,
-    uint groupIndex : SV_GroupIndex)
+void runTileVis64Raster(
+    uint3 groupId,
+    uint3 dtid,
+    uint groupIndex,
+    bool mergeExisting)
 {
     GpuAaaaFrameUniforms u = gModernUniforms[0].frame;
     uint width = u.countsAndFlags.x;
@@ -742,7 +983,7 @@ void csRasterVis64Write(
     uint rawCount = (tileIdx < numTiles) ? gModernTileBins[tileIdx] : 0u;
     if (rawCount == 0u)
     {
-        if (activePx)
+        if (!mergeExisting && activePx)
         {
             uint pxIdx = dtid.y * width + dtid.x;
             gBestDepthBits[pxIdx] = 0u;
@@ -759,6 +1000,14 @@ void csRasterVis64Write(
     uint bestDepthBits = 0u;
     uint bestTriPlus1 = 0u;
     uint bestBaryPacked = 0u;
+    if (mergeExisting && activePx)
+    {
+        uint pxIdx = dtid.y * width + dtid.x;
+        bestDepthBits = gBestDepthBits[pxIdx];
+        uint2 prevVis = gVis64Buffer[pxIdx];
+        bestTriPlus1 = prevVis.x;
+        bestBaryPacked = prevVis.y;
+    }
     uint tileMinDepthBits = 0u;
 
     [loop]
@@ -820,6 +1069,26 @@ void csRasterVis64Write(
         gBestDepthBits[pxIdx] = bestDepthBits;
         gVis64Buffer[pxIdx] = uint2(bestTriPlus1, bestBaryPacked);
     }
+}
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void csRasterVis64Write(
+    uint3 groupId : SV_GroupID,
+    uint3 dtid : SV_DispatchThreadID,
+    uint groupIndex : SV_GroupIndex)
+{
+    runTileVis64Raster(groupId, dtid, groupIndex, false);
+}
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void csRasterVis64MergePhase2(
+    uint3 groupId : SV_GroupID,
+    uint3 dtid : SV_DispatchThreadID,
+    uint groupIndex : SV_GroupIndex)
+{
+    runTileVis64Raster(groupId, dtid, groupIndex, true);
 }
 
 [shader("compute")]

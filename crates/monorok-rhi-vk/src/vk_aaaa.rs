@@ -2471,7 +2471,7 @@ impl VulkanAaaaPipeline {
             // SAFETY: Waits for in-flight frame before modifying `sky_strips[slot]`.
             unsafe {
                 let _ =
-                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 15_000_000_000);
             }
         }
         update_rgba8_2d_image_in_place(
@@ -2519,7 +2519,7 @@ impl VulkanAaaaPipeline {
             // SAFETY: Waits for in-flight frame before modifying `sky_clouds_img`.
             unsafe {
                 let _ =
-                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 15_000_000_000);
             }
         }
         update_rgba8_2d_image_in_place(
@@ -3379,7 +3379,7 @@ impl VulkanAaaaPipeline {
             // SAFETY: Waits for ring slot `slot_idx` (`N - 2`) to finish before reusing its upload arena & TLAS.
             unsafe {
                 let _ =
-                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 15_000_000_000);
                 if self.ring_slots[slot_idx].query_ready {
                     if let Some(timings) = resolve_slot_gpu_timings(
                         &guard,
@@ -6831,7 +6831,7 @@ impl VulkanAaaaPipeline {
                     p_values: addr_of!(sig_val),
                 };
                 let _ =
-                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 2_000_000_000);
+                    (guard.dev_fns.wait_semaphores)(guard.device, addr_of!(wait), 15_000_000_000);
                 if slot.query_pool != 0 && sr == VK_SUCCESS {
                     sync_timings = resolve_slot_gpu_timings(&guard, slot.query_pool, false);
                 }
