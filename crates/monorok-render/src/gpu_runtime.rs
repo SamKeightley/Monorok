@@ -1398,7 +1398,7 @@ impl WindowedPersistentGpuCache {
                     let cam_dist =
                         (monorok_math::Vec3::new(sph[0], sph[1], sph[2]) - env.camera_eye).length();
                     let keep_rt_shadow =
-                        !want_modern && r.cast_shadows && cam_dist <= 160.0 + sph[3];
+                        !want_modern && r.cast_shadows && cam_dist <= 58.0 + sph[3];
                     if !in_frustum && !keep_rt_shadow {
                         culled_cnt += 1;
                         continue;
