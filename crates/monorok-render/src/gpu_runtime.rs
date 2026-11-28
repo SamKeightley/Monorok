@@ -2073,6 +2073,7 @@ impl Dx12StoreRef<'_> {
 #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
 pub struct Dx12PersistentGpuCache {
     dxil_bytecode: Option<Vec<u8>>,
+    fsr_dxil_bytecode: Option<Vec<u8>>,
     ui_dxil_bytecode: Option<Vec<u8>>,
     msdf_atlas_w: u32,
     msdf_atlas_h: u32,
@@ -2160,7 +2161,26 @@ impl Dx12PersistentGpuCache {
         } else {
             None
         };
-        if dxil_bytecode.is_some() && sc.cache_hits().saturating_sub(hits_before) < 2 {
+        let fsr_dxil_bytecode = if has_rt && sc.is_available() {
+            let fsr_path = shaders_dir.join("temporal_upscale_fsr.slang");
+            fsr_path
+                .is_file()
+                .then(|| {
+                    sc.compile_file(
+                        &fsr_path,
+                        Some(&shaders_dir),
+                        "csFsrEasuRcasUpscale",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::DxilSm6_6,
+                    )
+                    .ok()
+                    .map(|c| c.bytecode)
+                })
+                .flatten()
+        } else {
+            None
+        };
+        if dxil_bytecode.is_some() && sc.cache_hits().saturating_sub(hits_before) < 3 {
             let _ =
                 sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, DX12_CACHE_DRIVER_TAG);
         }
@@ -2170,6 +2190,7 @@ impl Dx12PersistentGpuCache {
         let (msdf_atlas_w, msdf_atlas_h) = (msdf_atlas.width, msdf_atlas.height);
         Self {
             dxil_bytecode,
+            fsr_dxil_bytecode,
             ui_dxil_bytecode,
             msdf_atlas_w,
             msdf_atlas_h,
@@ -2213,6 +2234,7 @@ impl Dx12PersistentGpuCache {
             return false;
         }
         self.dxil_bytecode = fresh.dxil_bytecode;
+        self.fsr_dxil_bytecode = fresh.fsr_dxil_bytecode;
         self.ui_dxil_bytecode = fresh.ui_dxil_bytecode;
         self.pipeline = None;
         true
@@ -2343,7 +2365,7 @@ impl Dx12PersistentGpuCache {
                     indices: m.indices.clone(),
                 });
             }
-            self.pipeline = Some(dx12_gpu.create_aaaa_pipeline_with_ui(
+            let mut new_pipe = dx12_gpu.create_aaaa_pipeline_with_ui(
                 dxil,
                 self.ui_dxil_bytecode.as_deref(),
                 self.msdf_atlas_w,
@@ -2352,7 +2374,11 @@ impl Dx12PersistentGpuCache {
                 width,
                 height,
                 &gpu_meshes,
-            )?);
+            )?;
+            if let Some(ref fsr_dxil) = self.fsr_dxil_bytecode {
+                let _ = new_pipe.enable_fsr_upscaler(fsr_dxil);
+            }
+            self.pipeline = Some(new_pipe);
             self.built_generation = store.topology_generation();
             self.built_extent = (width, height);
             self.tex_uploaded_count = 0;
@@ -2361,13 +2387,20 @@ impl Dx12PersistentGpuCache {
         }
 
         if let Some(ref mut pipe) = self.pipeline {
+            {
+                let store = store_arg.as_ref();
+                pipe.set_render_scale(store.render_scale(), store.fsr_sharpness());
+            }
             let pbr_cap = pipe.pbr_tile_capacity() as usize;
             let ui_cap = pipe.ui_tile_capacity() as usize;
             {
                 let store = store_arg.as_ref();
+                let upload_budget = store.streaming_upload_budget_bytes();
+                let mut bytes_streamed = 0usize;
                 if store.textures().len() < self.tex_uploaded_count {
                     self.tex_uploaded_count = 0;
                 }
+                let mut next_tex_count = self.tex_uploaded_count;
                 for (tex_idx, tex) in store
                     .textures()
                     .iter()
@@ -2376,6 +2409,10 @@ impl Dx12PersistentGpuCache {
                 {
                     let tile_idx = 7 + tex_idx;
                     if tile_idx >= pbr_cap {
+                        next_tex_count = store.textures().len();
+                        break;
+                    }
+                    if bytes_streamed > 0 && bytes_streamed >= upload_budget {
                         break;
                     }
                     let _ = pipe.upload_pbr_atlas_tile(
@@ -2384,12 +2421,15 @@ impl Dx12PersistentGpuCache {
                         tex.height,
                         &tex.rgba8,
                     );
+                    bytes_streamed = bytes_streamed.saturating_add(tex.rgba8.len());
+                    next_tex_count = tex_idx + 1;
                 }
-                self.tex_uploaded_count = store.textures().len();
+                self.tex_uploaded_count = next_tex_count;
 
                 if store.ui_texture_count() < self.ui_tex_uploaded_count {
                     self.ui_tex_uploaded_count = 0;
                 }
+                let mut next_ui_count = self.ui_tex_uploaded_count;
                 for (slot, tex) in store
                     .ui_textures()
                     .iter()
@@ -2397,10 +2437,15 @@ impl Dx12PersistentGpuCache {
                     .take(ui_cap)
                     .skip(self.ui_tex_uploaded_count)
                 {
+                    if bytes_streamed > 0 && bytes_streamed >= upload_budget {
+                        break;
+                    }
                     let _ =
                         pipe.upload_ui_atlas_tile(slot as u32, tex.width, tex.height, &tex.rgba8);
+                    bytes_streamed = bytes_streamed.saturating_add(tex.rgba8.len());
+                    next_ui_count = slot + 1;
                 }
-                self.ui_tex_uploaded_count = store.ui_texture_count();
+                self.ui_tex_uploaded_count = next_ui_count;
             }
 
             if let Dx12StoreRef::Mut(ref mut store_mut) = store_arg {

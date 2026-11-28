@@ -4,9 +4,9 @@
 // via a 12-tap anisotropic Lanczos2 kernel (`EASU`) + anti-ringing clamp + 5-tap `RCAS` sharpener
 // BEFORE native-resolution `Pass 3` `UI` / `Sprites` / `MSDF` compositing!
 
-[[vk::binding(0, 0)]] StructuredBuffer<uint4> gFsrUni;
-[[vk::binding(1, 0)]] StructuredBuffer<uint> gScaledRgba;
-[[vk::binding(2, 0)]] RWStructuredBuffer<uint> gFinalRgba;
+[[vk::binding(0, 0)]] StructuredBuffer<uint4> gFsrUni : register(t1);
+[[vk::binding(1, 0)]] StructuredBuffer<uint> gScaledRgba : register(t2);
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> gFinalRgba : register(u0);
 
 float3 unpackRgb8(uint packed)
 {

@@ -12,7 +12,7 @@ mod dx12_hal;
 mod dx12_rt;
 
 #[cfg(target_os = "windows")]
-pub use dx12_aaaa::{Dx12AaaaPipeline, Dx12UiCompositeDesc};
+pub use dx12_aaaa::{Dx12AaaaPipeline, Dx12Bc7MaterialArray, Dx12UiCompositeDesc};
 pub use monorok_rhi::{
     pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
     GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuFrameTimings,
@@ -424,6 +424,32 @@ impl Dx12Device {
             self.fence_counter,
         )
     }
+    /// Allocates a persistent DirectX 12 `DEFAULT`-VRAM `DXGI_FORMAT_BC7_UNORM` `Texture2DArray`
+    /// ring supporting incremental per-layer mip streaming (`AST-003`, `GPU-002`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if live DX12 hardware is unavailable or VRAM allocation fails.
+    #[cfg(target_os = "windows")]
+    pub fn create_bc7_material_array(
+        &mut self,
+        base_width: u32,
+        base_height: u32,
+        mip_levels: u32,
+        max_layers: u32,
+    ) -> Result<Dx12Bc7MaterialArray, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.fence_counter += 1;
+        Dx12Bc7MaterialArray::create(
+            Arc::clone(hw),
+            base_width,
+            base_height,
+            mip_levels,
+            max_layers,
+            self.fence_counter,
+        )
+    }
 }
 
 impl GraphicsDevice for Dx12Device {
@@ -664,6 +690,20 @@ mod tests {
                             monorok_shader::ShaderTarget::DxilSm6_6,
                         )
                         .unwrap();
+                    let aaaa_fsr_dxil = compiler
+                        .compile_file(
+                            &shaders_dir.join("temporal_upscale_fsr.slang"),
+                            Some(&shaders_dir),
+                            "csFsrEasuRcasUpscale",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::DxilSm6_6,
+                        )
+                        .unwrap();
+                    let mut dx12_bc7 = dx12.create_bc7_material_array(8, 8, 2, 4).unwrap();
+                    dx12_bc7
+                        .upload_layer_mips(0, &[(8, 8, vec![0xAA; 64]), (4, 4, vec![0x55; 16])])
+                        .unwrap();
+                    assert_eq!(dx12_bc7.uploaded_layers(), 1);
                     let quad_mesh = GpuRtMeshAsset {
                         positions: vec![
                             [-2.0, -2.0, 0.0],
@@ -688,6 +728,10 @@ mod tests {
                         )
                         .unwrap();
                     assert_eq!(dx12_aaaa.per_frame_dx12_allocations(), 0);
+                    assert!(dx12_aaaa.is_default_vram_resident());
+                    dx12_aaaa
+                        .enable_fsr_upscaler(&aaaa_fsr_dxil.bytecode)
+                        .unwrap();
                     let id4 = [
                         [1.0, 0.0, 0.0, 0.0],
                         [0.0, 1.0, 0.0, 0.0],
@@ -816,6 +860,7 @@ mod tests {
                     dx12_aaaa.resize_attachments(640, 360).unwrap();
                     assert_eq!(dx12_aaaa.extent(), (640, 360));
                     assert_eq!(dx12_aaaa.resizes_executed(), 1);
+                    dx12_aaaa.set_render_scale(0.5, 0.45);
                     let mut uni_640 = uni;
                     uni_640.counts_and_flags[0] = 640;
                     uni_640.counts_and_flags[1] = 360;
@@ -824,6 +869,7 @@ mod tests {
                         .unwrap();
                     assert!(zero_copy_res.is_none());
                     assert_eq!(dx12_aaaa.zero_copy_presents(), 1);
+                    assert_eq!(dx12_aaaa.mesh_streams_executed(), 1);
                 }
             }
             assert_eq!(dx12.device_removed_hresult(), 0);
