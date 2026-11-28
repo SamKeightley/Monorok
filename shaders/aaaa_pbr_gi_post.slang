@@ -1474,20 +1474,15 @@ float3 shadeSecondaryHit(
         }
     }
 
-    // Smooth analytical sky/ground hemisphere bounce + bilinear photon caustics (matching outdoor weather sky when hemiBoost > 0!).
-    uint secFlags = gUniforms[0].countsAndFlags.w & 0xFFFFu;
-    uint secWeatherMode = (secFlags >> 6u) & 7u;
-    float secWeatherInt = float((secFlags >> 9u) & 0x7Fu) / 127.0;
-    float secTimeSec = gUniforms[0].cameraUpTime.w;
+    // Smooth analytical sky/ground hemisphere bounce + bilinear photon caustics (zero extra texture fetches in secondary hits!).
     float secSkyInt = clamp(gUniforms[0].fogParams.w, 0.02, 1.35);
     float secHemiBoost = gUniforms[0].colorGradeParams.w;
     float hemiUp = clamp(nWorld.y * 0.5 + 0.5, 0.0, 1.0);
     float3 skyHemi = lerp(float3(0.024, 0.022, 0.020), float3(0.068, 0.085, 0.120), hemiUp) * secSkyInt;
     if (secHemiBoost > 0.001)
     {
-        float3 envDir = normalize(float3(nWorld.x * 0.35, max(0.25, nWorld.y * 0.65 + 0.35), nWorld.z * 0.35));
-        float openScale = 0.88 + max(0.0, secHemiBoost) * 0.52 * (0.42 + 0.58 * hemiUp);
-        skyHemi = evalPhysicalSky(envDir, toSun, sunColor, secSkyInt, secWeatherMode, secWeatherInt, secTimeSec) * openScale;
+        float3 weatherSky = max(gUniforms[0].skyTintCloudsRot.xyz * (secSkyInt * 0.22), float3(0.04, 0.045, 0.055));
+        skyHemi = weatherSky * (0.45 + 0.55 * hemiUp) * (1.0 + min(secHemiBoost, 1.0) * 0.65);
     }
     float3 sunBounce = sunColor * (sunScale * 0.06) * max(0.0, dot(nWorld, float3(-toSun.x, abs(toSun.y) * 0.35, -toSun.z)));
     float3 secCaustics = queryCausticPhotonGrid(hitPos);
