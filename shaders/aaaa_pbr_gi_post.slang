@@ -2278,7 +2278,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                         ),
                         0.35
                     );
-                    float indoorEnclosure = clamp(giHitDist / 12.0, 0.22, 1.0);
+                    float indoorEnclosure = clamp(giHitT / 12.0, 0.22, 1.0);
                     float indoorAmbScale = max(skyIntensity, 0.24) * (0.050 + 0.045 * min(hemiBoost, 1.0)) * giAo * indoorEnclosure;
                     giSampleIrr += skyBounceTint * indoorAmbScale;
                 }
