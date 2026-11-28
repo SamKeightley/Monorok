@@ -420,6 +420,7 @@ pub struct PhysicsWorld {
     par_manifolds_scratch: Vec<(usize, ContactManifold, usize, usize)>,
     par_joints_scratch: Vec<(usize, usize, usize)>,
     par_island_ranges: Vec<(usize, usize, usize, usize, usize, usize, usize)>,
+    narrowphase_hits_scratch: Vec<Option<NarrowphaseManifold>>,
     solver_slot_map: Vec<u32>,
     solver_slot_gen: Vec<u32>,
     prev_contacts: Vec<(BodyHandle, BodyHandle)>,
@@ -472,6 +473,7 @@ impl PhysicsWorld {
             par_manifolds_scratch: Vec::with_capacity(64),
             par_joints_scratch: Vec::with_capacity(32),
             par_island_ranges: Vec::with_capacity(16),
+            narrowphase_hits_scratch: Vec::with_capacity(128),
             solver_slot_map: Vec::new(),
             solver_slot_gen: Vec::new(),
             prev_contacts: Vec::with_capacity(64),
@@ -1332,8 +1334,116 @@ impl PhysicsWorld {
         best
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn collect_manifolds(&mut self) {
+    #[inline]
+    fn eval_pair_narrowphase(&self, ha: BodyHandle, hb: BodyHandle) -> Option<NarrowphaseManifold> {
+        let (Some(&a), Some(&b)) = (self.bodies.get(ha), self.bodies.get(hb)) else {
+            return None;
+        };
+        if (a.inv_mass == 0.0 && b.inv_mass == 0.0 && !a.is_sensor && !b.is_sensor)
+            || !a.layers.interacts_with(b.layers)
+        {
+            return None;
+        }
+        self.collide_shapes_full(
+            a.shape,
+            a.position,
+            a.orientation,
+            b.shape,
+            b.position,
+            b.orientation,
+        )
+    }
+
+    fn commit_narrowphase_hit(&mut self, ha: BodyHandle, hb: BodyHandle, np: NarrowphaseManifold) {
+        let (Some(&a), Some(&b)) = (self.bodies.get(ha), self.bodies.get(hb)) else {
+            return;
+        };
+        self.curr_contacts.push((ha, hb));
+        if a.is_sensor || b.is_sensor || (a.sleeping && b.sleeping) {
+            return;
+        }
+
+        if (b.velocity - a.velocity).length_sq() > 0.25 {
+            for handle in [ha, hb] {
+                if let Some(body) = self.bodies.get_mut(handle) {
+                    if body.inv_mass > 0.0 {
+                        body.sleeping = false;
+                        body.sleep_frames = 0;
+                    }
+                }
+            }
+        }
+
+        let e = a.restitution.min(b.restitution);
+        let mut normal_impulses = [0.0_f32; 4];
+        let mut tangent_impulses = [Vec2::ZERO; 4];
+        let mut restitution_bias = [0.0_f32; 4];
+        let cached = self
+            .warm_cache
+            .binary_search_by(|(k, _)| {
+                k.0.index
+                    .cmp(&ha.index)
+                    .then_with(|| k.0.generation.cmp(&ha.generation))
+                    .then_with(|| k.1.index.cmp(&hb.index))
+                    .then_with(|| k.1.generation.cmp(&hb.generation))
+            })
+            .ok()
+            .map(|idx| self.warm_cache[idx].1);
+
+        for k in 0..np.point_count {
+            let pt = np.points[k];
+            let r_a = pt - a.position;
+            let r_b = pt - b.position;
+            let rv = (b.velocity + b.angular_velocity.cross(r_b))
+                - (a.velocity + a.angular_velocity.cross(r_a));
+            let vn = rv.dot(np.normal);
+            if vn < -1.0 {
+                restitution_bias[k] = -e * vn;
+            }
+            if let Some(cm) = cached {
+                for cp in cm.points.iter().take(usize::from(cm.count)) {
+                    if (cp.point - pt).length_sq() < 0.0064 {
+                        normal_impulses[k] = cp.normal_impulse * 0.80;
+                        tangent_impulses[k] = cp.tangent_impulse * 0.80;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let max_pen = np.penetrations[..np.point_count]
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        let manifold = ContactManifold {
+            body_a: ha,
+            body_b: hb,
+            normal: np.normal,
+            penetration: max_pen,
+            contact_point: np.points[0],
+            points: np.points,
+            penetrations: np.penetrations,
+            normal_impulses,
+            tangent_impulses,
+            restitution_bias,
+            point_count: np.point_count as u8,
+        };
+
+        if let (Some(mut ma), Some(mut mb)) =
+            (self.bodies.get(ha).copied(), self.bodies.get(hb).copied())
+        {
+            apply_manifold_warmstart(&manifold, &mut ma, &mut mb);
+            if let Some(sa) = self.bodies.get_mut(ha) {
+                *sa = ma;
+            }
+            if let Some(sb) = self.bodies.get_mut(hb) {
+                *sb = mb;
+            }
+        }
+        self.manifolds_scratch.push(manifold);
+    }
+
+    fn collect_manifolds(&mut self, pool: Option<&JobPool>) {
         self.rebuild_broadphase();
         self.moving_broadphase
             .query_overlapping_pairs(&mut self.pairs_scratch);
@@ -1349,110 +1459,41 @@ impl PhysicsWorld {
         self.pairs_scratch.dedup();
         self.manifolds_scratch.clear();
 
-        for p_idx in 0..self.pairs_scratch.len() {
-            let (ha, hb) = self.pairs_scratch[p_idx];
-            let (Some(&a), Some(&b)) = (self.bodies.get(ha), self.bodies.get(hb)) else {
-                continue;
-            };
-            if (a.inv_mass == 0.0 && b.inv_mass == 0.0 && !a.is_sensor && !b.is_sensor)
-                || !a.layers.interacts_with(b.layers)
+        let pair_count = self.pairs_scratch.len();
+        let worker_n = pool.map_or(1, JobPool::worker_count);
+        if worker_n > 1 && pair_count >= 16 {
+            let mut hits = std::mem::take(&mut self.narrowphase_hits_scratch);
+            hits.clear();
+            hits.resize(pair_count, None);
+            let chunk_size = pair_count.div_ceil(worker_n);
             {
-                continue;
-            }
-            let Some(np) = self.collide_shapes_full(
-                a.shape,
-                a.position,
-                a.orientation,
-                b.shape,
-                b.position,
-                b.orientation,
-            ) else {
-                continue;
-            };
-
-            self.curr_contacts.push((ha, hb));
-            if a.is_sensor || b.is_sensor || (a.sleeping && b.sleeping) {
-                continue;
-            }
-
-            if (b.velocity - a.velocity).length_sq() > 0.25 {
-                for handle in [ha, hb] {
-                    if let Some(body) = self.bodies.get_mut(handle) {
-                        if body.inv_mass > 0.0 {
-                            body.sleeping = false;
-                            body.sleep_frames = 0;
-                        }
+                let world_ref: &Self = &*self;
+                std::thread::scope(|scope| {
+                    for (chunk_idx, out_chunk) in hits.chunks_mut(chunk_size).enumerate() {
+                        let base_idx = chunk_idx * chunk_size;
+                        scope.spawn(move || {
+                            for (local_i, slot) in out_chunk.iter_mut().enumerate() {
+                                let (ha, hb) = world_ref.pairs_scratch[base_idx + local_i];
+                                *slot = world_ref.eval_pair_narrowphase(ha, hb);
+                            }
+                        });
                     }
+                });
+            }
+            for (p_idx, maybe_np) in hits.iter().copied().enumerate() {
+                if let Some(np) = maybe_np {
+                    let (ha, hb) = self.pairs_scratch[p_idx];
+                    self.commit_narrowphase_hit(ha, hb, np);
                 }
             }
-
-            let e = a.restitution.min(b.restitution);
-            let mut normal_impulses = [0.0_f32; 4];
-            let mut tangent_impulses = [Vec2::ZERO; 4];
-            let mut restitution_bias = [0.0_f32; 4];
-            let cached = self
-                .warm_cache
-                .binary_search_by(|(k, _)| {
-                    k.0.index
-                        .cmp(&ha.index)
-                        .then_with(|| k.0.generation.cmp(&ha.generation))
-                        .then_with(|| k.1.index.cmp(&hb.index))
-                        .then_with(|| k.1.generation.cmp(&hb.generation))
-                })
-                .ok()
-                .map(|idx| self.warm_cache[idx].1);
-
-            for k in 0..np.point_count {
-                let pt = np.points[k];
-                let r_a = pt - a.position;
-                let r_b = pt - b.position;
-                let rv = (b.velocity + b.angular_velocity.cross(r_b))
-                    - (a.velocity + a.angular_velocity.cross(r_a));
-                let vn = rv.dot(np.normal);
-                if vn < -1.0 {
-                    restitution_bias[k] = -e * vn;
-                }
-                if let Some(cm) = cached {
-                    for cp in cm.points.iter().take(usize::from(cm.count)) {
-                        if (cp.point - pt).length_sq() < 0.0064 {
-                            normal_impulses[k] = cp.normal_impulse * 0.80;
-                            tangent_impulses[k] = cp.tangent_impulse * 0.80;
-                            break;
-                        }
-                    }
+            self.narrowphase_hits_scratch = hits;
+        } else {
+            for p_idx in 0..pair_count {
+                let (ha, hb) = self.pairs_scratch[p_idx];
+                if let Some(np) = self.eval_pair_narrowphase(ha, hb) {
+                    self.commit_narrowphase_hit(ha, hb, np);
                 }
             }
-
-            let max_pen = np.penetrations[..np.point_count]
-                .iter()
-                .copied()
-                .fold(0.0_f32, f32::max);
-            let manifold = ContactManifold {
-                body_a: ha,
-                body_b: hb,
-                normal: np.normal,
-                penetration: max_pen,
-                contact_point: np.points[0],
-                points: np.points,
-                penetrations: np.penetrations,
-                normal_impulses,
-                tangent_impulses,
-                restitution_bias,
-                point_count: np.point_count as u8,
-            };
-
-            if let (Some(mut ma), Some(mut mb)) =
-                (self.bodies.get(ha).copied(), self.bodies.get(hb).copied())
-            {
-                apply_manifold_warmstart(&manifold, &mut ma, &mut mb);
-                if let Some(sa) = self.bodies.get_mut(ha) {
-                    *sa = ma;
-                }
-                if let Some(sb) = self.bodies.get_mut(hb) {
-                    *sb = mb;
-                }
-            }
-            self.manifolds_scratch.push(manifold);
         }
     }
 
@@ -1663,70 +1704,69 @@ impl PhysicsWorld {
             self.resolved_pen_scratch
                 .resize(self.par_manifolds_scratch.len(), [0.0; 4]);
 
-            // Partition contiguous scratch buffers into disjoint `&mut` island tasks and solve concurrently!
+            // Partition contiguous scratch buffers into disjoint `&mut` worker groups with `0` heap allocations or `Mutex`es!
             {
-                let constraints_ref = &self.constraints;
-                let joints_all = &self.par_joints_scratch;
-                let mut rem_bodies = self.solver_bodies_scratch.as_mut_slice();
-                let mut rem_mans = self.par_manifolds_scratch.as_mut_slice();
-                let mut rem_pens = self.resolved_pen_scratch.as_mut_slice();
-
-                let mut island_slices = Vec::with_capacity(self.par_island_ranges.len());
-                for &(_, b_len, _, _, m_len, j_start, j_len) in &self.par_island_ranges {
-                    let (b_slice, b_rest) = rem_bodies.split_at_mut(b_len);
-                    let (m_slice, m_rest) = rem_mans.split_at_mut(m_len);
-                    let (p_slice, p_rest) = rem_pens.split_at_mut(m_len);
-                    rem_bodies = b_rest;
-                    rem_mans = m_rest;
-                    rem_pens = p_rest;
-                    island_slices.push(std::sync::Mutex::new(Some((
-                        b_slice,
-                        m_slice,
-                        p_slice,
-                        &joints_all[j_start..j_start + j_len],
-                    ))));
-                }
-
-                let worker_n = job_pool.worker_count().min(island_slices.len().max(1));
-                if worker_n <= 1 || island_slices.len() <= 1 {
-                    for slot in &island_slices {
-                        if let Some((bs, ms, ps, js)) = slot.lock().ok().and_then(|mut g| g.take())
-                        {
-                            Self::solve_island_flat_arrays(
-                                bs,
-                                ms,
-                                ps,
-                                js,
-                                constraints_ref,
-                                solver_iters,
-                                pos_iters,
-                                sub_dt,
-                            );
-                        }
+                const MAX_SOLVER_WORKERS: usize = 32;
+                let num_islands = self.par_island_ranges.len();
+                let worker_n = job_pool
+                    .worker_count()
+                    .clamp(1, MAX_SOLVER_WORKERS)
+                    .min(num_islands.max(1));
+                if worker_n <= 1 || num_islands <= 1 {
+                    let mut b_base = 0usize;
+                    let mut m_base = 0usize;
+                    for &(_, b_len, _, _, m_len, j_start, j_len) in &self.par_island_ranges {
+                        Self::solve_island_flat_arrays(
+                            &mut self.solver_bodies_scratch[b_base..b_base + b_len],
+                            &mut self.par_manifolds_scratch[m_base..m_base + m_len],
+                            &mut self.resolved_pen_scratch[m_base..m_base + m_len],
+                            &self.par_joints_scratch[j_start..j_start + j_len],
+                            &self.constraints,
+                            solver_iters,
+                            pos_iters,
+                            sub_dt,
+                        );
+                        b_base += b_len;
+                        m_base += m_len;
                     }
                 } else {
-                    let next_idx = std::sync::atomic::AtomicUsize::new(0);
-                    let slices_ref = &island_slices;
+                    let constraints_ref = &self.constraints;
+                    let joints_all = &self.par_joints_scratch;
+                    let ranges_all = &self.par_island_ranges;
+                    let per_worker = num_islands.div_ceil(worker_n);
+                    let mut rem_bodies = self.solver_bodies_scratch.as_mut_slice();
+                    let mut rem_mans = self.par_manifolds_scratch.as_mut_slice();
+                    let mut rem_pens = self.resolved_pen_scratch.as_mut_slice();
                     std::thread::scope(|scope| {
-                        for _ in 0..worker_n {
-                            scope.spawn(|| loop {
-                                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if i >= slices_ref.len() {
-                                    break;
-                                }
-                                if let Some((bs, ms, ps, js)) =
-                                    slices_ref[i].lock().ok().and_then(|mut g| g.take())
-                                {
+                        let mut isl_cursor = 0usize;
+                        while isl_cursor < num_islands {
+                            let isl_end = (isl_cursor + per_worker).min(num_islands);
+                            let sub_ranges = &ranges_all[isl_cursor..isl_end];
+                            let total_b: usize = sub_ranges.iter().map(|r| r.1).sum();
+                            let total_m: usize = sub_ranges.iter().map(|r| r.4).sum();
+                            let (b_group, b_rest) = rem_bodies.split_at_mut(total_b);
+                            let (m_group, m_rest) = rem_mans.split_at_mut(total_m);
+                            let (p_group, p_rest) = rem_pens.split_at_mut(total_m);
+                            rem_bodies = b_rest;
+                            rem_mans = m_rest;
+                            rem_pens = p_rest;
+                            isl_cursor = isl_end;
+                            scope.spawn(move || {
+                                let mut local_b = 0usize;
+                                let mut local_m = 0usize;
+                                for &(_, b_len, _, _, m_len, j_start, j_len) in sub_ranges {
                                     Self::solve_island_flat_arrays(
-                                        bs,
-                                        ms,
-                                        ps,
-                                        js,
+                                        &mut b_group[local_b..local_b + b_len],
+                                        &mut m_group[local_m..local_m + m_len],
+                                        &mut p_group[local_m..local_m + m_len],
+                                        &joints_all[j_start..j_start + j_len],
                                         constraints_ref,
                                         solver_iters,
                                         pos_iters,
                                         sub_dt,
                                     );
+                                    local_b += b_len;
+                                    local_m += m_len;
                                 }
                             });
                         }
@@ -2212,7 +2252,7 @@ impl PhysicsWorld {
         let sub_dt = dt / (sub_count as f32);
         for _ in 0..sub_count {
             self.integrate_substep(sub_dt);
-            self.collect_manifolds();
+            self.collect_manifolds(pool);
             self.solve_velocity_and_position_constraints(sub_dt, pool);
             self.moving_dirty = true;
         }
@@ -3124,35 +3164,53 @@ mod tests {
         }
         assert!((hull_world.body(slab).unwrap().orientation * Vec3::Y).y > 0.99);
 
-        // 2. Zero-alloc `JobPool` parallel island solver matches sequential `step_deterministic` bit-for-bit!
+        // 2. Zero-alloc `JobPool` parallel narrowphase (`>= 24` pairs) + lock-free island solver
+        //    matches sequential `step_deterministic` bit-for-bit (`DET-004`)!
         let mut w_seq = PhysicsWorld::new();
         let mut w_par = PhysicsWorld::new();
         for w in [&mut w_seq, &mut w_par] {
             w.add_body(RigidBodyDesc {
                 position: Vec3::new(0.0, -1.0, 0.0),
                 velocity: Vec3::ZERO,
-                half_extents: Vec3::new(40.0, 1.0, 40.0),
+                half_extents: Vec3::new(80.0, 1.0, 80.0),
                 inv_mass: 0.0,
                 restitution: 0.2,
                 friction: 0.6,
             });
-            for k in 0..6 {
-                w.add_body(RigidBodyDesc {
-                    position: Vec3::new((k as f32) * 5.0 - 10.0, 1.2, 0.0),
-                    velocity: Vec3::new(0.3, -0.5, 0.0),
+            let hull_shape = w.register_convex_hull(vec![
+                Vec3::new(-0.4, -0.3, -0.4),
+                Vec3::new(0.4, -0.3, -0.4),
+                Vec3::new(0.4, -0.3, 0.4),
+                Vec3::new(-0.4, -0.3, 0.4),
+                Vec3::new(0.0, 0.45, 0.0),
+            ]);
+            for k in 0..24 {
+                let gx = ((k % 6) as f32) * 3.5 - 8.75;
+                let gz = ((k / 6) as f32) * 3.5 - 5.25;
+                let desc = RigidBodyDesc {
+                    position: Vec3::new(gx, 0.42, gz),
+                    velocity: Vec3::new(0.25, -0.6, -0.15),
                     half_extents: Vec3::splat(0.4),
                     inv_mass: 1.0,
                     restitution: 0.2,
                     friction: 0.6,
-                });
+                };
+                if k % 2 == 0 {
+                    w.add_shaped_body(desc, hull_shape);
+                } else {
+                    w.add_body(desc);
+                }
             }
         }
         let pool = JobPool::new(4);
-        for _ in 0..20 {
+        let mut max_contacts = 0u32;
+        for _ in 0..24 {
             let r_seq = w_seq.step_deterministic(1.0 / 60.0);
             let r_par = w_par.step_deterministic_parallel(&pool, 1.0 / 60.0);
             assert_eq!(r_seq.state_hash, r_par.state_hash);
+            max_contacts = max_contacts.max(r_par.contacts_solved);
         }
+        assert!(max_contacts >= 20);
 
         // 3. Angular conservative advancement CCD catches a fast-spinning (`90 rad/s`) thin blade hitting a pillar!
         let mut rot_ccd = PhysicsWorld::new();

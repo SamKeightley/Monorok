@@ -91,3 +91,14 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Keep all hot simulation, math, ECS, physics, AI, audio, animation, scripting, render, and RHI
+# crates at `opt-level = 3`, while optimizing cold authoring/editor/showcase crates for size (`BUD-001`).
+[profile.release.package."monorok-studio"]
+opt-level = "s"
+
+[profile.release.package."monorok-codecs"]
+opt-level = "s"
+
+[profile.release.package."game-bastion"]
+opt-level = "s"
