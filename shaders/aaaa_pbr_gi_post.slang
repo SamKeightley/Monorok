@@ -2277,7 +2277,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                         ),
                         0.35
                     );
-                    float indoorAmbScale = max(skyIntensity, 0.30) * (0.11 + 0.10 * min(hemiBoost, 1.0)) * giAo;
+                    float indoorAmbScale = max(skyIntensity, 0.24) * (0.055 + 0.050 * min(hemiBoost, 1.0)) * giAo;
                     giSampleIrr += skyBounceTint * indoorAmbScale;
                 }
             }
@@ -2723,13 +2723,15 @@ void csResolveLuminanceHistogram(uint groupIndex : SV_GroupIndex)
             running = nextRun;
         }
 
-        float avgLog = (weightAccum > 0.5) ? (weightedLogSum / weightAccum) : -1.0;
+        float avgLog = (weightAccum > 0.5) ? (weightedLogSum / weightAccum) : -1.35;
         float baseEv = u.cameraRightExposure.w;
-        float rawEv = (avgLog + 1.15) + (baseEv - 0.45);
-        // Bounded Unreal-style `[minEv, maxEv]` eye-adaptation window around `baseEv`:
-        // adapts up to ~8x brighter inside dark buildings over ~0.9 s without washing out shadows,
-        // and adapts crisply back down over ~0.3 s when stepping out into sunlight!
-        float targetEv = clamp(rawEv, baseEv - 3.45, baseEv + 1.35);
+        float deltaLog = avgLog - (-1.35);
+        // Progressive Unreal-style partial eye adaptation (`slope = 0.55` in dark rooms):
+        // stepping indoors smoothly boosts camera sensitivity up to ~4.5x over ~0.9 s so dim
+        // interiors are readable without ever normalizing dark buildings to daylight brightness!
+        float adaptSlope = (deltaLog >= 0.0) ? 0.80 : 0.55;
+        float rawEv = baseEv + deltaLog * adaptSlope;
+        float targetEv = clamp(rawEv, baseEv - 2.10, baseEv + 1.25);
         float4 expState = gExposureState[0];
         float curTime = u.cameraUpTime.w;
         float dt = (expState.z > 0.5 && curTime > expState.y)
