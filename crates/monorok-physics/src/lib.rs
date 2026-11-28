@@ -720,10 +720,13 @@ impl PhysicsWorld {
                         .push((h, self.body_world_aabb(b).expanded(0.02)));
                 }
             }
-            self.non_moving_broadphase
-                .rebuild(self.bvh_entries_scratch.drain(..));
+            if self
+                .non_moving_broadphase
+                .update_or_rebuild(&self.bvh_entries_scratch)
+            {
+                self.static_bvh_rebuilds += 1;
+            }
             self.non_moving_dirty = false;
-            self.static_bvh_rebuilds += 1;
         }
         if self.moving_dirty {
             self.bvh_entries_scratch.clear();

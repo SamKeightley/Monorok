@@ -75,13 +75,16 @@ pub(crate) mod imp {
     pub(crate) const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 
     const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 0x0000_0010;
+    pub(crate) const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x0000_0001;
     pub(crate) const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x0000_0002;
     pub(crate) const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x0000_0004;
     pub(crate) const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
     pub(crate) const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
     pub(crate) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
+    pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
     pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
     pub(crate) const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1_000_001_002;
+    pub(crate) const VK_FILTER_LINEAR: u32 = 1;
     pub(crate) const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x0000_0001;
     pub(crate) const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x0000_0001;
     pub(crate) const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0000_0800;
@@ -720,6 +723,15 @@ pub(crate) mod imp {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct VkImageBlit {
+        pub(crate) src_subresource: crate::vk_rt::VkImageSubresourceLayers,
+        pub(crate) src_offsets: [crate::vk_rt::VkOffset3D; 2],
+        pub(crate) dst_subresource: crate::vk_rt::VkImageSubresourceLayers,
+        pub(crate) dst_offsets: [crate::vk_rt::VkOffset3D; 2],
+    }
+
+    #[repr(C)]
     pub(crate) struct VkPresentInfoKHR {
         pub(crate) s_type: u32,
         pub(crate) p_next: *const c_void,
@@ -986,6 +998,18 @@ pub(crate) mod imp {
             u32,
             *const crate::vk_rt::VkBufferImageCopy,
         ),
+        pub(crate) cmd_blit_image: Option<
+            unsafe extern "system" fn(
+                VkCommandBuffer,
+                VkImage,
+                u32,
+                VkImage,
+                u32,
+                u32,
+                *const VkImageBlit,
+                u32,
+            ),
+        >,
         pub(crate) create_query_pool: unsafe extern "system" fn(
             VkDevice,
             *const VkQueryPoolCreateInfo,
@@ -1840,6 +1864,7 @@ pub(crate) mod imp {
                     cmd_copy_buffer: load_dev_fn(gdpa, dev, c"vkCmdCopyBuffer")?,
                     cmd_fill_buffer: load_dev_fn(gdpa, dev, c"vkCmdFillBuffer")?,
                     cmd_copy_buffer_to_image: load_dev_fn(gdpa, dev, c"vkCmdCopyBufferToImage")?,
+                    cmd_blit_image: load_dev_fn(gdpa, dev, c"vkCmdBlitImage"),
                     create_query_pool: load_dev_fn(gdpa, dev, c"vkCreateQueryPool")?,
                     destroy_query_pool: load_dev_fn(gdpa, dev, c"vkDestroyQueryPool")?,
                     get_query_pool_results: load_dev_fn(gdpa, dev, c"vkGetQueryPoolResults")?,
@@ -2369,7 +2394,11 @@ pub(crate) mod imp {
                     )
                 };
             }
-            let chosen_fmt = formats[0];
+            let chosen_fmt = formats[..fmt_count.max(1) as usize]
+                .iter()
+                .copied()
+                .find(|f| f.format == 44 || f.format == VK_FORMAT_R8G8B8A8_UNORM)
+                .unwrap_or(formats[0]);
 
             let extent = if caps.current_extent.width != u32::MAX && caps.current_extent.width > 0 {
                 caps.current_extent

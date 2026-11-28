@@ -1752,15 +1752,17 @@ impl Engine {
             #[cfg(feature = "backend-vulkan")]
             let viewport_size = if visible {
                 let (sw, sh) = vk_gpu.swapchain_extent().unwrap_or((cw, ch));
-                (sw.max(64), sh.max(64))
+                clamp_interactive_render_extent(sw, sh)
             } else {
                 (cw, ch)
             };
             #[cfg(not(feature = "backend-vulkan"))]
             let viewport_size = (cw, ch);
 
+            let frame_input =
+                raw_input.scaled_to_viewport(cw, ch, viewport_size.0, viewport_size.1);
             session.step_frame(
-                &raw_input,
+                &frame_input,
                 viewport_size,
                 frames_rendered,
                 frame_nanos,
@@ -1829,7 +1831,7 @@ impl Engine {
             if !handled_by_dx12 {
                 let (rw, rh) = if visible {
                     let (sw, sh) = vk_gpu.swapchain_extent().unwrap_or((cw, ch));
-                    (sw.max(64), sh.max(64))
+                    clamp_interactive_render_extent(sw, sh)
                 } else if cw <= 1600 && ch <= 900 {
                     (cw.max(64), ch.max(64))
                 } else {
@@ -1900,6 +1902,21 @@ impl Engine {
 
         session.summary(frames_rendered, fixed_ticks_run)
     }
+}
+
+#[cfg(feature = "backend-vulkan")]
+fn clamp_interactive_render_extent(sw: u32, sh: u32) -> (u32, u32) {
+    const MAX_INTERACTIVE_PIXELS: u64 = 1_658_880;
+    let w = sw.max(64);
+    let h = sh.max(64);
+    let px = u64::from(w) * u64::from(h);
+    if px <= MAX_INTERACTIVE_PIXELS {
+        return (w, h);
+    }
+    let scale = ((MAX_INTERACTIVE_PIXELS as f64) / (px as f64)).sqrt();
+    let rw = (((f64::from(w) * scale).round() as u32) & !7).max(64);
+    let rh = (((f64::from(h) * scale).round() as u32) & !7).max(64);
+    (rw, rh)
 }
 
 trait WindowedHostSession {

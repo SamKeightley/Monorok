@@ -3186,8 +3186,48 @@ void csAaaaSvgfTemporalAndCinematicPost(
         gHistoryOut[idx] = float4(resolvedIrr, reprojectedDepth);
     }
 
-    // Remodulate denoised lighting/GI irradiance with crisp unblurred primary-hit surface albedo!
-    float3 resolvedHdr = resolvedIrr * centerDemod;
+    // Remodulate denoised lighting/GI irradiance with contrast-adaptive sharpened (CAS) primary-hit
+    // surface albedo from LDS (`0` extra barriers, `0` GI/reflection noise amplification)!
+    float3 effectiveDemod = centerDemod;
+    if (centerHit && centerRough > 0.08 && centerCoc < 0.15)
+    {
+        uint uLds = uint((cy - 1) * 12 + cx);
+        uint dLds = uint((cy + 1) * 12 + cx);
+        uint lLds = uint(cy * 12 + (cx - 1));
+        uint rLds = uint(cy * 12 + (cx + 1));
+        float maxRelDz = max(
+            max(abs(sTileRadDepth[uLds].w - centerDepth), abs(sTileRadDepth[dLds].w - centerDepth)),
+            max(abs(sTileRadDepth[lLds].w - centerDepth), abs(sTileRadDepth[rLds].w - centerDepth))
+        ) / max(centerDepth, 0.25);
+        float minNormDot = min(
+            min(dot(centerNorm, sTileNormRough[uLds].xyz), dot(centerNorm, sTileNormRough[dLds].xyz)),
+            min(dot(centerNorm, sTileNormRough[lLds].xyz), dot(centerNorm, sTileNormRough[rLds].xyz))
+        );
+        float edgeGate = (1.0 - smoothstep(0.03, 0.09, maxRelDz)) * smoothstep(0.75, 0.94, minNormDot);
+        if (edgeGate > 0.01)
+        {
+            float3 dU = sTileDemod[uLds];
+            float3 dD = sTileDemod[dLds];
+            float3 dL = sTileDemod[lLds];
+            float3 dR = sTileDemod[rLds];
+            float3 mn = min(centerDemod, min(min(dU, dD), min(dL, dR)));
+            float3 mx = max(centerDemod, max(max(dU, dD), max(dL, dR)));
+            float3 amp = clamp(
+                min(mn, max(float3(1.0, 1.0, 1.0) - mx, float3(0.0, 0.0, 0.0)))
+                    / max(mx, float3(1e-4, 1e-4, 1e-4)),
+                0.0,
+                1.0
+            );
+            float3 w = -sqrt(amp) * (0.145 * edgeGate);
+            effectiveDemod = clamp(
+                (centerDemod + (dU + dD + dL + dR) * w)
+                    / max(float3(1.0, 1.0, 1.0) + 4.0 * w, float3(0.25, 0.25, 0.25)),
+                mn,
+                mx
+            );
+        }
+    }
+    float3 resolvedHdr = resolvedIrr * effectiveDemod;
 
     int packedMode = int(round(u.postParams1.w));
     float tonemapMode = float(packedMode % 4);
