@@ -1,10 +1,12 @@
-//! Safe Rust parallel job executor and DAG task-graph scheduler (`JOB-001`..`JOB-004`, `DET-004`).
+//! Safe Rust parallel job executor, persistent parked worker pool (`PersistentJobPool`), and DAG
+//! task-graph scheduler (`JOB-001`..`JOB-004`, `DET-004`).
 
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
-use std::sync::Mutex;
-use std::thread;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 
 /// Actionable task-graph validation error (`GEN-010`, `JOB-002`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +39,226 @@ impl Error for TaskGraphError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskId(pub usize);
 
-/// Configurable parallel worker pool (`JOB-001`) using work-stealing atomic queue indices
+type BoxedJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct PersistentQueueState {
+    jobs: VecDeque<BoxedJob>,
+    shutdown: bool,
+}
+
+struct PersistentPoolInner {
+    state: Mutex<PersistentQueueState>,
+    cv: Condvar,
+}
+
+/// Persistent OS worker-thread pool spawned once at engine startup (`0` OS thread-creation syscalls
+/// per dispatch) with deterministic index-ordered batch completion (`JOB-001`, `DET-004`).
+pub struct PersistentJobPool {
+    inner: Arc<PersistentPoolInner>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl fmt::Debug for PersistentJobPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistentJobPool")
+            .field("worker_count", &self.workers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for PersistentJobPool {
+    fn default() -> Self {
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        Self::new(cores.saturating_sub(1).max(1))
+    }
+}
+
+impl PersistentJobPool {
+    #[must_use]
+    pub fn new(worker_count: usize) -> Self {
+        let count = worker_count.clamp(1, 64);
+        let inner = Arc::new(PersistentPoolInner {
+            state: Mutex::new(PersistentQueueState {
+                jobs: VecDeque::with_capacity(count * 4),
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(count);
+        for wi in 0..count {
+            let shared = Arc::clone(&inner);
+            if let Ok(handle) = thread::Builder::new()
+                .name(format!("monorok-worker-{wi}"))
+                .spawn(move || loop {
+                    let next_job = {
+                        let Ok(mut guard) = shared.state.lock() else {
+                            return;
+                        };
+                        while guard.jobs.is_empty() && !guard.shutdown {
+                            let Ok(waited) = shared.cv.wait(guard) else {
+                                return;
+                            };
+                            guard = waited;
+                        }
+                        if guard.shutdown && guard.jobs.is_empty() {
+                            return;
+                        }
+                        guard.jobs.pop_front()
+                    };
+                    if let Some(job) = next_job {
+                        job();
+                    }
+                })
+            {
+                workers.push(handle);
+            }
+        }
+        Self { inner, workers }
+    }
+
+    #[must_use]
+    pub fn worker_count(&self) -> usize {
+        self.workers.len().max(1)
+    }
+
+    /// Fire-and-forget background task submission on a pre-parked worker thread (`0` thread spawns).
+    pub fn spawn_background<F>(&self, job: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if self.workers.is_empty() {
+            job();
+            return;
+        }
+        if let Ok(mut guard) = self.inner.state.lock() {
+            guard.jobs.push_back(Box::new(job));
+        }
+        self.inner.cv.notify_one();
+    }
+
+    /// Executes `tasks` in parallel across pre-parked persistent worker threads (plus caller stealing)
+    /// and returns outputs in exact canonical input order (`DET-004`, `0` OS thread spawns!).
+    pub fn execute_batch_deterministic<T, R, F>(&self, tasks: Vec<T>, f: F) -> Vec<R>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn(usize, T) -> R + Send + Sync + 'static,
+    {
+        let total = tasks.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        if total == 1 || self.workers.is_empty() {
+            return tasks
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| f(i, t))
+                .collect();
+        }
+
+        let func = Arc::new(f);
+        let slots: Arc<Vec<Mutex<Option<T>>>> =
+            Arc::new(tasks.into_iter().map(|t| Mutex::new(Some(t))).collect());
+        let results: Arc<Vec<Mutex<Option<R>>>> =
+            Arc::new((0..total).map(|_| Mutex::new(None)).collect());
+        let cursor = Arc::new(AtomicUsize::new(0));
+        let remaining = Arc::new((Mutex::new(total), Condvar::new()));
+
+        let wake_n = self.workers.len().min(total.saturating_sub(1));
+        if wake_n > 0 {
+            if let Ok(mut guard) = self.inner.state.lock() {
+                for _ in 0..wake_n {
+                    let f_cl = Arc::clone(&func);
+                    let s_cl = Arc::clone(&slots);
+                    let r_cl = Arc::clone(&results);
+                    let c_cl = Arc::clone(&cursor);
+                    let rem_cl = Arc::clone(&remaining);
+                    guard.jobs.push_back(Box::new(move || loop {
+                        let idx = c_cl.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total {
+                            break;
+                        }
+                        let item_opt = s_cl[idx].lock().ok().and_then(|mut g| g.take());
+                        if let Some(item) = item_opt {
+                            let val = f_cl(idx, item);
+                            if let Ok(mut out_g) = r_cl[idx].lock() {
+                                *out_g = Some(val);
+                            }
+                            if let Ok(mut cnt) = rem_cl.0.lock() {
+                                *cnt = cnt.saturating_sub(1);
+                                if *cnt == 0 {
+                                    rem_cl.1.notify_all();
+                                }
+                            }
+                        }
+                    }));
+                }
+            }
+            self.inner.cv.notify_all();
+        }
+
+        // Caller participates directly in lock-free index stealing so small batches finish with zero idle wait!
+        loop {
+            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+            if idx >= total {
+                break;
+            }
+            let item_opt = slots[idx].lock().ok().and_then(|mut g| g.take());
+            if let Some(item) = item_opt {
+                let val = func(idx, item);
+                if let Ok(mut out_g) = results[idx].lock() {
+                    *out_g = Some(val);
+                }
+                if let Ok(mut cnt) = remaining.0.lock() {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        remaining.1.notify_all();
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut cnt) = remaining.0.lock() {
+            while *cnt > 0 {
+                let Ok(waited) = remaining.1.wait(cnt) else {
+                    break;
+                };
+                cnt = waited;
+            }
+        }
+
+        let mut out = Vec::with_capacity(total);
+        for slot in results.iter() {
+            if let Ok(mut g) = slot.lock() {
+                if let Some(v) = g.take() {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Drop for PersistentJobPool {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.state.lock() {
+            guard.shutdown = true;
+        }
+        self.inner.cv.notify_all();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Process-wide lazily initialized persistent worker pool (`0` per-frame thread spawns).
+#[must_use]
+pub fn global_job_pool() -> &'static PersistentJobPool {
+    static GLOBAL_POOL: OnceLock<PersistentJobPool> = OnceLock::new();
+    GLOBAL_POOL.get_or_init(PersistentJobPool::default)
+}
+
+/// Configurable parallel worker pool (`JOB-001`) using lock-free atomic work-stealing indices
 /// and deterministic index-ordered output collection (`DET-004`).
 #[derive(Clone, Copy, Debug)]
 pub struct JobPool {
@@ -50,6 +271,8 @@ impl Default for JobPool {
         Self::new(cores.saturating_sub(1).max(1))
     }
 }
+
+type WorkChunkSlice<'a, T, R> = (usize, &'a [T], &'a mut [Option<R>]);
 
 impl JobPool {
     #[must_use]
@@ -64,8 +287,8 @@ impl JobPool {
         self.worker_count
     }
 
-    /// Maps `items` in parallel across up to `worker_count` scoped OS threads, dynamically pulling
-    /// work chunks and assembling results in strict input index order (`DET-004`).
+    /// Maps `items` in parallel using lock-free `AtomicUsize` chunk stealing + disjoint `split_at_mut`
+    /// output slices (`0` `Mutex<VecDeque>`, `0` per-chunk `Vec` allocs, `0` post-sort!).
     pub fn parallel_map_deterministic<T, R, F>(
         &self,
         items: &[T],
@@ -81,7 +304,9 @@ impl JobPool {
             return Vec::new();
         }
         let step = chunk_size.max(1);
-        if self.worker_count <= 1 || items.len() <= step {
+        // Amortize scoped thread wakeup: run inline on L1 cache when total chunks <= 2!
+        let num_chunks = items.len().div_ceil(step);
+        if self.worker_count <= 1 || num_chunks <= 2 {
             return items
                 .iter()
                 .enumerate()
@@ -89,48 +314,62 @@ impl JobPool {
                 .collect();
         }
 
-        let chunks: Vec<(usize, &[T])> = items
-            .chunks(step)
-            .enumerate()
-            .map(|(chunk_idx, slice)| (chunk_idx * step, slice))
-            .collect();
-        let queue: Mutex<VecDeque<(usize, &[T])>> = Mutex::new(chunks.into_iter().collect());
-        let completed_chunks: Mutex<Vec<(usize, Vec<R>)>> =
-            Mutex::new(Vec::with_capacity(items.len().div_ceil(step)));
+        let mut out_slots: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+        let mut chunk_slices: Vec<WorkChunkSlice<'_, T, R>> = Vec::with_capacity(num_chunks);
+        let mut rem_in = items;
+        let mut rem_out = out_slots.as_mut_slice();
+        let mut base = 0usize;
+        while !rem_in.is_empty() {
+            let take = step.min(rem_in.len());
+            let (c_in, rest_in) = rem_in.split_at(take);
+            let (c_out, rest_out) = rem_out.split_at_mut(take);
+            chunk_slices.push((base, c_in, c_out));
+            rem_in = rest_in;
+            rem_out = rest_out;
+            base += take;
+        }
 
-        let threads_to_spawn = self.worker_count.min(items.len().div_ceil(step));
+        let chunk_locks: Vec<Mutex<Option<WorkChunkSlice<'_, T, R>>>> = chunk_slices
+            .into_iter()
+            .map(|c| Mutex::new(Some(c)))
+            .collect();
+        let cursor = AtomicUsize::new(0);
+        let worker_threads = self.worker_count.saturating_sub(1).min(num_chunks - 1);
+
         thread::scope(|scope| {
-            for _ in 0..threads_to_spawn {
+            for _ in 0..worker_threads {
                 scope.spawn(|| loop {
-                    let next_work = {
-                        let Ok(mut guard) = queue.lock() else {
-                            break;
-                        };
-                        guard.pop_front()
-                    };
-                    let Some((base_idx, slice)) = next_work else {
+                    let ci = cursor.fetch_add(1, Ordering::Relaxed);
+                    if ci >= num_chunks {
                         break;
-                    };
-                    let mut batch_out = Vec::with_capacity(slice.len());
-                    for (offset, item) in slice.iter().enumerate() {
-                        batch_out.push(f(base_idx + offset, item));
                     }
-                    if let Ok(mut out_guard) = completed_chunks.lock() {
-                        out_guard.push((base_idx, batch_out));
+                    if let Ok(mut guard) = chunk_locks[ci].lock() {
+                        if let Some((base_idx, in_s, out_s)) = guard.take() {
+                            for (off, (item, dst)) in in_s.iter().zip(out_s.iter_mut()).enumerate()
+                            {
+                                *dst = Some(f(base_idx + off, item));
+                            }
+                        }
                     }
                 });
             }
+            // Main thread steals chunks directly instead of parking idle!
+            loop {
+                let ci = cursor.fetch_add(1, Ordering::Relaxed);
+                if ci >= num_chunks {
+                    break;
+                }
+                if let Ok(mut guard) = chunk_locks[ci].lock() {
+                    if let Some((base_idx, in_s, out_s)) = guard.take() {
+                        for (off, (item, dst)) in in_s.iter().zip(out_s.iter_mut()).enumerate() {
+                            *dst = Some(f(base_idx + off, item));
+                        }
+                    }
+                }
+            }
         });
 
-        let mut collected = completed_chunks.into_inner().unwrap_or_default();
-        // Sort chunks by canonical base_idx regardless of thread completion order (`DET-004`).
-        collected.sort_by_key(|&(base_idx, _)| base_idx);
-
-        let mut flat = Vec::with_capacity(items.len());
-        for (_, mut batch) in collected {
-            flat.append(&mut batch);
-        }
-        flat
+        out_slots.into_iter().flatten().collect()
     }
 }
 
@@ -315,5 +554,25 @@ impl TaskGraph {
             });
         }
         Ok(waves)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_job_pool_executes_batches_in_exact_canonical_order() {
+        let pool = PersistentJobPool::new(4);
+        let inputs: Vec<u64> = (0..64).collect();
+        let out = pool.execute_batch_deterministic(inputs, |idx, val| {
+            assert_eq!(idx as u64, val);
+            val * val + 3
+        });
+        assert_eq!(out.len(), 64);
+        for (i, &v) in out.iter().enumerate() {
+            let expected = (i as u64) * (i as u64) + 3;
+            assert_eq!(v, expected);
+        }
     }
 }

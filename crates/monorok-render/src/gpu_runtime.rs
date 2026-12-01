@@ -146,6 +146,102 @@ pub fn cull_spheres_perspective_simd4(
     culled
 }
 
+/// 8-wide Safe SIMD (`F32x8` 256-bit `AVX2+FMA`) perspective camera-frustum sphere culler (`REN-005`, `GEN-008`).
+#[allow(clippy::too_many_arguments)]
+pub fn cull_spheres_perspective_simd8(
+    centers_and_radii: &[[f32; 4]],
+    camera_eye: monorok_math::Vec3,
+    camera_fwd: monorok_math::Vec3,
+    camera_right: monorok_math::Vec3,
+    camera_up: monorok_math::Vec3,
+    tan_half_fov_y: f32,
+    aspect: f32,
+    near_z: f32,
+    out_visible: &mut Vec<bool>,
+) -> u32 {
+    use monorok_math::F32x8;
+
+    out_visible.clear();
+    out_visible.reserve(centers_and_radii.len());
+    if centers_and_radii.is_empty() {
+        return 0;
+    }
+
+    let tan_y = tan_half_fov_y.max(1e-3);
+    let tan_x = (tan_y * aspect.max(1e-3)).max(1e-3);
+    let sec_x = (1.0 + tan_x * tan_x).sqrt();
+    let sec_y = (1.0 + tan_y * tan_y).sqrt();
+
+    let eye_x = F32x8::splat(camera_eye.x);
+    let eye_y = F32x8::splat(camera_eye.y);
+    let eye_z = F32x8::splat(camera_eye.z);
+    let rx = F32x8::splat(camera_right.x);
+    let ry = F32x8::splat(camera_right.y);
+    let rz = F32x8::splat(camera_right.z);
+    let ux = F32x8::splat(camera_up.x);
+    let uy = F32x8::splat(camera_up.y);
+    let uz = F32x8::splat(camera_up.z);
+    let fx = F32x8::splat(camera_fwd.x);
+    let fy = F32x8::splat(camera_fwd.y);
+    let fz = F32x8::splat(camera_fwd.z);
+    let v_tan_x = F32x8::splat(tan_x);
+    let v_tan_y = F32x8::splat(tan_y);
+    let v_sec_x = F32x8::splat(sec_x);
+    let v_sec_y = F32x8::splat(sec_y);
+    let v_near = F32x8::splat(near_z);
+
+    let mut culled = 0u32;
+    let chunks = centers_and_radii.chunks_exact(8);
+    let rem = chunks.remainder();
+
+    for c in chunks {
+        let px = F32x8::new(
+            c[0][0], c[1][0], c[2][0], c[3][0], c[4][0], c[5][0], c[6][0], c[7][0],
+        ) - eye_x;
+        let py = F32x8::new(
+            c[0][1], c[1][1], c[2][1], c[3][1], c[4][1], c[5][1], c[6][1], c[7][1],
+        ) - eye_y;
+        let pz = F32x8::new(
+            c[0][2], c[1][2], c[2][2], c[3][2], c[4][2], c[5][2], c[6][2], c[7][2],
+        ) - eye_z;
+        let rad = F32x8::new(
+            c[0][3], c[1][3], c[2][3], c[3][3], c[4][3], c[5][3], c[6][3], c[7][3],
+        );
+
+        let cam_x = px.mul_add(rx, py.mul_add(ry, pz * rz)).abs();
+        let cam_y = px.mul_add(ux, py.mul_add(uy, pz * uz)).abs();
+        let cam_z = px.mul_add(fx, py.mul_add(fy, pz * fz));
+
+        let m_z = (cam_z + rad - v_near).non_negative_mask();
+        let m_x = (cam_z.mul_add(v_tan_x, rad * v_sec_x) - cam_x).non_negative_mask();
+        let m_y = (cam_z.mul_add(v_tan_y, rad * v_sec_y) - cam_y).non_negative_mask();
+        let vis_mask = m_z & m_x & m_y;
+
+        for lane in 0..8 {
+            let vis = (vis_mask & (1u8 << lane)) != 0;
+            out_visible.push(vis);
+            if !vis {
+                culled += 1;
+            }
+        }
+    }
+
+    for s in rem {
+        let rel = monorok_math::Vec3::new(s[0], s[1], s[2]) - camera_eye;
+        let r = s[3];
+        let cx = rel.dot(camera_right).abs();
+        let cy = rel.dot(camera_up).abs();
+        let cz = rel.dot(camera_fwd);
+        let vis =
+            (cz + r) >= near_z && cx <= (cz * tan_x + r * sec_x) && cy <= (cz * tan_y + r * sec_y);
+        out_visible.push(vis);
+        if !vis {
+            culled += 1;
+        }
+    }
+    culled
+}
+
 /// Output of [`WindowedPersistentGpuCache::render_aaaa_frame`] and [`Dx12PersistentGpuCache::render_aaaa_frame`].
 #[cfg(all(
     feature = "shaders",
@@ -292,6 +388,13 @@ const IDENTITY_3X4: [[f32; 4]; 3] = [
     feature = "shaders",
     any(target_os = "windows", target_os = "linux")
 ))]
+type AsyncBc7LayerResult = (u32, Vec<(u32, u32, Vec<u8>)>);
+
+#[cfg(all(
+    feature = "backend-vulkan",
+    feature = "shaders",
+    any(target_os = "windows", target_os = "linux")
+))]
 pub struct WindowedPersistentGpuCache {
     photon_spirv: Option<Vec<u8>>,
     rt_spirv: Option<Vec<u8>>,
@@ -348,6 +451,11 @@ pub struct WindowedPersistentGpuCache {
     cull_spheres_scratch: Vec<[f32; 4]>,
     cull_vis_scratch: Vec<bool>,
     interp_transforms_scratch: Vec<(monorok_ecs::Transform, monorok_ecs::Transform)>,
+    cand_renderables_scratch: Vec<(monorok_ecs::Entity, monorok_ecs::Renderable)>,
+    static_3x4_cache: Vec<(u32, u64, [[f32; 4]; 3])>,
+    async_bc7_tx: std::sync::mpsc::Sender<AsyncBc7LayerResult>,
+    async_bc7_rx: std::sync::mpsc::Receiver<AsyncBc7LayerResult>,
+    bc7_queued_count: usize,
     built_generation: u64,
     built_extent: (u32, u32),
     built_modern_mode: bool,
@@ -531,6 +639,7 @@ impl WindowedPersistentGpuCache {
         let msdf_atlas = monorok_2d::build_default_msdf_atlas(32, 4.0);
         let msdf_atlas_rgba = msdf_atlas.to_rgba8_bytes();
         let (msdf_atlas_w, msdf_atlas_h) = (msdf_atlas.width, msdf_atlas.height);
+        let (async_bc7_tx, async_bc7_rx) = std::sync::mpsc::channel();
 
         Self {
             photon_spirv,
@@ -588,6 +697,11 @@ impl WindowedPersistentGpuCache {
             cull_spheres_scratch: Vec::with_capacity(256),
             cull_vis_scratch: Vec::with_capacity(256),
             interp_transforms_scratch: Vec::with_capacity(256),
+            cand_renderables_scratch: Vec::with_capacity(256),
+            static_3x4_cache: Vec::new(),
+            async_bc7_tx,
+            async_bc7_rx,
+            bc7_queued_count: 0,
             built_generation: 0,
             built_extent: (0, 0),
             built_modern_mode: false,
@@ -1326,18 +1440,26 @@ impl WindowedPersistentGpuCache {
             if let Some(ref mut bc7_arr) = self.bc7_array {
                 self.bc7_array_vram_bytes = bc7_arr.vram_bytes();
                 let max_l = bc7_arr.max_layers() as usize;
-                if store.textures().len() < self.bc7_uploaded_count {
+                if store.textures().len() < self.bc7_queued_count {
+                    self.bc7_queued_count = 0;
                     self.bc7_uploaded_count = 0;
                 }
+                while let Ok((done_slot, done_chain)) = self.async_bc7_rx.try_recv() {
+                    if (done_slot as usize) < max_l && done_chain.len() == 3 {
+                        let _ = bc7_arr.upload_layer_mips(done_slot, &done_chain);
+                        self.bc7_uploaded_count = self.bc7_uploaded_count.saturating_add(1);
+                        streamed_bytes_this_frame += 512;
+                    }
+                }
                 let end_bc7 = store.textures().len().min(max_l);
-                while self.bc7_uploaded_count < end_bc7 {
+                while self.bc7_queued_count < end_bc7 {
                     if streamed_bytes_this_frame > 0
                         && streamed_bytes_this_frame + 1_024 > frame_stream_budget
                     {
                         break;
                     }
-                    let slot = self.bc7_uploaded_count;
-                    self.bc7_uploaded_count += 1;
+                    let slot = self.bc7_queued_count;
+                    self.bc7_queued_count += 1;
                     let tex = &store.textures()[slot];
                     let bc7_dim = 16u32;
                     let mut base_rgba = vec![255u8; (bc7_dim * bc7_dim * 4) as usize];
@@ -1355,25 +1477,30 @@ impl WindowedPersistentGpuCache {
                             }
                         }
                     }
-                    let mut bc7_chain = Vec::with_capacity(3);
-                    if let Ok(mips_rgba) =
-                        monorok_codecs::generate_rgba8_mip_chain(bc7_dim, bc7_dim, &base_rgba)
-                    {
-                        for mip in mips_rgba {
-                            let (mw, mh) = (mip.width, mip.height);
-                            if mw >= 4 && mh >= 4 && mw % 4 == 0 && mh % 4 == 0 {
-                                if let Ok(bc7) =
-                                    monorok_codecs::compress_rgba8_to_bc7_mode6(mw, mh, &mip.rgba)
-                                {
-                                    bc7_chain.push((mw, mh, bc7));
+                    // Offload mip generation + BC7 Mode-6 block compression onto `global_job_pool()`
+                    // so runtime texture streaming never stalls the main render thread!
+                    let tx = self.async_bc7_tx.clone();
+                    monorok_core::global_job_pool().spawn_background(move || {
+                        let mut bc7_chain = Vec::with_capacity(3);
+                        if let Ok(mips_rgba) =
+                            monorok_codecs::generate_rgba8_mip_chain(bc7_dim, bc7_dim, &base_rgba)
+                        {
+                            for mip in mips_rgba {
+                                let (mw, mh) = (mip.width, mip.height);
+                                if mw >= 4 && mh >= 4 && mw % 4 == 0 && mh % 4 == 0 {
+                                    if let Ok(bc7) = monorok_codecs::compress_rgba8_to_bc7_mode6(
+                                        mw, mh, &mip.rgba,
+                                    ) {
+                                        bc7_chain.push((mw, mh, bc7));
+                                    }
                                 }
                             }
                         }
-                    }
-                    if bc7_chain.len() == 3 {
-                        let _ = bc7_arr.upload_layer_mips(slot as u32, &bc7_chain);
-                        streamed_bytes_this_frame += 512;
-                    }
+                        if bc7_chain.len() == 3 {
+                            let _ = tx.send((slot as u32, bc7_chain));
+                        }
+                    });
+                    streamed_bytes_this_frame += 512;
                 }
             }
         }
@@ -1733,6 +1860,7 @@ impl WindowedPersistentGpuCache {
         self.instances_scratch.clear();
         self.cull_spheres_scratch.clear();
         self.interp_transforms_scratch.clear();
+        self.cand_renderables_scratch.clear();
 
         for (e, r) in world.renderables.iter() {
             if r.visible && !r.culled {
@@ -1754,10 +1882,11 @@ impl WindowedPersistentGpuCache {
                     };
                     self.cull_spheres_scratch.push(sph);
                     self.interp_transforms_scratch.push((interp_tr, prev_tr));
+                    self.cand_renderables_scratch.push((e, r.clone()));
                 }
             }
         }
-        let _ = cull_spheres_perspective_simd4(
+        let _ = cull_spheres_perspective_simd8(
             &self.cull_spheres_scratch,
             env.camera_eye,
             fwd,
@@ -1769,90 +1898,100 @@ impl WindowedPersistentGpuCache {
             &mut self.cull_vis_scratch,
         );
 
-        let mut cand_idx = 0usize;
         let mut culled_cnt = 0u32;
         let mut lod_switches = 0u32;
         let slot_vec = &self.mesh_slot_vec;
-        for (e, r) in world.renderables.iter() {
-            if r.visible && !r.culled && world.transforms.get(e).is_some() {
-                let in_frustum = self.cull_vis_scratch.get(cand_idx).copied().unwrap_or(true);
-                let sph = self
-                    .cull_spheres_scratch
-                    .get(cand_idx)
-                    .copied()
-                    .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                let (interp_tr, prev_tr) = self
-                    .interp_transforms_scratch
-                    .get(cand_idx)
-                    .copied()
-                    .unwrap_or((
-                        monorok_ecs::Transform::IDENTITY,
-                        monorok_ecs::Transform::IDENTITY,
-                    ));
-                cand_idx += 1;
-                let cam_dist =
-                    (monorok_math::Vec3::new(sph[0], sph[1], sph[2]) - env.camera_eye).length();
-                let keep_rt_shadow = !want_modern && r.cast_shadows && cam_dist <= 58.0 + sph[3];
-                if !in_frustum && !keep_rt_shadow {
-                    culled_cnt += 1;
-                    continue;
-                }
+        for (cand_idx, &(e, ref r)) in self.cand_renderables_scratch.iter().enumerate() {
+            let in_frustum = self.cull_vis_scratch.get(cand_idx).copied().unwrap_or(true);
+            let sph = self.cull_spheres_scratch[cand_idx];
+            let (interp_tr, prev_tr) = self.interp_transforms_scratch[cand_idx];
+            let cam_dist =
+                (monorok_math::Vec3::new(sph[0], sph[1], sph[2]) - env.camera_eye).length();
+            let keep_rt_shadow = !want_modern && r.cast_shadows && cam_dist <= 58.0 + sph[3];
+            if !in_frustum && !keep_rt_shadow {
+                culled_cnt += 1;
+                continue;
+            }
 
-                let (transform_3x4, prev_transform_3x4) = if interp_tr
-                    == monorok_ecs::Transform::IDENTITY
-                    && prev_tr == monorok_ecs::Transform::IDENTITY
-                {
-                    (IDENTITY_3X4, IDENTITY_3X4)
+            let (transform_3x4, prev_transform_3x4) = if interp_tr
+                == monorok_ecs::Transform::IDENTITY
+                && prev_tr == monorok_ecs::Transform::IDENTITY
+            {
+                (IDENTITY_3X4, IDENTITY_3X4)
+            } else if prev_tr == interp_tr {
+                // Static entity fast-path: cache `3x4` matrix by `(entity.generation, changed_tick)`
+                // so stationary architecture never recomputes `Transform::to_matrix()`!
+                let ent_slot = e.index as usize;
+                let chg_tick = world.transforms.changed_tick(e).unwrap_or(u64::MAX);
+                let cached_hit = self
+                    .static_3x4_cache
+                    .get(ent_slot)
+                    .filter(|&&(gen, tk, _)| gen == e.generation && tk == chg_tick)
+                    .map(|&(_, _, mat)| mat);
+                let cur_3x4 = if let Some(mat) = cached_hit {
+                    mat
                 } else {
                     let m = interp_tr.to_matrix();
-                    let cur_3x4 = [
+                    let mat = [
                         [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
                         [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
                         [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
                     ];
-                    let prv_3x4 = if prev_tr == interp_tr {
-                        cur_3x4
-                    } else {
-                        let pm = prev_tr.to_matrix();
-                        [
-                            [pm.cols[0][0], pm.cols[1][0], pm.cols[2][0], pm.cols[3][0]],
-                            [pm.cols[0][1], pm.cols[1][1], pm.cols[2][1], pm.cols[3][1]],
-                            [pm.cols[0][2], pm.cols[1][2], pm.cols[2][2], pm.cols[3][2]],
-                        ]
-                    };
-                    (cur_3x4, prv_3x4)
+                    if ent_slot != usize::MAX {
+                        if ent_slot >= self.static_3x4_cache.len() {
+                            self.static_3x4_cache
+                                .resize(ent_slot + 1, (u32::MAX, 0, IDENTITY_3X4));
+                        }
+                        self.static_3x4_cache[ent_slot] = (e.generation, chg_tick, mat);
+                    }
+                    mat
                 };
-                let resolved_mesh_id =
-                    store.resolve_mesh_lod(r.meshlet_asset_id, (cam_dist - sph[3]).max(0.0));
-                if resolved_mesh_id != r.meshlet_asset_id {
-                    lod_switches += 1;
-                }
-                let mesh_slot = slot_vec
-                    .get(resolved_mesh_id as usize)
-                    .copied()
-                    .filter(|&s| s != u32::MAX)
-                    .or_else(|| {
-                        slot_vec
-                            .get(r.meshlet_asset_id as usize)
-                            .copied()
-                            .filter(|&s| s != u32::MAX)
-                    })
-                    .unwrap_or(0);
-                let mat_idx = r.material_slot.min(max_mat);
-                let force_opaque = mats_slice
-                    .get(mat_idx as usize)
-                    .is_none_or(|mat| mat.alpha_cutoff <= 0.0 && mat.particle_blend_mode == 0);
-                self.instances_scratch
-                    .push(monorok_rhi_vk::GpuRtMeshInstance {
-                        mesh_index: mesh_slot,
-                        material_index: mat_idx,
-                        custom_id: e.index.saturating_add(1),
-                        cast_shadows: r.cast_shadows,
-                        force_opaque,
-                        transform_3x4,
-                        prev_transform_3x4,
-                    });
+                (cur_3x4, cur_3x4)
+            } else {
+                let m = interp_tr.to_matrix();
+                let cur_3x4 = [
+                    [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
+                    [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
+                    [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
+                ];
+                let pm = prev_tr.to_matrix();
+                let prv_3x4 = [
+                    [pm.cols[0][0], pm.cols[1][0], pm.cols[2][0], pm.cols[3][0]],
+                    [pm.cols[0][1], pm.cols[1][1], pm.cols[2][1], pm.cols[3][1]],
+                    [pm.cols[0][2], pm.cols[1][2], pm.cols[2][2], pm.cols[3][2]],
+                ];
+                (cur_3x4, prv_3x4)
+            };
+            let resolved_mesh_id =
+                store.resolve_mesh_lod(r.meshlet_asset_id, (cam_dist - sph[3]).max(0.0));
+            if resolved_mesh_id != r.meshlet_asset_id {
+                lod_switches += 1;
             }
+            let mesh_slot = slot_vec
+                .get(resolved_mesh_id as usize)
+                .copied()
+                .filter(|&s| s != u32::MAX)
+                .or_else(|| {
+                    slot_vec
+                        .get(r.meshlet_asset_id as usize)
+                        .copied()
+                        .filter(|&s| s != u32::MAX)
+                })
+                .unwrap_or(0);
+            let mat_idx = r.material_slot.min(max_mat);
+            let force_opaque = mats_slice
+                .get(mat_idx as usize)
+                .is_none_or(|mat| mat.alpha_cutoff <= 0.0 && mat.particle_blend_mode == 0);
+            self.instances_scratch
+                .push(monorok_rhi_vk::GpuRtMeshInstance {
+                    mesh_index: mesh_slot,
+                    material_index: mat_idx,
+                    custom_id: e.index.saturating_add(1),
+                    cast_shadows: r.cast_shadows,
+                    force_opaque,
+                    transform_3x4,
+                    prev_transform_3x4,
+                });
         }
         self.culled_instances_last_frame = culled_cnt;
         self.lod_switches_last_frame = lod_switches;
@@ -2874,5 +3013,44 @@ mod tests {
         );
         assert_eq!(vis, vec![true, false, false, false, true, false]);
         assert_eq!(culled, 4);
+
+        let spheres10 = [
+            [0.0, 0.0, -5.0, 0.5],
+            [0.0, 0.0, 5.0, 0.5],
+            [25.0, 0.0, -5.0, 0.5],
+            [0.0, 20.0, -5.0, 0.5],
+            [1.2, -0.8, -6.0, 1.0],
+            [-30.0, 0.0, -4.0, 0.4],
+            [0.5, 0.5, -10.0, 0.3],
+            [-0.5, -0.5, -8.0, 0.3],
+            [0.0, 0.0, 2.0, 0.1],
+            [0.2, -0.2, -3.0, 0.2],
+        ];
+        let mut vis4 = Vec::new();
+        let mut vis8 = Vec::new();
+        let c4 = cull_spheres_perspective_simd4(
+            &spheres10,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            Vec3::X,
+            Vec3::Y,
+            (60.0_f32.to_radians() * 0.5).tan(),
+            16.0 / 9.0,
+            0.04,
+            &mut vis4,
+        );
+        let c8 = cull_spheres_perspective_simd8(
+            &spheres10,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            Vec3::X,
+            Vec3::Y,
+            (60.0_f32.to_radians() * 0.5).tan(),
+            16.0 / 9.0,
+            0.04,
+            &mut vis8,
+        );
+        assert_eq!(c4, c8);
+        assert_eq!(vis4, vis8);
     }
 }

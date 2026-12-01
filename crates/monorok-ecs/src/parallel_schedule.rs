@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use monorok_core::{
-    ComponentAccess, F32x4, JobPool, Quat, TaskGraph, TaskGraphError, TaskId, Vec3, Vec3x4,
+    ComponentAccess, F32x4, F32x8, JobPool, Quat, TaskGraph, TaskGraphError, TaskId, Vec3, Vec3x4,
+    Vec3x8,
 };
 
 use crate::{
@@ -89,6 +90,11 @@ pub trait ParallelWaveSystem: Send + Sync {
     fn name(&self) -> &'static str;
     fn accesses(&self) -> &'static [ComponentAccess];
     fn evaluate_wave(&self, world: &World, dt: f32) -> ParallelWaveDelta;
+
+    /// Optional zero-allocation in-place fast path invoked when a wave contains a single system.
+    fn execute_in_place(&self, _world: &mut World, _dt: f32) -> bool {
+        false
+    }
 }
 
 impl ParallelWaveSystem for CapturePreviousTransformSystem {
@@ -114,6 +120,16 @@ impl ParallelWaveSystem for CapturePreviousTransformSystem {
         }
         delta
     }
+
+    fn execute_in_place(&self, world: &mut World, _dt: f32) -> bool {
+        let tick = world.tick;
+        world.previous_transforms.copy_mapped_from(
+            &world.transforms,
+            |&tr| PreviousTransform(tr),
+            tick,
+        );
+        true
+    }
 }
 
 impl ParallelWaveSystem for HierarchyPropagateSystem {
@@ -135,17 +151,30 @@ impl ParallelWaveSystem for HierarchyPropagateSystem {
         if world.local_transforms.is_empty() {
             return delta;
         }
-        let mut resolved: BTreeMap<u32, Transform> = BTreeMap::new();
-        let mut stack = Vec::new();
+        // Flat `O(1)` entity-slot lookup table replacing per-tick `BTreeMap<u32, Transform>` node allocations!
+        let max_idx = world
+            .local_transforms
+            .entities()
+            .iter()
+            .chain(world.transforms.entities().iter())
+            .map(|e| e.index as usize)
+            .max()
+            .unwrap_or(0);
+        let mut resolved: Vec<Option<Transform>> = vec![None; max_idx + 1];
+        let mut stack = Vec::with_capacity(16);
         let max_hops = world.entity_count().max(1);
         for (leaf, _) in world.local_transforms.iter() {
-            if !world.is_alive(leaf) || resolved.contains_key(&leaf.index) {
+            if !world.is_alive(leaf) || resolved.get(leaf.index as usize).and_then(|&v| v).is_some()
+            {
                 continue;
             }
             stack.clear();
             let mut cur = leaf;
             let mut hops = 0usize;
-            while world.is_alive(cur) && !resolved.contains_key(&cur.index) && hops <= max_hops {
+            while world.is_alive(cur)
+                && resolved.get(cur.index as usize).and_then(|&v| v).is_none()
+                && hops <= max_hops
+            {
                 stack.push(cur);
                 hops += 1;
                 if let Some(Parent(p)) = world.parents.get(cur).copied() {
@@ -157,16 +186,19 @@ impl ParallelWaveSystem for HierarchyPropagateSystem {
                 break;
             }
             while let Some(node) = stack.pop() {
+                let n_slot = node.index as usize;
                 if let Some(Parent(p)) = world.parents.get(node).copied() {
                     if world.is_alive(p) {
                         if let Some(&LocalTransform(local)) = world.local_transforms.get(node) {
                             let parent_world = resolved
-                                .get(&p.index)
-                                .copied()
+                                .get(p.index as usize)
+                                .and_then(|&v| v)
                                 .or_else(|| world.transforms.get(p).copied())
                                 .unwrap_or(Transform::IDENTITY);
                             let world_tr = parent_world.mul_transform(&local);
-                            resolved.insert(node.index, world_tr);
+                            if n_slot < resolved.len() {
+                                resolved[n_slot] = Some(world_tr);
+                            }
                             delta.transforms.push((node, world_tr));
                         }
                         continue;
@@ -174,7 +206,9 @@ impl ParallelWaveSystem for HierarchyPropagateSystem {
                 }
                 if let Some(&LocalTransform(local)) = world.local_transforms.get(node) {
                     let root_tr = world.transforms.get(node).copied().unwrap_or(local);
-                    resolved.insert(node.index, root_tr);
+                    if n_slot < resolved.len() {
+                        resolved[n_slot] = Some(root_tr);
+                    }
                     if !world.transforms.contains(node) {
                         delta.transforms.push((node, local));
                     }
@@ -359,14 +393,18 @@ impl ParallelWaveSchedule {
     }
 
     /// Executes all waves across `pool`, running independent systems in each wave concurrently on
-    /// worker threads and committing results in deterministic task order (`DET-004`).
+    /// worker threads (with zero-allocation `execute_in_place` fast-paths for single-system waves)
+    /// and committing results in deterministic task order (`DET-004`).
     pub fn step_parallel(&mut self, world: &mut World, pool: &JobPool, dt: f32) {
         let _ = self.compile_waves();
         let sys_slice = &self.systems;
         for wave in &self.compiled_waves {
             if wave.len() == 1 {
-                let delta = sys_slice[wave[0].0].evaluate_wave(world, dt);
-                delta.apply(world);
+                let sys = &sys_slice[wave[0].0];
+                if !sys.execute_in_place(world, dt) {
+                    let delta = sys.evaluate_wave(world, dt);
+                    delta.apply(world);
+                }
             } else {
                 let world_ref: &World = world;
                 let deltas = pool.parallel_map_deterministic(wave, 1, |_idx, &task_id| {
@@ -439,14 +477,47 @@ impl ArchetypeTable {
 
     /// Vectorized 4-wide `Vec3x4` linear velocity integration across contiguous `SoA` rows (`ENT-003`).
     pub fn integrate_linear_simd4(&mut self, dt: f32) -> usize {
+        self.integrate_linear_simd8(dt)
+    }
+
+    /// Vectorized 8-wide 256-bit `Vec3x8` (`AVX2+FMA`) linear velocity integration across contiguous `SoA` rows (`ENT-003`).
+    pub fn integrate_linear_simd8(&mut self, dt: f32) -> usize {
         if self.transforms.len() != self.entities.len()
             || self.velocities.len() != self.entities.len()
         {
             return 0;
         }
         let n = self.entities.len();
-        let dt4 = F32x4::splat(dt);
+        let dt8 = F32x8::splat(dt);
         let mut i = 0usize;
+        while i + 8 <= n {
+            let p = Vec3x8::from_aos(&[
+                self.transforms[i].position,
+                self.transforms[i + 1].position,
+                self.transforms[i + 2].position,
+                self.transforms[i + 3].position,
+                self.transforms[i + 4].position,
+                self.transforms[i + 5].position,
+                self.transforms[i + 6].position,
+                self.transforms[i + 7].position,
+            ]);
+            let v = Vec3x8::from_aos(&[
+                self.velocities[i].linear,
+                self.velocities[i + 1].linear,
+                self.velocities[i + 2].linear,
+                self.velocities[i + 3].linear,
+                self.velocities[i + 4].linear,
+                self.velocities[i + 5].linear,
+                self.velocities[i + 6].linear,
+                self.velocities[i + 7].linear,
+            ]);
+            let next_p = p.mul_add_scalar(v, dt8).to_aos();
+            for (lane, &np) in next_p.iter().enumerate() {
+                self.transforms[i + lane].position = np;
+            }
+            i += 8;
+        }
+        let dt4 = F32x4::splat(dt);
         while i + 4 <= n {
             let p = Vec3x4::from_aos([
                 self.transforms[i].position,
@@ -461,8 +532,8 @@ impl ArchetypeTable {
                 self.velocities[i + 3].linear,
             ]);
             let next_p = (p + v * dt4).to_aos();
-            for lane in 0..4 {
-                self.transforms[i + lane].position = next_p[lane];
+            for (lane, &np) in next_p.iter().enumerate() {
+                self.transforms[i + lane].position = np;
             }
             i += 4;
         }

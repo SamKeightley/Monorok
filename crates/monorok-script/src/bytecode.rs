@@ -167,6 +167,24 @@ pub enum BytecodeOp {
         rhs: u16,
         line: u32,
     },
+    SubNum {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+        line: u32,
+    },
+    MulNum {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+        line: u32,
+    },
+    LtNum {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+        line: u32,
+    },
     Jump {
         target: u32,
     },
@@ -333,10 +351,12 @@ impl ChunkCompiler {
 
     #[allow(clippy::too_many_lines)]
     fn compile_block(&mut self, stmts: &[Stmt]) {
+        if let Some(first_line) = stmts.first().map(Stmt::line) {
+            self.ops.push(BytecodeOp::ChargeOp { line: first_line });
+        }
         for stmt in stmts {
             match stmt {
-                Stmt::Local { name, expr, line } | Stmt::AssignVar { name, expr, line } => {
-                    self.ops.push(BytecodeOp::ChargeOp { line: *line });
+                Stmt::Local { name, expr, .. } | Stmt::AssignVar { name, expr, .. } => {
                     let saved = self.next_reg;
                     let src = self.compile_expr(expr);
                     self.next_reg = saved;
@@ -345,8 +365,7 @@ impl ChunkCompiler {
                         self.ops.push(BytecodeOp::Move { dst, src });
                     }
                 }
-                Stmt::AssignState { field, expr, line } => {
-                    self.ops.push(BytecodeOp::ChargeOp { line: *line });
+                Stmt::AssignState { field, expr, .. } => {
                     let saved = self.next_reg;
                     let src = self.compile_expr(expr);
                     let sym = self.intern_sym(field);
@@ -360,7 +379,6 @@ impl ChunkCompiler {
                     val_expr,
                     line,
                 } => {
-                    self.ops.push(BytecodeOp::ChargeOp { line: *line });
                     let saved = self.next_reg;
                     let key_reg = self.compile_expr(key_expr);
                     let val_reg = self.compile_expr(val_expr);
@@ -388,9 +406,8 @@ impl ChunkCompiler {
                 Stmt::If {
                     branches,
                     else_body,
-                    line,
+                    ..
                 } => {
-                    self.ops.push(BytecodeOp::ChargeOp { line: *line });
                     let mut end_jumps = Vec::with_capacity(branches.len());
                     for (cond, body) in branches {
                         let saved = self.next_reg;
@@ -727,21 +744,38 @@ impl ChunkCompiler {
                 let l_r = self.compile_expr(lhs);
                 let r_r = self.compile_expr(rhs);
                 let dst = self.alloc_reg();
-                if *op == BinOp::Add {
-                    self.ops.push(BytecodeOp::AddNum {
+                match *op {
+                    BinOp::Add => self.ops.push(BytecodeOp::AddNum {
                         dst,
                         lhs: l_r,
                         rhs: r_r,
                         line: *line,
-                    });
-                } else {
-                    self.ops.push(BytecodeOp::Binary {
+                    }),
+                    BinOp::Sub => self.ops.push(BytecodeOp::SubNum {
+                        dst,
+                        lhs: l_r,
+                        rhs: r_r,
+                        line: *line,
+                    }),
+                    BinOp::Mul => self.ops.push(BytecodeOp::MulNum {
+                        dst,
+                        lhs: l_r,
+                        rhs: r_r,
+                        line: *line,
+                    }),
+                    BinOp::Lt => self.ops.push(BytecodeOp::LtNum {
+                        dst,
+                        lhs: l_r,
+                        rhs: r_r,
+                        line: *line,
+                    }),
+                    _ => self.ops.push(BytecodeOp::Binary {
                         dst,
                         op: *op,
                         lhs: l_r,
                         rhs: r_r,
                         line: *line,
-                    });
+                    }),
                 }
                 dst
             }
@@ -1016,6 +1050,60 @@ pub(crate) fn execute_bytecode_chunk(
                         eval_binary_values(file, line, BinOp::Add, l, r)?;
                 }
             }
+            BytecodeOp::SubNum {
+                dst,
+                lhs,
+                rhs,
+                line,
+            } => {
+                if let (LuauValue::Number(a), LuauValue::Number(b)) = (
+                    &reg_stack[frame_base + usize::from(lhs)],
+                    &reg_stack[frame_base + usize::from(rhs)],
+                ) {
+                    reg_stack[frame_base + usize::from(dst)] = LuauValue::Number(*a - *b);
+                } else {
+                    let l = reg_stack[frame_base + usize::from(lhs)].clone();
+                    let r = reg_stack[frame_base + usize::from(rhs)].clone();
+                    reg_stack[frame_base + usize::from(dst)] =
+                        eval_binary_values(file, line, BinOp::Sub, l, r)?;
+                }
+            }
+            BytecodeOp::MulNum {
+                dst,
+                lhs,
+                rhs,
+                line,
+            } => {
+                if let (LuauValue::Number(a), LuauValue::Number(b)) = (
+                    &reg_stack[frame_base + usize::from(lhs)],
+                    &reg_stack[frame_base + usize::from(rhs)],
+                ) {
+                    reg_stack[frame_base + usize::from(dst)] = LuauValue::Number(*a * *b);
+                } else {
+                    let l = reg_stack[frame_base + usize::from(lhs)].clone();
+                    let r = reg_stack[frame_base + usize::from(rhs)].clone();
+                    reg_stack[frame_base + usize::from(dst)] =
+                        eval_binary_values(file, line, BinOp::Mul, l, r)?;
+                }
+            }
+            BytecodeOp::LtNum {
+                dst,
+                lhs,
+                rhs,
+                line,
+            } => {
+                if let (LuauValue::Number(a), LuauValue::Number(b)) = (
+                    &reg_stack[frame_base + usize::from(lhs)],
+                    &reg_stack[frame_base + usize::from(rhs)],
+                ) {
+                    reg_stack[frame_base + usize::from(dst)] = LuauValue::Bool(*a < *b);
+                } else {
+                    let l = reg_stack[frame_base + usize::from(lhs)].clone();
+                    let r = reg_stack[frame_base + usize::from(rhs)].clone();
+                    reg_stack[frame_base + usize::from(dst)] =
+                        eval_binary_values(file, line, BinOp::Lt, l, r)?;
+                }
+            }
             BytecodeOp::Binary {
                 dst,
                 op,
@@ -1095,13 +1183,14 @@ pub(crate) fn execute_bytecode_chunk(
                 let LuauValue::Table(ref t) = reg_stack[frame_base + usize::from(src_tbl)] else {
                     return Err(make_err(file, line, "for..in requires a table value"));
                 };
-                let mut flat = Vec::with_capacity((t.array.len() + t.map.len()) * 2);
+                let mut flat = Vec::with_capacity(t.total_entries() * 2);
                 for (k, v) in t.iter_pairs() {
                     flat.push(k);
                     flat.push(v);
                 }
                 reg_stack[frame_base + usize::from(pairs_reg)] = LuauValue::Table(LuauTable {
                     array: flat,
+                    int_map: BTreeMap::new(),
                     map: BTreeMap::new(),
                 });
                 reg_stack[frame_base + usize::from(idx_reg)] = LuauValue::Number(0.0);

@@ -30,7 +30,10 @@ pub use ecs_sync::{
     sync_physics_world_step as sync_jolt_world_step, sync_physics_world_step_parallel,
     PhysicsBodyLink, PhysicsSyncBridge, Sensor,
 };
-pub use islands::{evaluate_island_sleep, IslandBuilder, IslandSleepAction, SimulationIsland};
+pub use islands::{
+    color_island_manifold_batches, evaluate_island_sleep, IslandBuilder, IslandSleepAction,
+    SimulationIsland,
+};
 pub use narrowphase::{
     closest_points_segment_segment, CompoundCollider, CompoundSubShape, ConvexHullCollider,
     NarrowphaseManifold,
@@ -418,6 +421,8 @@ pub struct PhysicsWorld {
     pairs_scratch: Vec<(BodyHandle, BodyHandle)>,
     warm_cache: Vec<((BodyHandle, BodyHandle), CachedManifold)>,
     warm_cache_next: Vec<((BodyHandle, BodyHandle), CachedManifold)>,
+    warm_hash_slots: Vec<(u32, (BodyHandle, BodyHandle), usize)>,
+    warm_hash_gen: u32,
     constraints: Vec<JointConstraint>,
     handles_scratch: Vec<BodyHandle>,
     manifolds_scratch: Vec<ContactManifold>,
@@ -502,6 +507,24 @@ impl PhysicsWorld {
             pairs_scratch: Vec::with_capacity(128),
             warm_cache: Vec::with_capacity(64),
             warm_cache_next: Vec::with_capacity(64),
+            warm_hash_slots: vec![
+                (
+                    0,
+                    (
+                        BodyHandle {
+                            index: 0,
+                            generation: 0
+                        },
+                        BodyHandle {
+                            index: 0,
+                            generation: 0
+                        }
+                    ),
+                    0
+                );
+                256
+            ],
+            warm_hash_gen: 1,
             constraints: Vec::new(),
             handles_scratch: Vec::with_capacity(64),
             manifolds_scratch: Vec::with_capacity(64),
@@ -591,6 +614,71 @@ impl PhysicsWorld {
         self.moving_dirty = true;
         self.non_moving_dirty = true;
         self.events.clear();
+        self.rebuild_warm_hash_index();
+    }
+
+    #[inline]
+    fn hash_body_pair(ha: BodyHandle, hb: BodyHandle) -> usize {
+        let k = (u64::from(ha.index) << 32)
+            ^ u64::from(hb.index).rotate_left(16)
+            ^ (u64::from(ha.generation) << 8)
+            ^ u64::from(hb.generation);
+        (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize
+    }
+
+    fn rebuild_warm_hash_index(&mut self) {
+        let needed = (self.warm_cache.len() * 2).max(256).next_power_of_two();
+        let zero_pair = (
+            BodyHandle {
+                index: 0,
+                generation: 0,
+            },
+            BodyHandle {
+                index: 0,
+                generation: 0,
+            },
+        );
+        if self.warm_hash_slots.len() < needed {
+            self.warm_hash_slots.resize(needed, (0, zero_pair, 0));
+        }
+        self.warm_hash_gen = self.warm_hash_gen.wrapping_add(1);
+        if self.warm_hash_gen == 0 {
+            self.warm_hash_slots.fill((0, zero_pair, 0));
+            self.warm_hash_gen = 1;
+        }
+        let gen = self.warm_hash_gen;
+        let mask = self.warm_hash_slots.len() - 1;
+        for (idx, &(pair, _)) in self.warm_cache.iter().enumerate() {
+            let mut slot = Self::hash_body_pair(pair.0, pair.1) & mask;
+            loop {
+                if self.warm_hash_slots[slot].0 != gen {
+                    self.warm_hash_slots[slot] = (gen, pair, idx);
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    }
+
+    #[inline]
+    fn lookup_warm_manifold(&self, ha: BodyHandle, hb: BodyHandle) -> Option<CachedManifold> {
+        if self.warm_cache.is_empty() || self.warm_hash_slots.is_empty() {
+            return None;
+        }
+        let gen = self.warm_hash_gen;
+        let mask = self.warm_hash_slots.len() - 1;
+        let mut slot = Self::hash_body_pair(ha, hb) & mask;
+        for _ in 0..=mask {
+            let entry = self.warm_hash_slots[slot];
+            if entry.0 != gen {
+                return None;
+            }
+            if entry.1 == (ha, hb) {
+                return self.warm_cache.get(entry.2).map(|&(_, cm)| cm);
+            }
+            slot = (slot + 1) & mask;
+        }
+        None
     }
 
     /// Approximate total heap capacity in bytes that a naive full `PhysicsWorld::clone()` would duplicate.
@@ -1487,17 +1575,7 @@ impl PhysicsWorld {
         let mut normal_impulses = [0.0_f32; 4];
         let mut tangent_impulses = [Vec2::ZERO; 4];
         let mut restitution_bias = [0.0_f32; 4];
-        let cached = self
-            .warm_cache
-            .binary_search_by(|(k, _)| {
-                k.0.index
-                    .cmp(&ha.index)
-                    .then_with(|| k.0.generation.cmp(&ha.generation))
-                    .then_with(|| k.1.index.cmp(&hb.index))
-                    .then_with(|| k.1.generation.cmp(&hb.generation))
-            })
-            .ok()
-            .map(|idx| self.warm_cache[idx].1);
+        let cached = self.lookup_warm_manifold(ha, hb);
 
         let normal_aligned = cached.is_some_and(|cm| cm.normal.dot(np.normal) > 0.92);
         let mut matched_cached = [false; 4];
@@ -2145,14 +2223,8 @@ impl PhysicsWorld {
                 },
             ));
         }
-        self.warm_cache_next.sort_by(|(a, _), (b, _)| {
-            a.0.index
-                .cmp(&b.0.index)
-                .then_with(|| a.0.generation.cmp(&b.0.generation))
-                .then_with(|| a.1.index.cmp(&b.1.index))
-                .then_with(|| a.1.generation.cmp(&b.1.generation))
-        });
         std::mem::swap(&mut self.warm_cache, &mut self.warm_cache_next);
+        self.rebuild_warm_hash_index();
     }
 
     #[inline]

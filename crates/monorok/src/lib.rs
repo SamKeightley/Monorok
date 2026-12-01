@@ -1839,7 +1839,11 @@ impl Engine {
             session.sync_window(&mut window, alt_enter);
 
             #[cfg(feature = "audio")]
-            if let Ok(mut guard) = live_audio.lock() {
+            if let Ok(mut guard) = if visible {
+                live_audio.try_lock().map_err(|_| ())
+            } else {
+                live_audio.lock().map_err(|_| ())
+            } {
                 session.step_audio(&mut guard, frame_dt, visible, &audio_ring);
             }
             #[cfg(not(feature = "audio"))]

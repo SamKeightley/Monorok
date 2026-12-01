@@ -12,12 +12,14 @@
 pub mod jobs;
 pub mod profiler;
 
-pub use jobs::{ComponentAccess, JobPool, TaskGraph, TaskGraphError, TaskId};
+pub use jobs::{
+    global_job_pool, ComponentAccess, JobPool, PersistentJobPool, TaskGraph, TaskGraphError, TaskId,
+};
 pub use monorok_math::{
-    det_cos, det_sin, fixed_math, point_in_triangle_2d, segment_intersection_2d, simd4, spatial2d,
-    world_pos, world_to_screen_px, Camera2D, CameraRig3D, CameraRigMode3D, Circle, Color, Ease,
-    F32x4, Fix32, FixVec2, Mat4, Quat, Quatx4, Rect, Vec2, Vec3, Vec3x4, Vec4, ViewportRay,
-    WorldPos64,
+    det_cos, det_sin, fixed_math, point_in_triangle_2d, segment_intersection_2d, simd4, simd8,
+    spatial2d, world_pos, world_to_screen_px, Camera2D, CameraRig3D, CameraRigMode3D, Circle,
+    Color, Ease, F32x4, F32x8, Fix32, FixVec2, Mat4, Quat, Quatx4, Rect, Vec2, Vec3, Vec3x4,
+    Vec3x8, Vec4, ViewportRay, WorldPos64,
 };
 pub use profiler::{
     FrameTelemetrySummary, GpuFrameTimings, MemoryBudgetTracker, ProfileSpan, Profiler,

@@ -20,11 +20,13 @@ use crate::{
     ScriptSfxEvent, ScriptVfxBurstEvent,
 };
 
-/// Hybrid Luau table storing dense `1`-based integer array elements in a contiguous `Vec`
-/// (`O(1)` lookup with zero string formatting) alongside a deterministic `BTreeMap` hash part (`SCR-001`, `SCR-010`).
+/// Hybrid Luau table storing dense `1`-based integer array elements in a contiguous `Vec`,
+/// sparse integer keys in a zero-string `BTreeMap<i64, LuauValue>`, and string keys in a
+/// deterministic `BTreeMap<String, LuauValue>` (`SCR-001`, `SCR-010`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LuauTable {
     pub array: Vec<LuauValue>,
+    pub int_map: BTreeMap<i64, LuauValue>,
     pub map: BTreeMap<String, LuauValue>,
 }
 
@@ -38,6 +40,7 @@ impl LuauTable {
     pub fn with_array_capacity(cap: usize) -> Self {
         Self {
             array: Vec::with_capacity(cap),
+            int_map: BTreeMap::new(),
             map: BTreeMap::new(),
         }
     }
@@ -48,6 +51,7 @@ impl LuauTable {
             .iter()
             .filter(|v| !matches!(v, LuauValue::Nil))
             .count()
+            + self.int_map.len()
             + self.map.len()
     }
 
@@ -66,7 +70,16 @@ impl LuauTable {
         }
     }
 
-    /// Looks up a key in either the `O(1)` dense array part (`1..=N`) or string map.
+    #[inline]
+    pub fn set_int(&mut self, key: i64, val: LuauValue) {
+        if val == LuauValue::Nil {
+            self.int_map.remove(&key);
+        } else {
+            self.int_map.insert(key, val);
+        }
+    }
+
+    /// Looks up a key in the `O(1)` dense array part (`1..=N`), sparse `int_map`, or string `map`.
     ///
     /// # Errors
     /// Returns [`ScriptError`] if `key` is neither a number nor a string.
@@ -85,23 +98,22 @@ impl LuauTable {
                         return Ok(v.clone());
                     }
                 }
-                Ok(self
-                    .map
-                    .get(&(*n as i64).to_string())
-                    .cloned()
-                    .unwrap_or(LuauValue::Nil))
+                let ik = *n as i64;
+                if let Some(v) = self.int_map.get(&ik) {
+                    return Ok(v.clone());
+                }
+                Ok(LuauValue::Nil)
             }
-            LuauValue::Number(n) => Ok(self
-                .map
-                .get(&(*n as i64).to_string())
-                .cloned()
-                .unwrap_or(LuauValue::Nil)),
+            LuauValue::Number(n) => {
+                let ik = *n as i64;
+                Ok(self.int_map.get(&ik).cloned().unwrap_or(LuauValue::Nil))
+            }
             LuauValue::Str(s) => Ok(self.get_str(s)),
             other => Err(make_err(file, line, format!("invalid table key {other:?}"))),
         }
     }
 
-    /// Writes `val` at `key` in either the `O(1)` dense array part (`1..=N+1`) or string map.
+    /// Writes `val` at `key` in the `O(1)` dense array part (`1..=N+1`), sparse `int_map`, or string `map`.
     ///
     /// # Errors
     /// Returns [`ScriptError`] if `key` is neither a number nor a string.
@@ -124,11 +136,11 @@ impl LuauTable {
                     self.array.push(val);
                     return Ok(());
                 }
-                self.set_str((*n as i64).to_string(), val);
+                self.set_int(*n as i64, val);
                 Ok(())
             }
             LuauValue::Number(n) => {
-                self.set_str((*n as i64).to_string(), val);
+                self.set_int(*n as i64, val);
                 Ok(())
             }
             LuauValue::Str(s) => {
@@ -145,7 +157,7 @@ impl LuauTable {
         while n < self.array.len() && self.array[n] != LuauValue::Nil {
             n += 1;
         }
-        while !self.map.is_empty() && self.map.contains_key(&((n + 1) as i64).to_string()) {
+        while !self.int_map.is_empty() && self.int_map.contains_key(&((n + 1) as i64)) {
             n += 1;
         }
         n
@@ -158,6 +170,9 @@ impl LuauTable {
             if *v != LuauValue::Nil {
                 out.push((LuauValue::Number((i + 1) as f64), v.clone()));
             }
+        }
+        for (&ik, v) in &self.int_map {
+            out.push((LuauValue::Number(ik as f64), v.clone()));
         }
         for (k, v) in &self.map {
             let kl = k.parse::<i64>().map_or_else(
@@ -365,7 +380,7 @@ pub(crate) enum Stmt {
 }
 
 impl Stmt {
-    const fn line(&self) -> u32 {
+    pub(crate) const fn line(&self) -> u32 {
         match self {
             Self::Local { line, .. }
             | Self::AssignVar { line, .. }
