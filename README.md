@@ -62,10 +62,10 @@ Any Rust game (immersive-sim FPS, planetary open-world RPG, 6-DOF spaceflight si
 
 ```toml
 [dependencies]
-# Pin to a release tag for reproducible builds (crate version `0.13.0` == engine `v13.0`)
-monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.13.0" }
+# Pin to a release tag for reproducible builds (crate version `0.13.1` == engine `v13.0.1`)
+monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.13.1" }
 # Optional: include the embeddable 3D level/map editor (`monorok::studio`)
-# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.13.0", features = ["studio"] }
+# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.13.1", features = ["studio"] }
 ```
 
 Crate versions follow the engine release (`v13.0` -> `0.13.0`); while pre-`1.0`, each minor bump may contain breaking API changes. Update with `cargo update -p monorok` after changing the `tag`.

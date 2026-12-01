@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "game-bastion"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok",
  "monorok-anim",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "monorok"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-2d",
  "monorok-ai",
@@ -60,14 +60,14 @@ dependencies = [
 
 [[package]]
 name = "monorok-2d"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-math",
 ]
 
 [[package]]
 name = "monorok-ai"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-audio",
  "monorok-core",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "monorok-anim"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
  "monorok-ecs",
@@ -85,21 +85,21 @@ dependencies = [
 
 [[package]]
 name = "monorok-assets"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
 ]
 
 [[package]]
 name = "monorok-audio"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
 ]
 
 [[package]]
 name = "monorok-cli"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok",
  "monorok-assets",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "monorok-codecs"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-assets",
  "monorok-core",
@@ -129,39 +129,39 @@ dependencies = [
 
 [[package]]
 name = "monorok-core"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-math",
 ]
 
 [[package]]
 name = "monorok-ecs"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
 ]
 
 [[package]]
 name = "monorok-examples"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok",
 ]
 
 [[package]]
 name = "monorok-input"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
 ]
 
 [[package]]
 name = "monorok-math"
-version = "0.13.0"
+version = "0.13.1"
 
 [[package]]
 name = "monorok-net"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
  "monorok-ecs",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "monorok-physics"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
  "monorok-ecs",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "monorok-platform"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
  "monorok-input",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "monorok-render"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-2d",
  "monorok-codecs",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "monorok-replay"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
  "monorok-input",
@@ -213,14 +213,14 @@ dependencies = [
 
 [[package]]
 name = "monorok-rhi"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
 ]
 
 [[package]]
 name = "monorok-rhi-dx12"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
  "monorok-input",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "monorok-rhi-metal"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
  "monorok-rhi",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "monorok-rhi-vk"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
  "monorok-input",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "monorok-scene"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-anim",
  "monorok-assets",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "monorok-script"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-ai",
  "monorok-core",
@@ -272,14 +272,14 @@ dependencies = [
 
 [[package]]
 name = "monorok-shader"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-core",
 ]
 
 [[package]]
 name = "monorok-studio"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-2d",
  "monorok-assets",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "monorok-ui"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "monorok-2d",
  "monorok-core",
