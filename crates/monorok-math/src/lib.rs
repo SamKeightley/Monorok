@@ -6,11 +6,13 @@
 
 pub mod fixed_math;
 pub mod simd4;
+pub mod simd8;
 pub mod spatial2d;
 pub mod world_pos;
 
 pub use fixed_math::{Fix32, FixVec2};
 pub use simd4::{F32x4, Quatx4, Vec3x4};
+pub use simd8::{F32x8, Vec3x8};
 pub use spatial2d::{
     point_in_triangle_2d, segment_intersection_2d, world_to_screen_px, Camera2D, CameraRig3D,
     CameraRigMode3D, Circle, Color, Ease, Rect, ViewportRay,

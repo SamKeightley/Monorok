@@ -52,7 +52,9 @@ pub use gpu_runtime::Dx12PersistentGpuCache;
     any(target_os = "windows", target_os = "linux")
 ))]
 pub use gpu_runtime::WindowedPersistentGpuCache;
-pub use gpu_runtime::{cull_spheres_perspective_simd4, engine_shaders_dir};
+pub use gpu_runtime::{
+    cull_spheres_perspective_simd4, cull_spheres_perspective_simd8, engine_shaders_dir,
+};
 pub use monorok_core::GpuFrameTimings;
 pub use monorok_scene::{
     EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,

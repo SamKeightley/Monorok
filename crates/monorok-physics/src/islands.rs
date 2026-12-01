@@ -260,3 +260,97 @@ where
         IslandSleepAction::IncrementQuietFrames
     }
 }
+
+/// Partitions `(manifold_idx, local_body_a, local_body_b)` edges within a connected island into up to
+/// `64` conflict-free color batches using `O(1)` 64-bit `trailing_ones()` bitmasks (`0` body-write
+/// hazards inside any single color batch, enabling 4/8-wide SIMD or multi-core intra-island solving).
+pub fn color_island_manifold_batches(
+    body_count: usize,
+    dynamic_body_count: usize,
+    edges: &[(usize, usize, usize)],
+    body_color_masks_scratch: &mut Vec<u64>,
+    out_color_batches: &mut [Vec<usize>],
+) -> usize {
+    for batch in out_color_batches.iter_mut() {
+        batch.clear();
+    }
+    if edges.is_empty() || out_color_batches.is_empty() {
+        return 0;
+    }
+    let max_colors = out_color_batches.len().min(64);
+    body_color_masks_scratch.clear();
+    body_color_masks_scratch.resize(body_count, 0u64);
+    let mut used_colors = 0usize;
+
+    for &(edge_id, ia, ib) in edges {
+        let mask_a = if ia < dynamic_body_count {
+            body_color_masks_scratch[ia]
+        } else {
+            0
+        };
+        let mask_b = if ib < dynamic_body_count {
+            body_color_masks_scratch[ib]
+        } else {
+            0
+        };
+        let combined = mask_a | mask_b;
+        let color = (combined.trailing_ones() as usize).min(max_colors - 1);
+        if color < 63 {
+            let bit = 1u64 << color;
+            if ia < dynamic_body_count {
+                body_color_masks_scratch[ia] |= bit;
+            }
+            if ib < dynamic_body_count {
+                body_color_masks_scratch[ib] |= bit;
+            }
+        }
+        out_color_batches[color].push(edge_id);
+        used_colors = used_colors.max(color + 1);
+    }
+    used_colors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn island_graph_coloring_produces_disjoint_dynamic_body_batches() {
+        // Chain 0-1-2-3 plus floor (body 4 = static, `dynamic_body_count = 4`):
+        let edges = [
+            (0, 0, 1),
+            (1, 1, 2),
+            (2, 2, 3),
+            (3, 0, 4),
+            (4, 2, 4),
+            (5, 3, 4),
+        ];
+        let mut masks = Vec::new();
+        let mut batches: Vec<Vec<usize>> = (0..8).map(|_| Vec::new()).collect();
+        let num_colors = color_island_manifold_batches(5, 4, &edges, &mut masks, &mut batches);
+        assert!((2..=4).contains(&num_colors));
+        let mut total_assigned = 0usize;
+        for b in &batches[..num_colors] {
+            total_assigned += b.len();
+            let mut seen_dyn = [false; 4];
+            for &eid in b {
+                let (_, ia, ib) = edges[eid];
+                if ia < 4 {
+                    assert!(
+                        !seen_dyn[ia],
+                        "dynamic body {ia} appeared twice in color batch"
+                    );
+                    seen_dyn[ia] = true;
+                }
+                if ib < 4 {
+                    assert!(
+                        !seen_dyn[ib],
+                        "dynamic body {ib} appeared twice in color batch"
+                    );
+                    seen_dyn[ib] = true;
+                }
+            }
+        }
+        assert_eq!(total_assigned, edges.len());
+    }
+}

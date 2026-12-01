@@ -183,6 +183,8 @@ pub struct UiTree {
     nodes: Vec<UiNode>,
     focused: Option<UiNodeId>,
     pub ui_scale: f32,
+    mutation_generation: u64,
+    last_layout_key: Option<(u64, u32, u32, u32)>,
 }
 
 impl Default for UiTree {
@@ -207,11 +209,21 @@ impl UiTree {
             nodes: vec![root],
             focused: None,
             ui_scale: ui_scale.clamp(0.5, 4.0),
+            mutation_generation: 1,
+            last_layout_key: None,
         }
     }
 
+    #[must_use]
+    pub const fn mutation_generation(&self) -> u64 {
+        self.mutation_generation
+    }
+
     pub fn set_root_style(&mut self, style: UiStyle) {
-        self.nodes[0].style = style;
+        if self.nodes[0].style != style {
+            self.nodes[0].style = style;
+            self.mutation_generation = self.mutation_generation.wrapping_add(1);
+        }
     }
 
     /// Resets the tree back to its empty root viewport node so dynamic HUD overlays can rebuild
@@ -220,6 +232,8 @@ impl UiTree {
         self.nodes.truncate(1);
         self.nodes[0].children.clear();
         self.focused = None;
+        self.mutation_generation = self.mutation_generation.wrapping_add(1);
+        self.last_layout_key = None;
     }
 
     #[must_use]
@@ -252,11 +266,22 @@ impl UiTree {
         if let Some(p) = self.nodes.get_mut(parent.0 as usize) {
             p.children.push(id);
         }
+        self.mutation_generation = self.mutation_generation.wrapping_add(1);
         id
     }
 
-    /// Computes scaled Flexbox rectangles across the entire tree (`UI-001`, `A11Y-002`).
+    /// Computes scaled Flexbox rectangles across the entire tree (`UI-001`, `A11Y-002`),
+    /// skipping redundant traversal in `O(1)` when neither tree structure nor viewport changed.
     pub fn compute_layout(&mut self, viewport_width: f32, viewport_height: f32) {
+        let key = (
+            self.mutation_generation,
+            viewport_width.to_bits(),
+            viewport_height.to_bits(),
+            self.ui_scale.to_bits(),
+        );
+        if self.last_layout_key == Some(key) {
+            return;
+        }
         let root_rect = ComputedRect {
             x: 0.0,
             y: 0.0,
@@ -264,6 +289,7 @@ impl UiTree {
             height: viewport_height,
         };
         self.layout_subtree(UiNodeId(0), root_rect);
+        self.last_layout_key = Some(key);
     }
 
     fn layout_subtree(&mut self, node_id: UiNodeId, rect: ComputedRect) {

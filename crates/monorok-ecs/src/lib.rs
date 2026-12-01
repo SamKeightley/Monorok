@@ -207,6 +207,27 @@ impl<T> SparseSet<T> {
         }
     }
 
+    /// Bulk-clones structure and mapped values from `src` in `O(N)` contiguous slice sweeps
+    /// (`0` per-entity sparse hash probes and `0` steady-state heap allocations once warmed).
+    pub fn copy_mapped_from<S, F>(&mut self, src: &SparseSet<S>, mut map_fn: F, tick: u64)
+    where
+        F: FnMut(&S) -> T,
+    {
+        self.sparse.clear();
+        self.sparse.extend_from_slice(&src.sparse);
+        self.presence_words.clear();
+        self.presence_words.extend_from_slice(&src.presence_words);
+        self.dense_entities.clear();
+        self.dense_entities.extend_from_slice(&src.dense_entities);
+        self.dense_values.clear();
+        self.dense_values.reserve(src.dense_values.len());
+        for val in &src.dense_values {
+            self.dense_values.push(map_fn(val));
+        }
+        self.changed_ticks.clear();
+        self.changed_ticks.resize(src.dense_values.len(), tick);
+    }
+
     /// Iterates `(Entity, &T)` in canonical ascending `Entity.index` order via `64`-bit presence words (`ENT-003`).
     #[must_use]
     #[allow(clippy::iter_without_into_iter)]

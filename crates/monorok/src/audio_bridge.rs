@@ -324,6 +324,10 @@ pub struct LiveAudioBridge {
     loop_cmd_queue: Vec<LoopStreamCmd>,
     active_loops: Vec<FadingLoopVoice>,
     emitter_slots: BTreeMap<Entity, usize>,
+    emitter_acoustics_cache: BTreeMap<Entity, (Vec3, f32, f32, f32, f32, f32)>,
+    portal_probe_cursor: usize,
+    room_probe_tick: u32,
+    last_room_probe_pos: Option<Vec3>,
     stale_entities_scratch: Vec<Entity>,
     stereo_scratch: Vec<f32>,
     sample_rate: f32,
@@ -390,6 +394,10 @@ impl LiveAudioBridge {
             loop_cmd_queue: Vec::new(),
             active_loops: Vec::new(),
             emitter_slots: BTreeMap::new(),
+            emitter_acoustics_cache: BTreeMap::new(),
+            portal_probe_cursor: 0,
+            room_probe_tick: 0,
+            last_room_probe_pos: None,
             stale_entities_scratch: Vec::new(),
             stereo_scratch: vec![0.0; 9600 * 2],
             sample_rate: sr,
@@ -675,7 +683,18 @@ impl LiveAudioBridge {
         #[cfg(feature = "physics")]
         let has_physics_probe =
             if let Some(physics) = world.resource::<monorok_physics::PhysicsWorld>() {
-                self.probe_room_and_coupled_impacts(physics, camera_eye, right, fwd, up);
+                let moved_far = self
+                    .last_room_probe_pos
+                    .is_none_or(|prev_p| (camera_eye - prev_p).length_sq() > 0.0625);
+                if moved_far || self.room_probe_tick.trailing_zeros() >= 2 {
+                    self.probe_room_and_coupled_impacts(physics, camera_eye, right, fwd, up);
+                    self.last_room_probe_pos = Some(camera_eye);
+                } else if self.auto_physics_impact_audio
+                    && self.last_physics_event_frame != Some(physics.frame)
+                {
+                    self.probe_room_and_coupled_impacts(physics, camera_eye, right, fwd, up);
+                }
+                self.room_probe_tick = self.room_probe_tick.wrapping_add(1);
                 true
             } else {
                 false
@@ -735,10 +754,21 @@ impl LiveAudioBridge {
         }
         for ent in self.stale_entities_scratch.drain(..) {
             self.emitter_slots.remove(&ent);
+            self.emitter_acoustics_cache.remove(&ent);
         }
 
-        // 1. Sync persistent ECS `AudioEmitter` components (Top-K portal diffraction, stereo spread, Doppler, & Pinna HRTF).
-        for (entity, emitter) in world.audio_emitters.iter() {
+        // 1. Sync persistent ECS `AudioEmitter` components (amortized round-robin Top-K portal
+        //    diffraction raycasts + distance skip > 64 m, stereo spread, Doppler, & Pinna HRTF).
+        let emitter_total = world.audio_emitters.len();
+        let probe_budget = emitter_total.clamp(1, 8);
+        let probe_start = if emitter_total > 0 {
+            self.portal_probe_cursor % emitter_total
+        } else {
+            0
+        };
+        self.portal_probe_cursor = self.portal_probe_cursor.wrapping_add(probe_budget);
+
+        for (em_idx, (entity, emitter)) in world.audio_emitters.iter().enumerate() {
             let pos = world
                 .transforms
                 .get(entity)
@@ -751,32 +781,53 @@ impl LiveAudioBridge {
             #[cfg(feature = "physics")]
             let (apparent_pos, obstruction, cutoff_hz, dry_gain, rev_send, spread) =
                 if let Some(physics) = world.resource::<monorok_physics::PhysicsWorld>() {
-                    let prop =
-                        self.portal_graph
-                            .solve_propagation(camera_eye, right, pos, |o, d| {
-                                let delta = d - o;
-                                let dist = delta.length();
-                                dist > 0.06
-                                    && physics.cast_ray(o, delta / dist, dist - 0.03).is_some()
-                            });
-                    let obs = if emitter.occluded {
-                        prop.direct_obstruction.max(0.85)
+                    let dist_sq = (pos - camera_eye).length_sq();
+                    let in_probe_window = if emitter_total <= probe_budget {
+                        true
                     } else {
-                        prop.direct_obstruction
+                        let rel = (em_idx + emitter_total - probe_start) % emitter_total;
+                        rel < probe_budget
                     };
-                    let fc = if emitter.occluded {
-                        prop.lowpass_cutoff_hz.min(600.0)
+                    let cached_entry = self.emitter_acoustics_cache.get(&entity).copied();
+                    if dist_sq > 4_096.0 {
+                        // Far emitter (> 64 m): skip portal raycasts completely!
+                        let obs = if emitter.occluded { 0.85 } else { 0.15 };
+                        (pos, obs, 9_000.0, 0.85, 0.35, 0.0)
+                    } else if !in_probe_window && cached_entry.is_some() {
+                        let (c_pos, c_obs, c_fc, c_dry, c_rev, c_sp) =
+                            cached_entry.unwrap_or((pos, 0.0, 18_000.0, 1.0, 0.25, 0.0));
+                        let eff_pos = if c_obs < 0.05 { pos } else { c_pos };
+                        (eff_pos, c_obs, c_fc, c_dry, c_rev, c_sp)
                     } else {
-                        prop.lowpass_cutoff_hz
-                    };
-                    (
-                        prop.apparent_position,
-                        obs,
-                        fc,
-                        prop.dry_transmission_gain,
-                        prop.reverb_send,
-                        prop.stereo_spread,
-                    )
+                        let prop =
+                            self.portal_graph
+                                .solve_propagation(camera_eye, right, pos, |o, d| {
+                                    let delta = d - o;
+                                    let dist = delta.length();
+                                    dist > 0.06
+                                        && physics.cast_ray(o, delta / dist, dist - 0.03).is_some()
+                                });
+                        let obs = if emitter.occluded {
+                            prop.direct_obstruction.max(0.85)
+                        } else {
+                            prop.direct_obstruction
+                        };
+                        let fc = if emitter.occluded {
+                            prop.lowpass_cutoff_hz.min(600.0)
+                        } else {
+                            prop.lowpass_cutoff_hz
+                        };
+                        let solved = (
+                            prop.apparent_position,
+                            obs,
+                            fc,
+                            prop.dry_transmission_gain,
+                            prop.reverb_send,
+                            prop.stereo_spread,
+                        );
+                        self.emitter_acoustics_cache.insert(entity, solved);
+                        solved
+                    }
                 } else {
                     let obs = if emitter.occluded { 0.85 } else { 0.0 };
                     let fc = 18_000.0 * (450.0_f32 / 18_000.0).powf(obs);
