@@ -13,6 +13,7 @@
 
 pub mod aaaa;
 pub mod billboards;
+pub mod frame_prep;
 pub mod gpu_runtime;
 pub mod high_end;
 pub mod large_world;

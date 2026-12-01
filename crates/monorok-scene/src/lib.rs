@@ -10,9 +10,10 @@ pub mod streaming;
 #[cfg(feature = "animation")]
 pub use asset_store::RuntimeSkinnedRig;
 pub use asset_store::{
-    DirectGpuInstanceDesc, EngineAssetStore, GpuSkinStreamData, MeshLodStep, OverlayLayerDesc,
-    RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc,
-    RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment, SurfaceInteractionStamp,
+    CustomGpuComputePassDesc, DirectGpuInstanceDesc, EngineAssetStore, GpuSkinStreamData,
+    MeshLodStep, OverlayLayerDesc, RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
+    RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
+    SurfaceInteractionStamp,
 };
 pub use monorok_core::{
     CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuVfxEmitterCmd,

@@ -1718,25 +1718,14 @@ impl WindowedPersistentGpuCache {
         // Sub-tick `alpha` transform interpolation (`PreviousTransform -> Transform`, `PHY-003`),
         // 4-wide SIMD view-frustum culling (`REN-005`), automatic distance Mesh LOD switching
         // (`REN-006`), and `prev_transform_3x4` motion vectors!
-        let fov_y = env.fov_y_degrees.clamp(20.0, 140.0).to_radians();
-        let aspect = (width as f32) / (height.max(1) as f32);
-        let fwd = {
-            let f = (env.camera_target - env.camera_eye).normalize_or_zero();
-            if f == monorok_math::Vec3::ZERO {
-                monorok_math::Vec3::NEG_Z
-            } else {
-                f
-            }
-        };
-        let right = {
-            let r = fwd.cross(monorok_math::Vec3::Y).normalize_or_zero();
-            if r == monorok_math::Vec3::ZERO {
-                monorok_math::Vec3::X
-            } else {
-                r
-            }
-        };
-        let up = right.cross(fwd).normalize_or_zero();
+        let basis = crate::frame_prep::PreparedCameraBasis::from_env(env, width, height);
+        let (fov_y, aspect, fwd, right, up) = (
+            basis.fov_y_rad,
+            basis.aspect,
+            basis.forward,
+            basis.right,
+            basis.up,
+        );
 
         let alpha = interpolation_alpha.clamp(0.0, 1.0);
         let mats_slice = store.materials();
@@ -1898,11 +1887,15 @@ impl WindowedPersistentGpuCache {
         }
 
         let ui_tile_cap = ui_cap as u32;
-        let (ui_quad_count, ui_glyph_count) = {
-            self.ui_quads_scratch.clear();
-            self.ui_glyphs_scratch.clear();
-            let tex_map = &self.tex_slot_to_tile;
-            let resolve_tile = |tex_id: u32| -> f32 {
+        let tex_map = &self.tex_slot_to_tile;
+        let (ui_quad_count, ui_glyph_count) = crate::frame_prep::encode_frame_ui_batches(
+            width,
+            height,
+            &self.msdf_atlas,
+            canvas_2d,
+            sprite_batcher,
+            ui_tree,
+            |tex_id: u32| -> f32 {
                 if tex_id == u32::MAX {
                     monorok_rhi_vk::PbrAtlasPacker::TILE_WHITE_ALBEDO as f32
                 } else if (tex_id & monorok_scene::EngineAssetStore::UI_TEXTURE_ID_FLAG) != 0 {
@@ -1920,57 +1913,12 @@ impl WindowedPersistentGpuCache {
                     };
                     tex_map.get(tex_id as usize).copied().unwrap_or(fallback) as f32
                 }
-            };
-
-            if let Some(c2d) = canvas_2d {
-                c2d.drain_into_gpu_batches(
-                    width,
-                    height,
-                    &self.msdf_atlas,
-                    resolve_tile,
-                    &mut self.ui_quads_scratch,
-                    &mut self.ui_glyphs_scratch,
-                );
-            }
-            if let Some(sb) = sprite_batcher {
-                let _ = sb.build_batches();
-                for s in sb.sorted_sprites() {
-                    self.ui_quads_scratch
-                        .push(monorok_2d::GpuUiQuadCmd::textured_sprite_clipped(
-                            [s.position.x, s.position.y, s.size.x, s.size.y],
-                            [s.uv_min.x, s.uv_min.y, s.uv_max.x, s.uv_max.y],
-                            [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
-                            resolve_tile(s.atlas_texture_id),
-                            s.rotation_rad,
-                            s.uv_turn,
-                            s.additive,
-                            s.circular_clip,
-                        ));
-                }
-                sb.clear();
-            }
-            if let Some(ui) = ui_tree {
-                ui.compute_layout(width as f32, height as f32);
-                monorok_ui::append_ui_gpu_batches_into(
-                    ui,
-                    &self.msdf_atlas,
-                    ui.focused_node(),
-                    &mut self.ui_quads_scratch,
-                    &mut self.ui_glyphs_scratch,
-                );
-            }
-            let qc = self.ui_quads_scratch.len() as u32;
-            let gc = self.ui_glyphs_scratch.len() as u32;
-            monorok_2d::encode_ui_quads_bytes_into(
-                &self.ui_quads_scratch,
-                &mut self.ui_quads_bytes_scratch,
-            );
-            monorok_2d::encode_msdf_glyphs_bytes_into(
-                &self.ui_glyphs_scratch,
-                &mut self.ui_glyphs_bytes_scratch,
-            );
-            (qc, gc)
-        };
+            },
+            &mut self.ui_quads_scratch,
+            &mut self.ui_glyphs_scratch,
+            &mut self.ui_quads_bytes_scratch,
+            &mut self.ui_glyphs_bytes_scratch,
+        );
 
         if gpu_vfx_ready {
             let (vfx_dt, vfx_limit, vfx_reset) =
@@ -2003,38 +1951,7 @@ impl WindowedPersistentGpuCache {
             return AaaaFrameOutcome::Unavailable;
         }
 
-        self.lights_scratch.clear();
-        for (e, pl) in world.point_lights.iter() {
-            if let Some(tr) = world.transforms.get(e) {
-                self.lights_scratch
-                    .push(monorok_rhi_vk::GpuAaaaPunctualLight::point(
-                        tr.position,
-                        pl.color,
-                        pl.intensity_lumens,
-                        pl.range_m,
-                        pl.source_radius_m,
-                        pl.cast_shadows,
-                    ));
-            }
-        }
-        for (e, sl) in world.spot_lights.iter() {
-            if let Some(tr) = world.transforms.get(e) {
-                self.lights_scratch
-                    .push(monorok_rhi_vk::GpuAaaaPunctualLight::spot(
-                        tr.position,
-                        tr.forward(),
-                        sl.color,
-                        sl.intensity_lumens,
-                        sl.range_m,
-                        sl.inner_cone_rad,
-                        sl.outer_cone_rad,
-                        sl.source_radius_m,
-                        sl.cast_shadows,
-                    ));
-            }
-        }
-
-        let to_sun = (-env.sun_direction).normalize_or_zero();
+        crate::frame_prep::extract_world_punctual_lights_into(world, 1.0, &mut self.lights_scratch);
 
         let curr_vp = crate::build_camera_view_proj_matrix(
             env.camera_eye,
@@ -2074,109 +1991,16 @@ impl WindowedPersistentGpuCache {
         }
         flags |= env.weather_mode.pack_flags(env.weather_intensity);
 
-        let sun_scale = (env.sun_illuminance_lux / 32_000.0).clamp(0.0, 12.0);
-        let uniforms = monorok_rhi_vk::GpuAaaaFrameUniforms {
-            view_proj: curr_vp.cols,
-            prev_view_proj: prev_vp.cols,
-            camera_eye_fov: [
-                env.camera_eye.x,
-                env.camera_eye.y,
-                env.camera_eye.z,
-                (fov_y * 0.5).tan(),
-            ],
-            camera_forward_aspect: [fwd.x, fwd.y, fwd.z, aspect],
-            camera_right_exposure: [right.x, right.y, right.z, env.exposure_ev100],
-            camera_up_time: [up.x, up.y, up.z, time_seconds],
-            sun_dir_lux: [to_sun.x, to_sun.y, to_sun.z, sun_scale],
-            sun_color_fog_density: [
-                env.sun_color.x,
-                env.sun_color.y,
-                env.sun_color.z,
-                env.volumetric_fog_density,
-            ],
-            fog_params: [
-                env.fog_height_falloff,
-                0.62,
-                env.god_ray_intensity,
-                env.sky_intensity,
-            ],
-            post_params0: [
-                env.bloom_intensity,
-                env.chromatic_aberration,
-                env.vignette_intensity,
-                env.film_grain,
-            ],
-            post_params1: [
-                env.focus_distance_m,
-                env.aperture_coc_scale,
-                env.motion_blur_strength,
-                ((env.tonemap_mode as u32) + (env.art_style as u32) * 4) as f32,
-            ],
-            fog_color_start: match env.fog_color {
-                Some(fc) => [
-                    fc.x.max(0.0),
-                    fc.y.max(0.0),
-                    fc.z.max(0.0),
-                    env.fog_start_m.max(0.0),
-                ],
-                None => [-1.0, 0.0, 0.0, env.fog_start_m.max(0.0)],
-            },
-            color_grade_params: [
-                env.fog_end_m.max(0.0),
-                env.contrast.clamp(0.25, 3.0),
-                env.saturation.clamp(0.0, 3.0),
-                env.ambient_gi_boost.clamp(0.0, 4.0),
-            ],
-            sky_params0: [
-                env.sky_blend.clamp(0.0, 1.0),
-                env.sky_rotation_rad[0],
-                env.sky_rotation_rad[1],
-                0.0,
-            ],
-            sky_tint_clouds_rot: [
-                env.sky_tint.x.max(0.0),
-                env.sky_tint.y.max(0.0),
-                env.sky_tint.z.max(0.0),
-                env.clouds_rotation_rad,
-            ],
-            clouds_color_alpha: [
-                env.clouds_color.x.max(0.0),
-                env.clouds_color.y.max(0.0),
-                env.clouds_color.z.max(0.0),
-                env.clouds_alpha.clamp(0.0, 1.0),
-            ],
-            clouds_offset_pad: [
-                env.clouds_offset[0],
-                env.clouds_offset[1],
-                env.wind_velocity[0],
-                env.wind_velocity[1],
-            ],
-            ppe_color_base_gray: [
-                env.ppe_color_base.x.max(0.0),
-                env.ppe_color_base.y.max(0.0),
-                env.ppe_color_base.z.max(0.0),
-                env.ppe_gray.clamp(0.0, 1.0),
-            ],
-            ppe_color_gray_duality_h: [
-                env.ppe_color_gray.x,
-                env.ppe_color_gray.y,
-                env.ppe_color_gray.z,
-                env.ppe_duality[0].clamp(-0.25, 0.25),
-            ],
-            ppe_color_add_duality_v: [
-                env.ppe_color_add.x,
-                env.ppe_color_add.y,
-                env.ppe_color_add.z,
-                env.ppe_duality[1].clamp(-0.25, 0.25),
-            ],
-            ppe_noise_blur: [
-                env.ppe_noise[0].clamp(0.0, 1.0),
-                env.ppe_noise[1].max(1.0),
-                env.ppe_noise[2].max(1.0),
-                env.ppe_blur.clamp(0.0, 1.0),
-            ],
-            counts_and_flags: [width, height, 0, flags],
-        };
+        let uniforms = crate::frame_prep::pack_aaaa_frame_uniforms(
+            env,
+            &basis,
+            &curr_vp,
+            &prev_vp,
+            time_seconds,
+            0.0,
+            env.wind_velocity,
+            [width, height, 0, flags],
+        );
 
         self.stamps_scratch.clear();
         for s in store.surface_stamps() {
@@ -2775,16 +2599,12 @@ impl Dx12PersistentGpuCache {
                 });
         }
 
-        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
-        let fov_y = env.fov_y_degrees.to_radians().clamp(0.25, 2.2);
-        let fwd = (env.camera_target - env.camera_eye).normalize_or_zero();
-        let safe_fwd = if fwd == monorok_math::Vec3::ZERO {
-            monorok_math::Vec3::NEG_Z
-        } else {
-            fwd
-        };
-        let right = safe_fwd.cross(monorok_math::Vec3::Y).normalize_or_zero();
-        let up = right.cross(safe_fwd).normalize_or_zero();
+        let basis = crate::frame_prep::PreparedCameraBasis::from_env(env, width, height);
+        let (fov_y, aspect, safe_fwd) = (
+            basis.fov_y_rad.clamp(0.25, 2.2),
+            basis.aspect,
+            basis.forward,
+        );
 
         let alpha = interpolation_alpha.clamp(0.0, 1.0);
         let max_mat = (self.materials_scratch.len().saturating_sub(1)) as u32;
@@ -2866,37 +2686,11 @@ impl Dx12PersistentGpuCache {
             }
         }
 
-        self.lights_scratch.clear();
-        for (e, pl) in world.point_lights.iter() {
-            if let Some(tr) = world.transforms.get(e) {
-                self.lights_scratch
-                    .push(monorok_rhi_dx12::GpuAaaaPunctualLight::point(
-                        tr.position,
-                        pl.color,
-                        pl.intensity_lumens / 120.0,
-                        pl.range_m,
-                        0.05,
-                        true,
-                    ));
-            }
-        }
-
-        for (e, sl) in world.spot_lights.iter() {
-            if let Some(tr) = world.transforms.get(e) {
-                self.lights_scratch
-                    .push(monorok_rhi_dx12::GpuAaaaPunctualLight::spot(
-                        tr.position,
-                        tr.forward(),
-                        sl.color,
-                        sl.intensity_lumens / 120.0,
-                        sl.range_m,
-                        sl.inner_cone_rad,
-                        sl.outer_cone_rad,
-                        sl.source_radius_m,
-                        sl.cast_shadows,
-                    ));
-            }
-        }
+        crate::frame_prep::extract_world_punctual_lights_into(
+            world,
+            120.0,
+            &mut self.lights_scratch,
+        );
 
         let curr_vp = monorok_math::Mat4::perspective_infinite_reverse_z_rh(fov_y, aspect, 0.1)
             * monorok_math::Mat4::look_at_rh(
@@ -2906,113 +2700,23 @@ impl Dx12PersistentGpuCache {
             );
         let prev_vp = self.prev_view_proj.unwrap_or(curr_vp);
         self.prev_view_proj = Some(curr_vp);
-        let to_sun = (-env.sun_direction).normalize_or_zero();
-        let sun_scale = (env.sun_illuminance_lux / 32_000.0).clamp(0.0, 12.0);
         let packed_counts =
             (self.lights_scratch.len().min(1023) as u32) | ((frame_index & 0xFFFF) << 16);
-
-        let uni = monorok_rhi_dx12::GpuAaaaFrameUniforms {
-            view_proj: curr_vp.cols,
-            prev_view_proj: prev_vp.cols,
-            camera_eye_fov: [
-                env.camera_eye.x,
-                env.camera_eye.y,
-                env.camera_eye.z,
-                (fov_y * 0.5).tan(),
-            ],
-            camera_forward_aspect: [safe_fwd.x, safe_fwd.y, safe_fwd.z, aspect],
-            camera_right_exposure: [right.x, right.y, right.z, env.exposure_ev100],
-            camera_up_time: [up.x, up.y, up.z, time_seconds],
-            sun_dir_lux: [to_sun.x, to_sun.y, to_sun.z, sun_scale],
-            sun_color_fog_density: [
-                env.sun_color.x,
-                env.sun_color.y,
-                env.sun_color.z,
-                env.volumetric_fog_density,
-            ],
-            fog_params: [
-                env.fog_height_falloff,
-                0.62,
-                env.god_ray_intensity,
-                env.sky_intensity,
-            ],
-            post_params0: [
-                env.bloom_intensity,
-                env.chromatic_aberration,
-                env.vignette_intensity,
-                env.film_grain,
-            ],
-            post_params1: [
-                env.focus_distance_m,
-                env.aperture_coc_scale,
-                env.motion_blur_strength,
-                ((env.tonemap_mode as u32) + (env.art_style as u32) * 4) as f32,
-            ],
-            fog_color_start: match env.fog_color {
-                Some(fc) => [
-                    fc.x.max(0.0),
-                    fc.y.max(0.0),
-                    fc.z.max(0.0),
-                    env.fog_start_m.max(0.0),
-                ],
-                None => [-1.0, 0.0, 0.0, env.fog_start_m.max(0.0)],
-            },
-            color_grade_params: [
-                env.fog_end_m.max(0.0),
-                env.contrast.clamp(0.25, 3.0),
-                env.saturation.clamp(0.0, 3.0),
-                env.ambient_gi_boost.clamp(0.0, 4.0),
-            ],
-            sky_params0: [
-                env.sky_blend.clamp(0.0, 1.0),
-                env.sky_rotation_rad[0],
-                env.sky_rotation_rad[1],
-                0.0,
-            ],
-            sky_tint_clouds_rot: [
-                env.sky_tint.x.max(0.0),
-                env.sky_tint.y.max(0.0),
-                env.sky_tint.z.max(0.0),
-                env.clouds_rotation_rad,
-            ],
-            clouds_color_alpha: [
-                env.clouds_color.x.max(0.0),
-                env.clouds_color.y.max(0.0),
-                env.clouds_color.z.max(0.0),
-                env.clouds_alpha.clamp(0.0, 1.0),
-            ],
-            clouds_offset_pad: [
-                env.clouds_offset[0],
-                env.clouds_offset[1],
-                env.wind_velocity[0],
-                env.wind_velocity[1],
-            ],
-            ppe_color_base_gray: [
-                env.ppe_color_base.x.max(0.0),
-                env.ppe_color_base.y.max(0.0),
-                env.ppe_color_base.z.max(0.0),
-                env.ppe_gray.clamp(0.0, 1.0),
-            ],
-            ppe_color_gray_duality_h: [
-                env.ppe_color_gray.x,
-                env.ppe_color_gray.y,
-                env.ppe_color_gray.z,
-                env.ppe_duality[0].clamp(-0.25, 0.25),
-            ],
-            ppe_color_add_duality_v: [
-                env.ppe_color_add.x,
-                env.ppe_color_add.y,
-                env.ppe_color_add.z,
-                env.ppe_duality[1].clamp(-0.25, 0.25),
-            ],
-            ppe_noise_blur: [
-                env.ppe_noise[0].clamp(0.0, 1.0),
-                env.ppe_noise[1].max(1.0),
-                env.ppe_noise[2].max(1.0),
-                env.ppe_blur.clamp(0.0, 1.0),
-            ],
-            counts_and_flags: [width, height, packed_counts, 0],
+        let dx12_basis = crate::frame_prep::PreparedCameraBasis {
+            fov_y_rad: fov_y,
+            tan_half_fov_y: (fov_y * 0.5).tan(),
+            ..basis
         };
+        let uni = crate::frame_prep::pack_aaaa_frame_uniforms(
+            env,
+            &dx12_basis,
+            &curr_vp,
+            &prev_vp,
+            time_seconds,
+            0.0,
+            env.wind_velocity,
+            [width, height, packed_counts, 0],
+        );
 
         self.pipeline
             .as_mut()
@@ -3057,74 +2761,35 @@ impl Dx12PersistentGpuCache {
             .pipeline
             .as_ref()
             .map_or(256, monorok_rhi_dx12::Dx12AaaaPipeline::pbr_tile_capacity);
-        let resolve_dx12_sprite_tile = |tex_id: u32| -> f32 {
-            if tex_id == u32::MAX {
-                0.0
-            } else if (tex_id & monorok_scene::EngineAssetStore::UI_TEXTURE_ID_FLAG) != 0 {
-                let ui_slot = tex_id & !monorok_scene::EngineAssetStore::UI_TEXTURE_ID_FLAG;
-                if ui_slot < dx12_ui_cap {
-                    (16_384 + ui_slot) as f32
-                } else {
+        let (ui_quad_count, ui_glyph_count) = crate::frame_prep::encode_frame_ui_batches(
+            width,
+            height,
+            &self.msdf_atlas,
+            canvas_2d,
+            sprite_batcher,
+            ui_tree,
+            |tex_id: u32| -> f32 {
+                if tex_id == u32::MAX {
                     0.0
-                }
-            } else {
-                let tile = 7u32.saturating_add(tex_id);
-                if tile < dx12_pbr_cap {
-                    tile as f32
+                } else if (tex_id & monorok_scene::EngineAssetStore::UI_TEXTURE_ID_FLAG) != 0 {
+                    let ui_slot = tex_id & !monorok_scene::EngineAssetStore::UI_TEXTURE_ID_FLAG;
+                    if ui_slot < dx12_ui_cap {
+                        (16_384 + ui_slot) as f32
+                    } else {
+                        0.0
+                    }
                 } else {
-                    0.0
+                    let tile = 7u32.saturating_add(tex_id);
+                    if tile < dx12_pbr_cap {
+                        tile as f32
+                    } else {
+                        0.0
+                    }
                 }
-            }
-        };
-
-        self.ui_quads_scratch.clear();
-        self.ui_glyphs_scratch.clear();
-        if let Some(c2d) = canvas_2d {
-            c2d.drain_into_gpu_batches(
-                width,
-                height,
-                &self.msdf_atlas,
-                resolve_dx12_sprite_tile,
-                &mut self.ui_quads_scratch,
-                &mut self.ui_glyphs_scratch,
-            );
-        }
-        if let Some(sb) = sprite_batcher {
-            let _ = sb.build_batches();
-            for s in sb.sorted_sprites() {
-                self.ui_quads_scratch
-                    .push(monorok_2d::GpuUiQuadCmd::textured_sprite_clipped(
-                        [s.position.x, s.position.y, s.size.x, s.size.y],
-                        [s.uv_min.x, s.uv_min.y, s.uv_max.x, s.uv_max.y],
-                        [s.tint.x, s.tint.y, s.tint.z, s.tint.w],
-                        resolve_dx12_sprite_tile(s.atlas_texture_id),
-                        s.rotation_rad,
-                        s.uv_turn,
-                        s.additive,
-                        s.circular_clip,
-                    ));
-            }
-            sb.clear();
-        }
-        if let Some(ui) = ui_tree {
-            ui.compute_layout(width as f32, height as f32);
-            monorok_ui::append_ui_gpu_batches_into(
-                ui,
-                &self.msdf_atlas,
-                ui.focused_node(),
-                &mut self.ui_quads_scratch,
-                &mut self.ui_glyphs_scratch,
-            );
-        }
-
-        let ui_quad_count = self.ui_quads_scratch.len() as u32;
-        let ui_glyph_count = self.ui_glyphs_scratch.len() as u32;
-        monorok_2d::encode_ui_quads_bytes_into(
-            &self.ui_quads_scratch,
+            },
+            &mut self.ui_quads_scratch,
+            &mut self.ui_glyphs_scratch,
             &mut self.ui_quads_bytes_scratch,
-        );
-        monorok_2d::encode_msdf_glyphs_bytes_into(
-            &self.ui_glyphs_scratch,
             &mut self.ui_glyphs_bytes_scratch,
         );
 

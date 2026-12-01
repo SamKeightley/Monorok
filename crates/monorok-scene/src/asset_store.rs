@@ -1293,6 +1293,18 @@ impl RuntimeVfxEmitterState {
     }
 }
 
+/// Backend-agnostic custom GPU compute pass descriptor allowing downstream games (e.g. Noolith)
+/// to attach domain-specific compute dispatches without forking core RHI crates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomGpuComputePassDesc {
+    pub label: String,
+    pub spirv_bytecode: Vec<u8>,
+    pub entry_point: String,
+    pub workgroups: [u32; 3],
+    pub push_constants: [u32; 16],
+    pub storage_buffers: Vec<Vec<u8>>,
+}
+
 /// Backend-agnostic GPU instance transform + motion-vector record emitted for terrain, foliage & VFX.
 #[derive(Clone, Copy, Debug)]
 pub struct DirectGpuInstanceDesc {
@@ -1328,6 +1340,7 @@ pub struct EngineAssetStore {
     xray_particle_status: Vec<u32>,
     xray_particle_status_epoch: u64,
     xray_particles_gpu_supported: bool,
+    custom_compute_passes: Vec<CustomGpuComputePassDesc>,
     active_terrain: Option<RuntimeTerrainDesc>,
     foliage_layers: Vec<(RuntimeFoliageLayerDesc, Vec<FoliageBladeSeed>)>,
     vfx_emitters: Vec<RuntimeVfxEmitterState>,
@@ -1402,6 +1415,7 @@ impl Default for EngineAssetStore {
             xray_particle_status: Vec::new(),
             xray_particle_status_epoch: 0,
             xray_particles_gpu_supported: false,
+            custom_compute_passes: Vec::new(),
             active_terrain: None,
             foliage_layers: Vec::new(),
             vfx_emitters: Vec::new(),
@@ -1433,6 +1447,23 @@ impl Default for EngineAssetStore {
             materials_dirty: false,
             topology_generation: 1,
         }
+    }
+}
+
+impl EngineAssetStore {
+    /// Queues a domain-specific custom GPU compute pass for execution during the current frame.
+    pub fn queue_custom_compute_pass(&mut self, pass: CustomGpuComputePassDesc) {
+        self.custom_compute_passes.push(pass);
+    }
+
+    #[must_use]
+    pub fn custom_compute_pass_count(&self) -> usize {
+        self.custom_compute_passes.len()
+    }
+
+    pub fn drain_custom_compute_passes_into(&mut self, out: &mut Vec<CustomGpuComputePassDesc>) {
+        out.clear();
+        out.append(&mut self.custom_compute_passes);
     }
 }
 
