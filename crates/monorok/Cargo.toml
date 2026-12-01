@@ -20,10 +20,12 @@ default = [
   "scripting",
   "replay",
   "net",
+  "dev-overlay",
   "backend-vulkan",
   "backend-dx12",
   "backend-metal",
 ]
+dev-overlay = ["ui"]
 physics = ["dep:monorok-physics"]
 ai = ["physics", "dep:monorok-ai"]
 audio = ["dep:monorok-audio"]

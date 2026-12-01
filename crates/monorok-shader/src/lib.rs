@@ -334,6 +334,39 @@ impl SlangCompiler {
         self.cache_hits
     }
 
+    fn hash_shader_with_includes(
+        src_bytes: &[u8],
+        shader_file: &Path,
+        include_dir: Option<&Path>,
+    ) -> u64 {
+        let mut hasher = Fnv64Hasher::new();
+        hasher.write_bytes(src_bytes);
+        if let Some(inc) = include_dir {
+            let common_path = inc.join("common.slang");
+            if shader_file.file_name() != Some(std::ffi::OsStr::new("common.slang")) {
+                if let Ok(common_bytes) = std::fs::read(&common_path) {
+                    hasher.write_bytes(&common_bytes);
+                }
+            }
+            let modules_dir = inc.join("modules");
+            if let Ok(entries) = std::fs::read_dir(&modules_dir) {
+                let mut mod_paths: Vec<PathBuf> = entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.extension() == Some(std::ffi::OsStr::new("slang")))
+                    .collect();
+                mod_paths.sort();
+                for mp in mod_paths {
+                    if let Ok(mod_bytes) = std::fs::read(&mp) {
+                        hasher.write_str(&mp.file_name().unwrap_or_default().to_string_lossy());
+                        hasher.write_bytes(&mod_bytes);
+                    }
+                }
+            }
+        }
+        hasher.finish()
+    }
+
     /// Compiles `shader_file` for `entry_point` and `target`, returning a cached blob if source
     /// bytes have not changed (`GPU-011`, `SHD-002`, `SHD-003`).
     ///
@@ -352,17 +385,7 @@ impl SlangCompiler {
             detail: e.to_string(),
         })?;
 
-        let mut hasher = Fnv64Hasher::new();
-        hasher.write_bytes(&src_bytes);
-        if let Some(inc) = include_dir {
-            let common_path = inc.join("common.slang");
-            if shader_file.file_name() != Some(std::ffi::OsStr::new("common.slang")) {
-                if let Ok(common_bytes) = std::fs::read(&common_path) {
-                    hasher.write_bytes(&common_bytes);
-                }
-            }
-        }
-        let source_fnv64 = hasher.finish();
+        let source_fnv64 = Self::hash_shader_with_includes(&src_bytes, shader_file, include_dir);
 
         let key = CacheKey {
             source_fnv64,

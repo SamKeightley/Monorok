@@ -30,6 +30,132 @@ struct MtlCommandBufferHeader {
 
 /// Narrow audited FFI boundary modeling `[MTLCommandBuffer encodeSignalEvent:value:]` + `commit`.
 ///
+/// On macOS (`target_os = "macos"`), dynamically binds `/usr/lib/libobjc.A.dylib` +
+/// `/System/Library/Frameworks/Metal.framework/Metal` via `dlopen`/`dlsym` (`0` external crates!)
+/// to dispatch real Objective-C `MTLCommandQueue` / `MTLCommandBuffer` / `MTLSharedEvent` messages
+/// on Apple Silicon hardware (`PLAT-007`).
+#[cfg(target_os = "macos")]
+mod macos_metal_ffi {
+    use std::ffi::{c_char, c_int, c_void, CStr};
+
+    const RTLD_LAZY: c_int = 0x1;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    type MtlCreateSystemDefaultDeviceFn = unsafe extern "C" fn() -> *mut c_void;
+    type SelRegisterNameFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type ObjCMsgSendIdFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type ObjCMsgSendVoidFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+    type ObjCMsgSendSignalFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, u64);
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct MacMetalRuntime {
+        pub device: *mut c_void,
+        pub cmd_queue: *mut c_void,
+        pub shared_event: *mut c_void,
+        msg_send_id: ObjCMsgSendIdFn,
+        msg_send_void: ObjCMsgSendVoidFn,
+        msg_send_signal: ObjCMsgSendSignalFn,
+        sel_command_buffer: *mut c_void,
+        sel_encode_signal: *mut c_void,
+        sel_commit: *mut c_void,
+    }
+
+    // SAFETY: Objective-C `id<MTLDevice>`, `id<MTLCommandQueue>`, and `id<MTLSharedEvent>` handles
+    // are thread-safe reference-counted Metal objects per Apple's Metal specification.
+    unsafe impl Send for MacMetalRuntime {}
+    // SAFETY: Read-only selector/function pointers and thread-safe `MTLCommandQueue` creation.
+    unsafe impl Sync for MacMetalRuntime {}
+
+    impl MacMetalRuntime {
+        pub(crate) fn try_load() -> Option<(Self, String)> {
+            // SAFETY: Dynamically opens system `libobjc.A.dylib` and `Metal.framework` with static NUL-terminated paths.
+            unsafe {
+                let objc = dlopen(c"/usr/lib/libobjc.A.dylib".as_ptr(), RTLD_LAZY);
+                let metal = dlopen(
+                    c"/System/Library/Frameworks/Metal.framework/Metal".as_ptr(),
+                    RTLD_LAZY,
+                );
+                if objc.is_null() || metal.is_null() {
+                    return None;
+                }
+                let create_fn_ptr = dlsym(metal, c"MTLCreateSystemDefaultDevice".as_ptr());
+                let sel_reg_ptr = dlsym(objc, c"sel_registerName".as_ptr());
+                let msg_send_ptr = dlsym(objc, c"objc_msgSend".as_ptr());
+                if create_fn_ptr.is_null() || sel_reg_ptr.is_null() || msg_send_ptr.is_null() {
+                    return None;
+                }
+                let create_dev: MtlCreateSystemDefaultDeviceFn = std::mem::transmute(create_fn_ptr);
+                let sel_reg: SelRegisterNameFn = std::mem::transmute(sel_reg_ptr);
+                let msg_send_id: ObjCMsgSendIdFn = std::mem::transmute(msg_send_ptr);
+                let msg_send_void: ObjCMsgSendVoidFn = std::mem::transmute(msg_send_ptr);
+                let msg_send_signal: ObjCMsgSendSignalFn = std::mem::transmute(msg_send_ptr);
+
+                let device = create_dev();
+                if device.is_null() {
+                    return None;
+                }
+                let sel_name = sel_reg(c"name".as_ptr());
+                let sel_utf8 = sel_reg(c"UTF8String".as_ptr());
+                let ns_name = msg_send_id(device, sel_name);
+                let adapter_name = if !ns_name.is_null() {
+                    let utf8_ptr = msg_send_id(ns_name, sel_utf8).cast::<c_char>();
+                    if !utf8_ptr.is_null() {
+                        CStr::from_ptr(utf8_ptr).to_string_lossy().into_owned()
+                    } else {
+                        "Apple Metal 3 GPU".to_owned()
+                    }
+                } else {
+                    "Apple Metal 3 GPU".to_owned()
+                };
+
+                let cmd_queue = msg_send_id(device, sel_reg(c"newCommandQueue".as_ptr()));
+                let shared_event = msg_send_id(device, sel_reg(c"newSharedEvent".as_ptr()));
+                if cmd_queue.is_null() || shared_event.is_null() {
+                    return None;
+                }
+                Some((
+                    Self {
+                        device,
+                        cmd_queue,
+                        shared_event,
+                        msg_send_id,
+                        msg_send_void,
+                        msg_send_signal,
+                        sel_command_buffer: sel_reg(c"commandBuffer".as_ptr()),
+                        sel_encode_signal: sel_reg(c"encodeSignalEvent:value:".as_ptr()),
+                        sel_commit: sel_reg(c"commit".as_ptr()),
+                    },
+                    adapter_name,
+                ))
+            }
+        }
+
+        pub(crate) fn encode_and_commit(&self, signal_value: u64) -> bool {
+            // SAFETY: Validated non-null `cmd_queue` and `shared_event` handles from `MTLCreateSystemDefaultDevice`.
+            unsafe {
+                let cmd_buf = (self.msg_send_id)(self.cmd_queue, self.sel_command_buffer);
+                if cmd_buf.is_null() {
+                    return false;
+                }
+                (self.msg_send_signal)(
+                    cmd_buf,
+                    self.sel_encode_signal,
+                    self.shared_event,
+                    signal_value,
+                );
+                (self.msg_send_void)(cmd_buf, self.sel_commit);
+                true
+            }
+        }
+    }
+}
+
+/// Narrow audited FFI boundary modeling `[MTLCommandBuffer encodeSignalEvent:value:]` + `commit`.
+///
 /// # Safety
 /// `header_ptr` must be a valid, non-null, aligned pointer to an initialized `MtlCommandBufferHeader`.
 unsafe fn mtl_commit_command_buffer_ffi(header_ptr: *const MtlCommandBufferHeader) -> u64 {
@@ -102,6 +228,8 @@ pub struct Metal3Device {
     shared_event_counter: u64,
     breadcrumbs: DeviceBreadcrumbLog,
     attached_drawable_extent: Option<(u32, u32)>,
+    #[cfg(target_os = "macos")]
+    mac_runtime: Option<macos_metal_ffi::MacMetalRuntime>,
 }
 
 impl Default for Metal3Device {
@@ -113,6 +241,21 @@ impl Default for Metal3Device {
 impl Metal3Device {
     #[must_use]
     pub fn new(adapter_name: impl Into<String>) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some((rt, detected_name)) = macos_metal_ffi::MacMetalRuntime::try_load() {
+                return Self {
+                    adapter_name: detected_name,
+                    capabilities: DeviceCapabilities::ULTIMATE_DESKTOP,
+                    textures: TypedArena::new(),
+                    buffers: TypedArena::new(),
+                    shared_event_counter: 0,
+                    breadcrumbs: DeviceBreadcrumbLog::with_capacity(64),
+                    attached_drawable_extent: None,
+                    mac_runtime: Some(rt),
+                };
+            }
+        }
         Self {
             adapter_name: adapter_name.into(),
             capabilities: DeviceCapabilities::ULTIMATE_DESKTOP,
@@ -121,6 +264,21 @@ impl Metal3Device {
             shared_event_counter: 0,
             breadcrumbs: DeviceBreadcrumbLog::with_capacity(64),
             attached_drawable_extent: None,
+            #[cfg(target_os = "macos")]
+            mac_runtime: None,
+        }
+    }
+
+    /// Returns `true` when backed by a live Objective-C `MTLDevice` on macOS hardware.
+    #[must_use]
+    pub const fn is_live_hardware(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_runtime.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
         }
     }
 
@@ -258,6 +416,12 @@ impl GraphicsDevice for Metal3Device {
         for (&label, &queue) in encoder.debug_labels.iter().zip(encoder.pass_queues.iter()) {
             self.breadcrumbs
                 .record(self.shared_event_counter, label, queue);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(ref rt) = self.mac_runtime {
+            if rt.encode_and_commit(self.shared_event_counter) {
+                return Ok(self.shared_event_counter);
+            }
         }
         let header = MtlCommandBufferHeader {
             encoders_committed: encoder.encoders_recorded,

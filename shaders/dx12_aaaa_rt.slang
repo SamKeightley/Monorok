@@ -3,31 +3,7 @@
 // DXR Shadow Rays (Sun & Punctual/Spot Lights) + Cosine-Hemisphere GI Bounce +
 // Exponential/Linear Fog + Stylized Art Modes + Color Grading + AgX Tonemap!
 
-struct GpuAaaaFrameUniforms
-{
-    column_major float4x4 viewProj;
-    column_major float4x4 prevViewProj;
-    float4 cameraEyeFov;
-    float4 cameraForwardAspect;
-    float4 cameraRightExposure;
-    float4 cameraUpTime;
-    float4 sunDirLux;
-    float4 sunColorFogDensity;
-    float4 fogParams;
-    float4 postParams0;
-    float4 postParams1;
-    float4 fogColorStart;
-    float4 colorGradeParams;
-    float4 skyParams0;
-    float4 skyTintCloudsRot;
-    float4 cloudsColorAlpha;
-    float4 cloudsOffsetPad;
-    float4 ppeColorBaseGray;
-    float4 ppeColorGrayDualityH;
-    float4 ppeColorAddDualityV;
-    float4 ppeNoiseBlur;
-    uint4 countsAndFlags;
-};
+#include "modules/aaaa_shared_pod.slang"
 
 struct GpuRtPackedVertex
 {
@@ -37,39 +13,6 @@ struct GpuRtPackedVertex
     float v;
     float3 prevPosition;
     float pad0;
-};
-
-struct GpuRtInstanceMeta
-{
-    float4 normalRow0;
-    float4 normalRow1;
-    float4 normalRow2;
-    float4 prevRow0;
-    float4 prevRow1;
-    float4 prevRow2;
-    uint firstTriangle;
-    uint materialIndex;
-    uint selectionId;
-    uint pad0;
-};
-
-struct GpuAaaaMaterial
-{
-    float4 baseColor;
-    float4 emissiveMetallic;
-    float4 roughUvCutoffCoat;
-    float4 coatRoughSheenSubsurf;
-    uint4 tiles;
-    uint4 splatDetailTiles;
-    float4 splatParams;
-};
-
-struct GpuAaaaPunctualLight
-{
-    float4 posRange;
-    float4 colorIntensity;
-    float4 dirInnerCos;
-    float4 outerRadiusShadowVol;
 };
 
 ConstantBuffer<GpuAaaaFrameUniforms> gUni : register(b0);
@@ -87,21 +30,7 @@ RWStructuredBuffer<float4> gHistoryOut : register(u1);
 
 groupshared float4 sTileHdrDepth[8][8];
 
-static const float PI = 3.14159265359;
 static const uint DX12_PBR_GRID_DIM = 16u;
-
-uint pcgHash(uint v)
-{
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-float rand01(inout uint seed)
-{
-    seed = pcgHash(seed);
-    return float(seed & 0x00FFFFFFu) / 16777216.0;
-}
 
 float dx12ValueNoise2D(float2 p)
 {
