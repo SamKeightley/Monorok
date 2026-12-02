@@ -1,0 +1,98 @@
+# Monorok Official Website, Interactive Labs, Developer Portal & Rustdoc Deployment
+name: Deploy Monorok GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build-web:
+    name: Build Website & Developer Portal (Vite + TypeScript)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Web Dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck Portal & Engine Labs
+        run: npm run lint
+
+      - name: Build Production Static Site
+        run: npm run build
+
+      - name: Upload Built Web Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: monorok-web-dist
+          path: dist
+
+  build-rustdoc:
+    name: Generate 28-Crate Rustdoc API Reference
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Stable Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Workspace Rustdoc HTML
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
+      - name: Upload Rustdoc HTML
+        uses: actions/upload-artifact@v4
+        with:
+          name: monorok-rustdoc
+          path: target/doc
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: [build-web, build-rustdoc]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Download Built Website
+        uses: actions/download-artifact@v4
+        with:
+          name: monorok-web-dist
+          path: site
+
+      - name: Download Rustdoc into /rustdoc/
+        uses: actions/download-artifact@v4
+        with:
+          name: monorok-rustdoc
+          path: site/rustdoc
+
+      - name: Ensure .nojekyll Preserves Rustdoc Underscore Assets
+        run: touch site/.nojekyll
+
+      - name: Upload GitHub Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

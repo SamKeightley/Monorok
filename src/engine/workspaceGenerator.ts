@@ -172,10 +172,10 @@ pub struct PhysicsStepResult {
     pub state_hash_fnv64: u64,
 }
 
-impl JoltWorld {
+impl PhysicsWorld {
     pub fn step_deterministic(&mut self, dt_sec: f32) -> PhysicsStepResult {
-        self.broadphase.update_dirty_aabbs(&self.bodies);
-        self.solver.solve_islands(&mut self.bodies, dt_sec)
+        self.rebuild_broadphase();
+        self.solve_islands_deterministic(dt_sec)
     }
 }`,
   },
@@ -270,17 +270,14 @@ pub(crate) fn submit_dx12_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D
     unsafeLines: 1080,
     deps: ['monorok-rhi'],
     responsibility:
-      'Vulkan 1.3 native backend for Windows and Linux: synchronization2, VK_EXT_mesh_shader, VK_EXT_descriptor_buffer, and KHR ray queries.',
-    invariantNote: 'Vulkan validation layers run in CI across every render-graph test scene.',
-    sampleCode: `// Audited HAL crate: unsafe strictly confined to Vulkan FFI calls
+      'Vulkan 1.3 native backend for Windows and Linux via dynamic vulkan-1.dll / libvulkan FFI: synchronization2, Vis64 + Two-Phase Hi-Z, and VK_KHR_ray_query.',
+    invariantNote: 'Zero external crates; dynamic function-pointer table with KHRONOS validation support.',
+    sampleCode: `// Audited HAL crate: dynamic vulkan-1.dll FFI (zero external crates)
 #![deny(unsafe_op_in_unsafe_fn)]
 
-pub(crate) fn wait_timeline(device: &ash::Device, sem: vk::Semaphore, value: u64) {
-    let info = vk::SemaphoreWaitInfo::default()
-        .semaphores(std::slice::from_ref(&sem))
-        .values(std::slice::from_ref(&value));
-    // SAFETY: Device and semaphore handles are owned by VkDeviceState.
-    unsafe { let _ = device.wait_semaphores(&info, u64::MAX); }
+pub(crate) fn wait_timeline(vk: &VkDeviceFns, device: VkDevice, sem: VkSemaphore, val: u64) {
+    // SAFETY: Device and timeline semaphore handles are owned by VulkanDevice.
+    unsafe { (vk.wait_semaphores)(device, &wait_info, u64::MAX); }
 }`,
   },
   {
@@ -291,14 +288,14 @@ pub(crate) fn wait_timeline(device: &ash::Device, sem: vk::Semaphore, value: u64
     unsafeLines: 790,
     deps: ['monorok-rhi'],
     responsibility:
-      'Apple Metal 3 backend for macOS Apple Silicon: unified memory heaps, Residency Sets, object/mesh pipelines, and Metal raytracing.',
-    invariantNote: 'Objective-C message sends are strictly confined behind RAII autorelease pool guards.',
-    sampleCode: `// Audited HAL crate: unsafe strictly confined to Metal Obj-C FFI
+      'Apple Metal 3 backend for macOS Apple Silicon via dynamic Metal.framework & libobjc FFI: unified memory heaps, MSL pipelines, and raytracing.',
+    invariantNote: 'Zero external crates; Objective-C sel_registerName / objc_msgSend isolated behind safe handles.',
+    sampleCode: `// Audited HAL crate: dynamic libobjc + Metal.framework FFI
 #![deny(unsafe_op_in_unsafe_fn)]
 
-pub(crate) fn commit_metal_buffer(cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>) {
-    // SAFETY: All active MTLRenderCommandEncoders have called endEncoding().
-    unsafe { cmd_buf.commit(); }
+pub(crate) fn commit_command_buffer(objc: &ObjcRuntime, cmd_buf: Id) {
+    // SAFETY: cmd_buf is a valid MTLCommandBuffer with all encoders ended.
+    unsafe { objc.msg_send_void(cmd_buf, objc.sel_commit); }
 }`,
   },
   {
@@ -628,12 +625,12 @@ export function generateCargoWorkspaceToml(config: WorkspaceConfig): string {
   if (config.backends.dx12) defaultFeatures.push('"backend-dx12"');
   if (config.backends.vulkan) defaultFeatures.push('"backend-vulkan"');
   if (config.backends.metal) defaultFeatures.push('"backend-metal"');
-  if (config.subsystems.joltPhysics) defaultFeatures.push('"jolt-physics"');
-  if (config.subsystems.spatialAudio) defaultFeatures.push('"spatial-audio"');
+  if (config.subsystems.joltPhysics) defaultFeatures.push('"physics"');
+  if (config.subsystems.spatialAudio) defaultFeatures.push('"audio"');
 
   const membersBlock = allMembers.map((m) => `  "${m}",`).join('\n');
 
-  return `# Monorok Engine Workspace Manifest
+  return `# Monorok Engine Workspace Manifest (v0.17.0)
 # Repository: https://github.com/OctoKeights/Monorok
 
 [workspace]
@@ -643,7 +640,8 @@ ${membersBlock}
 ]
 
 [workspace.package]
-edition = "2024"
+version = "0.17.0"
+edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/OctoKeights/Monorok"
