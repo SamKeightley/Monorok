@@ -1241,6 +1241,59 @@ fn bench_physics_and_raycasts(clock: &HardwareClock) -> (f64, f64) {
     (physics_100_bodies_step_us, bvh_1000_raycasts_us)
 }
 
+/// Opens and validates a `.mrkflight` (`DET-006`) holographic time-travel capsule from disk and
+/// formats a comprehensive diagnostic report (`monorok-cli inspect-flight`).
+///
+/// # Errors
+/// Returns [`CliError`] if `path` cannot be read or the `.mrkflight` container is malformed.
+pub fn inspect_flight_capsule(path: &Path) -> Result<String, CliError> {
+    use std::fmt::Write as _;
+    let bytes = fs::read(path).map_err(|e| CliError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    let scrubber =
+        monorok::replay::FlightScrubber::open(&bytes).map_err(|e| CliError::CookFailed {
+            path: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    let s = scrubber.summary();
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "Monorok Holographic Flight Capsule (.mrkflight v1)");
+    let _ = writeln!(
+        out,
+        "  File Size         : {} bytes (budget <= {} B)",
+        bytes.len(),
+        monorok::replay::MAX_MRKFLIGHT_BYTES
+    );
+    let _ = writeln!(
+        out,
+        "  FNV-64 Seal       : 0x{:016X} (seed 0x{:08X})",
+        s.session_seal_hash, s.seed
+    );
+    let _ = writeln!(
+        out,
+        "  Tick Window       : {} ..= {} ({} ticks)",
+        s.start_tick, s.end_tick, s.tick_count
+    );
+    let _ = writeln!(
+        out,
+        "  Anchor Keyframes  : {} (peak {} entities/anchor)",
+        s.anchor_keyframe_count, s.peak_entities_in_anchor
+    );
+    let _ = writeln!(
+        out,
+        "  Frame CPU Timing  : avg {} us | max {} us",
+        s.avg_frame_cpu_us, s.max_frame_cpu_us
+    );
+    let _ = writeln!(out, "  Input Transitions : {}", s.total_input_transitions);
+    let _ = writeln!(out, "  Breadcrumbs ({})   :", s.breadcrumb_count);
+    for bc in scrubber.breadcrumbs() {
+        let _ = writeln!(out, "    [tick {:>6}] {}", bc.tick, bc.tag);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

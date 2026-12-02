@@ -7,9 +7,9 @@ use std::process::ExitCode;
 
 use monorok_assets::CookManifest;
 use monorok_cli::{
-    cook_directory, generate_schema_bindings, package_cooked_directory, run_budget_benchmarks,
-    run_gpu_benchmarks, run_studio_window, scaffold_project, scan_bevy_project_directory,
-    verify_deterministic_replay,
+    cook_directory, generate_schema_bindings, inspect_flight_capsule, package_cooked_directory,
+    run_budget_benchmarks, run_gpu_benchmarks, run_studio_window, scaffold_project,
+    scan_bevy_project_directory, verify_deterministic_replay,
 };
 
 fn print_usage() {
@@ -24,6 +24,7 @@ fn print_usage() {
     println!("  monorok-cli package <cooked-dir> <output.mrkpak>");
     println!("  monorok-cli verify-replay [ticks]");
     println!("  monorok-cli verify-schemas [repo-root]");
+    println!("  monorok-cli inspect-flight <capsule.mrkflight>");
     println!("  monorok-cli bench [--gpu]");
 }
 
@@ -263,6 +264,22 @@ fn main() -> ExitCode {
             }
         }
         "bench" => cmd_bench(&args),
+        "inspect-flight" => {
+            let Some(p) = args.get(1) else {
+                eprintln!("error: usage: monorok-cli inspect-flight <capsule.mrkflight>");
+                return ExitCode::FAILURE;
+            };
+            match inspect_flight_capsule(Path::new(p)) {
+                Ok(report) => {
+                    print!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         other => {
             eprintln!("error: unknown command '{other}'");
             print_usage();

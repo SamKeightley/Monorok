@@ -1524,6 +1524,14 @@ impl World {
         self.reflection = snap.reflection;
         self.events.clear_all();
     }
+
+    /// Materializes a fresh isolated [`World`] from a captured [`WorldSnapshot`] (`DET-005`).
+    #[must_use]
+    pub fn from_snapshot(snap: WorldSnapshot) -> Self {
+        let mut world = Self::default();
+        world.restore_snapshot(snap);
+        world
+    }
 }
 
 /// Serializable/in-memory ECS world state snapshot used by Play-in-Editor (`TOOL-004`).

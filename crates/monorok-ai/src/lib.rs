@@ -6,6 +6,7 @@
 pub mod acoustic;
 pub mod behavior;
 pub mod crowd;
+pub mod foresight;
 pub mod navmesh;
 pub mod rts_grid;
 
@@ -17,6 +18,7 @@ pub use behavior::{
     UtilityConsideration,
 };
 pub use crowd::{CrowdAgent, CrowdSimulator};
+pub use foresight::{BallisticBankShotSolution, EvasiveDodgeSolution, ForesightTacticalPlanner};
 pub use navmesh::{
     NavMesh, NavMeshBuildConfig, NavPath, NavPathScratch, NavPoly, NavWaypoint, OffMeshLink,
 };
