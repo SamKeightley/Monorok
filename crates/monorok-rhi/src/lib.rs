@@ -20,10 +20,12 @@ use std::fmt;
 
 use monorok_core::Handle;
 pub use monorok_core::{
-    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuFrameTimings,
-    GpuVfxEmitterCmd, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
-    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables,
-    GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
+    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuDecalCmd,
+    GpuFogVolume, GpuFrameTimings, GpuVfxEmitterCmd, GpuVsmCascadeDesc,
+    GpuXrayParticleCollisionTables, GpuXrayParticleDispatch, GpuXrayParticlePoolClear,
+    GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS,
+    MAX_GPU_FOG_VOLUMES, MAX_GPU_VFX_EMITTERS, VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES,
+    VSM_PAGE_GRID_DIM, VSM_PHYSICAL_PAGE_PX,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

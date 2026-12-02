@@ -10,13 +10,18 @@ mod dx12_aaaa;
 mod dx12_hal;
 #[cfg(target_os = "windows")]
 mod dx12_rt;
+#[cfg(target_os = "windows")]
+mod dx12_vfx_indirect;
 
 #[cfg(target_os = "windows")]
 pub use dx12_aaaa::{Dx12AaaaPipeline, Dx12Bc7MaterialArray, Dx12UiCompositeDesc};
+#[cfg(target_os = "windows")]
+pub use dx12_vfx_indirect::{Dx12GpuVfxPool, Dx12TwoPhaseCullStats};
 pub use monorok_rhi::{
     pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
     GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuFrameTimings,
-    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, WeatherMode,
+    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, GpuVfxEmitterCmd, WeatherMode,
+    GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
 };
 
 use std::sync::{Arc, Mutex};
@@ -424,6 +429,52 @@ impl Dx12Device {
             self.fence_counter,
         )
     }
+    /// Executes DirectX 12 Ultimate Two-Phase `Hi-Z` Meshlet Occlusion Culling using a genuine
+    /// `ID3D12CommandSignature` + `ID3D12GraphicsCommandList::ExecuteIndirect` (`REN-005`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if live DX12 hardware is unavailable or GPU submission fails.
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_two_phase_hiz_indirect_cull(
+        &mut self,
+        phase1_dxil: &[u8],
+        phase2_dxil: &[u8],
+        view_proj: [[f32; 4]; 4],
+        cam_eye: [f32; 3],
+        z_near: f32,
+        meshlet_spheres: &[[f32; 4]],
+        prev_hiz: &[f32],
+        curr_hiz: &[f32],
+        hiz_width: u32,
+        hiz_height: u32,
+    ) -> Result<Dx12TwoPhaseCullStats, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.fence_counter += 1;
+        self.breadcrumbs.record(
+            self.fence_counter,
+            "Dx12TwoPhaseHiZExecuteIndirect",
+            HardwareQueue::AsyncCompute,
+        );
+        let guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        dx12_vfx_indirect::execute_dx12_two_phase_hiz_indirect_cull(
+            &guard,
+            phase1_dxil,
+            phase2_dxil,
+            view_proj,
+            cam_eye,
+            z_near,
+            meshlet_spheres,
+            prev_hiz,
+            curr_hiz,
+            hiz_width,
+            hiz_height,
+            self.fence_counter,
+        )
+    }
+
     /// Allocates a persistent DirectX 12 `DEFAULT`-VRAM `DXGI_FORMAT_BC7_UNORM` `Texture2DArray`
     /// ring supporting incremental per-layer mip streaming (`AST-003`, `GPU-002`).
     ///
@@ -870,6 +921,116 @@ mod tests {
                     assert!(zero_copy_res.is_none());
                     assert_eq!(dx12_aaaa.zero_copy_presents(), 1);
                     assert_eq!(dx12_aaaa.mesh_streams_executed(), 1);
+
+                    // Validate DirectX 12 Ultimate `ExecuteIndirect` Two-Phase `Hi-Z` disocclusion
+                    // rescue + `65,536`-slot persistent `Dx12GpuVfxPool` (`shaders/dx12_vfx_indirect.slang`)!
+                    let vfx_ind_path = shaders_dir.join("dx12_vfx_indirect.slang");
+                    let p1_dxil = compiler
+                        .compile_file(
+                            &vfx_ind_path,
+                            Some(&shaders_dir),
+                            "csDx12ClassifyMeshletsPhase1",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::DxilSm6_6,
+                        )
+                        .unwrap();
+                    let p2_dxil = compiler
+                        .compile_file(
+                            &vfx_ind_path,
+                            Some(&shaders_dir),
+                            "csDx12RetestDisoccludedPhase2",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::DxilSm6_6,
+                        )
+                        .unwrap();
+                    // Projection mapping world Z into clip.w = -z (`camEye = (0,0,0)` looking `-Z`, `zNear = 1.0`):
+                    //   sphere 0 at `(0, 0, -2)` (`r = 0.2`) -> `nearDepthZ = 1.8`, `revZ = 0.555`
+                    //   sphere 1 at `(0, 0, -10)` (`r = 0.2`) -> `nearDepthZ = 9.8`, `revZ = 0.102`
+                    //   sphere 2 at `(0, 0, +5)` (`r = 0.2`) -> behind camera (`frustumRejected`)!
+                    // With `prev_hiz = [0.40]` (`occluder at z = -2.5`), sphere 0 passes Phase 1 and
+                    // sphere 1 is occluded into Phase 2; when `curr_hiz = [0.05]` (occluder moved away!),
+                    // `ExecuteIndirect` dispatches Phase 2 and rescues sphere 1!
+                    let test_vp = [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, -1.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                    ];
+                    let cull_stats = dx12
+                        .execute_two_phase_hiz_indirect_cull(
+                            &p1_dxil.bytecode,
+                            &p2_dxil.bytecode,
+                            test_vp,
+                            [0.0, 0.0, 0.0],
+                            1.0,
+                            &[
+                                [0.0, 0.0, -2.0, 0.2],
+                                [0.0, 0.0, -10.0, 0.2],
+                                [0.0, 0.0, 5.0, 0.2],
+                            ],
+                            &[0.40; 4],
+                            &[0.05; 4],
+                            2,
+                            2,
+                        )
+                        .unwrap();
+                    assert_eq!(cull_stats.phase1_visible_count, 1);
+                    assert_eq!(cull_stats.phase2_occluded_candidates, 1);
+                    assert_eq!(cull_stats.phase2_disoccluded_rescued, 1);
+
+                    let vfx_clr = compiler
+                        .compile_file(
+                            &vfx_ind_path,
+                            Some(&shaders_dir),
+                            "csDx12ClearVfxTiles",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::DxilSm6_6,
+                        )
+                        .unwrap();
+                    let vfx_stp = compiler
+                        .compile_file(
+                            &vfx_ind_path,
+                            Some(&shaders_dir),
+                            "csDx12StepAndBinVfxParticles",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::DxilSm6_6,
+                        )
+                        .unwrap();
+                    let vfx_cmp = compiler
+                        .compile_file(
+                            &vfx_ind_path,
+                            Some(&shaders_dir),
+                            "csDx12CompositeVfxTiles",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::DxilSm6_6,
+                        )
+                        .unwrap();
+                    dx12_aaaa
+                        .enable_gpu_vfx_pool(
+                            &vfx_clr.bytecode,
+                            &vfx_stp.bytecode,
+                            &vfx_cmp.bytecode,
+                        )
+                        .unwrap();
+                    assert!(dx12_aaaa.has_gpu_vfx_pool());
+                    dx12_aaaa.queue_gpu_vfx_emitters(
+                        &[GpuVfxEmitterCmd {
+                            origin_spread: [0.0, 0.0, 1.0, 0.35],
+                            dir_speed_min: [0.0, 1.0, 0.0, 1.5],
+                            gravity_speed_max: [0.0, -9.81, 0.0, 3.0],
+                            physics_params: [0.1, 0.0, 1.0, 0.5],
+                            life_size_floor: [1.5, 0.12, 0.02, -10.0],
+                            tint_rgba: [1.0, 0.65, 0.15, 1.0],
+                            pool_range: [0, 4_096, 0, 512],
+                            stretch_seed_blend: [0, 42, 0, 0],
+                        }],
+                        1.0 / 60.0,
+                    );
+                    let vfx_rb = dx12_aaaa
+                        .render_frame(&uni_640, &[inst], &[mat], &[], false, true)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(vfx_rb.len(), 640 * 360 * 4);
                 }
             }
             assert_eq!(dx12.device_removed_hresult(), 0);

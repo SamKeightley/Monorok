@@ -16,10 +16,12 @@ pub use asset_store::{
     SurfaceInteractionStamp,
 };
 pub use monorok_core::{
-    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuVfxEmitterCmd,
-    GpuXrayParticleCollisionTables, GpuXrayParticleDispatch, GpuXrayParticlePoolClear,
-    GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, GPU_VFX_POOL_CAPACITY,
-    MAX_GPU_VFX_EMITTERS,
+    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuDecalCmd,
+    GpuFogVolume, GpuVfxEmitterCmd, GpuVsmCascadeDesc, GpuXrayParticleCollisionTables,
+    GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
+    GpuXrayParticleStaticTables, GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES,
+    MAX_GPU_VFX_EMITTERS, VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES, VSM_PAGE_GRID_DIM,
+    VSM_PHYSICAL_PAGE_PX,
 };
 pub use serialization::{
     decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload,

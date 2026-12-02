@@ -716,6 +716,23 @@ pub(crate) mod imp {
             self.wait_fence_value(fence_val)
         }
 
+        pub(crate) fn wait_for_next_fence(&self, min_fence: u64) -> Result<u64, RhiError> {
+            type GetCompletedFn = unsafe extern "system" fn(*mut ComObj) -> u64;
+            let fence = self.fence as *mut ComObj;
+            // SAFETY: Queries monotonic `GetCompletedValue` (slot 8) so shared queue submissions never reuse an already-passed fence.
+            let done = unsafe {
+                let get_done: GetCompletedFn = vtbl_fn(fence, 8);
+                get_done(fence)
+            };
+            if done == u64::MAX {
+                return Err(RhiError::DeviceLost);
+            }
+            let target = min_fence.max(done.saturating_add(1));
+            self.signal_fence(target)?;
+            self.wait_fence_value(target)?;
+            Ok(target)
+        }
+
         pub(crate) fn device_removed_reason(&self) -> i32 {
             type GetRemovedFn = unsafe extern "system" fn(*mut ComObj) -> Hresult;
             let dev = self.device as *mut ComObj;

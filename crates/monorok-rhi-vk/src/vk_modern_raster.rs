@@ -12,8 +12,8 @@ use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
-    GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuVfxEmitterCmd, RhiError,
+    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex, GpuDecalCmd,
+    GpuFogVolume, GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuVfxEmitterCmd, RhiError,
 };
 
 use crate::vk_aaaa::{
@@ -57,6 +57,7 @@ use crate::vk_rt::{
     inverse_transpose_3x3_rows, VkBufferImageCopy, VkImageSubresourceLayers, VkOffset3D,
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
 };
+use crate::vk_vsm_decal_fog_bcn::VulkanModernDecalFogVsm;
 use crate::GpuRtMeshAsset;
 
 const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x0000_0800;
@@ -396,6 +397,7 @@ pub struct VulkanModernRasterPipeline {
     two_phase_psos: Option<[CachedComputePso; 5]>,
     skin_pso: Option<CachedComputePso>,
     gpu_vfx_pool: Option<VulkanGpuVfxPool>,
+    decal_fog_vsm: Option<VulkanModernDecalFogVsm>,
     fsr_dsl: VkDescriptorSetLayout,
     fsr_pso: Option<CachedComputePso>,
     render_scale: f32,
@@ -1113,6 +1115,7 @@ impl VulkanModernRasterPipeline {
             two_phase_psos: None,
             skin_pso: None,
             gpu_vfx_pool: None,
+            decal_fog_vsm: None,
             fsr_dsl,
             fsr_pso: None,
             render_scale: 1.0,
@@ -2013,6 +2016,65 @@ impl VulkanModernRasterPipeline {
         }
     }
 
+    /// Attaches the 4-cascade `VSM` shadow, `DBuffer` OBB decal, and temporal `80×45×48` 3D froxel
+    /// volumetric fog compute stack (`REN-M06`, `REN-M09`, `REN-H07`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if PSO compilation or VRAM buffer allocation fails.
+    pub fn enable_vsm_decal_fog_stack(
+        &mut self,
+        decal_spirv: Option<&[u8]>,
+        froxel_spirvs: Option<&[Vec<u8>; 3]>,
+        vsm_spirvs: Option<&[Vec<u8>; 5]>,
+    ) -> Result<(), RhiError> {
+        if self.decal_fog_vsm.is_some() {
+            return Ok(());
+        }
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let stack = VulkanModernDecalFogVsm::create(
+            &guard,
+            self.width,
+            self.height,
+            decal_spirv,
+            froxel_spirvs,
+            vsm_spirvs,
+            self.depth_buf,
+            self.depth_size,
+            self.ring_slots[0].lights_upload.buf,
+            self.ring_slots[1].lights_upload.buf,
+            self.ring_slots[0].lights_upload.cap_bytes as u64,
+            self.pbr_atlas_view,
+            self.pbr_atlas_sampler,
+            self.final_rgba_buf,
+            self.final_rgba_size,
+        )?;
+        drop(guard);
+        self.decal_fog_vsm = Some(stack);
+        Ok(())
+    }
+
+    pub fn set_projected_decals(&mut self, decals: &[GpuDecalCmd]) {
+        if let Some(ref mut st) = self.decal_fog_vsm {
+            st.queued_decals.clear();
+            st.queued_decals
+                .extend_from_slice(&decals[..decals.len().min(monorok_rhi::MAX_GPU_DECALS)]);
+        }
+    }
+
+    pub fn set_fog_volumes(&mut self, volumes: &[GpuFogVolume]) {
+        if let Some(ref mut st) = self.decal_fog_vsm {
+            st.queued_fog_volumes.clear();
+            st.queued_fog_volumes
+                .extend_from_slice(&volumes[..volumes.len().min(monorok_rhi::MAX_GPU_FOG_VOLUMES)]);
+        }
+    }
+
+    pub fn set_vsm_enabled(&mut self, enabled: bool) {
+        if let Some(ref mut st) = self.decal_fog_vsm {
+            st.vsm_enabled = enabled;
+        }
+    }
+
     /// Attaches the persistent `65,536`-particle `DEVICE_LOCAL` GPU compute VFX pool (`SHD-004`).
     ///
     /// # Errors
@@ -2215,6 +2277,7 @@ impl VulkanModernRasterPipeline {
     ///
     /// # Errors
     /// Returns [`RhiError`] if dimensions are zero or VRAM reallocation fails.
+    #[allow(clippy::too_many_lines)]
     pub fn resize_attachments(&mut self, new_width: u32, new_height: u32) -> Result<(), RhiError> {
         if new_width == 0 || new_height == 0 {
             return Err(RhiError::InvalidDescriptorSlot);
@@ -2307,6 +2370,24 @@ impl VulkanModernRasterPipeline {
         let vfx_att = self.vfx_attachments();
         if let Some(ref mut vfx) = self.gpu_vfx_pool {
             vfx.resize_and_rebind(&guard, &vfx_att)?;
+        }
+        if let Some(ref mut dfv) = self.decal_fog_vsm {
+            dfv.rebind_attachments(
+                &guard,
+                self.width,
+                self.height,
+                self.depth_buf,
+                self.depth_size,
+                [
+                    self.ring_slots[0].lights_upload.buf,
+                    self.ring_slots[1].lights_upload.buf,
+                ],
+                self.ring_slots[0].lights_upload.cap_bytes as u64,
+                self.pbr_atlas_view,
+                self.pbr_atlas_sampler,
+                self.final_rgba_buf,
+                self.final_rgba_size,
+            );
         }
         drop(guard);
         self.write_all_ring_descriptors()
@@ -3408,6 +3489,19 @@ impl VulkanModernRasterPipeline {
                 );
             }
 
+            if let Some(ref mut dfv) = self.decal_fog_vsm {
+                dfv.record_post_shade_passes(
+                    &guard,
+                    slot.cmd_buf,
+                    slot_idx,
+                    &frame_uni,
+                    frame.lights.len() as u32,
+                    self.atlas_tile_px,
+                    swapchain_is_bgra && acquired_idx.is_some(),
+                    self.frames_rendered as u32,
+                );
+            }
+
             if let Some(ref mut vfx) = self.gpu_vfx_pool {
                 vfx.record_frame_dispatches(
                     &guard,
@@ -3843,8 +3937,12 @@ impl Drop for VulkanModernRasterPipeline {
             if self.fsr_dsl != 0 {
                 (guard.dev_fns.destroy_descriptor_set_layout)(guard.device, self.fsr_dsl, null());
             }
+
             if let Some(ref mut vfx) = self.gpu_vfx_pool {
                 vfx.destroy(&guard);
+            }
+            if let Some(ref mut dfv) = self.decal_fog_vsm {
+                dfv.destroy(&guard);
             }
             if let Some(ref tp) = self.two_phase_psos {
                 for pso in tp {
