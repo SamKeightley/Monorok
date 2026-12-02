@@ -28,3 +28,18 @@ cargo run -p monorok-examples --example collision_arena_2d -- --frames 5
 | **5. Procedural Textures & Terrain** | `textures_and_particles_2d` | `textures_and_terrain_3d` | `ProceduralImage` (`checkerboard`, `voronoi_cellular`, `radial_gradient`, `box_blurred`) + `heightmap` |
 | **6. Palettes, PBR Optics & Post** | `palettes_and_postfx_2d` | `shaders_pbr_and_optics_3d` | `Color::from_hsv`, Cauchy dispersive glass, Airy thin-film iridescence, `ArtStyleMode` |
 | **7. Synth & Spatial Audio** | `audio_synth_and_panning_2d` | `audio_spatial_doppler_3d` | Kirchhoff resonant modal synthesis, 3D Doppler, `AcousticPortalGraph`, GPU sonar wavefronts |
+
+---
+
+## Standalone Showcase Scenes & 29 Primitive Examples
+
+For standalone external repositories pinned to `Monorok v0.17.0`, see:
+
+- **4 Hardware Ray-Traced Showcase Scenes:**
+  - [`OctoKeights/monorok-showcase-monolith`](https://github.com/OctoKeights/monorok-showcase-monolith) — Volcanic Basalt Monoliths at Twilight
+  - [`OctoKeights/monorok-showcase-cathedral`](https://github.com/OctoKeights/monorok-showcase-cathedral) — Cathedral Hardware RTGI & Wet Speculars
+  - [`OctoKeights/monorok-showcase-canyon`](https://github.com/OctoKeights/monorok-showcase-canyon) — Meshlet Basalt Column Canyon & 4-Cascade VSM
+  - [`OctoKeights/monorok-showcase-foundry`](https://github.com/OctoKeights/monorok-showcase-foundry) — Brutalist Foundry PBR, `EntropySHARC` Furnace & GPU Sparks
+- **All 29 Industry-First Primitive Examples (`prim_01` – `prim_29`):**
+  - [`OctoKeights/monorok-primitive-examples`](https://github.com/OctoKeights/monorok-primitive-examples) — One runnable 3D + HUD & `--headless` example for every primitive in `v14.0`–`v17.0`
+

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   ArrowRight,
+  ArrowUpRight,
   BookOpen,
   Boxes,
   CheckCircle2,
@@ -12,10 +13,10 @@ import {
   Volume2,
   Zap,
 } from 'lucide-react';
-import heroRenderUrl from '../assets/images/hero_monorok_render_1795328503268.jpg';
-import cathedralRenderUrl from '../assets/images/render_rtgi_cathedral_1795328503186.jpg';
-import canyonRenderUrl from '../assets/images/render_meshlet_canyon_1795328504246.jpg';
-import forgeRenderUrl from '../assets/images/render_pbr_forge_1795328505282.jpg';
+import heroRenderUrl from '../assets/images/showcase_monolith_twilight.png';
+import cathedralRenderUrl from '../assets/images/showcase_cathedral_rtgi.png';
+import canyonRenderUrl from '../assets/images/showcase_basalt_canyon.png';
+import forgeRenderUrl from '../assets/images/showcase_foundry_pbr.png';
 import { CodeBlock } from './CodeBlock';
 import { SitePageId } from '../engine/siteNavigation';
 
@@ -123,6 +124,37 @@ edition = "2021"
 monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.17.0" }`,
   },
 };
+
+const SHOWCASE_REPOS = [
+  {
+    title: 'Volcanic Basalt Monoliths at Twilight',
+    repo: 'OctoKeights/monorok-showcase-monolith',
+    url: 'https://github.com/OctoKeights/monorok-showcase-monolith',
+    image: heroRenderUrl,
+    features: 'ReSTIR DI/GI · Wet-Slate ReBLUR · Cauchy Crystal · GPU Embers',
+  },
+  {
+    title: 'Cathedral Hardware RTGI & Wet Speculars',
+    repo: 'OctoKeights/monorok-showcase-cathedral',
+    url: 'https://github.com/OctoKeights/monorok-showcase-cathedral',
+    image: cathedralRenderUrl,
+    features: 'Multi-Bounce Stone GI · Stained Glass · Subsurface Wax · Clearcoat Slate',
+  },
+  {
+    title: 'Meshlet Basalt Canyon & 4-Cascade VSM',
+    repo: 'OctoKeights/monorok-showcase-canyon',
+    url: 'https://github.com/OctoKeights/monorok-showcase-canyon',
+    image: canyonRenderUrl,
+    features: 'GPU Heightfield Terrain · Auto-LOD Meshlets · Wind Foliage · VSM',
+  },
+  {
+    title: 'Brutalist Foundry PBR & EntropySHARC',
+    repo: 'OctoKeights/monorok-showcase-foundry',
+    url: 'https://github.com/OctoKeights/monorok-showcase-foundry',
+    image: forgeRenderUrl,
+    features: 'ChronoSurfaceHistory Temper Steel · 1,340 K Blackbody Crucible · GPU Sparks',
+  },
+];
 
 const RENDER_TIERS = [
   {
@@ -338,14 +370,20 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                   alt="Monorok HighEnd real-time architectural scene showing volcanic basalt monoliths, volumetric twilight rays, and ray-traced water reflections"
                   className="aspect-[16/10] w-full object-cover"
                 />
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-5 pt-14 pb-4">
+                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-5 pt-14 pb-4">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#E5E7EB]">
                     <span className="font-medium">
-                      RenderTier::HighEnd — ReSTIR DI/GI · 5-Cascade SHARC · 13×13 SVGF · AgX
+                      Monorok v0.17.0 Live Capture — ReSTIR DI/GI · SHARC · SVGF · AgX
                     </span>
-                    <span className="font-mono text-[11px] tabular-nums text-[#D6A74F]">
-                      RTX 5070 Ti · 6.69 ms (AAAA) / 0.87 ms (Modern)
-                    </span>
+                    <a
+                      href="https://github.com/OctoKeights/monorok-showcase-monolith"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-[#D6A74F] hover:underline"
+                    >
+                      <span>monorok-showcase-monolith</span>
+                      <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </a>
                   </div>
                 </div>
               </div>
@@ -621,6 +659,69 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                   className="aspect-[16/10] w-full object-cover"
                 />
               </div>
+            </div>
+          </div>
+
+          {/* 4 STANDALONE SHOWCASE REPOSITORIES + 29 PRIMITIVE EXAMPLES */}
+          <div className="mt-12">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+              <div>
+                <p
+                  className="font-mono text-xs font-semibold uppercase tracking-wider"
+                  style={{ color: 'var(--mrk-accent)' }}
+                >
+                  Reproducible Reference Projects · Monorok v0.17.0
+                </p>
+                <h3 className="mt-1 font-display text-2xl font-bold text-[var(--mrk-ink)]">
+                  4 standalone showcase repositories &amp; 29 runnable primitive examples.
+                </h3>
+              </div>
+              <a
+                href="https://github.com/OctoKeights/monorok-primitive-examples"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[var(--mrk-accent)] hover:underline"
+              >
+                <span>OctoKeights/monorok-primitive-examples (29 targets)</span>
+                <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </a>
+            </div>
+
+            <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {SHOWCASE_REPOS.map((sc) => (
+                <a
+                  key={sc.repo}
+                  href={sc.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mrk-card group overflow-hidden flex flex-col justify-between transition-colors"
+                >
+                  <div>
+                    <div className="overflow-hidden border-b border-white/10 bg-[#0B0D13]">
+                      <img
+                        src={sc.image}
+                        alt={sc.title}
+                        className="aspect-[16/10] w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                      />
+                    </div>
+                    <div className="p-4">
+                      <h4 className="font-display text-sm font-bold text-[var(--mrk-ink)]">
+                        {sc.title}
+                      </h4>
+                      <p className="mt-1 text-xs leading-relaxed" style={{ color: 'var(--mrk-muted)' }}>
+                        {sc.features}
+                      </p>
+                    </div>
+                  </div>
+                  <div
+                    className="flex items-center justify-between border-t px-4 py-2.5 font-mono text-[11px]"
+                    style={{ borderColor: 'var(--mrk-border)', color: 'var(--mrk-accent)' }}
+                  >
+                    <span className="truncate">{sc.repo.replace('OctoKeights/', '')}</span>
+                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  </div>
+                </a>
+              ))}
             </div>
           </div>
         </div>
