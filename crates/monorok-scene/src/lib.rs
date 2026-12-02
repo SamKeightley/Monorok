@@ -5,12 +5,17 @@
 
 pub mod asset_store;
 pub mod homomorphic_save;
+pub mod precognitive_streamer;
 pub mod serialization;
 pub mod streaming;
 
 pub use homomorphic_save::{
     CausalSaveFact, HomomorphicRestoreReport, HomomorphicSaveJournal, SaveJournalError,
     MRKSAVE_MAGIC, MRKSAVE_VERSION,
+};
+pub use precognitive_streamer::{
+    PlayerIntentBranch, PrecognitivePrefetchPlan, PrecognitiveStreamer, PredictedSectorPrefetch,
+    PredictedVsmPagePrefetch,
 };
 
 #[cfg(feature = "animation")]

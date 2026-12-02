@@ -9,6 +9,7 @@ pub mod crowd;
 pub mod foresight;
 pub mod navmesh;
 pub mod rts_grid;
+pub mod salience_cortex;
 
 pub use acoustic::{
     AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, HeardSoundReport,
@@ -25,6 +26,9 @@ pub use navmesh::{
 pub use rts_grid::{
     compute_squad_formation_slots, CellVisibility, FlowField2D, FogOfWarGrid, SquadFormation,
     FLOW_COST_IMPASSABLE,
+};
+pub use salience_cortex::{
+    ObserverRetinaState, PerceptualSalienceCortex, SalienceEvaluation, VisualTargetSample,
 };
 
 #[cfg(test)]

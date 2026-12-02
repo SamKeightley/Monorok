@@ -15,6 +15,7 @@ pub mod narrowphase;
 pub mod ragdoll;
 pub mod softbody_fracture;
 pub mod spaceflight;
+pub mod structural_collapse;
 pub mod vehicle;
 
 pub use bvh::{closest_point_on_triangle, BvhAabbTree, HeightFieldCollider, TriMeshCollider};
@@ -50,6 +51,9 @@ pub use softbody_fracture::{
 };
 pub use spaceflight::{
     compute_ballistic_lead_intercept, SpaceflightConfig6Dof, SpaceflightInput, SpaceflightState6Dof,
+};
+pub use structural_collapse::{
+    CollapseEvaluationReport, StructuralCreakEvent, StructuralEquilibriumGraph, StructuralMember,
 };
 pub use vehicle::{
     VehicleConstraint, VehicleControlInput, VehicleDriveMode, WheelSettings, WheelState,
