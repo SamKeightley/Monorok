@@ -7,9 +7,10 @@ use std::process::ExitCode;
 
 use monorok_assets::CookManifest;
 use monorok_cli::{
-    cook_directory, generate_schema_bindings, inspect_flight_capsule, minimize_flight_capsule,
-    package_cooked_directory, prove_scene_file, run_budget_benchmarks, run_gpu_benchmarks,
-    run_studio_window, scaffold_project, scan_bevy_project_directory, verify_deterministic_replay,
+    compile_encounter_to_file, cook_directory, generate_schema_bindings, inspect_flight_capsule,
+    minimize_flight_capsule, package_cooked_directory, prove_scene_file, run_budget_benchmarks,
+    run_gpu_benchmarks, run_studio_window, scaffold_project, scan_bevy_project_directory,
+    verify_deterministic_replay,
 };
 
 fn print_usage() {
@@ -29,6 +30,7 @@ fn print_usage() {
     println!(
         "  monorok-cli prove-scene [scene.mrks] [--waves N] [--bounds M] [--out witness.mrkflight]"
     );
+    println!("  monorok-cli compile-encounter [out.mrks] [--seed N]");
     println!("  monorok-cli bench [--gpu]");
 }
 
@@ -344,6 +346,27 @@ fn main() -> ExitCode {
                     } else {
                         ExitCode::FAILURE
                     }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "compile-encounter" => {
+            let out_p = args.get(1).filter(|s| !s.starts_with("--")).map(Path::new);
+            let mut seed = 0xADC0_2026u32;
+            for w in args.windows(2) {
+                if w[0] == "--seed" {
+                    if let Ok(v) = w[1].parse::<u32>() {
+                        seed = v;
+                    }
+                }
+            }
+            match compile_encounter_to_file(out_p, seed) {
+                Ok(report) => {
+                    print!("{report}");
+                    ExitCode::SUCCESS
                 }
                 Err(err) => {
                     eprintln!("error: {err}");

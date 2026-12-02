@@ -4,8 +4,14 @@
 //! full 3D TRS (`position + rotation + scale`) breadth-first world-transform propagation.
 
 pub mod asset_store;
+pub mod homomorphic_save;
 pub mod serialization;
 pub mod streaming;
+
+pub use homomorphic_save::{
+    CausalSaveFact, HomomorphicRestoreReport, HomomorphicSaveJournal, SaveJournalError,
+    MRKSAVE_MAGIC, MRKSAVE_VERSION,
+};
 
 #[cfg(feature = "animation")]
 pub use asset_store::RuntimeSkinnedRig;

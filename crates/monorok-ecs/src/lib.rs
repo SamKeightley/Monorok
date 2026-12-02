@@ -4,9 +4,15 @@
 //! deferred `CommandBuffer` sync points (`ENT-004`), component reflection (`ENT-005`),
 //! parent-child hierarchy components (`ENT-006`), and canonical frame schedules (`API-006`).
 
+pub mod epistemic;
 pub mod parallel_schedule;
 pub mod perceptual_lod;
 pub mod resources_events;
+
+pub use epistemic::{
+    BeliefEntityRecord, EpistemicBeliefWorld, EpistemicSurpriseEvent, EpistemicSurpriseKind,
+    SubjectiveRenderState,
+};
 
 pub use parallel_schedule::{
     ArchetypeStorage, ArchetypeTable, EcsColumnId, ParallelWaveDelta, ParallelWaveSchedule,

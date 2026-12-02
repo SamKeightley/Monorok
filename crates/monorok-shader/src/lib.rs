@@ -778,6 +778,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn slang_compiler_compiles_material_graph_and_high_end_dag_restir_shaders() {
         let mut compiler = SlangCompiler::discover();
         if !compiler.is_available() {
@@ -874,6 +875,39 @@ mod tests {
             .unwrap();
         assert!(csg_spv.bytecode.len() >= 64);
 
+        let spec_spv = compiler
+            .compile_file(
+                &shaders_dir.join("spectrum_transport.slang"),
+                Some(&shaders_dir),
+                "csEvaluateSpectrumLinks",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(spec_spv.bytecode.len() >= 64);
+
+        let nlos_spv = compiler
+            .compile_file(
+                &shaders_dir.join("tof_nlos_lidar.slang"),
+                Some(&shaders_dir),
+                "csBackprojectNlosTransientGrid",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(nlos_spv.bytecode.len() >= 64);
+
+        let iso_spv = compiler
+            .compile_file(
+                &shaders_dir.join("isomorphic_q16_field.slang"),
+                Some(&shaders_dir),
+                "csStepIsomorphicQ16Field",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(iso_spv.bytecode.len() >= 64);
+
         // Verify PCI/driver-keyed persistent disk PSO/shader cache (`GPU-011`).
         let temp_cache = std::env::temp_dir().join("monorok_pso_disk_cache_test");
         let _ = std::fs::remove_dir_all(&temp_cache);
@@ -886,7 +920,7 @@ mod tests {
         let restored = cold_compiler
             .load_disk_cache(&temp_cache, 0x10DE, 0x2C05, 0x0057_4000)
             .unwrap();
-        assert_eq!(restored, 5);
+        assert_eq!(restored, 8);
         let _ = std::fs::remove_dir_all(&temp_cache);
     }
 
