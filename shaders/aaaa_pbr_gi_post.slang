@@ -365,9 +365,41 @@ Texture2D<float4> gSkyCloudsTex;
 [[vk::binding(19, 0)]]
 Texture2D<float4> gBindlessTextures[2048];
 
+[[vk::binding(20, 0)]]
+RWStructuredBuffer<uint> gClusteredLightGrid;
+
 static const uint HIRES_3D_TILE_OFFSET = 32768u;
 static const uint BINDLESS_3D_TILE_OFFSET = 65536u;
 static const uint MAX_BINDLESS_3D_TEXTURES = 2048u;
+
+static const uint CLUSTER_GRID_X = 16u;
+static const uint CLUSTER_GRID_Y = 9u;
+static const uint CLUSTER_GRID_Z = 24u;
+static const uint CLUSTER_STRIDE_UINTS = 16u; // [count_or_16_overflow, idx0..idx14]
+static const float CLUSTER_Z_NEAR = 0.20;
+static const float CLUSTER_Z_FAR = 250.0;
+
+uint lookupClusterLightBase(
+    uint px,
+    uint py,
+    uint width,
+    uint height,
+    float3 hitPos,
+    float3 camEye,
+    float3 camFwdUnit
+)
+{
+    uint sx = min(CLUSTER_GRID_X - 1u, (px * CLUSTER_GRID_X) / max(width, 1u));
+    uint sy = min(CLUSTER_GRID_Y - 1u, (py * CLUSTER_GRID_Y) / max(height, 1u));
+    float vz = dot(hitPos - camEye, camFwdUnit);
+    uint sz = (vz <= CLUSTER_Z_NEAR)
+        ? 0u
+        : min(
+            CLUSTER_GRID_Z - 1u,
+            uint(floor((log(max(vz, CLUSTER_Z_NEAR) / CLUSTER_Z_NEAR) / log(CLUSTER_Z_FAR / CLUSTER_Z_NEAR)) * float(CLUSTER_GRID_Z)))
+        );
+    return ((sz * CLUSTER_GRID_Y + sy) * CLUSTER_GRID_X + sx) * CLUSTER_STRIDE_UINTS;
+}
 
 float4 sampleMaterialTex(uint tileIndex, float2 rawUv, uint texW, uint tilePx, float mipLod)
 {
@@ -1611,21 +1643,111 @@ float3 evalWeatherParticles(
 }
 
 // ============================================================================
+// Pass 0B: `[numthreads(8, 9, 1)]` 3D Clustered Light Frustum Grid (`16 × 9 × 24`)
+// ============================================================================
+[shader("compute")]
+[numthreads(8, 9, 1)]
+void csBuildClusteredLightGrid(uint3 tid : SV_DispatchThreadID)
+{
+    uint sx = tid.x;
+    uint sy = tid.y;
+    uint sz = tid.z;
+    if (sx >= CLUSTER_GRID_X || sy >= CLUSTER_GRID_Y || sz >= CLUSTER_GRID_Z)
+    {
+        return;
+    }
+
+    GpuAaaaFrameUniforms u = gUniforms[0];
+    uint width = max(u.countsAndFlags.x, 1u);
+    uint height = max(u.countsAndFlags.y, 1u);
+    uint lightCount = u.countsAndFlags.z & 0x03FFu;
+    uint base = ((sz * CLUSTER_GRID_Y + sy) * CLUSTER_GRID_X + sx) * CLUSTER_STRIDE_UINTS;
+    if (lightCount == 0u)
+    {
+        gClusteredLightGrid[base] = 0u;
+        return;
+    }
+
+    float3 camEye = u.cameraEyeFov.xyz;
+    float fovTan = max(u.cameraEyeFov.w, 1e-3);
+    float aspect = max(u.cameraForwardAspect.w, 1e-3);
+    float3 camFwd = normalize(u.cameraForwardAspect.xyz);
+    float3 camRight = normalize(u.cameraRightExposure.xyz);
+    float3 camUp = normalize(u.cameraUpTime.xyz);
+
+    float logRatio = log(CLUSTER_Z_FAR / CLUSTER_Z_NEAR);
+    float z0 = (sz == 0u)
+        ? 0.0
+        : (CLUSTER_Z_NEAR * exp(logRatio * (float(sz) / float(CLUSTER_GRID_Z))));
+    float z1 = (sz == CLUSTER_GRID_Z - 1u)
+        ? 460.0
+        : (CLUSTER_Z_NEAR * exp(logRatio * (float(sz + 1u) / float(CLUSTER_GRID_Z))));
+
+    float padSlopeX = (2.0 / max(float(width), 64.0)) * 2.0 * aspect * fovTan;
+    float padSlopeY = (2.0 / max(float(height), 64.0)) * 2.0 * fovTan;
+    float slopeX0 = ((2.0 * (float(sx) / float(CLUSTER_GRID_X))) - 1.0) * aspect * fovTan - padSlopeX;
+    float slopeX1 = ((2.0 * (float(sx + 1u) / float(CLUSTER_GRID_X))) - 1.0) * aspect * fovTan + padSlopeX;
+    float slopeY0 = (1.0 - 2.0 * (float(sy + 1u) / float(CLUSTER_GRID_Y))) * fovTan - padSlopeY;
+    float slopeY1 = (1.0 - 2.0 * (float(sy) / float(CLUSTER_GRID_Y))) * fovTan + padSlopeY;
+
+    float minX = min(slopeX0 * z0, slopeX0 * z1);
+    float maxX = max(slopeX1 * z0, slopeX1 * z1);
+    float minY = min(slopeY0 * z0, slopeY0 * z1);
+    float maxY = max(slopeY1 * z0, slopeY1 * z1);
+
+    uint count = 0u;
+    for (uint li = 0u; li < lightCount; ++li)
+    {
+        GpuAaaaPunctualLight lt = gLights[li];
+        float3 rel = lt.posRange.xyz - camEye;
+        float lvx = dot(rel, camRight);
+        float lvy = dot(rel, camUp);
+        float lvz = dot(rel, camFwd);
+        float r = max(0.05, lt.posRange.w) + 0.08;
+        float dx = max(0.0, max(minX - lvx, lvx - maxX));
+        float dy = max(0.0, max(minY - lvy, lvy - maxY));
+        float dz = max(0.0, max(z0 - lvz, lvz - z1));
+        if (dx * dx + dy * dy + dz * dz <= r * r)
+        {
+            if (count < CLUSTER_STRIDE_UINTS - 1u)
+            {
+                gClusteredLightGrid[base + 1u + count] = li;
+                count += 1u;
+            }
+            else
+            {
+                count = CLUSTER_STRIDE_UINTS;
+                break;
+            }
+        }
+    }
+    gClusteredLightGrid[base] = count;
+}
+
+groupshared uint gsTileBranchFlags;
+
+// ============================================================================
 // Pass 1: `[numthreads(8, 8, 1)]` 2D-Tiled Primary RT + Spectral + ReSTIR GI + SHARC
 // ============================================================================
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThreadID)
+void csAaaaPrimaryReStirGiVolumetrics(
+    uint3 dispatchThreadId : SV_DispatchThreadID,
+    uint groupIndex : SV_GroupIndex
+)
 {
+    if (groupIndex == 0u)
+    {
+        gsTileBranchFlags = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     GpuAaaaFrameUniforms u = gUniforms[0];
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
     uint px = dispatchThreadId.x;
     uint py = dispatchThreadId.y;
-    if (px >= width || py >= height)
-    {
-        return;
-    }
+    bool inBounds = (px < width && py < height);
     uint idx = py * width + px;
 
     uint lightCount = u.countsAndFlags.z & 0x03FFu;
@@ -1653,8 +1775,9 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     float3 camEye = u.cameraEyeFov.xyz;
     float fovTan = u.cameraEyeFov.w;
     float aspect = u.cameraForwardAspect.w;
-    float ndcX = (2.0 * ((float(px) + 0.5 + jitter.x) / float(width)) - 1.0) * aspect;
-    float ndcY = 1.0 - 2.0 * ((float(py) + 0.5 + jitter.y) / float(height));
+    float3 camFwdUnit = normalize(u.cameraForwardAspect.xyz);
+    float ndcX = (2.0 * ((float(min(px, max(width, 1u) - 1u)) + 0.5 + jitter.x) / max(float(width), 1.0)) - 1.0) * aspect;
+    float ndcY = 1.0 - 2.0 * ((float(min(py, max(height, 1u) - 1u)) + 0.5 + jitter.y) / max(float(height), 1.0));
     float3 rayDir = normalize(
         u.cameraForwardAspect.xyz + u.cameraRightExposure.xyz * (ndcX * fovTan) + u.cameraUpTime.xyz * (ndcY * fovTan)
     );
@@ -1677,23 +1800,41 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     primaryRay.TMax = 450.0;
 
     RayQuery<RAY_FLAG_NONE> rqPrimary;
-    rqPrimary.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x01u, primaryRay);
-    while (rqPrimary.Proceed())
+    bool hitPrimaryTri = false;
+    if (inBounds)
     {
-        if (rqPrimary.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        rqPrimary.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x01u, primaryRay);
+        while (rqPrimary.Proceed())
         {
-            if (evalAlphaCutoutPasses(
-                    rqPrimary.CandidateInstanceID(),
-                    rqPrimary.CandidatePrimitiveIndex(),
-                    rqPrimary.CandidateTriangleBarycentrics(),
-                    texW,
-                    tilePx
-                ))
+            if (rqPrimary.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
             {
-                rqPrimary.CommitNonOpaqueTriangleHit();
+                if (evalAlphaCutoutPasses(
+                        rqPrimary.CandidateInstanceID(),
+                        rqPrimary.CandidatePrimitiveIndex(),
+                        rqPrimary.CandidateTriangleBarycentrics(),
+                        texW,
+                        tilePx
+                    ))
+                {
+                    rqPrimary.CommitNonOpaqueTriangleHit();
+                }
             }
         }
+        hitPrimaryTri = (rqPrimary.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
+        if (hitPrimaryTri)
+        {
+            uint cInst = rqPrimary.CommittedInstanceID();
+            GpuAaaaMaterial cMat = gMaterials[gInstances[cInst].materialIndex];
+            uint dummyBits = 0u;
+            InterlockedOr(gsTileBranchFlags, isDielectricGlass(cMat) ? 3u : 5u, dummyBits);
+        }
     }
+    GroupMemoryBarrierWithGroupSync();
+    if (!inBounds)
+    {
+        return;
+    }
+    uint tileBranchFlags = gsTileBranchFlags;
 
     float3 finalRadiance = float3(0.0, 0.0, 0.0);
     float hitDist = 450.0;
@@ -1707,7 +1848,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     float opaqueRoughMod = 0.0;
     float4 nextReservoir = float4(0.0, 0.0, 0.0, 0.0);
 
-    if (rqPrimary.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    if ((tileBranchFlags & 1u) != 0u && hitPrimaryTri)
     {
         hitMask = 1.0;
         hitDist = rqPrimary.CommittedRayT();
@@ -1941,7 +2082,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
         // Branch A: Dielectric Glass / Animated Water + Cauchy Dispersion
         //           + Belcour-Barla Airy Thin-Film + Shoreline Fade & Foam
         // ====================================================================
-        if (isGlassOrWater)
+        if ((tileBranchFlags & 2u) != 0u && isGlassOrWater)
         {
             float ior = resolveMaterialIor(mat);
             if (isWaterSurface)
@@ -2133,7 +2274,7 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                 + mat.emissiveMetallic.xyz;
             outRough = max(0.03, roughness * 0.5);
         }
-        else
+        else if ((tileBranchFlags & 4u) != 0u)
         {
             // ================================================================
             // Branch B: Opaque + Thin-Film + Photon Caustics + ReSTIR GI + ReBLUR
@@ -2166,7 +2307,63 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
 
             if (lightCount > 0u)
             {
-                if (lightCount <= 64u)
+                uint clusterBase = lookupClusterLightBase(px, py, width, height, hitPos, camEye, camFwdUnit);
+                uint clusterCount = gClusteredLightGrid[clusterBase];
+                if (clusterCount < CLUSTER_STRIDE_UINTS)
+                {
+                    // 3D Clustered Light Grid (`16 × 9 × 24`): evaluate ONLY the lights overlapping this frustum cluster!
+                    for (uint ci = 0u; ci < clusterCount; ++ci)
+                    {
+                        uint li = gClusteredLightGrid[clusterBase + 1u + ci];
+                        GpuAaaaPunctualLight lt = gLights[li];
+                        float3 toLt = lt.posRange.xyz - hitPos;
+                        float range = max(0.05, lt.posRange.w);
+                        if (dot(toLt, toLt) >= range * range)
+                        {
+                            continue;
+                        }
+                        float3 lDir;
+                        float lDist;
+                        float3 liRad = evaluateLightAttenuation(lt, hitPos, lDir, lDist);
+                        if (dot(liRad, float3(1.0, 1.0, 1.0)) > 1e-4)
+                        {
+                            float3 bsdf = evalDisneyMultiLobeBsdf(
+                                nWorld, -rayDir, lDir, albedo, metallic, roughness,
+                                clearcoat, clearcoatRough, sheenInt, sheenRough, subsurf, iridescenceInt, filmThickNm
+                            );
+                            float3 visTr = float3(1.0, 1.0, 1.0);
+                            float ltClearance = max(0.03, lt.outerRadiusShadowVol.y);
+                            if (lt.outerRadiusShadowVol.z > 0.5 && lDist > ltClearance + 0.04)
+                            {
+                                if (lt.outerRadiusShadowVol.y >= 0.25)
+                                {
+                                    RayDesc pShRay;
+                                    pShRay.Origin = rayOriginBias;
+                                    pShRay.Direction = lDir;
+                                    pShRay.TMin = 0.02;
+                                    pShRay.TMax = lDist - ltClearance;
+                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqPSh;
+                                    rqPSh.TraceRayInline(
+                                        gSceneTlas,
+                                        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                                        0x02u,
+                                        pShRay
+                                    );
+                                    while (rqPSh.Proceed()) {}
+                                    visTr = (rqPSh.CommittedStatus() == COMMITTED_NOTHING)
+                                        ? float3(1.0, 1.0, 1.0)
+                                        : float3(0.0, 0.0, 0.0);
+                                }
+                                else
+                                {
+                                    visTr = traceShadowTransmittance(rayOriginBias, lDir, lDist - ltClearance, texW, tilePx);
+                                }
+                            }
+                            directHdr += bsdf * liRad * visTr;
+                        }
+                    }
+                }
+                else if (lightCount <= 64u)
                 {
                     // Deterministic range-culled direct evaluation for up to 64 punctual/spot emitters
                     // (zero stochastic RIS light-selection fireflies or per-pixel shadow speckle!).
@@ -2336,31 +2533,100 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                             bounceDirect += bAlbedo * bnSun * sunColor * (sunScale * 0.30);
                         }
                     }
-                    uint bounceLightCap = min(lightCount, 64u);
-                    for (uint bli = 0u; bli < bounceLightCap; ++bli)
+                    if (lightCount <= 4u)
                     {
-                        GpuAaaaPunctualLight blt = gLights[bli];
-                        float3 bToLt = blt.posRange.xyz - bouncePos;
-                        float bRange = max(0.05, blt.posRange.w);
-                        if (dot(bToLt, bToLt) >= bRange * bRange)
+                        for (uint bli = 0u; bli < lightCount; ++bli)
                         {
-                            continue;
+                            GpuAaaaPunctualLight blt = gLights[bli];
+                            float3 bToLt = blt.posRange.xyz - bouncePos;
+                            float bRange = max(0.05, blt.posRange.w);
+                            if (dot(bToLt, bToLt) >= bRange * bRange)
+                            {
+                                continue;
+                            }
+                            float3 blDir;
+                            float blDist;
+                            float3 bliRad = evaluateLightAttenuation(blt, bouncePos, blDir, blDist);
+                            float bnDotL = max(0.0, dot(bnWorld, blDir));
+                            if (bnDotL > 0.001)
+                            {
+                                float bVis = 1.0;
+                                float bClear = max(0.03, blt.outerRadiusShadowVol.y);
+                                if (blt.outerRadiusShadowVol.z > 0.5 && blDist > bClear + 0.06)
+                                {
+                                    RayDesc bLtRay;
+                                    bLtRay.Origin = bouncePos + bnWorld * 0.04;
+                                    bLtRay.Direction = blDir;
+                                    bLtRay.TMin = 0.02;
+                                    bLtRay.TMax = blDist - bClear;
+                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBLt;
+                                    rqBLt.TraceRayInline(
+                                        gSceneTlas,
+                                        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                                        0x02u,
+                                        bLtRay
+                                    );
+                                    while (rqBLt.Proceed()) {}
+                                    bVis = (rqBLt.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
+                                }
+                                bounceDirect += bAlbedo * (bnDotL * bVis * (1.0 / PI)) * bliRad;
+                            }
                         }
-                        float3 blDir;
-                        float blDist;
-                        float3 bliRad = evaluateLightAttenuation(blt, bouncePos, blDir, blDist);
-                        float bnDotL = max(0.0, dot(bnWorld, blDir));
-                        if (bnDotL > 0.001)
+                    }
+                    else
+                    {
+                        // 4-Candidate Reservoir Importance Sampling (`RIS`) + at most `1` shadow ray at uncached GI bounces!
+                        const uint GI_RIS_CANDIDATES = 4u;
+                        float bWeightSum = 0.0;
+                        uint bChosenIdx = 0u;
+                        float bChosenPdf = 0.0;
+                        float3 bChosenUnshadowed = float3(0.0, 0.0, 0.0);
+                        float3 bChosenDir = float3(0.0, 1.0, 0.0);
+                        float bChosenDist = 0.0;
+                        float bSourcePdf = 1.0 / float(lightCount);
+                        uint bStride = max(1u, lightCount / GI_RIS_CANDIDATES);
+                        uint bOffset = uint(min(float(lightCount - 1u), floor(rand01(rngSeed) * float(lightCount))));
+
+                        [unroll]
+                        for (uint bci = 0u; bci < GI_RIS_CANDIDATES; ++bci)
                         {
+                            uint bli = (bOffset + bci * bStride) % lightCount;
+                            GpuAaaaPunctualLight blt = gLights[bli];
+                            float3 bToLt = blt.posRange.xyz - bouncePos;
+                            float bRange = max(0.05, blt.posRange.w);
+                            if (dot(bToLt, bToLt) < bRange * bRange)
+                            {
+                                float3 blDir;
+                                float blDist;
+                                float3 bliRad = evaluateLightAttenuation(blt, bouncePos, blDir, blDist);
+                                float bnDotL = max(0.0, dot(bnWorld, blDir));
+                                float3 candContrib = bAlbedo * (bnDotL * (1.0 / PI)) * bliRad;
+                                float tPdf = dot(candContrib, float3(0.2126, 0.7152, 0.0722));
+                                float wRis = tPdf / max(bSourcePdf, 1e-6);
+                                bWeightSum += wRis;
+                                if (bWeightSum > 0.0 && rand01(rngSeed) * bWeightSum <= wRis)
+                                {
+                                    bChosenIdx = bli;
+                                    bChosenPdf = tPdf;
+                                    bChosenUnshadowed = candContrib;
+                                    bChosenDir = blDir;
+                                    bChosenDist = blDist;
+                                }
+                            }
+                        }
+
+                        if (bChosenPdf > 1e-5)
+                        {
+                            GpuAaaaPunctualLight winBlt = gLights[bChosenIdx];
                             float bVis = 1.0;
-                            float bClear = max(0.03, blt.outerRadiusShadowVol.y);
-                            if (blt.outerRadiusShadowVol.z > 0.5 && blDist > bClear + 0.06)
+                            float bClear = max(0.03, winBlt.outerRadiusShadowVol.y);
+                            if (winBlt.outerRadiusShadowVol.z > 0.5 && bChosenDist > bClear + 0.06)
                             {
                                 RayDesc bLtRay;
                                 bLtRay.Origin = bouncePos + bnWorld * 0.04;
-                                bLtRay.Direction = blDir;
+                                bLtRay.Direction = bChosenDir;
                                 bLtRay.TMin = 0.02;
-                                bLtRay.TMax = blDist - bClear;
+                                bLtRay.TMax = bChosenDist - bClear;
                                 RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBLt;
                                 rqBLt.TraceRayInline(
                                     gSceneTlas,
@@ -2371,7 +2637,8 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
                                 while (rqBLt.Proceed()) {}
                                 bVis = (rqBLt.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
                             }
-                            bounceDirect += bAlbedo * (bnDotL * bVis * (1.0 / PI)) * bliRad;
+                            float bRisW = (bWeightSum / float(GI_RIS_CANDIDATES)) / max(bChosenPdf, 1e-5);
+                            bounceDirect += bChosenUnshadowed * (bVis * min(bRisW, 6.0));
                         }
                     }
                     giSampleIrr = min(bounceDirect, float3(2.5, 2.5, 2.5)) * giAo;
@@ -2697,7 +2964,8 @@ void csAaaaPrimaryReStirGiVolumetrics(uint3 dispatchThreadId : SV_DispatchThread
     float particleTransmittance = 1.0;
     float3 particleAccumRgb = float3(0.0, 0.0, 0.0);
     bool hasForegroundVfx = false;
-    if (hitDist > 0.005)
+    bool hasParticleCasters = (uint(round(max(0.0, u.skyParams0.w))) & 8u) != 0u;
+    if (hasParticleCasters && hitDist > 0.005)
     {
         RayDesc pRay;
         pRay.Origin = camEye;

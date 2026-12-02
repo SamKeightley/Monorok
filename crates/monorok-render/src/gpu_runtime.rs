@@ -397,6 +397,7 @@ type AsyncBc7LayerResult = (u32, Vec<(u32, u32, Vec<u8>)>);
 ))]
 pub struct WindowedPersistentGpuCache {
     photon_spirv: Option<Vec<u8>>,
+    cluster_light_spirv: Option<Vec<u8>>,
     rt_spirv: Option<Vec<u8>>,
     hist_build_spirv: Option<Vec<u8>>,
     hist_resolve_spirv: Option<Vec<u8>>,
@@ -513,6 +514,7 @@ impl WindowedPersistentGpuCache {
 
         let (
             photon_spirv,
+            cluster_light_spirv,
             rt_spirv,
             hist_build_spirv,
             hist_resolve_spirv,
@@ -523,6 +525,7 @@ impl WindowedPersistentGpuCache {
             if aaaa_path.is_file() {
                 (
                     compile_entry(&mut sc, &aaaa_path, "csEmitCausticPhotons"),
+                    compile_entry(&mut sc, &aaaa_path, "csBuildClusteredLightGrid"),
                     compile_entry(&mut sc, &aaaa_path, "csAaaaPrimaryReStirGiVolumetrics"),
                     compile_entry(&mut sc, &aaaa_path, "csBuildLuminanceHistogram"),
                     compile_entry(&mut sc, &aaaa_path, "csResolveLuminanceHistogram"),
@@ -530,10 +533,10 @@ impl WindowedPersistentGpuCache {
                     compile_entry(&mut sc, &aaaa_path, "csAaaaSvgfTemporalAndCinematicPost"),
                 )
             } else {
-                (None, None, None, None, None, None)
+                (None, None, None, None, None, None, None)
             }
         } else {
-            (None, None, None, None, None, None)
+            (None, None, None, None, None, None, None)
         };
 
         let ui_path = shaders_dir.join("ui_msdf_composite.slang");
@@ -643,6 +646,7 @@ impl WindowedPersistentGpuCache {
 
         Self {
             photon_spirv,
+            cluster_light_spirv,
             rt_spirv,
             hist_build_spirv,
             hist_resolve_spirv,
@@ -821,6 +825,7 @@ impl WindowedPersistentGpuCache {
             return false;
         }
         self.photon_spirv = fresh.photon_spirv;
+        self.cluster_light_spirv = fresh.cluster_light_spirv;
         self.rt_spirv = fresh.rt_spirv;
         self.hist_build_spirv = fresh.hist_build_spirv;
         self.hist_resolve_spirv = fresh.hist_resolve_spirv;
@@ -1322,6 +1327,9 @@ impl WindowedPersistentGpuCache {
                     .ok();
                 if let Some(ref mut pipe) = created {
                     let _ = pipe.upload_pbr_tiles_batch(packer.tiles());
+                    if let Some(ref cl_spv) = self.cluster_light_spirv {
+                        let _ = pipe.enable_clustered_light_grid(cl_spv);
+                    }
                     if let Some(ref sb_spv) = self.skin_batch_spirv {
                         let _ = pipe.enable_gpu_skinning(sb_spv);
                     }

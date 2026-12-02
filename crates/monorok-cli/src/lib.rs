@@ -911,6 +911,260 @@ pub fn run_budget_benchmarks() -> BudgetBenchmarkReport {
     }
 }
 
+/// Hardware GPU benchmark telemetry for `monorok-cli bench --gpu` (`GPU-001`..`GPU-011`, `PROF-002`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuBenchmarkReport {
+    pub adapter_name: String,
+    pub hardware_available: bool,
+    pub hardware_ray_tracing: bool,
+    pub dedicated_async_compute_queue: bool,
+    pub dedicated_transfer_queue: bool,
+    pub aaaa_primary_rt_gi_ms: f32,
+    pub aaaa_svgf_post_ms: f32,
+    pub aaaa_ui_composite_ms: f32,
+    pub aaaa_total_gpu_ms: f32,
+    pub aaaa_cpu_submit_us: f64,
+    pub modern_raster_gpu_ms: f32,
+    pub modern_cpu_submit_us: f64,
+}
+
+/// Executes deterministic multi-light (`32` clustered punctual lights + opaque/metallic/glass
+/// geometry) hardware GPU benchmarks across both `AAAA` (Hardware RT + Clustered Lights + `ReSTIR` GI
+/// + SVGF) and `Modern` (`Visibility64` + `Hi-Z` + GGX PBR) tiers (`PROF-002`).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn run_gpu_benchmarks() -> GpuBenchmarkReport {
+    let mut vk_gpu = Vulkan13Device::new_hardware_or_headless(false);
+    let adapter_name = vk_gpu.adapter_name().to_string();
+    if !vk_gpu.is_hardware_backed() {
+        return GpuBenchmarkReport {
+            adapter_name,
+            ..GpuBenchmarkReport::default()
+        };
+    }
+
+    let caps = vk_gpu.capabilities();
+    let dedicated_async_compute_queue = vk_gpu.has_dedicated_async_compute_queue();
+    let dedicated_transfer_queue = vk_gpu.has_dedicated_transfer_queue();
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let clock = HardwareClock::new();
+        let mut store = monorok_scene::EngineAssetStore::default();
+        let cube_mesh = store.register_mesh(monorok_scene::RuntimeMeshAsset::unit_cube());
+        let matte_mat = store.register_material(monorok_scene::RuntimeMaterialDesc {
+            base_color: [0.76, 0.74, 0.70, 1.0],
+            roughness: 0.62,
+            ..monorok_scene::RuntimeMaterialDesc::default()
+        });
+        let metal_mat = store.register_material(monorok_scene::RuntimeMaterialDesc {
+            base_color: [0.92, 0.78, 0.42, 1.0],
+            metallic: 0.94,
+            roughness: 0.14,
+            ..monorok_scene::RuntimeMaterialDesc::default()
+        });
+        let glass_mat = store.register_material(monorok_scene::RuntimeMaterialDesc {
+            base_color: [0.85, 0.95, 1.0, 0.22],
+            roughness: 0.04,
+            ior: 1.52,
+            spectral_dispersion: 0.35,
+            ..monorok_scene::RuntimeMaterialDesc::default()
+        });
+
+        let mut world = World::new();
+
+        let floor_ent = world.spawn();
+        world.transforms.insert(
+            floor_ent,
+            Transform {
+                position: Vec3::new(0.0, -0.5, -4.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::new(28.0, 1.0, 28.0),
+            },
+        );
+        world.renderables.insert(
+            floor_ent,
+            Renderable {
+                meshlet_asset_id: cube_mesh,
+                material_slot: matte_mat,
+                cast_shadows: true,
+                visible: true,
+                culled: false,
+            },
+        );
+
+        for i in 0..36u32 {
+            let e = world.spawn();
+            let gx = ((i % 6) as f32 - 2.5) * 2.4;
+            let gz = -((i / 6) as f32) * 2.6 - 1.5;
+            let mat = match i % 5 {
+                0 => glass_mat,
+                1 | 2 => metal_mat,
+                _ => matte_mat,
+            };
+            world.transforms.insert(
+                e,
+                Transform {
+                    position: Vec3::new(gx, 0.65, gz),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::splat(0.9),
+                },
+            );
+            world.renderables.insert(
+                e,
+                Renderable {
+                    meshlet_asset_id: cube_mesh,
+                    material_slot: mat,
+                    cast_shadows: true,
+                    visible: true,
+                    culled: false,
+                },
+            );
+        }
+
+        for li in 0..32u32 {
+            let le = world.spawn();
+            let lx = ((li % 8) as f32 - 3.5) * 2.8;
+            let lz = -((li / 8) as f32) * 3.8 - 1.0;
+            let hue = (li as f32) * 0.19;
+            world
+                .transforms
+                .insert(le, Transform::from_xyz(lx, 2.4, lz));
+            world.point_lights.insert(
+                le,
+                monorok_ecs::PointLight {
+                    color: Vec3::new(
+                        0.55 + 0.45 * hue.cos().abs(),
+                        0.55 + 0.45 * (hue + 1.1).sin().abs(),
+                        0.60 + 0.40 * (hue * 0.7).cos().abs(),
+                    ),
+                    intensity_lumens: 18.0,
+                    range_m: 7.5,
+                    source_radius_m: 0.08,
+                    cast_shadows: true,
+                },
+            );
+        }
+
+        let env = monorok_scene::SceneEnvironment::default();
+        let mut cache = monorok_render::WindowedPersistentGpuCache::initialize(&vk_gpu);
+
+        let mut aaaa_timings = monorok_core::GpuFrameTimings::default();
+        let mut aaaa_cpu_submit_us = 0.0;
+        if caps.hardware_ray_tracing {
+            store.set_force_modern_raster_tier(false);
+            for f in 0..4u32 {
+                let _ = cache.render_aaaa_frame(
+                    &mut vk_gpu,
+                    &mut store,
+                    &world,
+                    &env,
+                    None,
+                    None,
+                    None,
+                    1.0,
+                    960,
+                    540,
+                    (f as f32) * (1.0 / 60.0),
+                    false,
+                    false,
+                );
+            }
+            let t_aaaa = clock.elapsed_nanos();
+            let iters = 8u32;
+            for f in 0..iters {
+                let _ = cache.render_aaaa_frame(
+                    &mut vk_gpu,
+                    &mut store,
+                    &world,
+                    &env,
+                    None,
+                    None,
+                    None,
+                    1.0,
+                    960,
+                    540,
+                    ((4 + f) as f32) * (1.0 / 60.0),
+                    false,
+                    false,
+                );
+            }
+            aaaa_cpu_submit_us =
+                ((clock.elapsed_nanos() - t_aaaa) as f64 / f64::from(iters)) / 1_000.0;
+            aaaa_timings = cache.last_gpu_timings();
+        }
+
+        store.set_force_modern_raster_tier(true);
+        for f in 0..4u32 {
+            let _ = cache.render_aaaa_frame(
+                &mut vk_gpu,
+                &mut store,
+                &world,
+                &env,
+                None,
+                None,
+                None,
+                1.0,
+                960,
+                540,
+                (f as f32) * (1.0 / 60.0),
+                false,
+                false,
+            );
+        }
+        let t_mod = clock.elapsed_nanos();
+        let mod_iters = 8u32;
+        for f in 0..mod_iters {
+            let _ = cache.render_aaaa_frame(
+                &mut vk_gpu,
+                &mut store,
+                &world,
+                &env,
+                None,
+                None,
+                None,
+                1.0,
+                960,
+                540,
+                ((4 + f) as f32) * (1.0 / 60.0),
+                false,
+                false,
+            );
+        }
+        let modern_cpu_submit_us =
+            ((clock.elapsed_nanos() - t_mod) as f64 / f64::from(mod_iters)) / 1_000.0;
+        let mod_timings = cache.last_gpu_timings();
+
+        GpuBenchmarkReport {
+            adapter_name,
+            hardware_available: true,
+            hardware_ray_tracing: caps.hardware_ray_tracing,
+            dedicated_async_compute_queue,
+            dedicated_transfer_queue,
+            aaaa_primary_rt_gi_ms: aaaa_timings.primary_or_vis_ms,
+            aaaa_svgf_post_ms: aaaa_timings.denoise_or_hiz_ms + aaaa_timings.post_or_shade_ms,
+            aaaa_ui_composite_ms: aaaa_timings.ui_composite_ms,
+            aaaa_total_gpu_ms: aaaa_timings.total_gpu_ms,
+            aaaa_cpu_submit_us,
+            modern_raster_gpu_ms: mod_timings.total_gpu_ms,
+            modern_cpu_submit_us,
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        GpuBenchmarkReport {
+            adapter_name,
+            hardware_available: true,
+            hardware_ray_tracing: caps.hardware_ray_tracing,
+            dedicated_async_compute_queue,
+            dedicated_transfer_queue,
+            ..GpuBenchmarkReport::default()
+        }
+    }
+}
+
 fn bench_ai_nav_and_orca(clock: &HardwareClock) -> f64 {
     let hf = monorok::physics::HeightFieldCollider::new(12, 12, 2.0, &[0.0; 144]);
     let nav = monorok::ai::NavMesh::build_from_heightfield(

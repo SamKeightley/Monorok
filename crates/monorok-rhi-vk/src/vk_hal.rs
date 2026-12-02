@@ -1225,6 +1225,10 @@ pub(crate) mod imp {
         pub(crate) device: VkDevice,
         pub(crate) queue: VkQueue,
         pub(crate) queue_family_index: u32,
+        pub(crate) async_compute_queue: Option<VkQueue>,
+        pub(crate) async_compute_queue_family: Option<u32>,
+        pub(crate) transfer_queue: Option<VkQueue>,
+        pub(crate) transfer_queue_family: Option<u32>,
         mem_props: VkPhysicalDeviceMemoryProperties,
         pub(crate) command_pool: VkCommandPool,
         pub(crate) command_buffer: VkCommandBuffer,
@@ -1658,13 +1662,46 @@ pub(crate) mod imp {
                         .position(|q| (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0)
                 })? as u32;
 
+            let async_compute_queue_family = qfs
+                .iter()
+                .enumerate()
+                .find(|&(idx, q)| {
+                    idx as u32 != queue_family_index
+                        && q.queue_count > 0
+                        && (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0
+                        && (q.queue_flags & VK_QUEUE_GRAPHICS_BIT) == 0
+                })
+                .map(|(idx, _)| idx as u32);
+
+            let transfer_queue_family = qfs
+                .iter()
+                .enumerate()
+                .find(|&(idx, q)| {
+                    let fam = idx as u32;
+                    fam != queue_family_index
+                        && Some(fam) != async_compute_queue_family
+                        && q.queue_count > 0
+                        && (q.queue_flags & VK_QUEUE_TRANSFER_BIT) != 0
+                        && (q.queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0
+                })
+                .or_else(|| {
+                    qfs.iter().enumerate().find(|&(idx, q)| {
+                        let fam = idx as u32;
+                        fam != queue_family_index
+                            && Some(fam) != async_compute_queue_family
+                            && q.queue_count > 0
+                            && (q.queue_flags & VK_QUEUE_TRANSFER_BIT) != 0
+                    })
+                })
+                .map(|(idx, _)| idx as u32);
+
             let capabilities = DeviceCapabilities {
                 mesh_shaders: has_ext("VK_EXT_mesh_shader"),
                 hardware_ray_tracing: has_ext("VK_KHR_ray_query")
                     || has_ext("VK_KHR_ray_tracing_pipeline"),
                 variable_rate_shading: has_ext("VK_KHR_fragment_shading_rate"),
                 bindless_descriptors: chosen_props.api_version >= ((1 << 22) | (2 << 12)),
-                async_compute: qfs.len() > 1,
+                async_compute: async_compute_queue_family.is_some() || qfs.len() > 1,
                 hdr_display: has_swapchain_ext,
                 timestamp_queries: qfs[queue_family_index as usize].timestamp_valid_bits > 0,
             };
@@ -1680,14 +1717,34 @@ pub(crate) mod imp {
             }
 
             let priority = 1.0_f32;
-            let queue_ci = VkDeviceQueueCreateInfo {
+            let mut queue_cis = vec![VkDeviceQueueCreateInfo {
                 s_type: STYPE_DEVICE_QUEUE_CREATE_INFO,
                 p_next: null(),
                 flags: 0,
                 queue_family_index,
                 queue_count: 1,
                 p_queue_priorities: addr_of!(priority),
-            };
+            }];
+            if let Some(ac_fam) = async_compute_queue_family {
+                queue_cis.push(VkDeviceQueueCreateInfo {
+                    s_type: STYPE_DEVICE_QUEUE_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    queue_family_index: ac_fam,
+                    queue_count: 1,
+                    p_queue_priorities: addr_of!(priority),
+                });
+            }
+            if let Some(tx_fam) = transfer_queue_family {
+                queue_cis.push(VkDeviceQueueCreateInfo {
+                    s_type: STYPE_DEVICE_QUEUE_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    queue_family_index: tx_fam,
+                    queue_count: 1,
+                    p_queue_priorities: addr_of!(priority),
+                });
+            }
             let has_mesh_shader = capabilities.mesh_shaders;
             let mut mesh_features = VkPhysicalDeviceMeshShaderFeaturesEXT {
                 s_type: STYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
@@ -1813,8 +1870,8 @@ pub(crate) mod imp {
                 s_type: STYPE_DEVICE_CREATE_INFO,
                 p_next: addr_of!(timeline_features).cast::<c_void>(),
                 flags: 0,
-                queue_create_info_count: 1,
-                p_queue_create_infos: addr_of!(queue_ci),
+                queue_create_info_count: queue_cis.len() as u32,
+                p_queue_create_infos: queue_cis.as_ptr(),
                 enabled_layer_count: 0,
                 pp_enabled_layer_names: null(),
                 enabled_extension_count: enabled_dev_exts.len() as u32,
@@ -1868,6 +1925,22 @@ pub(crate) mod imp {
             unsafe {
                 (dev_fns.get_device_queue)(device, queue_family_index, 0, addr_of_mut!(queue));
             }
+            let async_compute_queue = async_compute_queue_family.and_then(|fam| {
+                let mut q: VkQueue = 0;
+                // SAFETY: `fam` was enabled in `queue_cis` with `queue_count = 1`.
+                unsafe {
+                    (dev_fns.get_device_queue)(device, fam, 0, addr_of_mut!(q));
+                }
+                (q != 0).then_some(q)
+            });
+            let transfer_queue = transfer_queue_family.and_then(|fam| {
+                let mut q: VkQueue = 0;
+                // SAFETY: `fam` was enabled in `queue_cis` with `queue_count = 1`.
+                unsafe {
+                    (dev_fns.get_device_queue)(device, fam, 0, addr_of_mut!(q));
+                }
+                (q != 0).then_some(q)
+            });
 
             let sem_type = VkSemaphoreTypeCreateInfo {
                 s_type: STYPE_SEMAPHORE_TYPE_CREATE_INFO,
@@ -1955,7 +2028,6 @@ pub(crate) mod imp {
                 };
             }
 
-            let _ = VK_QUEUE_TRANSFER_BIT;
             Some(Self {
                 module,
                 instance,
@@ -1963,6 +2035,10 @@ pub(crate) mod imp {
                 device,
                 queue,
                 queue_family_index,
+                async_compute_queue,
+                async_compute_queue_family,
+                transfer_queue,
+                transfer_queue_family,
                 mem_props,
                 command_pool,
                 command_buffer,
