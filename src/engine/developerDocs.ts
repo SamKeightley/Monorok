@@ -189,6 +189,23 @@ cargo run --release -p monorok-examples --example collision_physics_3d`,
           body: 'Set Engine::default().with_backend_preference(WindowBackendPreference::Dx12Ultimate) in code, or set the environment variable MONOROK_BACKEND=dx12 (or vulkan) when launching any binary.',
         },
       },
+      {
+        id: 'standalone-showcases-and-examples',
+        heading: 'Standalone Showcase Scenes & 29 Primitive Examples',
+        paragraphs: [
+          'In addition to the 14 built-in 2D/3D examples inside examples/, five dedicated standalone repositories demonstrate full hardware ray-traced scenes and every Industry-First Primitive on Monorok v0.17.0:',
+        ],
+        table: {
+          headers: ['Repository', 'Targets', 'Focus'],
+          rows: [
+            ['OctoKeights/monorok-showcase-monolith', '1 binary', 'Volcanic basalt monoliths at twilight, ReSTIR DI/GI, wet-slate ReBLUR & GPU embers'],
+            ['OctoKeights/monorok-showcase-cathedral', '1 binary', 'Vaulted stone cathedral nave, stained-glass sunbeams, multi-bounce GI & wet speculars'],
+            ['OctoKeights/monorok-showcase-canyon', '1 binary', 'Procedural ridge-valley gorge, auto-LOD hex basalt columns, wind foliage & 4-cascade VSM'],
+            ['OctoKeights/monorok-showcase-foundry', '1 binary', 'ChronoSurfaceHistory temper-oxide steel billets, 1,340 K EntropySHARC crucible & GPU sparks'],
+            ['OctoKeights/monorok-primitive-examples', '29 examples', 'Runnable 3D + HUD & --headless demos for Primitives #01 through #29 (prim_01..prim_29)'],
+          ],
+        },
+      },
     ],
   },
 

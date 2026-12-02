@@ -2,7 +2,9 @@ import { useState } from 'react';
 import { ArrowUpRight, Layers } from 'lucide-react';
 import { computeSafetyMetrics } from '../engine/workspaceGenerator';
 
-const HERO_IMAGE_PATH = '/src/assets/images/hero_monorok_render_1795328503268.jpg';
+import heroRenderUrl from '../assets/images/showcase_monolith_twilight.png';
+
+const HERO_IMAGE_PATH = heroRenderUrl;
 
 interface HeroSectionProps {
   onExploreArchitecture: () => void;

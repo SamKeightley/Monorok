@@ -1,8 +1,10 @@
 import { useMemo, useState } from 'react';
-import { Search, Sparkles } from 'lucide-react';
+import { ArrowUpRight, Search, Sparkles, Terminal } from 'lucide-react';
 import {
+  getPrimitiveExampleMeta,
   MONOROK_PRIMITIVES,
   PRIMITIVE_DOMAINS,
+  PRIMITIVE_EXAMPLES_REPO_URL,
   PrimitiveDomainId,
 } from '../engine/primitivesCatalog';
 import { CodeBlock } from './CodeBlock';
@@ -42,6 +44,7 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
     MONOROK_PRIMITIVES.find((p) => p.id === selectedId) ??
     filtered[0] ??
     MONOROK_PRIMITIVES[0];
+  const activeExample = getPrimitiveExampleMeta(active);
 
   return (
     <div className="py-12 lg:py-16">
@@ -71,7 +74,17 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
             <code className="font-mono text-xs">SHARC</code> world-space grids, and real-units{' '}
             <code className="font-mono text-xs">PhysicalSubstance</code> tensors in one clean
             codebase, subsystems compose naturally—unlocking 29 first-class engine primitives with
-            zero external middleware.
+            zero external middleware. Every primitive includes a standalone runnable Safe Rust
+            example in{' '}
+            <a
+              href={PRIMITIVE_EXAMPLES_REPO_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="font-mono text-xs font-semibold text-[var(--mrk-accent)] hover:underline"
+            >
+              OctoKeights/monorok-primitive-examples
+            </a>
+            .
           </p>
         </div>
 
@@ -278,6 +291,37 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
                 filename={`${active.crateName}`}
                 compact
               />
+            </div>
+
+            <div className="mt-6 rounded-lg border p-4" style={{ borderColor: 'var(--mrk-border-strong)', backgroundColor: 'var(--mrk-bg-elevated)' }}>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Terminal className="h-4 w-4 text-[var(--mrk-gold)]" aria-hidden="true" />
+                  <h3 className="font-display text-xs font-bold uppercase tracking-wider text-[var(--mrk-ink)]">
+                    Runnable Standalone Example
+                  </h3>
+                </div>
+                <a
+                  href={activeExample.githubFileUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-[var(--mrk-accent)] hover:underline"
+                >
+                  <span>{activeExample.sourcePath}</span>
+                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </a>
+              </div>
+              <p className="mt-1.5 text-xs" style={{ color: 'var(--mrk-muted)' }}>
+                Clone <code className="font-mono">OctoKeights/monorok-primitive-examples</code> to run the interactive 3D PBR + HUD visualizer or verify invariants headlessly (<code className="font-mono">-- --headless</code>):
+              </p>
+              <div className="mt-2.5">
+                <CodeBlock
+                  code={`${activeExample.runCommand}\n# Headless deterministic verification (< 20 ms):\n${activeExample.runCommand} -- --headless`}
+                  language="bash"
+                  filename="monorok-primitive-examples"
+                  compact
+                />
+              </div>
             </div>
           </div>
         </div>

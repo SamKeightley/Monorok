@@ -21,6 +21,28 @@ export interface MonorokPrimitive {
   exampleCode: string;
 }
 
+export const PRIMITIVE_EXAMPLES_REPO_URL =
+  'https://github.com/OctoKeights/monorok-primitive-examples';
+
+export function getPrimitiveExampleMeta(item: MonorokPrimitive): {
+  exampleTarget: string;
+  sourcePath: string;
+  githubFileUrl: string;
+  repoUrl: string;
+  runCommand: string;
+} {
+  const num = String(item.number).padStart(2, '0');
+  const exampleTarget = `prim_${num}_${item.id.replace(/-/g, '_')}`;
+  const sourcePath = `examples/${exampleTarget}.rs`;
+  return {
+    exampleTarget,
+    sourcePath,
+    githubFileUrl: `${PRIMITIVE_EXAMPLES_REPO_URL}/blob/main/${sourcePath}`,
+    repoUrl: PRIMITIVE_EXAMPLES_REPO_URL,
+    runCommand: `cargo run --release --example ${exampleTarget}`,
+  };
+}
+
 export const PRIMITIVE_DOMAINS: Record<PrimitiveDomainId, { label: string; short: string }> = {
   time_and_resilience: {
     label: 'Causal Time, Debugging & Self-Healing',

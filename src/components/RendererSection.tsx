@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
-import { ImageOff } from 'lucide-react';
-import cathedralImgUrl from '../assets/images/render_rtgi_cathedral_1795328503186.jpg';
-import canyonImgUrl from '../assets/images/render_meshlet_canyon_1795328504246.jpg';
-import forgeImgUrl from '../assets/images/render_pbr_forge_1795328505282.jpg';
+import { ArrowUpRight, ImageOff } from 'lucide-react';
+import cathedralImgUrl from '../assets/images/showcase_cathedral_rtgi.png';
+import canyonImgUrl from '../assets/images/showcase_basalt_canyon.png';
+import forgeImgUrl from '../assets/images/showcase_foundry_pbr.png';
 import {
   computeFrameGraph,
   GRAPHICS_BACKENDS,
@@ -17,6 +17,8 @@ interface RenderShowcaseItem {
   title: string;
   subtitle: string;
   image: string;
+  repoUrl: string;
+  repoName: string;
   metrics: string;
   alt: string;
 }
@@ -25,26 +27,32 @@ const SHOWCASE_RENDERS: RenderShowcaseItem[] = [
   {
     id: 'rtgi',
     title: 'Hardware RTGI & Wet Speculars',
-    subtitle: 'Inline ray queries run concurrently on async compute for multi-bounce stone GI.',
+    subtitle: 'Captured on Monorok v0.17.0 (Vulkan 1.3 RayQuery, ReSTIR DI/GI, ReBLUR wet slate, stained glass).',
     image: cathedralImgUrl,
-    metrics: '2.35 ms · Async Compute · Bindless TLAS',
-    alt: 'Ancient stone cathedral interior illuminated by bounced indirect sunlight and glossy wet slate reflections',
+    repoUrl: 'https://github.com/OctoKeights/monorok-showcase-cathedral',
+    repoName: 'OctoKeights/monorok-showcase-cathedral',
+    metrics: 'RTX 5070 Ti · ReSTIR GI · ReBLUR Speculars',
+    alt: 'Real-time Monorok v0.17.0 cathedral nave illuminated by bounced indirect sunlight and glossy wet slate reflections',
   },
   {
     id: 'meshlets',
-    title: 'Meshlet Geometry & Virtual Shadow Maps',
-    subtitle: '64-vertex clusters culled in two-phase Hi-Z with 16K clipmap virtual shadow pages.',
+    title: 'Meshlet Basalt Canyon & Virtual Shadow Maps',
+    subtitle: 'Captured on Monorok v0.17.0 (GPU heightfield terrain, auto-LOD hex basalt cliffs, 4-cascade VSM).',
     image: canyonImgUrl,
-    metrics: '1.84 ms Raster · 1.42 ms VSM · Zero Pop-In',
-    alt: 'Rugged volcanic basalt column canyon casting razor-sharp shadows under low alpine sun',
+    repoUrl: 'https://github.com/OctoKeights/monorok-showcase-canyon',
+    repoName: 'OctoKeights/monorok-showcase-canyon',
+    metrics: 'RTX 5070 Ti · Auto-LOD Meshlets · 4-Cascade VSM',
+    alt: 'Real-time Monorok v0.17.0 volcanic basalt column canyon with stone arch, meltwater stream, and VSM shadows',
   },
   {
     id: 'materials',
-    title: 'Tile-Classified PBR & Volumetrics',
-    subtitle: 'Coherent 8×8 wave shading evaluates anisotropic metals, rough concrete, and froxel fog.',
+    title: 'Foundry PBR, ChronoSurfaceHistory & EntropySHARC',
+    subtitle: 'Captured on Monorok v0.17.0 (500–590 K temper-oxide steel billets, 1,340 K blackbody crucible, GPU sparks).',
     image: forgeImgUrl,
-    metrics: '1.56 ms Shade · 1.18 ms Froxel Post · AgX',
-    alt: 'Brutalist foundry interior with brushed gunmetal steel mechanisms and warm glowing furnace reflections',
+    repoUrl: 'https://github.com/OctoKeights/monorok-showcase-foundry',
+    repoName: 'OctoKeights/monorok-showcase-foundry',
+    metrics: 'RTX 5070 Ti · Airy Iridescence · GPU Compute Sparks',
+    alt: 'Real-time Monorok v0.17.0 industrial foundry showing temper-blued steel billets, glowing crucible, and sparks',
   },
 ];
 
@@ -443,11 +451,22 @@ export function RendererSection() {
                 </div>
               )}
 
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-6 pt-12 pb-5">
+              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-6 pt-12 pb-5">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <span className="font-display text-sm font-semibold text-[#F4F4F6]">
-                    {activeScene.title}
-                  </span>
+                  <div>
+                    <span className="font-display text-sm font-semibold text-[#F4F4F6]">
+                      {activeScene.title}
+                    </span>
+                    <a
+                      href={activeScene.repoUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="mt-0.5 flex items-center gap-1 font-mono text-xs text-[#E85D2A] hover:underline"
+                    >
+                      <span>{activeScene.repoName}</span>
+                      <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </a>
+                  </div>
                   <span className="font-mono text-xs tabular-nums text-[#D1D5DB]">
                     {activeScene.metrics}
                   </span>
