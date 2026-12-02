@@ -1906,6 +1906,44 @@ impl EngineAssetStore {
         true
     }
 
+    /// Streams a borrowed `RGBA8` video/procedural frame (`e.g. VideoStreamDecoder::decode_next_frame`)
+    /// into either a 3D PBR monitor texture or a `UI_TEXTURE_ID_FLAG` UI texture in-place with
+    /// **zero heap allocations** whenever byte capacity matches (`AST-007`, `GEN-008`).
+    pub fn stream_rgba8_texture_slice(
+        &mut self,
+        texture_id: u32,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> bool {
+        if (texture_id & Self::UI_TEXTURE_ID_FLAG) != 0 {
+            let slot = texture_id & !Self::UI_TEXTURE_ID_FLAG;
+            let Some(entry) = self.ui_textures.get_mut(slot as usize) else {
+                return false;
+            };
+            entry.width = width.max(1);
+            entry.height = height.max(1);
+            entry.rgba8.clear();
+            entry.rgba8.extend_from_slice(rgba8);
+            if !self.dirty_ui_textures.contains(&slot) {
+                self.dirty_ui_textures.push(slot);
+            }
+            true
+        } else {
+            let Some(entry) = self.textures.get_mut(texture_id as usize) else {
+                return false;
+            };
+            entry.width = width.max(1);
+            entry.height = height.max(1);
+            entry.rgba8.clear();
+            entry.rgba8.extend_from_slice(rgba8);
+            if !self.dirty_textures.contains(&texture_id) {
+                self.dirty_textures.push(texture_id);
+            }
+            true
+        }
+    }
+
     /// Drains dirty UI texture slot indices into `out` while retaining capacity.
     pub fn drain_dirty_ui_textures_into(&mut self, out: &mut Vec<u32>) {
         out.clear();

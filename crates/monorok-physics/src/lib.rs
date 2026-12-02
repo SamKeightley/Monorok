@@ -12,6 +12,7 @@ pub mod ecs_sync;
 pub mod islands;
 pub mod narrowphase;
 pub mod ragdoll;
+pub mod softbody_fracture;
 pub mod spaceflight;
 pub mod vehicle;
 
@@ -39,6 +40,10 @@ pub use narrowphase::{
     NarrowphaseManifold,
 };
 pub use ragdoll::{Ragdoll, RagdollPartDesc};
+pub use softbody_fracture::{
+    fracture_box_voronoi, fracture_convex_voronoi, ClothPatch, RopeChain, SoftBodyObstacle,
+    VoronoiFractureShard, XpbdDistanceConstraint,
+};
 pub use spaceflight::{
     compute_ballistic_lead_intercept, SpaceflightConfig6Dof, SpaceflightInput, SpaceflightState6Dof,
 };
@@ -1008,6 +1013,23 @@ impl PhysicsWorld {
     #[must_use]
     pub fn body(&self, handle: BodyHandle) -> Option<&RigidBodyState> {
         self.bodies.get(handle)
+    }
+
+    /// Removes `handle` and any joints referencing it from the simulation (`PHY-001`, `PHY-009`).
+    pub fn remove_body(&mut self, handle: BodyHandle) -> bool {
+        let Some(removed) = self.bodies.remove(handle) else {
+            return false;
+        };
+        if removed.inv_mass == 0.0 {
+            self.non_moving_dirty = true;
+        } else {
+            self.moving_dirty = true;
+        }
+        self.constraints.retain(|c| {
+            let (a, b) = c.bodies();
+            a != handle && b != handle
+        });
+        true
     }
 
     #[must_use]

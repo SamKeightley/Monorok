@@ -10,6 +10,7 @@ pub mod hdr_bc6h;
 pub mod image_gen;
 pub mod jpeg_ogg;
 pub mod png_bc7;
+pub mod video;
 pub mod wav_bc1;
 
 pub use gltf_mesh::{
@@ -34,6 +35,7 @@ pub use png_bc7::{
     compress_rgba8_to_bc7_mode6, cook_png_to_mipmapped_bc7_mrk, decode_bc7_mode6_block,
     decode_png_to_rgba8, encode_rgba8_to_png, generate_rgba8_mip_chain, DecodedRgba8Image,
 };
+pub use video::{encode_mrkvid, MrkVideoHeader, VideoStreamDecoder, MRKVID_MAGIC, MRKVID_VERSION};
 pub use wav_bc1::{
     compress_rgba8_to_bc1, decode_wav_any, decode_wav_pcm16, downmix_and_resample_mono,
     encode_wav_pcm16, parse_glb_chunks, DecodedWav, GlbChunks,

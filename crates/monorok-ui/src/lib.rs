@@ -12,10 +12,11 @@ pub use gpu_batch::{
     GpuMsdfGlyphCmd, GpuUiPassUniforms, GpuUiQuadCmd,
 };
 pub use monorok_2d::{
-    build_default_msdf_atlas, canvas2d, color_contour_edges, layout_sdf_text_line, msdf,
-    sample_msdf_median, tilemap, CameraCanvas2D, Canvas2D, MsdfContour, MsdfGlyphAtlas,
-    MsdfSegment, PositionedGlyph, SdfGlyphMetric, Sprite, SpriteBatcher, SpriteDrawBatch,
-    TileFlipbook, TilemapLayer, TilemapProjection,
+    build_default_msdf_atlas, canvas2d, color_contour_edges, dynamic_msdf, layout_sdf_text_line,
+    msdf, sample_msdf_median, synthesize_unicode_glyph_contours, tilemap, CameraCanvas2D, Canvas2D,
+    DynamicMsdfFontAtlas, MsdfContour, MsdfGlyphAtlas, MsdfSegment, PositionedGlyph,
+    SdfGlyphMetric, Sprite, SpriteBatcher, SpriteDrawBatch, TileFlipbook, TilemapLayer,
+    TilemapProjection,
 };
 pub use text_bidi::{
     expand_nine_slice_sprites, shape_bidi_runs, FontFallbackChain, PluralCategory, ShapedTextRun,
