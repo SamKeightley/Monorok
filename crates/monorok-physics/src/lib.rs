@@ -10,6 +10,7 @@ pub mod character;
 pub mod dynamics6dof;
 pub mod ecs_sync;
 pub mod islands;
+pub mod motor_cortex;
 pub mod narrowphase;
 pub mod ragdoll;
 pub mod softbody_fracture;
@@ -34,6 +35,9 @@ pub use ecs_sync::{
 pub use islands::{
     color_island_manifold_batches, evaluate_island_sleep, IslandBuilder, IslandSleepAction,
     SimulationIsland,
+};
+pub use motor_cortex::{
+    BipedMotorState, MotorControlCommand, MotorRigConfig, PredictiveMotorCortex,
 };
 pub use narrowphase::{
     closest_points_segment_segment, CompoundCollider, CompoundSubShape, ConvexHullCollider,

@@ -1507,6 +1507,37 @@ pub fn prove_scene_file(
     Ok((rep.passed_all_invariants, out))
 }
 
+/// Synthesizes a mathematically balanced stealth & flanking `.mrks` level via
+/// [`AdversarialSceneCompiler`](monorok::AdversarialSceneCompiler) (`AI-007`, `TOOL-007`).
+///
+/// # Errors
+/// Returns [`CliError`] if `out_mrks` cannot be written.
+pub fn compile_encounter_to_file(out_mrks: Option<&Path>, seed: u32) -> Result<String, CliError> {
+    use std::fmt::Write as _;
+    let contract = monorok::EncounterDesignContract::default();
+    let res = monorok::AdversarialSceneCompiler::compile_encounter(&contract, 20, 24, seed);
+    if let Some(dst) = out_mrks {
+        fs::write(dst, &res.mrks_source).map_err(|e| CliError::Io {
+            path: dst.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    }
+    let mut out = String::with_capacity(384);
+    let _ = writeln!(out, "Monorok Adversarial Scene Compiler (AI-007)");
+    let _ = writeln!(
+        out,
+        "  Contract Satisfied: {} ({} layouts across {} gens)",
+        res.contract_satisfied, res.layouts_evaluated, res.generations_run
+    );
+    let _ = writeln!(
+        out,
+        "  Stealth Exposure  : {:.2} (rush sightlines: {}, flank path: {:.2} m)",
+        res.stealth_route_exposure, res.direct_rush_sightlines, res.stealth_path_length_m
+    );
+    let _ = writeln!(out, "  Emitted Nodes     : {}", res.scene.nodes().len());
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

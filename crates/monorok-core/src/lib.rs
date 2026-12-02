@@ -11,9 +11,12 @@
 
 pub mod causal_wave;
 pub mod entropy_continuum;
+pub mod isomorphic_field;
 pub mod jobs;
 pub mod profiler;
+pub mod spectrum_field;
 pub mod substance;
+pub mod tof_lidar;
 pub mod wave_probes;
 
 pub use causal_wave::{
@@ -22,6 +25,17 @@ pub use causal_wave::{
 pub use entropy_continuum::{
     CoupledSubstanceState, EntropySharcGrid, GpuEntropySharcCell, QuenchInteractionResult,
     SubstanceThermoProfile, AMBIENT_KELVIN, DRAPER_GLOW_KELVIN, ENTROPY_SHARC_CELL_COUNT,
+};
+pub use isomorphic_field::{
+    q16_mul_exact32, GpuIsomorphicQ16Cell, IsomorphicComputeField, IsomorphicFieldParamsQ16,
+    Q16_ONE,
+};
+pub use spectrum_field::{
+    DiegeticSpectrumField, EmLinkEvaluation, EmSpectrumBand, SpectrumPartitionSlab,
+};
+pub use tof_lidar::{
+    evaluate_tof_gated_radiance, ConfocalNlosScanner, NlosReconstructedPeak, NlosReflectorTarget,
+    NlosRelayPatchHistogram, TofPulseGateConfig, VACUUM_LIGHT_SPEED_MPS,
 };
 
 pub use jobs::{

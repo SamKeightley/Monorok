@@ -21,6 +21,7 @@
 //! assert_eq!(summary.fixed_ticks_run, 10);
 //! ```
 
+pub mod adversarial_architect;
 #[cfg(feature = "audio")]
 pub mod audio_bridge;
 pub mod inverse_solver;
@@ -72,6 +73,9 @@ pub mod assets {
     pub use monorok_codecs::*;
 }
 
+#[cfg(all(feature = "physics", feature = "ai"))]
+pub use adversarial_architect::CompiledEncounterResult;
+pub use adversarial_architect::{AdversarialSceneCompiler, EncounterDesignContract};
 #[cfg(feature = "audio")]
 pub use audio_bridge::{
     AudioClipBinding, AudioClipId, AudioHostQueue, LiveAudioBridge, LoopStreamCmd, OneShotAudioCmd,
@@ -84,11 +88,17 @@ pub use live_overlay::{LiveGizmoAxis, LiveGizmoMode, LiveInspectorOverlay};
 pub use monorok_2d as gfx2d;
 pub use monorok_core as core;
 pub use monorok_core::{
-    ArtStyleMode, CausalWaveBus, CausalWaveKind, CoupledSubstanceState, DisplayTonemap,
-    EntropySharcGrid, GpuEntropySharcCell, GpuFrameTimings, PhysicalSubstance,
-    QuenchInteractionResult, WaveArrivalEvent, WaveMedium, WaveReceiverSample, WeatherMode,
+    evaluate_tof_gated_radiance, q16_mul_exact32, ArtStyleMode, CausalWaveBus, CausalWaveKind,
+    ConfocalNlosScanner, CoupledSubstanceState, DiegeticSpectrumField, DisplayTonemap,
+    EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, GpuEntropySharcCell, GpuFrameTimings,
+    GpuIsomorphicQ16Cell, IsomorphicComputeField, IsomorphicFieldParamsQ16, PhysicalSubstance,
+    QuenchInteractionResult, SpectrumPartitionSlab, TofPulseGateConfig, WaveArrivalEvent,
+    WaveMedium, WaveReceiverSample, WeatherMode,
 };
 pub use monorok_ecs as ecs;
+pub use monorok_ecs::{
+    EpistemicBeliefWorld, EpistemicSurpriseEvent, EpistemicSurpriseKind, SubjectiveRenderState,
+};
 pub use monorok_input as input;
 pub use monorok_math as math;
 pub use monorok_platform as platform;
