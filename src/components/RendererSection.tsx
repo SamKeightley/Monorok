@@ -1,5 +1,8 @@
 import { useMemo, useState } from 'react';
 import { ImageOff } from 'lucide-react';
+import cathedralImgUrl from '../assets/images/render_rtgi_cathedral_1795328503186.jpg';
+import canyonImgUrl from '../assets/images/render_meshlet_canyon_1795328504246.jpg';
+import forgeImgUrl from '../assets/images/render_pbr_forge_1795328505282.jpg';
 import {
   computeFrameGraph,
   GRAPHICS_BACKENDS,
@@ -23,7 +26,7 @@ const SHOWCASE_RENDERS: RenderShowcaseItem[] = [
     id: 'rtgi',
     title: 'Hardware RTGI & Wet Speculars',
     subtitle: 'Inline ray queries run concurrently on async compute for multi-bounce stone GI.',
-    image: '/src/assets/images/render_rtgi_cathedral_1795328503186.jpg',
+    image: cathedralImgUrl,
     metrics: '2.35 ms · Async Compute · Bindless TLAS',
     alt: 'Ancient stone cathedral interior illuminated by bounced indirect sunlight and glossy wet slate reflections',
   },
@@ -31,7 +34,7 @@ const SHOWCASE_RENDERS: RenderShowcaseItem[] = [
     id: 'meshlets',
     title: 'Meshlet Geometry & Virtual Shadow Maps',
     subtitle: '64-vertex clusters culled in two-phase Hi-Z with 16K clipmap virtual shadow pages.',
-    image: '/src/assets/images/render_meshlet_canyon_1795328504246.jpg',
+    image: canyonImgUrl,
     metrics: '1.84 ms Raster · 1.42 ms VSM · Zero Pop-In',
     alt: 'Rugged volcanic basalt column canyon casting razor-sharp shadows under low alpine sun',
   },
@@ -39,7 +42,7 @@ const SHOWCASE_RENDERS: RenderShowcaseItem[] = [
     id: 'materials',
     title: 'Tile-Classified PBR & Volumetrics',
     subtitle: 'Coherent 8×8 wave shading evaluates anisotropic metals, rough concrete, and froxel fog.',
-    image: '/src/assets/images/render_pbr_forge_1795328505282.jpg',
+    image: forgeImgUrl,
     metrics: '1.56 ms Shade · 1.18 ms Froxel Post · AgX',
     alt: 'Brutalist foundry interior with brushed gunmetal steel mechanisms and warm glowing furnace reflections',
   },

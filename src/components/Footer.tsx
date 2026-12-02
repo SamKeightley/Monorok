@@ -1,43 +1,221 @@
 import { ArrowUpRight } from 'lucide-react';
+import { BrandMark } from './BrandMark';
+import { buildHashHref, SitePageId } from '../engine/siteNavigation';
 
-export function Footer() {
+interface FooterProps {
+  onNavigate: (page: SitePageId, subSlug?: string) => void;
+}
+
+export function Footer({ onNavigate }: FooterProps) {
   return (
-    <footer className="border-t border-white/[0.08] bg-[#09090B] py-12">
-      <div className="mx-auto flex max-w-[1360px] flex-col gap-6 px-6 sm:flex-row sm:items-center sm:justify-between lg:px-10">
-        <div>
-          <span className="font-display text-lg font-bold tracking-tight text-[#F4F4F6]">
-            Monorok
-          </span>
-          <p className="mt-1 text-xs text-[#9CA3AF]">
-            Deterministic Safe Rust desktop game engine · DirectX 12 · Vulkan · Metal
-          </p>
+    <footer
+      className="border-t py-14"
+      style={{
+        borderColor: 'var(--mrk-border)',
+        backgroundColor: 'var(--mrk-bg-elevated)',
+      }}
+    >
+      <div className="mx-auto max-w-[1400px] px-5 lg:px-8">
+        <div className="grid grid-cols-1 gap-10 md:grid-cols-12">
+          <div className="md:col-span-5">
+            <div className="flex items-center gap-2.5">
+              <BrandMark className="h-7 w-7" />
+              <span className="font-display text-lg font-bold tracking-tight text-[var(--mrk-ink)]">
+                Monorok Engine
+              </span>
+              <span
+                className="rounded border px-1.5 py-0.5 font-mono text-[10px]"
+                style={{ borderColor: 'var(--mrk-border)', color: 'var(--mrk-muted)' }}
+              >
+                MIT OR Apache-2.0
+              </span>
+            </div>
+            <p
+              className="mt-3 max-w-[46ch] text-sm leading-relaxed"
+              style={{ color: 'var(--mrk-muted)' }}
+            >
+              A deterministic, zero-external-dependency Safe Rust game engine built directly over
+              Vulkan 1.3, DirectX 12 Ultimate, and Apple Metal 3. Designed to remain small,
+              understandable, and fast for decades.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 gap-8 sm:grid-cols-3 md:col-span-7 text-sm">
+            <div>
+              <h3 className="font-display text-xs font-semibold uppercase tracking-wider text-[var(--mrk-ink)]">
+                Learn &amp; Build
+              </h3>
+              <ul className="mt-3 space-y-2.5" style={{ color: 'var(--mrk-muted)' }}>
+                <li>
+                  <a
+                    href={buildHashHref('docs', 'quickstart')}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigate('docs', 'quickstart');
+                    }}
+                    className="hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    Quickstart Guide
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href={buildHashHref('docs', 'ecs-and-determinism')}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigate('docs', 'ecs-and-determinism');
+                    }}
+                    className="hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    ECS &amp; Determinism
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href={buildHashHref('docs', 'rendering-3d')}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigate('docs', 'rendering-3d');
+                    }}
+                    className="hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    3D Rendering &amp; Slang
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href={buildHashHref('docs', 'migration')}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigate('docs', 'migration');
+                    }}
+                    className="hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    Engine Migration Guides
+                  </a>
+                </li>
+              </ul>
+            </div>
+
+            <div>
+              <h3 className="font-display text-xs font-semibold uppercase tracking-wider text-[var(--mrk-ink)]">
+                Architecture
+              </h3>
+              <ul className="mt-3 space-y-2.5" style={{ color: 'var(--mrk-muted)' }}>
+                <li>
+                  <a
+                    href={buildHashHref('primitives')}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigate('primitives');
+                    }}
+                    className="hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    29 Industry-First Primitives
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href={buildHashHref('labs', 'renderer')}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigate('labs', 'renderer');
+                    }}
+                    className="hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    Interactive FrameGraph Lab
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href={buildHashHref('labs', 'workspace')}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigate('labs', 'workspace');
+                    }}
+                    className="hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    28-Crate Safety Audit
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href={buildHashHref('compare')}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigate('compare');
+                    }}
+                    className="hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    Engine Comparison
+                  </a>
+                </li>
+              </ul>
+            </div>
+
+            <div>
+              <h3 className="font-display text-xs font-semibold uppercase tracking-wider text-[var(--mrk-ink)]">
+                Reference
+              </h3>
+              <ul className="mt-3 space-y-2.5" style={{ color: 'var(--mrk-muted)' }}>
+                <li>
+                  <a
+                    href="./rustdoc/monorok/index.html"
+                    className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    <span>Rustdoc API (v0.17.0)</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="https://github.com/OctoKeights/Monorok/blob/main/SPEC.md"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    <span>SPEC.md Requirements</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="https://github.com/OctoKeights/Monorok/blob/main/DESIGN.md"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    <span>DESIGN.md Rationale</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="https://github.com/OctoKeights/Monorok"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    <span>GitHub Repository</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </a>
+                </li>
+              </ul>
+            </div>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-6 text-xs text-[#9CA3AF]">
-          <a href="#renderer" className="hover:text-[#F4F4F6] transition-colors">
-            Renderer
-          </a>
-          <a href="#runtime" className="hover:text-[#F4F4F6] transition-colors">
-            ECS, Scene &amp; Input
-          </a>
-          <a href="#physics" className="hover:text-[#F4F4F6] transition-colors">
-            Jolt Physics
-          </a>
-          <a href="#audio" className="hover:text-[#F4F4F6] transition-colors">
-            Spatial Audio
-          </a>
-          <a href="#workspace" className="hover:text-[#F4F4F6] transition-colors">
-            Workspace
-          </a>
-          <a
-            href="https://github.com/OctoKeights/Monorok"
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1 text-[#D1D5DB] hover:text-[#F4F4F6] transition-colors"
-          >
-            <span>OctoKeights/Monorok</span>
-            <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-          </a>
+        <div
+          className="mt-10 flex flex-col gap-3 border-t pt-6 text-xs sm:flex-row sm:items-center sm:justify-between"
+          style={{ borderColor: 'var(--mrk-border)', color: 'var(--mrk-muted)' }}
+        >
+          <p>
+            Monorok v17.0 (`0.17.0`) · 28 workspace crates · 0 external Rust dependencies · Dual
+            licensed under MIT OR Apache-2.0.
+          </p>
+          <p className="font-mono tabular-nums">
+            BUD-001: 1,884.5 KiB · Empty Frame: 3.92 µs · Modern GPU: 0.869 ms · AAAA RT+GI: 6.692 ms
+          </p>
         </div>
       </div>
     </footer>

@@ -2,33 +2,96 @@
 
 @theme {
   --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Instrument Serif", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --color-obsidian: #09090B;
-  --color-charcoal: #111216;
-  --color-slate-panel: #17191F;
+  --color-obsidian: #08090C;
+  --color-charcoal: #0F1117;
+  --color-slate-panel: #151821;
   --color-forge: #E85D2A;
   --color-forge-hover: #F26C3B;
-  --color-ink: #F4F4F6;
-  --color-muted: #9CA3AF;
+  --color-ink: #F3F4F6;
+  --color-muted: #98A1B3;
+}
+
+:root,
+html[data-theme="obsidian"] {
+  --mrk-bg: #08090C;
+  --mrk-bg-elevated: #0E1016;
+  --mrk-surface: #12151E;
+  --mrk-surface-2: #181C27;
+  --mrk-border: rgba(255, 255, 255, 0.085);
+  --mrk-border-strong: rgba(255, 255, 255, 0.16);
+  --mrk-ink: #F3F4F6;
+  --mrk-ink-secondary: #C5CBD8;
+  --mrk-muted: #8E97AA;
+  --mrk-accent: #E85D2A;
+  --mrk-accent-hover: #F46E3D;
+  --mrk-accent-soft: rgba(232, 93, 42, 0.14);
+  --mrk-accent-contrast: #090A0E;
+  --mrk-gold: #D6A74F;
+  --mrk-gold-soft: rgba(214, 167, 79, 0.13);
+  --mrk-teal: #2DD4BF;
+  --mrk-teal-soft: rgba(45, 212, 191, 0.12);
+  --mrk-code-bg: #0A0C11;
+  --mrk-grid-line: rgba(255, 255, 255, 0.028);
+  color-scheme: dark;
+}
+
+html[data-theme="paper"] {
+  --mrk-bg: #F6F4EF;
+  --mrk-bg-elevated: #EFECE4;
+  --mrk-surface: #FFFFFF;
+  --mrk-surface-2: #F1EFE9;
+  --mrk-border: rgba(20, 23, 31, 0.11);
+  --mrk-border-strong: rgba(20, 23, 31, 0.22);
+  --mrk-ink: #13161F;
+  --mrk-ink-secondary: #2F3545;
+  --mrk-muted: #5A6275;
+  --mrk-accent: #C84617;
+  --mrk-accent-hover: #AD3910;
+  --mrk-accent-soft: rgba(200, 70, 23, 0.10);
+  --mrk-accent-contrast: #FFFFFF;
+  --mrk-gold: #8B6212;
+  --mrk-gold-soft: rgba(139, 98, 18, 0.11);
+  --mrk-teal: #0F766E;
+  --mrk-teal-soft: rgba(15, 118, 110, 0.10);
+  --mrk-code-bg: #11131A;
+  --mrk-grid-line: rgba(20, 23, 31, 0.035);
+  color-scheme: light;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
-    background-color: #09090B;
-    color: #F4F4F6;
-    letter-spacing: 0.008em;
+    background-color: var(--mrk-bg);
+    color: var(--mrk-ink);
+    letter-spacing: 0.004em;
+  }
+
+  body {
+    background-color: var(--mrk-bg);
+    color: var(--mrk-ink);
+    background-image:
+      linear-gradient(to right, var(--mrk-grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--mrk-grid-line) 1px, transparent 1px);
+    background-size: 64px 64px;
   }
 
   h1, h2, h3, h4 {
     font-family: var(--font-display);
+    letter-spacing: -0.02em;
     text-wrap: balance;
   }
 
   code, pre, kbd, samp {
     font-family: var(--font-mono);
+  }
+
+  ::selection {
+    background-color: rgba(232, 93, 42, 0.28);
+    color: var(--mrk-ink);
   }
 }
 
@@ -36,13 +99,36 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom accessible range inputs for DSP and simulation controls */
+.mrk-card {
+  background-color: var(--mrk-surface);
+  border: 1px solid var(--mrk-border);
+  border-radius: 0.75rem;
+}
+
+.mrk-card-subtle {
+  background-color: var(--mrk-bg-elevated);
+  border: 1px solid var(--mrk-border);
+  border-radius: 0.75rem;
+}
+
+.mrk-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  border-radius: 9999px;
+  padding: 0.25rem 0.65rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+/* Accessible range inputs for interactive labs */
 input[type="range"].monorok-range {
   -webkit-appearance: none;
   appearance: none;
   height: 4px;
   border-radius: 2px;
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(148, 163, 184, 0.28);
   outline: none;
 }
 
@@ -52,8 +138,8 @@ input[type="range"].monorok-range::-webkit-slider-thumb {
   width: 16px;
   height: 16px;
   border-radius: 9999px;
-  background: #E85D2A;
-  border: 2px solid #09090B;
+  background: var(--mrk-accent);
+  border: 2px solid var(--mrk-bg);
   cursor: pointer;
   transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -63,7 +149,7 @@ input[type="range"].monorok-range::-webkit-slider-thumb:hover {
 }
 
 input[type="range"].monorok-range:focus-visible {
-  outline: 2px solid #E85D2A;
+  outline: 2px solid var(--mrk-accent);
   outline-offset: 4px;
 }
 
