@@ -4,11 +4,13 @@
 //! decoupled from retained Flexbox UI layout and localization (`REN-L01`, `TXT-002`).
 
 pub mod canvas2d;
+pub mod dynamic_msdf;
 pub mod gpu_cmds;
 pub mod msdf;
 pub mod tilemap;
 
 pub use canvas2d::{CameraCanvas2D, Canvas2D};
+pub use dynamic_msdf::{synthesize_unicode_glyph_contours, DynamicMsdfFontAtlas};
 pub use gpu_cmds::{
     encode_msdf_glyphs_bytes, encode_msdf_glyphs_bytes_into, encode_ui_quads_bytes,
     encode_ui_quads_bytes_into, GpuMsdfGlyphCmd, GpuUiPassUniforms, GpuUiQuadCmd,
