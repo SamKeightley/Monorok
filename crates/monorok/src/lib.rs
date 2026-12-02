@@ -30,6 +30,7 @@ pub mod multiverse;
 pub mod plugins;
 pub mod scene_prover;
 pub mod temporal_hot_reload;
+pub mod transactional_tick;
 
 /// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
 pub mod runtime_store {
@@ -88,11 +89,14 @@ pub use live_overlay::{LiveGizmoAxis, LiveGizmoMode, LiveInspectorOverlay};
 pub use monorok_2d as gfx2d;
 pub use monorok_core as core;
 pub use monorok_core::{
-    evaluate_tof_gated_radiance, q16_mul_exact32, ArtStyleMode, CausalWaveBus, CausalWaveKind,
-    ConfocalNlosScanner, CoupledSubstanceState, DiegeticSpectrumField, DisplayTonemap,
-    EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, GpuEntropySharcCell, GpuFrameTimings,
-    GpuIsomorphicQ16Cell, IsomorphicComputeField, IsomorphicFieldParamsQ16, PhysicalSubstance,
-    QuenchInteractionResult, SpectrumPartitionSlab, TofPulseGateConfig, WaveArrivalEvent,
+    evaluate_tof_gated_radiance, q16_mul_exact32, ArtStyleMode, CapacitorBank, CausalWaveBus,
+    CausalWaveKind, ChemosensoryParamsQ16, ChemosensoryPlumeField, ChronoSurfaceHistory,
+    ConfocalNlosScanner, CoupledSubstanceState, DcSourceBranch, DiegeticSpectrumField,
+    DisplayTonemap, EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, ExposedTerminalPair,
+    GpuChemosensoryCellQ16, GpuEntropySharcCell, GpuFrameTimings, GpuIsomorphicQ16Cell,
+    IsomorphicComputeField, IsomorphicFieldParamsQ16, KirchhoffGridSolver, KirchhoffStepReport,
+    PhysicalSubstance, QuenchInteractionResult, ResistiveBranch, RespiratoryExposure,
+    SpectrumPartitionSlab, ThermalMagneticBreaker, TofPulseGateConfig, WaveArrivalEvent,
     WaveMedium, WaveReceiverSample, WeatherMode,
 };
 pub use monorok_ecs as ecs;
@@ -129,9 +133,10 @@ pub use monorok_scene::{
     CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, DirectGpuInstanceDesc,
     EngineAssetStore, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
     GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, MeshLodStep,
-    OverlayLayerDesc, RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
-    RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
-    SurfaceInteractionStamp,
+    OverlayLayerDesc, PlayerIntentBranch, PrecognitivePrefetchPlan, PrecognitiveStreamer,
+    PredictedSectorPrefetch, PredictedVsmPagePrefetch, RuntimeFoliageLayerDesc,
+    RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc, RuntimeTextureAsset,
+    RuntimeVfxEmitterDesc, SceneEnvironment, SurfaceInteractionStamp,
 };
 #[cfg(feature = "physics")]
 pub use multiverse::{
@@ -151,19 +156,33 @@ pub use temporal_hot_reload::TemporalHotReloadSession;
 pub use temporal_hot_reload::{
     EntityTrajectoryComparison, TemporalReprojectionReport, TemporalSpliceMode,
 };
+pub use transactional_tick::{
+    FaultDomainId, QuarantineIncident, TickFaultKind, TransactionCommitReport,
+    TransactionalTickSandbox, MAX_INCIDENT_CAPSULE_BYTES,
+};
 
 #[cfg(feature = "ai")]
 pub use monorok_ai as ai;
+#[cfg(feature = "ai")]
+pub use monorok_ai::{
+    ObserverRetinaState, PerceptualSalienceCortex, SalienceEvaluation, VisualTargetSample,
+};
 #[cfg(feature = "animation")]
 pub use monorok_anim as anim;
 #[cfg(feature = "audio")]
 pub use monorok_audio as audio;
+#[cfg(feature = "audio")]
+pub use monorok_audio::{LithicWaveNetwork, SeismicArrival, SolidWaveNode};
 #[cfg(feature = "codecs")]
 pub use monorok_codecs as codecs;
 #[cfg(feature = "net")]
 pub use monorok_net as net;
 #[cfg(feature = "physics")]
 pub use monorok_physics as physics;
+#[cfg(feature = "physics")]
+pub use monorok_physics::{
+    CollapseEvaluationReport, StructuralCreakEvent, StructuralEquilibriumGraph, StructuralMember,
+};
 #[cfg(feature = "render")]
 pub use monorok_render as render;
 #[cfg(feature = "replay")]

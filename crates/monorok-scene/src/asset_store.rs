@@ -826,6 +826,17 @@ impl RuntimeMaterialDesc {
             ..Self::default()
         }
     }
+
+    /// Derives an aged multi-lobe Disney + Belcour-Barla thin-film iridescent PBR material by
+    /// evolving `base` through its persistent [`monorok_core::ChronoSurfaceHistory`] biography (`REN-H16`).
+    #[must_use]
+    pub fn from_aged_substance(
+        base: &monorok_core::PhysicalSubstance,
+        history: &monorok_core::ChronoSurfaceHistory,
+    ) -> Self {
+        let aged = history.evolve_substance(base);
+        Self::from_physical_substance(&aged)
+    }
 }
 
 impl RuntimeMaterialDesc {

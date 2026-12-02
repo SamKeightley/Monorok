@@ -10,17 +10,24 @@
 //! clip-space projection for uniform floating-point depth precision across large worlds.
 
 pub mod causal_wave;
+pub mod chemosensory_plume;
 pub mod entropy_continuum;
 pub mod isomorphic_field;
 pub mod jobs;
+pub mod kirchhoff_grid;
 pub mod profiler;
 pub mod spectrum_field;
 pub mod substance;
+pub mod surface_history;
 pub mod tof_lidar;
 pub mod wave_probes;
 
 pub use causal_wave::{
     CausalWaveBus, CausalWaveKind, WaveArrivalEvent, WaveMedium, WaveReceiverSample,
+};
+pub use chemosensory_plume::{
+    ChemosensoryParamsQ16, ChemosensoryPlumeField, GpuChemosensoryCellQ16, RespiratoryExposure,
+    LIMITING_OXYGEN_Q16,
 };
 pub use entropy_continuum::{
     CoupledSubstanceState, EntropySharcGrid, GpuEntropySharcCell, QuenchInteractionResult,
@@ -30,9 +37,14 @@ pub use isomorphic_field::{
     q16_mul_exact32, GpuIsomorphicQ16Cell, IsomorphicComputeField, IsomorphicFieldParamsQ16,
     Q16_ONE,
 };
+pub use kirchhoff_grid::{
+    CapacitorBank, DcSourceBranch, ExposedTerminalPair, KirchhoffGridSolver, KirchhoffStepReport,
+    ResistiveBranch, ThermalMagneticBreaker,
+};
 pub use spectrum_field::{
     DiegeticSpectrumField, EmLinkEvaluation, EmSpectrumBand, SpectrumPartitionSlab,
 };
+pub use surface_history::ChronoSurfaceHistory;
 pub use tof_lidar::{
     evaluate_tof_gated_radiance, ConfocalNlosScanner, NlosReconstructedPeak, NlosReflectorTarget,
     NlosRelayPatchHistogram, TofPulseGateConfig, VACUUM_LIGHT_SPEED_MPS,
