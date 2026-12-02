@@ -19,8 +19,8 @@ Monorok/
 ├── rust-toolchain.toml         # Pinned stable toolchain (rustfmt + clippy)
 ├── rustfmt.toml                # Canonical formatting rules
 ├── deny.toml                   # Permissive-only license & advisory policy (cargo-deny)
-├── SPEC.md                     # Numbered testable specification & measured budgets (v14.0)
-├── DESIGN.md                   # Architecture rationale, decisions & open questions (v14.0)
+├── SPEC.md                     # Numbered testable specification & measured budgets (v15.0)
+├── DESIGN.md                   # Architecture rationale, decisions & open questions (v15.0)
 ├── api/                        # engine.schema.toml (v2.0) + generated .d.luau, .cs & .wit bindings
 ├── docs/                       # Generated SCRIPT_API.md + Bevy/Unreal/Unity/Godot migration guides
 ├── shaders/                    # Slang shaders (AAAA RT/GI/Atrous-SVGF/Post, Modern Vis64 Raster, DXR, skinning, VFX, UI MSDF)
@@ -62,13 +62,25 @@ Any Rust game (immersive-sim FPS, planetary open-world RPG, 6-DOF spaceflight si
 
 ```toml
 [dependencies]
-# Pin to a release tag for reproducible builds (crate version `0.14.0` == engine `v14.0`)
-monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.14.0" }
+# Pin to a release tag for reproducible builds (crate version `0.15.0` == engine `v15.0`)
+monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.15.0" }
 # Optional: include the embeddable 3D level/map editor (`monorok::studio`)
-# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.14.0", features = ["studio"] }
+# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.15.0", features = ["studio"] }
 ```
 
-Crate versions follow the engine release (`v14.0` -> `0.14.0`); while pre-`1.0`, each minor bump may contain breaking API changes. Update with `cargo update -p monorok` after changing the `tag`.
+Crate versions follow the engine release (`v15.0` -> `0.15.0`); while pre-`1.0`, each minor bump may contain breaking API changes. Update with `cargo update -p monorok` after changing the `tag`.
+
+### `v15.0` Highlights (`0.15.0` — 13 Industry-First Monorok Primitives)
+
+- **8 New `v15.0` Industry-First Monorok Primitives (`DET-007`..`DET-010`, `PHY-011`..`PHY-012`, `REN-H11`..`REN-H12`, `AUD-012`, `NET-005`)**:
+  - **Holographic "Bret Victor" Live-Code Time Re-Projection (`monorok::TemporalHotReloadSession`, `DET-008`)**: Re-simulates the last `N` seconds of recorded player inputs under newly hot-reloaded `.luau`/physics/gameplay logic in microseconds, emitting Old-Code vs. New-Code 3D trajectory ribbons & translucent ghost meshes (`extract_comparison_ghost_instances`) and splicing live `(World, PhysicsWorld)` onto the causally consistent `T_now`.
+  - **Thermodynamic-Structural-Optical Continuum (`EntropySHARC`, `monorok_core::EntropySharcGrid`, `shaders/entropy_sharc.slang`, `PHY-011`, `REN-H11`)**: Co-addresses a `65,536`-cell thermodynamic & stress continuum with `SHARC` GI—coupling homologous Young's modulus annealing, Kirchhoff modal pitch shifts, sub-DBTT cryogenic steel embrittlement, Biot-number biaxial thermal-shock Voronoï shatter (`fracture_body_under_entropy`), latent-heat quench steam `GpuVfxEmitterCmd`s, and Draper-point (`798 K`) Planck blackbody `SHARC` GI illumination.
+  - **Inverse Causal Physics Solver (`monorok::InverseTimelineSolver`, `DET-009`)**: Zero-gradient parallel Halton multi-basin + Nelder-Mead stencil optimizer solving discontinuous 6-DOF bounce and real 3D Voronoï fracture choreography (`solve_voronoi_shrapnel_choreography` — *"Author the Outcome, Solve the Initial Impulse"*).
+  - **Counterfactual Delta-Debugging on `.mrkflight` (`monorok_replay::CounterfactualMinimizer`, `monorok-cli minimize-flight`, `DET-007`)**: Parallel Andreas Zeller `ddmin` (`parallel_ddmin`) across `JobPool` bisecting failure horizon, stripping bystander entities to a **1-minimal causal entity set**, pruning irrelevant input noise, and exporting a self-contained `.mrkflight` witness.
+  - **Coverage-Guided Symbiotic Scene Prover (`monorok::InvariantSwarmProver`, `monorok-cli prove-scene`, `DET-010`)**: `65,536`-bit AFL-style spatial/kinematic novelty search exploring reachable parkour/prop/physics states across all CPU cores to falsify `SceneInvariant`s and emit `.mrkflight` counterexamples.
+  - **"Butterfly-Clipped" Causal Subgraph Rollback Netcode (`monorok_net::CausalIslandRollbackSession`, `PhysicsWorld::fork_causal_subgraph`, `NET-005`)**: Re-simulates **only** the causal island cone reachable from mispredicted remote players (`< 5%` of a 200..1,000-body open world!) with bit-exact convergence across all untouched & active bodies.
+  - **Same-Frame Optical + Acoustic + `NavMesh` Sparse-Brick CSG (`LiveProceduralBlas`, `monorok_render::SparseBrickCsgVolume`, `shaders/sparse_brick_csg.slang`, `REN-H12`)**: Dirty-tracked `8³` sparse bricks (`64 B` `GpuSdfEditOp`) extracting smooth Dual Surface-Nets `RuntimeMeshAsset`s, `TriMesh` triangles, and breached acoustic/`NavMesh` apertures on the same frame.
+  - **Finite-Velocity Metric Event Cones (`monorok_core::CausalWaveBus`, `AUD-012`, `PHY-012`)**: Expanding physical wavefronts (`343 m/s` air, `1,482 m/s` seawater, `5,110 m/s` steel), 3D Doppler compression, and closed-form stationary-phase **Supersonic Mach Cones (`sin(mu) = 1 / M`)** delivering authentic conical sonic booms with zero scripted timers (`game-bastion.exe` shrunk to **`1,891.0 KiB` / `1,936,384` B**, `157.0 KiB` under `BUD-001 <= 2.00 MiB`).
 
 ### `v14.0` Highlights (`0.14.0`)
 

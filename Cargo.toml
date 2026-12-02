@@ -32,7 +32,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -92,41 +92,59 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# Keep all hot CPU simulation, math, ECS, physics, AI, audio, animation, scripting, UI, net, and
-# render-prep crates at `opt-level = 3`, while optimizing cold OS/GPU-setup, shader-driver, packager,
+# Keep all hot CPU simulation, math, SIMD8, ECS, physics, AI, audio, animation, and scripting VM
+# crates at `opt-level = 3`, while optimizing cold OS/GPU-setup, UI/glyphs, shader-driver, packager,
 # editor, codec, and showcase crates for binary density (`BUD-001 <= 2.00 MiB`).
 [profile.release.package."monorok-studio"]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package."monorok-codecs"]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package."monorok-assets"]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package."monorok-shader"]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package."monorok-replay"]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package."monorok-platform"]
+opt-level = "z"
+
+[profile.release.package."monorok-rhi"]
 opt-level = "s"
 
 [profile.release.package."monorok-rhi-vk"]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package."monorok-rhi-dx12"]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package."monorok-rhi-metal"]
+opt-level = "z"
+
+[profile.release.package."monorok-2d"]
+opt-level = "s"
+
+[profile.release.package."monorok-ui"]
+opt-level = "s"
+
+[profile.release.package."monorok-input"]
+opt-level = "s"
+
+[profile.release.package."monorok-net"]
+opt-level = "s"
+
+[profile.release.package."monorok-render"]
 opt-level = "s"
 
 [profile.release.package."monorok-scene"]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package."monorok"]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package."game-bastion"]
-opt-level = "s"
+opt-level = "z"
