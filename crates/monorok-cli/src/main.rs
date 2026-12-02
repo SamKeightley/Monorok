@@ -8,7 +8,8 @@ use std::process::ExitCode;
 use monorok_assets::CookManifest;
 use monorok_cli::{
     cook_directory, generate_schema_bindings, package_cooked_directory, run_budget_benchmarks,
-    run_studio_window, scaffold_project, scan_bevy_project_directory, verify_deterministic_replay,
+    run_gpu_benchmarks, run_studio_window, scaffold_project, scan_bevy_project_directory,
+    verify_deterministic_replay,
 };
 
 fn print_usage() {
@@ -23,7 +24,7 @@ fn print_usage() {
     println!("  monorok-cli package <cooked-dir> <output.mrkpak>");
     println!("  monorok-cli verify-replay [ticks]");
     println!("  monorok-cli verify-schemas [repo-root]");
-    println!("  monorok-cli bench");
+    println!("  monorok-cli bench [--gpu]");
 }
 
 fn cmd_new(args: &[String]) -> ExitCode {
@@ -97,7 +98,8 @@ fn cmd_verify_replay(args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_bench() -> ExitCode {
+fn cmd_bench(args: &[String]) -> ExitCode {
+    let want_gpu = args.iter().skip(1).any(|a| a == "--gpu");
     let rep = run_budget_benchmarks();
     println!("Monorok Engine — Performance Budget Baselines (SPEC.md §2.2)");
     println!(
@@ -124,6 +126,41 @@ fn cmd_bench() -> ExitCode {
         "  AI-001  64-agent ORCA + A* Nav   : {:8.2} us  (0-alloc spatial hash + gen A*)",
         rep.ai_nav_and_orca_64_us
     );
+    if want_gpu {
+        let gpu = run_gpu_benchmarks();
+        println!("Monorok Engine — Hardware GPU Pass Timings (32 Clustered Lights @ 960x540)");
+        println!("  GPU Adapter                      : {}", gpu.adapter_name);
+        println!(
+            "  Queues (AsyncCompute / Transfer) : {} / {}",
+            gpu.dedicated_async_compute_queue, gpu.dedicated_transfer_queue
+        );
+        if gpu.hardware_available {
+            if gpu.hardware_ray_tracing {
+                println!(
+                    "  AAAA Primary RT + Clustered + GI : {:8.3} ms",
+                    gpu.aaaa_primary_rt_gi_ms
+                );
+                println!(
+                    "  AAAA SVGF Wavelet + Post         : {:8.3} ms",
+                    gpu.aaaa_svgf_post_ms
+                );
+                println!(
+                    "  AAAA Tiled UI Composite          : {:8.3} ms",
+                    gpu.aaaa_ui_composite_ms
+                );
+                println!(
+                    "  AAAA Total GPU / CPU Submit      : {:8.3} ms / {:7.2} us",
+                    gpu.aaaa_total_gpu_ms, gpu.aaaa_cpu_submit_us
+                );
+            }
+            println!(
+                "  Modern Vis64 + Hi-Z Total GPU    : {:8.3} ms / {:7.2} us CPU submit",
+                gpu.modern_raster_gpu_ms, gpu.modern_cpu_submit_us
+            );
+        } else {
+            println!("  Hardware Vulkan GPU unavailable (headless software fallback)");
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -225,7 +262,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "bench" => cmd_bench(),
+        "bench" => cmd_bench(&args),
         other => {
             eprintln!("error: unknown command '{other}'");
             print_usage();

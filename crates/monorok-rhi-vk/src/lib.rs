@@ -428,6 +428,62 @@ impl Vulkan13Device {
         guard.attach_surface(surface)
     }
 
+    /// Returns the discovered Vulkan hardware queue family indices `(graphics, async_compute, transfer)`.
+    #[must_use]
+    pub fn hardware_queue_families(&self) -> (Option<u32>, Option<u32>, Option<u32>) {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            self.hardware
+                .as_ref()
+                .and_then(|hw| hw.lock().ok())
+                .map_or((None, None, None), |g| {
+                    (
+                        Some(g.queue_family_index),
+                        g.async_compute_queue_family,
+                        g.transfer_queue_family,
+                    )
+                })
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            (None, None, None)
+        }
+    }
+
+    /// Returns `true` when the Vulkan 1.3 device discovered and initialized a dedicated
+    /// hardware async-compute queue family separate from the primary graphics queue.
+    #[must_use]
+    pub fn has_dedicated_async_compute_queue(&self) -> bool {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            self.hardware
+                .as_ref()
+                .and_then(|hw| hw.lock().ok())
+                .is_some_and(|g| g.async_compute_queue.is_some())
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    /// Returns `true` when the Vulkan 1.3 device discovered and initialized a dedicated
+    /// hardware DMA transfer queue family separate from graphics and compute queues.
+    #[must_use]
+    pub fn has_dedicated_transfer_queue(&self) -> bool {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            self.hardware
+                .as_ref()
+                .and_then(|hw| hw.lock().ok())
+                .is_some_and(|g| g.transfer_queue.is_some())
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     /// Returns the currently attached `VkSwapchainKHR` pixel extent `(width, height)`, if any.
     #[must_use]
     pub fn swapchain_extent(&self) -> Option<(u32, u32)> {
