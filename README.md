@@ -19,8 +19,8 @@ Monorok/
 ├── rust-toolchain.toml         # Pinned stable toolchain (rustfmt + clippy)
 ├── rustfmt.toml                # Canonical formatting rules
 ├── deny.toml                   # Permissive-only license & advisory policy (cargo-deny)
-├── SPEC.md                     # Numbered testable specification & measured budgets (v15.0)
-├── DESIGN.md                   # Architecture rationale, decisions & open questions (v15.0)
+├── SPEC.md                     # Numbered testable specification & measured budgets (v16.0)
+├── DESIGN.md                   # Architecture rationale, decisions & open questions (v16.0)
 ├── api/                        # engine.schema.toml (v2.0) + generated .d.luau, .cs & .wit bindings
 ├── docs/                       # Generated SCRIPT_API.md + Bevy/Unreal/Unity/Godot migration guides
 ├── shaders/                    # Slang shaders (AAAA RT/GI/Atrous-SVGF/Post, Modern Vis64 Raster, DXR, skinning, VFX, UI MSDF)
@@ -62,13 +62,25 @@ Any Rust game (immersive-sim FPS, planetary open-world RPG, 6-DOF spaceflight si
 
 ```toml
 [dependencies]
-# Pin to a release tag for reproducible builds (crate version `0.15.0` == engine `v15.0`)
-monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.15.0" }
+# Pin to a release tag for reproducible builds (crate version `0.16.0` == engine `v16.0`)
+monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.16.0" }
 # Optional: include the embeddable 3D level/map editor (`monorok::studio`)
-# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.15.0", features = ["studio"] }
+# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.16.0", features = ["studio"] }
 ```
 
-Crate versions follow the engine release (`v15.0` -> `0.15.0`); while pre-`1.0`, each minor bump may contain breaking API changes. Update with `cargo update -p monorok` after changing the `tag`.
+Crate versions follow the engine release (`v16.0` -> `0.16.0`); while pre-`1.0`, each minor bump may contain breaking API changes. Update with `cargo update -p monorok` after changing the `tag`.
+
+### `v16.0` Highlights (`0.16.0` — 21 Industry-First Monorok Primitives)
+
+- **8 Horizon-3 `v16.0` Industry-First Monorok Primitives (`ENT-013`, `AI-006`..`AI-007`, `REN-H13`..`REN-H14`, `AUD-013`..`AUD-014`, `PHY-013`, `ANIM-007`, `DET-011`, `NET-006`, `SER-004`, `TOOL-007`)**:
+  - **Subjective Epistemic Belief Worlds (`monorok_ecs::EpistemicBeliefWorld`, `ENT-013`, `AI-006`)**: Per-observer `< 4 KiB` subjective delta-snapshots updated *only* along unobstructed optical rays & arrived wavefronts—computing Gaussian KL-divergence surprise (`MissingExpectedObject`, `DisplacedObject`) for zero-script emergent stealth and materializing subjective/cybernetic `World` viewports (`StaleMemoryGhost`s).
+  - **Maxwell Electromagnetic & Diegetic Spectrum Transport (`monorok_core::DiegeticSpectrumField`, `shaders/spectrum_transport.slang`, `REN-H13`, `AUD-013`)**: Derives conductor skin-depth Faraday cages (`STRUCTURAL_STEEL` `> 85 dB` shielding), dielectric band selectivity (`SEASONED_OAK` vs wet `REINFORCED_CONCRETE`), WASAPI radio static SNR, Shannon netlink bandwidth, and Fresnel-Kirchhoff diffraction through `LiveProceduralBlas` CSG breaches.
+  - **Predictive Neuromuscular Motor Cortex (`monorok_physics::PredictiveMotorCortex`, `ANIM-007`, `PHY-013`)**: Parallel short-horizon `MPC` balance controller adapting stride length, stance width, arm-windmill recovery torque, contra-lateral spine lean under heavy asymmetric loads, and injured-actuator limping gaits directly from surface friction `mu` (`FRESH_SNOW` vs concrete) with zero mocap clips.
+  - **Time-Gated Photon Transport & Around-the-Corner `NLOS` Lidar (`monorok_core::ConfocalNlosScanner`, `shaders/tof_nlos_lidar.slang`, `REN-H14`)**: Femto-photography path-length pulse gating + special-relativistic longitudinal Doppler spectral shift (`evaluate_tof_gated_radiance`) and parallel confocal ellipsoidal backprojection localizing targets hidden behind `90°` blind concrete corners via relay-wall 3-bounce echoes.
+  - **Aeroacoustic Vortex-Shedding & Cavity-Resonance Synthesizer (`monorok_audio::AeroAcousticSynth`, `AUD-014`)**: Zero-allocation fluid-structure DSP synthesizing Roshko-Strouhal blade/maul vortex whistles (`f = St(Re) * U / D` + Curle `U^6` dipole scaling) and Rossiter/Helmholtz howling through cracked doorways with `0` audio files.
+  - **Cross-Vendor Bit-Exact `Q16.16` Dual GPU/CPU Lockstep Field (`monorok_core::IsomorphicComputeField`, `shaders/isomorphic_q16_field.slang`, `DET-011`, `NET-006`)**: Zero-`float`, pure 32-bit two's-complement `Q16.16` (`q16_mul_exact32`) cellular smoke/fire/gas advection-diffusion-reaction matching bit-for-bit across RTX, Radeon, Apple Silicon, and multi-core CPUs.
+  - **Adversarial Co-Evolutionary Level & Stealth Architect (`monorok::AdversarialSceneCompiler`, `monorok-cli compile-encounter`, `AI-007`, `TOOL-007`)**: Parallel evolutionary `NavMesh` + sightline architect synthesizing `.mrks` encounters guaranteed to satisfy unspotted flanking stealth routes while punishing center-lane rushes.
+  - **Topology-Invariant Semantic Causal Save Algebra (`monorok_scene::HomomorphicSaveJournal`, `SER-004`)**: `< 8 KiB` `FNV-64`-sealed landmark-relative save journals surviving room relocation, `90°` wing rotations, node renumbering, and thickened furniture via local-frame re-projection + upward AABB depenetration.
 
 ### `v15.0` Highlights (`0.15.0` — 13 Industry-First Monorok Primitives)
 
