@@ -107,7 +107,7 @@ export function SearchModal({ open, onClose, onNavigate }: SearchModalProps) {
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search guides, APIs, 29 primitives, or 28 crates..."
+            placeholder="Search guides, APIs, 41 Primitives, or 28 crates..."
             className="w-full bg-transparent text-sm text-[var(--mrk-ink)] outline-none placeholder:text-[var(--mrk-muted)]"
           />
           <button

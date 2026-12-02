@@ -120,8 +120,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-# Engine v17.0 == crate version 0.17.0 (zero external crate dependencies)
-monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.17.0" }`,
+# Engine v18.0 == crate version 0.18.0 (zero external crate dependencies)
+monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.18.0" }`,
   },
 };
 
@@ -237,12 +237,12 @@ const CORE_PILLARS = [
   },
   {
     icon: Sparkles,
-    tag: 'v14.0–v17.0 · 29 First-Principles Advances',
-    title: '29 Industry-First Engine Primitives',
+    tag: 'v14.0–v18.0 · 41 First-Principles Advances',
+    title: '41 Industry-First Engine Primitives',
     body: 'From causal MultiverseEngine time-branching and PhysicalSubstance SI tensors to EntropySHARC thermal-shock fracture, Kirchhoff power-grid brownouts, 300 m GGX scope glints, and self-healing ACID ticks.',
     linkPage: 'primitives' as SitePageId,
     linkSub: undefined,
-    linkLabel: 'Browse all 29 Primitives',
+    linkLabel: 'Browse all 41 Primitives',
   },
   {
     icon: Zap,
@@ -279,7 +279,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                     color: 'var(--mrk-accent)',
                   }}
                 >
-                  Monorok v17.0 · Crates 0.17.0
+                  Monorok v18.0 · Crates 0.18.0
                 </span>
                 <span
                   className="mrk-pill border font-mono"
@@ -337,7 +337,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                   }}
                 >
                   <Sparkles className="h-4 w-4 text-[var(--mrk-gold)]" aria-hidden="true" />
-                  <span>Explore 29 Primitives</span>
+                  <span>Explore 41 Primitives</span>
                 </button>
 
                 <button
@@ -373,7 +373,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                 <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-5 pt-14 pb-4">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#E5E7EB]">
                     <span className="font-medium">
-                      Monorok v0.17.0 Live Capture — ReSTIR DI/GI · SHARC · SVGF · AgX
+                      Monorok v0.18.0 Live Capture — ReSTIR DI/GI · SHARC · SVGF · AgX
                     </span>
                     <a
                       href="https://github.com/OctoKeights/monorok-showcase-monolith"
@@ -426,7 +426,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
               },
               {
                 label: 'First-Principles Advances',
-                value: '29 Primitives',
+                value: '41 Primitives',
                 sub: 'Causal time, SI matter & wave RT',
               },
             ].map((m) => (
@@ -662,7 +662,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
             </div>
           </div>
 
-          {/* 4 STANDALONE SHOWCASE REPOSITORIES + 29 PRIMITIVE EXAMPLES */}
+          {/* 4 STANDALONE SHOWCASE REPOSITORIES + 41 Primitive Examples */}
           <div className="mt-12">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
               <div>
@@ -670,10 +670,10 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                   className="font-mono text-xs font-semibold uppercase tracking-wider"
                   style={{ color: 'var(--mrk-accent)' }}
                 >
-                  Reproducible Reference Projects · Monorok v0.17.0
+                  Reproducible Reference Projects · Monorok v0.18.0
                 </p>
                 <h3 className="mt-1 font-display text-2xl font-bold text-[var(--mrk-ink)]">
-                  4 standalone showcase repositories &amp; 29 walkable primitive examples.
+                  4 standalone showcase repositories &amp; 41 walkable primitive examples.
                 </h3>
                 <p className="mt-1 text-xs" style={{ color: 'var(--mrk-ink-secondary)' }}>
                   Every showcase and primitive example includes 360° Walk / Free-Fly exploration, live Weather, Art-Style &amp; Sun controls, 512×512 normal-mapped PBR textures, and 3D WASAPI spatial sound.
@@ -685,7 +685,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                 rel="noreferrer"
                 className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[var(--mrk-accent)] hover:underline"
               >
-                <span>OctoKeights/monorok-primitive-examples (29 targets)</span>
+                <span>OctoKeights/monorok-primitive-examples (41 targets)</span>
                 <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
             </div>

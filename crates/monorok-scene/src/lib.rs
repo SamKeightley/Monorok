@@ -4,15 +4,24 @@
 //! full 3D TRS (`position + rotation + scale`) breadth-first world-transform propagation.
 
 pub mod asset_store;
+pub mod geomorphic_erosion;
 pub mod homomorphic_save;
+pub mod metric_portals;
+pub mod phototropic_biome;
 pub mod precognitive_streamer;
 pub mod serialization;
 pub mod streaming;
 
+pub use geomorphic_erosion::{ErosionStepReport, GeomorphicErosionField};
 pub use homomorphic_save::{
     CausalSaveFact, HomomorphicRestoreReport, HomomorphicSaveJournal, SaveJournalError,
     MRKSAVE_MAGIC, MRKSAVE_VERSION,
 };
+pub use metric_portals::{
+    ConformalPortalLink, MetricPortalManifold, PortalAperture, PortalRaySegment,
+    PortalTraversalState,
+};
+pub use phototropic_biome::{BiomePatch, BiomeStepReport, PhototropicBiomeField};
 pub use precognitive_streamer::{
     PlayerIntentBranch, PrecognitivePrefetchPlan, PrecognitiveStreamer, PredictedSectorPrefetch,
     PredictedVsmPagePrefetch,

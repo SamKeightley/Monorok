@@ -24,6 +24,7 @@
 pub mod adversarial_architect;
 #[cfg(feature = "audio")]
 pub mod audio_bridge;
+pub mod contract_synthesizer;
 pub mod inverse_solver;
 pub mod live_overlay;
 pub mod multiverse;
@@ -82,22 +83,40 @@ pub use audio_bridge::{
     AudioClipBinding, AudioClipId, AudioHostQueue, LiveAudioBridge, LoopStreamCmd, OneShotAudioCmd,
     BUILTIN_AUDIO_CLIP_COUNT,
 };
+pub use contract_synthesizer::{
+    ContractSynthesisReport, PlayableVaultContract, PlaystyleArchetype,
+    SymplecticContractSynthesizer, VaultSolidBox,
+};
 #[cfg(feature = "physics")]
 pub use inverse_solver::InverseCausalSolution;
 pub use inverse_solver::{InverseSolverConfig, InverseTimelineSolver};
 pub use live_overlay::{LiveGizmoAxis, LiveGizmoMode, LiveInspectorOverlay};
 pub use monorok_2d as gfx2d;
+#[cfg(feature = "ai")]
+pub use monorok_ai::{
+    EpistemicRumor, ForensicCausalGraph, ForensicDeduction, ForensicTraceKind, ForensicTraceNode,
+    GossipChannelEdge, GossipLinkMedium, MemeticGossipNetwork,
+};
+#[cfg(feature = "audio")]
+pub use monorok_audio::{
+    AcousticReflectorSample, BiosonarMaterialClass, ChronoAcousticEchoTomography,
+    EchoTomographyReturn,
+};
 pub use monorok_core as core;
 pub use monorok_core::{
-    evaluate_tof_gated_radiance, q16_mul_exact32, ArtStyleMode, CapacitorBank, CausalWaveBus,
-    CausalWaveKind, ChemosensoryParamsQ16, ChemosensoryPlumeField, ChronoSurfaceHistory,
-    ConfocalNlosScanner, CoupledSubstanceState, DcSourceBranch, DiegeticSpectrumField,
-    DisplayTonemap, EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, ExposedTerminalPair,
-    GpuChemosensoryCellQ16, GpuEntropySharcCell, GpuFrameTimings, GpuIsomorphicQ16Cell,
-    IsomorphicComputeField, IsomorphicFieldParamsQ16, KirchhoffGridSolver, KirchhoffStepReport,
+    evaluate_tof_gated_radiance, paschen_breakdown_volts, q16_mul_exact32, ArtStyleMode,
+    CapacitorBank, CausalLightconeRelativity, CausalWaveBus, CausalWaveKind, ChemosensoryParamsQ16,
+    ChemosensoryPlumeField, ChronoSurfaceHistory, ConfocalNlosScanner, CoronaSignifier,
+    CoupledSubstanceState, DcSourceBranch, DiegeticSpectrumField, DisplayTonemap, ElectrodeMetal,
+    ElectrostaticNode, EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, ExposedTerminalPair,
+    GalvanicCorrosionCell, GalvanicStepReport, GpuChemosensoryCellQ16, GpuEntropySharcCell,
+    GpuFrameTimings, GpuIsomorphicQ16Cell, IsomorphicComputeField, IsomorphicFieldParamsQ16,
+    KirchhoffGridSolver, KirchhoffStepReport, PaschenArcEvent, PhaseCell, PhaseChangeContinuum,
+    PhaseSignifiers, PhaseState, PhotoelasticEvaluation, PhotoelasticStressOptics,
     PhysicalSubstance, QuenchInteractionResult, ResistiveBranch, RespiratoryExposure,
-    SpectrumPartitionSlab, ThermalMagneticBreaker, TofPulseGateConfig, WaveArrivalEvent,
-    WaveMedium, WaveReceiverSample, WeatherMode,
+    RetardedObservation, SpectrumPartitionSlab, StressOpticProfile, SubstancePhaseProfile,
+    ThermalMagneticBreaker, TofPulseGateConfig, TriboAffinity, TriboelectricChargeField,
+    WaveArrivalEvent, WaveMedium, WaveReceiverSample, WeatherMode, WorldlineEvent,
 };
 pub use monorok_ecs as ecs;
 pub use monorok_ecs::{
@@ -130,13 +149,16 @@ pub use monorok_scene as scene;
 #[cfg(feature = "animation")]
 pub use monorok_scene::RuntimeSkinnedRig;
 pub use monorok_scene::{
-    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, DirectGpuInstanceDesc,
-    EngineAssetStore, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
-    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, MeshLodStep,
-    OverlayLayerDesc, PlayerIntentBranch, PrecognitivePrefetchPlan, PrecognitiveStreamer,
-    PredictedSectorPrefetch, PredictedVsmPagePrefetch, RuntimeFoliageLayerDesc,
-    RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc, RuntimeTextureAsset,
-    RuntimeVfxEmitterDesc, SceneEnvironment, SurfaceInteractionStamp,
+    BiomePatch, BiomeStepReport, CompressedTextureAsset, CompressedTextureFormat,
+    CompressedTextureMip, ConformalPortalLink, DirectGpuInstanceDesc, EngineAssetStore,
+    ErosionStepReport, GeomorphicErosionField, GpuXrayParticleCollisionTables,
+    GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
+    GpuXrayParticleStaticTables, MeshLodStep, MetricPortalManifold, OverlayLayerDesc,
+    PhototropicBiomeField, PlayerIntentBranch, PortalAperture, PortalRaySegment,
+    PortalTraversalState, PrecognitivePrefetchPlan, PrecognitiveStreamer, PredictedSectorPrefetch,
+    PredictedVsmPagePrefetch, RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
+    RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
+    SurfaceInteractionStamp,
 };
 #[cfg(feature = "physics")]
 pub use multiverse::{
