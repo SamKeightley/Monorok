@@ -19,8 +19,8 @@ Monorok/
 ├── rust-toolchain.toml         # Pinned stable toolchain (rustfmt + clippy)
 ├── rustfmt.toml                # Canonical formatting rules
 ├── deny.toml                   # Permissive-only license & advisory policy (cargo-deny)
-├── SPEC.md                     # Numbered testable specification & measured budgets (v16.0)
-├── DESIGN.md                   # Architecture rationale, decisions & open questions (v16.0)
+├── SPEC.md                     # Numbered testable specification & measured budgets (v17.0)
+├── DESIGN.md                   # Architecture rationale, decisions & open questions (v17.0)
 ├── api/                        # engine.schema.toml (v2.0) + generated .d.luau, .cs & .wit bindings
 ├── docs/                       # Generated SCRIPT_API.md + Bevy/Unreal/Unity/Godot migration guides
 ├── shaders/                    # Slang shaders (AAAA RT/GI/Atrous-SVGF/Post, Modern Vis64 Raster, DXR, skinning, VFX, UI MSDF)
@@ -62,13 +62,25 @@ Any Rust game (immersive-sim FPS, planetary open-world RPG, 6-DOF spaceflight si
 
 ```toml
 [dependencies]
-# Pin to a release tag for reproducible builds (crate version `0.16.0` == engine `v16.0`)
-monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.16.0" }
+# Pin to a release tag for reproducible builds (crate version `0.17.0` == engine `v17.0`)
+monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.17.0" }
 # Optional: include the embeddable 3D level/map editor (`monorok::studio`)
-# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.16.0", features = ["studio"] }
+# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.17.0", features = ["studio"] }
 ```
 
-Crate versions follow the engine release (`v16.0` -> `0.16.0`); while pre-`1.0`, each minor bump may contain breaking API changes. Update with `cargo update -p monorok` after changing the `tag`.
+Crate versions follow the engine release (`v17.0` -> `0.17.0`); while pre-`1.0`, each minor bump may contain breaking API changes. Update with `cargo update -p monorok` after changing the `tag`.
+
+### `v17.0` Highlights (`0.17.0` — 29 Industry-First Monorok Primitives)
+
+- **8 Horizon-4 `v17.0` Industry-First Monorok Primitives (`PHY-014`..`PHY-016`, `AUD-015`, `AI-008`..`AI-010`, `REN-H15`..`REN-H16`, `REN-M11`, `AST-010`, `RES-003`)**:
+  - **Progressive Structural Load-Path & Collapse Graph (`monorok_physics::StructuralEquilibriumGraph`, `PHY-014`)**: Zero-idle-jitter static architecture (`inv_mass = 0.0`) coupled live to `PhysicalSubstance` + `EntropySharcGrid` homologous softening & Eurocode-3 fire-imperfection Euler buckling (`P_crit(T)`), emitting pre-collapse Kirchhoff groan warnings and cascading overloaded/floating spans into live 6-DOF rigid bodies.
+  - **Solid-Borne Seismic & Impedance-Matched Vibration Network (`monorok_audio::LithicWaveNetwork`, `AUD-015`, `AI-008`)**: Compressional P-wave propagation across solid structures (`5,110 m/s` steel, `3,650 m/s` concrete) with exact `T = 4 Z_1 Z_2 / (Z_1 + Z_2)^2` junction impedance reflection (`FRESH_SNOW` decoupling mats vs welded hulls) and 3-sensor TDOA footstep triangulation behind sealed bulkheads.
+  - **Retinal Contrast, Motion-Energy & Specular Scope-Glint Cortex (`monorok_ai::PerceptualSalienceCortex`, `AI-009`, `REN-H15`)**: Psychophysical Weber-Fechner target-vs-background BSDF contrast, foveal parvocellular acuity vs peripheral magnocellular motion sensitivity, and Cook-Torrance GGX `> 50,000 nit` Ricco point-source solar sniper-scope glints at `300 m`.
+  - **Diegetic Kirchhoff Power-Grid, Short-Circuit & Electro-Thermal Solver (`monorok_core::KirchhoffGridSolver`, `PHY-015`)**: Zero-steady-state-allocation nodal conductance (`G * v = i`) electrical grid with Drude/Wiedemann-Franz `PhysicalSubstance` conductivity (oak insulator vs steel crowbar short), voltage-sag brownouts, Backward-Euler supercapacitors, $I^2 R$ Joule heating in `EntropySharcGrid`, arc plasma `GpuVfxEmitterCmd`s, and $I^2 t$ thermal-magnetic breakers.
+  - **Metallurgical Biography & Iridescent Temper-Scar Tensor (`monorok_core::ChronoSurfaceHistory`, `RuntimeMaterialDesc::from_aged_substance`, `REN-H16`)**: `16 B` `#[repr(C, align(16))]` persistent surface biography driving irreversible Airy iron-oxide thin-film interference (`500 K` golden straw -> `545 K` violet -> `590 K` gunmetal temper blue -> `> 900 K` `Fe3O4` mill scale), timber char, rust patina, and Archard abrasive polishing.
+  - **Buoyant Chemosensory Plume, Upwind Scent & `O2` Depletion Field (`monorok_core::ChemosensoryPlumeField`, `shaders/chemosensory_plume.slang`, `AI-010`, `PHY-016`)**: Stratified 3-layer `Q16.16` integer-lockstep floor heavy toxin, mid-height upwind/downwind olfactory scent plume, ceiling hot smoke, and sealed-vault `O2` stoichiometry that self-extinguishes fires below the limiting oxygen index.
+  - **Pre-Cognitive Speculative Intent Asset & `VSM` Streamer (`monorok_scene::PrecognitiveStreamer`, `AST-010`, `REN-M11`)**: Parallel `JobPool` 6-branch player-intent rollout (`ContinueForward`, `SnapLeft90`, `SnapRight90`, `BreachLeft45`, `BreachRight45`, `AboutFace180`) prefetching `90°` T-junction wing `SectorCoord`s and `VSM` clipmap shadow pages `1.6 s` *before* corner turns.
+  - **Self-Healing ACID Tick Micro-Transactions (`monorok::TransactionalTickSandbox`, `RES-003`)**: Wraps simulation ticks in `(WorldSnapshot, PhysicsSnapshot)` micro-transactions that catch `NaN`/`Inf` poison, runaway velocity blowups, or script/mod errors, atomically roll back `T -> T - 1`, quarantine the offending `FaultDomainId`, seal a `< 128 KiB` `.mrkflight` capsule, and re-commit frame `T` inline with `0` dropped frames.
 
 ### `v16.0` Highlights (`0.16.0` — 21 Industry-First Monorok Primitives)
 
