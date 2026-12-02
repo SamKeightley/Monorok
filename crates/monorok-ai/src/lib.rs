@@ -6,7 +6,9 @@
 pub mod acoustic;
 pub mod behavior;
 pub mod crowd;
+pub mod forensic_graph;
 pub mod foresight;
+pub mod memetic_gossip;
 pub mod navmesh;
 pub mod rts_grid;
 pub mod salience_cortex;
@@ -19,7 +21,13 @@ pub use behavior::{
     UtilityConsideration,
 };
 pub use crowd::{CrowdAgent, CrowdSimulator};
+pub use forensic_graph::{
+    ForensicCausalGraph, ForensicDeduction, ForensicTraceKind, ForensicTraceNode,
+};
 pub use foresight::{BallisticBankShotSolution, EvasiveDodgeSolution, ForesightTacticalPlanner};
+pub use memetic_gossip::{
+    EpistemicRumor, GossipChannelEdge, GossipLinkMedium, MemeticGossipNetwork,
+};
 pub use navmesh::{
     NavMesh, NavMeshBuildConfig, NavPath, NavPathScratch, NavPoly, NavWaypoint, OffMeshLink,
 };

@@ -140,11 +140,11 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-# Engine release v17.0 corresponds to crate version 0.17.0
-monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.17.0" }
+# Engine release v18.0 corresponds to crate version 0.18.0
+monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.18.0" }
 
 # Optional: include the embeddable 3D Studio editor
-# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.17.0", features = ["studio"] }`,
+# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.18.0", features = ["studio"] }`,
         },
       },
       {
@@ -191,9 +191,9 @@ cargo run --release -p monorok-examples --example collision_physics_3d`,
       },
       {
         id: 'standalone-showcases-and-examples',
-        heading: 'Standalone Showcase Scenes & 29 Primitive Examples',
+        heading: 'Standalone Showcase Scenes & 41 Primitive Examples',
         paragraphs: [
-          'In addition to the 14 built-in 2D/3D examples inside examples/, five dedicated standalone repositories demonstrate full hardware ray-traced scenes and every Industry-First Primitive on Monorok v0.17.0:',
+          'In addition to the 14 built-in 2D/3D examples inside examples/, five dedicated standalone repositories demonstrate full hardware ray-traced scenes and every Industry-First Primitive on Monorok v0.18.0:',
         ],
         table: {
           headers: ['Repository', 'Targets', 'Focus'],
@@ -202,7 +202,7 @@ cargo run --release -p monorok-examples --example collision_physics_3d`,
             ['OctoKeights/monorok-showcase-cathedral', '1 binary', 'Vaulted stone cathedral nave, stained-glass sunbeams, multi-bounce GI & wet speculars'],
             ['OctoKeights/monorok-showcase-canyon', '1 binary', 'Procedural ridge-valley gorge, auto-LOD hex basalt columns, wind foliage & 4-cascade VSM'],
             ['OctoKeights/monorok-showcase-foundry', '1 binary', 'ChronoSurfaceHistory temper-oxide steel billets, 1,340 K EntropySHARC crucible & GPU sparks'],
-            ['OctoKeights/monorok-primitive-examples', '29 examples', 'Runnable 3D + HUD & --headless demos for Primitives #01 through #29 (prim_01..prim_29)'],
+            ['OctoKeights/monorok-primitive-examples', '41 examples', 'Walkable 3D Kishōtenketsu labs & --headless demos for Primitives #01 through #41 (prim_01..prim_41)'],
           ],
         },
       },

@@ -13,7 +13,7 @@ export interface MonorokPrimitive {
   rustSymbol: string;
   crateName: string;
   specIds: string;
-  releaseWave: 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0';
+  releaseWave: 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0' | 'v18.0';
   domain: PrimitiveDomainId;
   summary: string;
   whyItMatters: string;
@@ -625,5 +625,234 @@ let events = PrecognitiveStreamer::prefetch_into_world_streamer(&plan, &mut stre
     exampleCode: `let bytes = journal.encode_mrksave();
 let restored = HomomorphicSaveJournal::decode_mrksave(&bytes)?
     .apply_to_patched_scene(&patched_scene, &surface_aabbs);`,
+  },
+
+  // === Horizon 5 (v18.0): Phase Change, SIM(3) Portals, Relativity, Forensics, Erosion & Balance Proofs (12) ===
+  {
+    id: 'phase-change-continuum',
+    number: 30,
+    title: 'Coupled Stefan Solid–Liquid–Gas Phase-Transition Continuum',
+    rustSymbol: 'monorok_core::PhaseChangeContinuum',
+    crateName: 'monorok-core',
+    specIds: 'PHY-017',
+    releaseWave: 'v18.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Solves enthalpy-porosity phase transitions (H = c_p T + f_L L_f + f_V L_v) so water freezes into load-bearing clearcoat ice, molten slag slumps and recrystallizes into solid collision cells, and boiled steam builds IdealGas chamber overpressure.',
+    whyItMatters:
+      'Replaces scripted ice/lava swaps with continuous thermodynamic alchemy where players freeze bridges, melt locks, and pop sealed hatches via steam pressure.',
+    mechanism:
+      'Sparse world-cell Stefan enthalpy inversion + viscous neighbor slumping + IdealGas (dP = nRT/V) overpressure + optical/acoustic Dual-Signifiers.',
+    exampleCode: `field.inject_heat_joules([0, 1, 0], 520_000.0);
+let solid_cells = field.step_flow_and_recrystallize(250.0, 45.0, dt);
+let steam_pa = field.evaluate_sealed_vapor_overpressure_pa(4.0);`,
+  },
+  {
+    id: 'galvanic-corrosion-cell',
+    number: 31,
+    title: 'Galvanic Electro-Chemical Corrosion & Sacrificial Anode Cell',
+    rustSymbol: 'monorok_core::GalvanicCorrosionCell',
+    crateName: 'monorok-core',
+    specIds: 'PHY-018',
+    releaseWave: 'v18.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Couples standard electrode potentials (E°), seawater/rain conductivity, Faraday mass loss, sacrificial zinc cathodic protection, patina growth, and > 1.23 V submerged wire H2 electrolysis.',
+    whyItMatters:
+      'Makes marine maintenance, rust sabotage, sacrificial zinc anodes, and electrolyzed hydrogen gas pockets emerge naturally from electrochemistry.',
+    mechanism:
+      'Butler-Volmer / Faraday mass loss (dm = I dt M / zF) degrading structural yield strength (sigma_y) unless protected by a lower-potential sacrificial anode.',
+    exampleCode: `let mut joint = GalvanicCorrosionCell::new_bimetallic_joint(
+    ElectrodeMetal::CARBON_STEEL, ElectrodeMetal::COPPER, 0.012, 0.08,
+);
+joint.attach_sacrificial_anode(ElectrodeMetal::ZINC_ANODE, 0.05);
+let rep = joint.step_electrochemistry(4.8, 24.0, 1800.0, dt);`,
+  },
+  {
+    id: 'triboelectric-charge-field',
+    number: 32,
+    title: 'Triboelectric Static-Charge & Paschen Spark Breakdown Field',
+    rustSymbol: 'monorok_core::TriboelectricChargeField',
+    crateName: 'monorok-core',
+    specIds: 'PHY-019',
+    releaseWave: 'v18.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Accumulates frictional static charge from windblown volcanic ash or storm sails, emits pre-breakdown corona glow & crackle Dual-Signifiers, and fires 3D lightning arcs governed by Paschen’s Law V_b(p, d).',
+    whyItMatters:
+      'Unlocks diegetic storm-harvesting airships, high-altitude electrostatic hazards, and copper grounding puzzles without scripted lightning triggers.',
+    mechanism:
+      'Work-function affinity charge flux + Townsend/Paschen pressure-gap breakdown threshold + capacitive energy discharge.',
+    exampleCode: `field.apply_frictional_flux(sail_id, TriboAffinity::VOLCANIC_ASH, 120.0, 30.0, dt);
+let (corona_warnings, paschen_arcs) = field.step_breakdown(dt);`,
+  },
+  {
+    id: 'metric-portal-manifold',
+    number: 33,
+    title: 'Non-Euclidean SIM(3) Conformal Scale-Portal Manifold',
+    rustSymbol: 'monorok_scene::MetricPortalManifold',
+    crateName: 'monorok-scene',
+    specIds: 'PHY-020 · REN-H17',
+    releaseWave: 'v18.0',
+    domain: 'optics_and_waves',
+    summary:
+      'Encodes portal pairs as conformal similarity Jacobians (x’ = s R x + t) unifying multi-hop ray continuation, rigid-body crossings with m’ = s³ m mass scaling, and modal audio pitch shifting.',
+    whyItMatters:
+      'Eliminates raster stencil hacks—allowing rays, waves, AI sightlines, and scale-changing rigid bodies to cross non-Euclidean doorways seamlessly.',
+    mechanism:
+      'Oriented aperture intersection + SIM(3) kinematic/dimensional mapping (radius * s, mass * s³, modal_pitch / s).',
+    exampleCode: `let link = manifold.add_portal_link(ap_a, ap_b, 2.0);
+let out = manifold.map_traversal(link, true, incoming_body_state).unwrap();
+let ray = manifold.trace_ray_continuation(eye, dir, 50.0, 4);`,
+  },
+  {
+    id: 'causal-lightcone-relativity',
+    number: 34,
+    title: 'Configurable Finite-c Retarded Lightcone & Doppler Relativity',
+    rustSymbol: 'monorok_core::CausalLightconeRelativity',
+    crateName: 'monorok-core',
+    specIds: 'DET-012 · REN-H18',
+    releaseWave: 'v18.0',
+    domain: 'time_and_resilience',
+    summary:
+      'Intersects observer past lightcones against recorded entity worldlines at a configurable speed of causality c_eff, computing retarded positions, Lorentz clock dilation, headlight aberration, and Doppler RGB shifts.',
+    whyItMatters:
+      'Powers both slow-light relativistic puzzle arenas (c_eff = 20 m/s) and light-second orbital tactics where sensors see targets where they were.',
+    mechanism:
+      '24-step monotone bisection on ||x(t_ret) - x_obs|| = c_eff (t_obs - t_ret) + Lorentz factor gamma + relativistic Doppler D.',
+    exampleCode: `let rel = CausalLightconeRelativity::new(20.0);
+rel.push_worldline_sample(&mut history, t, pos, vel);
+let obs = rel.evaluate_past_lightcone(&history, t_now, eye_pos, eye_vel);`,
+  },
+  {
+    id: 'forensic-causal-graph',
+    number: 35,
+    title: 'Unscripted Physical Crime-Scene & Trace-Evidence Graph',
+    rustSymbol: 'monorok_ai::ForensicCausalGraph',
+    crateName: 'monorok-ai',
+    specIds: 'AI-011',
+    releaseWave: 'v18.0',
+    domain: 'ai_and_perception',
+    summary:
+      'Inverts Newton cooling curves, volatile substance contact scuffs, cryo-brittle fractures, and plasma temper-oxide cuts to reconstruct exact chronological crime timelines for AI investigators and player visors.',
+    whyItMatters:
+      'Lets detective mysteries and stealth sandboxes emerge from real physical laws rather than pre-authored glowing clue markers.',
+    mechanism:
+      'Analytical cooling/half-life age inversion (dt = -ln((T - T_env)/dT_0) / k) + actor-hash causal predecessor linking.',
+    exampleCode: `graph.record_trace(pos, actor_sig, ForensicTraceKind::ThermalResidual {
+    measured_kelvin: 336.9, initial_delta_kelvin: 80.0, cooling_rate_s_inv: 0.02,
+});
+let timeline = graph.reconstruct_timeline(now_s, 293.0);`,
+  },
+  {
+    id: 'memetic-gossip-network',
+    number: 36,
+    title: 'Non-Telepathic Epistemic Rumor, Radio & Deception Network',
+    rustSymbol: 'monorok_ai::MemeticGossipNetwork',
+    crateName: 'monorok-ai',
+    specIds: 'AI-012',
+    releaseWave: 'v18.0',
+    domain: 'ai_and_perception',
+    summary:
+      'Propagates NPC beliefs strictly across unsealed voice earshot and >= 3 dB SNR UHF radios, inflating positional uncertainty with each hearsay hop and allowing players to inject spoofed radio decoys.',
+    whyItMatters:
+      'Replaces telepathic global alert flags with physically jam-able, door-sealable, and spoof-able squad intelligence.',
+    mechanism:
+      'Per-agent epistemic tables + Faraday/door link gating + quadrature uncertainty inflation + spoofed claim injection.',
+    exampleCode: `net.observe_firsthand(scout_id, player_id, spotted_pos, now_s);
+net.step_gossip_round();
+net.inject_spoofed_radio_decoy(player_id, decoy_helipad, now_s + 5.0, &uhf_links);`,
+  },
+  {
+    id: 'geomorphic-erosion-field',
+    number: 37,
+    title: 'Live Hydraulic Stream-Power Erosion & Talus Repose Field',
+    rustSymbol: 'monorok_scene::GeomorphicErosionField',
+    crateName: 'monorok-scene',
+    specIds: 'PHY-021 · REN-M12',
+    releaseWave: 'v18.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Evolves heightfields dynamically under live storm rainfall—scouring gullies into soft silt while sparing hard basalt spires, depositing alluvial fans in basins, and slumping steep scree to its angle of repose.',
+    whyItMatters:
+      'Turns terrain into a living hydraulic machine for terraforming builders, flood-control puzzles, and blast-induced landslides.',
+    mechanism:
+      'Steepest-descent stream-power transport capacity weighted by lithology hardness + angle-of-repose talus relaxation.',
+    exampleCode: `erosion.set_hardness_disc(10, 8, 2, 0.97); // Resistant basalt cap
+let rep = erosion.step_storm_erosion(0.18, dt);`,
+  },
+  {
+    id: 'phototropic-biome-field',
+    number: 38,
+    title: 'SHARC-Lit Flora Growth, Shade Dieback & Rothermel Wildfire',
+    rustSymbol: 'monorok_scene::PhototropicBiomeField',
+    crateName: 'monorok-scene',
+    specIds: 'REN-H19 · AI-013',
+    releaseWave: 'v18.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Couples solar PAR irradiance, architectural roof shadow, soil moisture, oxygen fraction, and wind-aligned Rothermel wildfire spread with post-fire mineral-ash pioneer regrowth.',
+    whyItMatters:
+      'Makes ecosystems react authentically to player-built roofs, irrigation canals, windward sparks, and vault oxygen starvation.',
+    mechanism:
+      'PAR photosynthesis vs shade moss succession + wind-vector neighbor ignition + ash fertility recycling.',
+    exampleCode: `biome.set_roof_shade_rect(0, 0, 2, 9, 0.05);
+biome.ignite_patch(4, 5);
+let rep = biome.step_ecology(rainfall, wind_xz, oxygen_frac, dt);`,
+  },
+  {
+    id: 'photoelastic-stress-optics',
+    number: 39,
+    title: 'Brewster Photoelastic Stress Fringes & Voight Creak Forewarning',
+    rustSymbol: 'monorok_core::PhotoelasticStressOptics',
+    crateName: 'monorok-core',
+    specIds: 'REN-H20 · AUD-016',
+    releaseWave: 'v18.0',
+    domain: 'optics_and_waves',
+    summary:
+      'Maps principal structural stress into Michel-Lévy RGB rainbow birefringence fringes on glass/ice/viewports paired with Kaiser-memory Voight-law accelerating micro-fracture creaks prior to rupture.',
+    whyItMatters:
+      'Exemplifies Monorok’s Dual-Signifier Law—players see rainbow stress halos and hear accelerating groans seconds before a bridge or submarine viewport snaps, with zero HUD health bars.',
+    mechanism:
+      'Spectral sin²(pi C dSigma d / lambda) retardation + Kaiser historical peak memory + hyperbolic Voight creak rate.',
+    exampleCode: `let mut glass = PhotoelasticStressOptics::new(StressOpticProfile::TEMPERED_GLASS_SPAN);
+let eval = glass.evaluate_stress(114.0); // Rainbow RGB + rapid Voight creaks!`,
+  },
+  {
+    id: 'chrono-acoustic-echo-tomography',
+    number: 40,
+    title: 'Time-of-Flight Acoustic-Impedance Biosonar Tomography',
+    rustSymbol: 'monorok_audio::ChronoAcousticEchoTomography',
+    crateName: 'monorok-audio',
+    specIds: 'AUD-017 · AI-014',
+    releaseWave: 'v18.0',
+    domain: 'acoustics_and_seismology',
+    summary:
+      'Evaluates spherical wavefront echolocation returns classified by PhysicalSubstance specific acoustic impedance Z = rho * c_L, distinguishing snow, timber, water, basalt, and steel in 0-lux darkness.',
+    whyItMatters:
+      'Powers playable pitch-black biosonar exploration and non-cheating blind subterranean predators that can be fooled by acoustic absorbers.',
+    mechanism:
+      'Rayl impedance reflection ((Z2 - Z_air)/(Z2 + Z_air)) + porosity attenuation + round-trip 2d/c time-of-flight sorting.',
+    exampleCode: `let echoes = ChronoAcousticEchoTomography::default()
+    .pulse_scan(player_pos, 1.0, &room_reflectors);`,
+  },
+  {
+    id: 'symplectic-contract-synthesizer',
+    number: 41,
+    title: 'Multi-Archetype Game-Balance & Sequence-Break Exploit Prover',
+    rustSymbol: 'monorok::SymplecticContractSynthesizer',
+    crateName: 'monorok',
+    specIds: 'DET-013 · TOOL-008',
+    releaseWave: 'v18.0',
+    domain: 'time_and_resilience',
+    summary:
+      'Unleashes parallel JobPool rollouts of MethodicalRaider, SpeedrunnerSequenceBreaker, and StealthCrouchGhost archetypes to certify fair solvability while catching unintended ledge-skips with 3D trajectory witnesses.',
+    whyItMatters:
+      'Gives level designers and UGC vault builders instant automated QA—highlighting exact speedrun skips in seconds before shipping.',
+    mechanism:
+      'Deterministic parallel multi-persona kinematic rollouts against PlayableVaultContract time & hazard bounds.',
+    exampleCode: `let report = SymplecticContractSynthesizer::default()
+    .verify_vault_contract(&vault_contract, &job_pool);
+assert!(report.fair_solvable && !report.sequence_break_detected);`,
   },
 ];

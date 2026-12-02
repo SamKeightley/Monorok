@@ -155,7 +155,7 @@ export function ComparePage({ onNavigate }: ComparePageProps) {
                 }}
               >
                 <th className="py-3.5 px-4 font-semibold">Capability / Metric</th>
-                <th className="py-3.5 px-4 font-bold text-[var(--mrk-accent)]">Monorok v17.0</th>
+                <th className="py-3.5 px-4 font-bold text-[var(--mrk-accent)]">Monorok v18.0</th>
                 <th className="py-3.5 px-4 font-semibold">Unreal 5</th>
                 <th className="py-3.5 px-4 font-semibold">Unity 6</th>
                 <th className="py-3.5 px-4 font-semibold">Godot 4</th>

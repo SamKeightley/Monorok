@@ -7,12 +7,17 @@
 //! 4-mode resonant modal impact synthesis, multi-bus submixing, and true-peak limiting.
 
 pub mod aeroacoustic;
+pub mod echo_tomography;
 pub mod lithic_seismic;
 pub mod propagation;
 pub mod spatial_graph;
 pub mod voices;
 
 pub use aeroacoustic::{AeroAcousticSynth, AeroApertureProfile, AeroEdgeProfile, AeroToneAnalysis};
+pub use echo_tomography::{
+    AcousticReflectorSample, BiosonarMaterialClass, ChronoAcousticEchoTomography,
+    EchoTomographyReturn, AIR_ACOUSTIC_IMPEDANCE_RAYLS,
+};
 pub use lithic_seismic::{LithicWaveNetwork, SeismicArrival, SolidWaveNode};
 pub use propagation::{
     extract_portals_from_wall_aabbs, AcousticMaterial, AcousticPortal, AcousticPortalGraph,

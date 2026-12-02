@@ -15,7 +15,7 @@ interface PrimitivesPageProps {
 
 export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
   const [domainFilter, setDomainFilter] = useState<'all' | PrimitiveDomainId>('all');
-  const [waveFilter, setWaveFilter] = useState<'all' | 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0'>('all');
+  const [waveFilter, setWaveFilter] = useState<'all' | 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0' | 'v18.0'>('all');
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string>(
     initialPrimitiveId || 'structural-equilibrium-graph',
@@ -60,7 +60,7 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
             }}
           >
             <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-            29 First-Principles Engine Primitives · v14.0 – v17.0
+            41 First-Principles Engine Primitives · v14.0 – v18.0
           </span>
           <h1 className="mt-4 font-display text-3xl font-bold tracking-tight text-[var(--mrk-ink)] sm:text-5xl">
             Capabilities made possible by unified determinism &amp; SI physics.
@@ -73,7 +73,7 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
             <code className="font-mono text-xs">TLAS</code>,{' '}
             <code className="font-mono text-xs">SHARC</code> world-space grids, and real-units{' '}
             <code className="font-mono text-xs">PhysicalSubstance</code> tensors in one clean
-            codebase, subsystems compose naturally—unlocking 29 first-class engine primitives with
+            codebase, subsystems compose naturally—unlocking 41 first-class engine primitives with
             zero external middleware. Every primitive includes a standalone runnable Safe Rust
             example in{' '}
             <a
@@ -105,7 +105,7 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
                     : 'var(--mrk-ink-secondary)',
               }}
             >
-              All Domains (29)
+              All Domains (41)
             </button>
             {(Object.keys(PRIMITIVE_DOMAINS) as PrimitiveDomainId[]).map((dom) => {
               const isSelected = domainFilter === dom;
@@ -132,7 +132,7 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
               aria-label="Filter by release wave"
               value={waveFilter}
               onChange={(e) =>
-                setWaveFilter(e.target.value as 'all' | 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0')
+                setWaveFilter(e.target.value as 'all' | 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0' | 'v18.0')
               }
               className="rounded-md border px-3 py-1.5 font-mono text-xs"
               style={{
@@ -141,7 +141,8 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
                 color: 'var(--mrk-ink)',
               }}
             >
-              <option value="all">All Waves (v14–v17)</option>
+              <option value="all">All Waves (v14–v18)</option>
+              <option value="v18.0">v18.0 (Horizon 5 · 12)</option>
               <option value="v17.0">v17.0 (Horizon 4 · 8)</option>
               <option value="v16.0">v16.0 (Horizon 3 · 8)</option>
               <option value="v15.0">v15.0 (Horizon 2 · 8)</option>
