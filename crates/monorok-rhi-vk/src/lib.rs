@@ -518,6 +518,39 @@ impl Vulkan13Device {
         )
     }
 
+    /// Evaluates Photometric Gameplay Luminance, Multi-Bounce Acoustic Impulse Responses (`RT60`,
+    /// direct line-of-sight, Early Reflection Direction), and Active Radar Range-Returns in a single
+    /// hardware RT-Core `VK_KHR_ray_query` pass (`shaders/wave_field_probes.slang`, `REN-H10`, `AUD-011`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if hardware ray tracing is unavailable or geometry/probe inputs are empty.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub fn evaluate_hardware_wave_field_probes(
+        &mut self,
+        wave_spirv: &[u8],
+        meshes: &[GpuRtMeshAsset],
+        instances: &[GpuRtMeshInstance],
+        queries: &[monorok_core::GpuWaveProbeQuery],
+    ) -> Result<Vec<monorok_core::GpuWaveProbeResult>, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "EvaluateWaveFieldProbes",
+            HardwareQueue::AsyncCompute,
+        );
+        let mut guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        guard.evaluate_wave_field_probes(
+            wave_spirv,
+            meshes,
+            instances,
+            queries,
+            self.timeline_semaphore,
+        )
+    }
+
     /// Returns the currently attached `VkSwapchainKHR` pixel extent `(width, height)`, if any.
     #[must_use]
     pub fn swapchain_extent(&self) -> Option<(u32, u32)> {
@@ -2900,6 +2933,98 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(dfv_rgba.len(), 64 * 36 * 4);
+
+                // Validate Single-`TLAS` Unified Wave-Physics Field (`shaders/wave_field_probes.slang`)
+                // on live RT Cores: enclosed stone vault vs open sunlit sky!
+                if gpu.capabilities().hardware_ray_tracing {
+                    let wave_path = shaders_dir.join("wave_field_probes.slang");
+                    let wave_spv = compiler
+                        .compile_file(
+                            &wave_path,
+                            Some(&shaders_dir),
+                            "csEvaluateWaveFieldProbes",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::Spirv1_5,
+                        )
+                        .unwrap();
+                    let rt_box = GpuRtMeshAsset {
+                        positions: vec![
+                            [-0.5, -0.5, -0.5],
+                            [0.5, -0.5, -0.5],
+                            [0.5, 0.5, -0.5],
+                            [-0.5, 0.5, -0.5],
+                            [-0.5, -0.5, 0.5],
+                            [0.5, -0.5, 0.5],
+                            [0.5, 0.5, 0.5],
+                            [-0.5, 0.5, 0.5],
+                        ],
+                        normals: vec![[0.0, 1.0, 0.0]; 8],
+                        uvs: vec![[0.0, 0.0]; 8],
+                        indices: vec![
+                            0, 1, 2, 0, 2, 3, // -Z
+                            4, 6, 5, 4, 7, 6, // +Z
+                            0, 3, 7, 0, 7, 4, // -X
+                            1, 5, 6, 1, 6, 2, // +X
+                            3, 2, 6, 3, 6, 7, // +Y
+                            0, 4, 5, 0, 5, 1, // -Y
+                        ],
+                    };
+                    // Sealed `8m x 8m x 8m` stone vault centered at `(0, 0, 0)`, plus an outdoor probe at `(0, 20, 0)`!
+                    let vault_inst = GpuRtMeshInstance::stationary(
+                        0,
+                        0,
+                        1,
+                        [
+                            [8.0, 0.0, 0.0, 0.0],
+                            [0.0, 8.0, 0.0, 0.0],
+                            [0.0, 0.0, 8.0, 0.0],
+                        ],
+                    );
+                    let to_sun = monorok_core::Vec3::new(0.2, 0.9, 0.2);
+                    let queries = [
+                        // Probe 0: Inside the sealed stone vault (`sun occluded`, `sky occluded`, long `RT60`, radar wall at `4.0 m`!)
+                        monorok_core::GpuWaveProbeQuery::unified(
+                            monorok_core::Vec3::ZERO,
+                            monorok_core::Vec3::new(0.0, 0.0, -1.0),
+                            10.0,
+                            to_sun,
+                            90_000.0,
+                            15_000.0,
+                            0.08,
+                            0.5,
+                            40.0,
+                        ),
+                        // Probe 1: High above vault in open sunlit sky (`sun visible`, `sky open`, anechoic `RT60`!)
+                        monorok_core::GpuWaveProbeQuery::unified(
+                            monorok_core::Vec3::new(0.0, 20.0, 0.0),
+                            monorok_core::Vec3::new(0.0, 0.0, -1.0),
+                            10.0,
+                            to_sun,
+                            90_000.0,
+                            15_000.0,
+                            0.08,
+                            0.5,
+                            40.0,
+                        ),
+                    ];
+                    let wave_res = gpu
+                        .evaluate_hardware_wave_field_probes(
+                            &wave_spv.bytecode,
+                            &[rt_box],
+                            &[vault_inst],
+                            &queries,
+                        )
+                        .unwrap();
+                    assert_eq!(wave_res.len(), 2);
+                    let inside = wave_res[0];
+                    let outdoor = wave_res[1];
+                    assert!(inside.photometric[1] < 0.01); // Direct sun 100% blocked inside stone vault!
+                    assert!(outdoor.photometric[1] > 0.99); // Direct sun visible outdoors!
+                    assert!(outdoor.total_lux() > 60_000.0);
+                    assert!(inside.total_lux() < 1.0);
+                    assert!(inside.estimated_rt60_sec() > outdoor.estimated_rt60_sec() * 3.0);
+                    assert!((inside.radar_nearest_distance_m() - 4.0).abs() < 0.25);
+                }
             }
         }
     }

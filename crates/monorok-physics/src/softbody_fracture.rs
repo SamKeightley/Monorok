@@ -903,6 +903,39 @@ impl PhysicsWorld {
         spawned
     }
 
+    /// Evaluates Griffith fracture toughness on `target_body` using `substance`: if
+    /// `impact_world_impulse.length()` exceeds `substance.critical_fracture_impulse_ns(cross_section)`,
+    /// shatters `target_body` into 3D Voronoï convex shards; otherwise applies an elastic/plastic
+    /// rigid-body impulse without fracturing (`PHY-009`, `PHY-010`).
+    pub fn fracture_body_if_exceeds_substance(
+        &mut self,
+        target_body: BodyHandle,
+        substance: &monorok_core::PhysicalSubstance,
+        impact_world_point: Vec3,
+        impact_world_impulse: Vec3,
+        shard_count: usize,
+        seed: u64,
+    ) -> Vec<BodyHandle> {
+        let Some(he) = self.body(target_body).map(|b| b.shape.half_extents()) else {
+            return Vec::new();
+        };
+        // Minimum principal cross-sectional area (`4 * min_pair(hx, hy, hz)`):
+        let areas = [4.0 * he.x * he.y, 4.0 * he.y * he.z, 4.0 * he.x * he.z];
+        let min_area = areas[0].min(areas[1]).min(areas[2]).max(1e-4);
+        if impact_world_impulse.length() >= substance.critical_fracture_impulse_ns(min_area) {
+            self.fracture_body_voronoi(
+                target_body,
+                impact_world_point,
+                impact_world_impulse,
+                shard_count,
+                seed,
+            )
+        } else {
+            self.apply_impulse_at_point(target_body, impact_world_impulse, impact_world_point);
+            Vec::new()
+        }
+    }
+
     /// Evaluates two-way coupling between a [`RopeChain`] anchored at `anchor_offset_local` on `body`
     /// by pinning the rope tail to the rigid body's world attachment point and applying the rope's
     /// reaction tension impulse back onto `body` (`PHY-008`).

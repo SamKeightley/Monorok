@@ -169,6 +169,31 @@ pub struct DynamicRoomAcoustics {
     pub enclosure_factor: f32,
 }
 
+impl DynamicRoomAcoustics {
+    /// Converts a GPU RT-Core or CPU [`monorok_core::GpuWaveProbeResult`] multi-bounce wave-physics
+    /// probe directly into [`DynamicRoomAcoustics`] reverb & slapback parameters (`AUD-011`).
+    #[must_use]
+    pub fn from_wave_probe_result(res: &monorok_core::GpuWaveProbeResult) -> Self {
+        let rt60 = res.acoustics[1].clamp(0.08, 6.5);
+        let early_ratio = res.acoustics[2].clamp(0.0, 1.0);
+        let mfp = res.acoustics[3].clamp(0.35, 50.0);
+        let enclosure = (1.0 - res.photometric[2] * 0.75).clamp(0.1, 1.0);
+        let tap_sec = ((2.0 * mfp * 0.65) / SPEED_OF_SOUND_MPS).clamp(0.004, 0.056);
+        let lateral_bias = res.reflection_and_radar[0].clamp(-0.6, 0.6) * 0.006;
+
+        Self {
+            tap_left_sec: (tap_sec - lateral_bias).clamp(0.004, 0.056),
+            tap_right_sec: (tap_sec + lateral_bias).clamp(0.004, 0.056),
+            slapback_mix: (0.06 + early_ratio * 0.44).clamp(0.06, 0.54),
+            slapback_feedback: (0.14 + early_ratio * 0.34).clamp(0.12, 0.52),
+            reverb_wet: (0.10 + (rt60 / 2.8).clamp(0.05, 1.0) * 0.68).clamp(0.10, 0.84),
+            reverb_feedback: (0.46 + (rt60 / 3.4).clamp(0.0, 1.0) * 0.45).clamp(0.45, 0.93),
+            estimated_rt60_sec: rt60,
+            enclosure_factor: enclosure,
+        }
+    }
+}
+
 /// Evaluates Sabine `RT60` and first-order lateral wall early reflections from 6 local geometry rays (`AUD-010`).
 #[must_use]
 pub fn evaluate_listener_room_acoustics(probe: &ListenerRoomProbe) -> DynamicRoomAcoustics {
@@ -1056,6 +1081,53 @@ pub fn synthesize_builtin_sfx_bank(sample_rate: f32) -> Vec<Vec<f32>> {
     vec![stone_impact, chime_ping, warm_pad, alert_pulse]
 }
 
+/// Synthesizes a 6-mode physical Euler-Bernoulli / Kirchhoff modal impact waveform (`AUD-009`, `PHY-010`)
+/// directly from a [`monorok_core::PhysicalSubstance`]'s elastic wave speed `c_L = sqrt(E / rho)` and
+/// viscoelastic internal loss tangent `tan(delta)`!
+#[must_use]
+pub fn synthesize_substance_impact_pcm(
+    substance: &monorok_core::PhysicalSubstance,
+    characteristic_length_m: f32,
+    impact_energy_joules: f32,
+    sample_rate: f32,
+) -> Vec<f32> {
+    let sr = sample_rate.max(8_000.0);
+    let mech = substance.derive_mechanical_props();
+    let len_m = characteristic_length_m.clamp(0.05, 6.0);
+    // Fundamental flexural/longitudinal eigenfrequency scaled by wave speed & geometry thickness:
+    let f0 = ((mech.longitudinal_wave_speed_mps * 0.085) / len_m).clamp(55.0, 5_200.0);
+    let loss = substance.internal_loss_tangent.clamp(0.0002, 1.2);
+    // Duration scales inversely with `f0 * tan(delta)` (`~0.9 s` crystal/steel bell ring vs `0.08 s` oak/snow thud):
+    let duration_sec = (1.6 / (f0 * loss * std::f32::consts::PI).max(1.8)).clamp(0.08, 1.15);
+    let samples = ((duration_sec * sr).round() as usize).max(64);
+
+    // 6 physical Kirchhoff plate / Euler-Bernoulli beam overtone ratios & modal participation weights:
+    let mode_ratios = [1.0_f32, 2.756, 5.404, 8.933, 13.344, 18.637];
+    let mode_amps = [0.42_f32, 0.25, 0.15, 0.09, 0.055, 0.035];
+    let gain = (impact_energy_joules.max(0.02).sqrt() * 0.28).clamp(0.05, 0.95);
+    let tau = std::f32::consts::TAU;
+    let nyquist = sr * 0.46;
+
+    let mut pcm = Vec::with_capacity(samples);
+    for i in 0..samples {
+        let t = (i as f32) / sr;
+        // Sub-millisecond Hertzian contact transient click proportional to stiffness:
+        let click = (-t * (1_800.0 + mech.longitudinal_wave_speed_mps * 0.8)).exp() * 0.30;
+        let mut modal_sum = 0.0_f32;
+        for m in 0..6 {
+            let fm = f0 * mode_ratios[m];
+            if fm >= nyquist {
+                continue;
+            }
+            // Higher frequencies damp faster in viscoelastic solids: `decay_m = pi * fm * tan(delta) + rad_loss`
+            let decay_rate = (std::f32::consts::PI * fm * loss + 3.2 + m as f32 * 2.5).min(450.0);
+            modal_sum += (tau * fm * t).sin() * mode_amps[m] * (-decay_rate * t).exp();
+        }
+        pcm.push(((click + modal_sum) * gain).clamp(-0.98, 0.98));
+    }
+    pcm
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,5 +1186,50 @@ mod tests {
         graph.render_stereo_block(&clips, &mut arrived);
         let arrived_peak = arrived.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
         assert!(arrived_peak > 0.05, "arrived_peak={arrived_peak}");
+    }
+
+    #[test]
+    fn substance_modal_impact_and_wave_probe_room_acoustics_couple_physically() {
+        let steel_pcm = synthesize_substance_impact_pcm(
+            &monorok_core::PhysicalSubstance::STRUCTURAL_STEEL,
+            0.45,
+            12.0,
+            48_000.0,
+        );
+        let snow_pcm = synthesize_substance_impact_pcm(
+            &monorok_core::PhysicalSubstance::FRESH_SNOW,
+            0.45,
+            12.0,
+            48_000.0,
+        );
+        // Low-loss steel (`tan_delta = 0.0012`) rings far longer than high-loss snow (`tan_delta = 0.62`)!
+        assert!(steel_pcm.len() > snow_pcm.len() * 3);
+
+        let vault_q = monorok_core::GpuWaveProbeQuery::unified(
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            8.0,
+            Vec3::Y,
+            80_000.0,
+            12_000.0,
+            0.06,
+            0.5,
+            30.0,
+        );
+        // Enclosed 4 m radius spherical stone chamber CPU fallback wave probe:
+        let vault_wave = monorok_core::evaluate_wave_probe_cpu(&vault_q, |o, d, max_d| {
+            let b = o.dot(d);
+            let c = o.length_sq() - 16.0;
+            let disc = b * b - c;
+            if disc <= 0.0 {
+                return None;
+            }
+            let t = -b + disc.sqrt();
+            (t > 0.01 && t <= max_d).then(|| (t, -(o + d * t).normalize_or_zero()))
+        });
+        let room = DynamicRoomAcoustics::from_wave_probe_result(&vault_wave);
+        assert!(room.estimated_rt60_sec > 0.45);
+        assert!(room.reverb_wet > 0.20);
+        assert!((vault_wave.radar_nearest_distance_m() - 4.0).abs() < 0.15);
     }
 }

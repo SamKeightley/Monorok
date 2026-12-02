@@ -802,6 +802,33 @@ impl Default for RuntimeMaterialDesc {
 }
 
 impl RuntimeMaterialDesc {
+    /// Derives a physically consistent multi-lobe Disney/Maxwell PBR material directly from a
+    /// real-units SI [`monorok_core::PhysicalSubstance`] tensor (`PHY-010`, `REN-H02`).
+    #[must_use]
+    pub fn from_physical_substance(sub: &monorok_core::PhysicalSubstance) -> Self {
+        let opt = sub.derive_optical_props();
+        Self {
+            base_color: opt.base_color_rgba,
+            emissive: opt.emissive_rgb,
+            metallic: opt.metallic,
+            roughness: opt.roughness,
+            clearcoat: opt.clearcoat,
+            clearcoat_roughness: opt.clearcoat_roughness,
+            subsurface: opt.subsurface,
+            ior: sub.complex_ior_n[1].clamp(1.0, 3.2),
+            thin_film_iridescence: if sub.thin_film_nm > 1.0 { 0.85 } else { 0.0 },
+            thin_film_thickness_nm: if sub.thin_film_nm > 1.0 {
+                sub.thin_film_nm
+            } else {
+                420.0
+            },
+            spectral_dispersion: (sub.cauchy_dispersion_b * 120.0).clamp(0.0, 1.0),
+            ..Self::default()
+        }
+    }
+}
+
+impl RuntimeMaterialDesc {
     #[must_use]
     pub fn dielectric_glass(tint_rgb: [f32; 3], ior: f32, roughness: f32, opacity: f32) -> Self {
         Self {

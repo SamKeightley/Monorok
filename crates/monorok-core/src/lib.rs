@@ -11,6 +11,8 @@
 
 pub mod jobs;
 pub mod profiler;
+pub mod substance;
+pub mod wave_probes;
 
 pub use jobs::{
     global_job_pool, ComponentAccess, JobPool, PersistentJobPool, TaskGraph, TaskGraphError, TaskId,
@@ -24,6 +26,11 @@ pub use monorok_math::{
 pub use profiler::{
     FrameTelemetrySummary, GpuFrameTimings, MemoryBudgetTracker, ProfileSpan, Profiler,
     SubsystemMemoryStats,
+};
+pub use substance::{PhysicalSubstance, SubstanceMechanicalProps, SubstanceOpticalProps};
+pub use wave_probes::{
+    evaluate_wave_probe_cpu, GpuWaveProbeQuery, GpuWaveProbeResult, WAVE_PROBE_MODE_ACOUSTIC_IR,
+    WAVE_PROBE_MODE_ALL, WAVE_PROBE_MODE_PHOTOMETRIC, WAVE_PROBE_MODE_RADAR_CONE,
 };
 
 use std::cmp::Reverse;

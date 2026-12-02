@@ -214,42 +214,51 @@ pub mod prelude {
         AppBuilder, AppState, ArtStyleMode, DisplayTonemap, Engine, EngineContext,
         EngineRunSummary, Game, MeshLodStep, Plugin, RunIfInState, RuntimeMaterialDesc,
         RuntimeMeshAsset, RuntimeVfxEmitterDesc, SceneEnvironment, State, StateMachine,
-        SurfaceInteractionStamp, WeatherMode, WindowBackendPreference, WindowHostControl,
+        SurfaceInteractionStamp, TimelineId, WeatherMode, WindowBackendPreference,
+        WindowHostControl,
     };
     #[cfg(feature = "audio")]
     pub use crate::{AudioClipBinding, AudioClipId, AudioHostQueue};
+    #[cfg(feature = "physics")]
+    pub use crate::{MultiverseEngine, SpeculativeBranchOutcome, TimelineBranch};
     pub use monorok_2d::{
-        CameraCanvas2D, Canvas2D, Sprite, SpriteBatcher, TileFlipbook, TilemapLayer,
-        TilemapProjection,
+        CameraCanvas2D, Canvas2D, DynamicMsdfFontAtlas, Sprite, SpriteBatcher, TileFlipbook,
+        TilemapLayer, TilemapProjection,
     };
     #[cfg(feature = "ai")]
     pub use monorok_ai::{
-        AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, NavMesh,
-        NavMeshBuildConfig,
+        AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState,
+        ForesightTacticalPlanner, NavMesh, NavMeshBuildConfig,
     };
     #[cfg(feature = "audio")]
     pub use monorok_audio::{
-        extract_portals_from_wall_aabbs, AcousticMaterial, AcousticPortal, AcousticPortalGraph,
-        ReverbZone3D,
+        extract_portals_from_wall_aabbs, synthesize_substance_impact_pcm, AcousticMaterial,
+        AcousticPortal, AcousticPortalGraph, ReverbZone3D,
     };
     #[cfg(feature = "codecs")]
-    pub use monorok_codecs::ProceduralImage;
-    pub use monorok_core::{FixedClock, Handle, StableId};
+    pub use monorok_codecs::{encode_mrkvid, MrkVideoHeader, ProceduralImage, VideoStreamDecoder};
+    pub use monorok_core::{
+        evaluate_wave_probe_cpu, FixedClock, GpuDecalCmd, GpuFogVolume, GpuWaveProbeQuery,
+        GpuWaveProbeResult, Handle, PhysicalSubstance, StableId,
+    };
     pub use monorok_ecs::{
         ArchetypeFilter, ArchetypeMask, Children, Entity, Event, Events, HierarchyPropagateSystem,
-        LocalTransform, Parent, PointLight, Renderable, Resource, RigidBodyMode, ScheduleStage,
-        SpotLight, Transform, Velocity, World,
+        LocalTransform, Parent, PerceptualAttentionSignal, PerceptualLodConfig,
+        PerceptualLodScheduler, PerceptualSimTier, PointLight, Renderable, Resource, RigidBodyMode,
+        ScheduleStage, SpotLight, Transform, Velocity, World,
     };
     pub use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, MouseButton};
     pub use monorok_math::{
         point_in_triangle_2d, segment_intersection_2d, world_to_screen_px, Camera2D, CameraRig3D,
-        CameraRigMode3D, Circle, Color, Ease, Mat4, Quat, Rect, Vec2, Vec3, Vec4, ViewportRay,
+        CameraRigMode3D, Circle, Color, Ease, F32x8, Mat4, Quat, Rect, Vec2, Vec3, Vec3x8, Vec4,
+        ViewportRay,
     };
     #[cfg(feature = "physics")]
     pub use monorok_physics::{
-        BodyHandle, ColliderShape, CollisionEvent, CollisionLayers, JointConstraint, LockedAxes,
-        PhysicsBodyLink, PhysicsSurfaceKind, PhysicsSyncBridge, PhysicsWorld, RigidBodyDesc,
-        Sensor, SpatialQueryFilter,
+        fracture_box_voronoi, BodyHandle, ClothPatch, ColliderShape, CollisionEvent,
+        CollisionLayers, JointConstraint, LockedAxes, PhysicsBodyLink, PhysicsSurfaceKind,
+        PhysicsSyncBridge, PhysicsWorld, RigidBodyDesc, RopeChain, Sensor, SoftBodyObstacle,
+        SpatialQueryFilter, VoronoiFractureShard,
     };
     pub use monorok_scene::{Prefab, Scene, SceneId, SceneManager};
 }
