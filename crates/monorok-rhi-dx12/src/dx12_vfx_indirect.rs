@@ -325,7 +325,7 @@ struct Dx12TwoPhaseCullUniforms {
     counts: [u32; 4],
 }
 
-/// Telemetry returned by [`execute_dx12_two_phase_hiz_indirect_cull`].
+/// Telemetry returned by [`crate::Dx12Device::execute_two_phase_hiz_indirect_cull`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dx12TwoPhaseCullStats {
     pub phase1_visible_count: u32,

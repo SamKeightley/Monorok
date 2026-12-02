@@ -1,6 +1,6 @@
 //! Speculative Physics Foresight Tactical AI (`SPEC.md AI-005`, `DET-005`).
 //!
-//! Exploits [`PhysicsWorld::fork_lightweight`] and [`global_job_pool`] to let AI agents reason
+//! Exploits [`PhysicsWorld::fork_lightweight`] and [`JobPool`] to let AI agents reason
 //! by **simulating parallel candidate physics futures** through real 6-DOF collision geometry,
 //! angled stone walls, restitution, and friction:
 //! - [`ForesightTacticalPlanner::solve_ricochet_bank_shot`]: Discovers multi-bounce grenade /
