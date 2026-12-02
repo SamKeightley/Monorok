@@ -131,28 +131,28 @@ const SHOWCASE_REPOS = [
     repo: 'OctoKeights/monorok-showcase-monolith',
     url: 'https://github.com/OctoKeights/monorok-showcase-monolith',
     image: heroRenderUrl,
-    features: 'ReSTIR DI/GI · Wet-Slate ReBLUR · Cauchy Crystal · GPU Embers',
+    features: '360° Walk/Fly · 512² PBR Normal Maps · Wet-Slate ReBLUR · 3D Spatial Audio',
   },
   {
     title: 'Cathedral Hardware RTGI & Wet Speculars',
     repo: 'OctoKeights/monorok-showcase-cathedral',
     url: 'https://github.com/OctoKeights/monorok-showcase-cathedral',
     image: cathedralRenderUrl,
-    features: 'Multi-Bounce Stone GI · Stained Glass · Subsurface Wax · Clearcoat Slate',
+    features: '360° Nave Walk · Ashlar & Slate PBR · Stained Glass GI · Cathedral Reverb',
   },
   {
     title: 'Meshlet Basalt Canyon & 4-Cascade VSM',
     repo: 'OctoKeights/monorok-showcase-canyon',
     url: 'https://github.com/OctoKeights/monorok-showcase-canyon',
     image: canyonRenderUrl,
-    features: 'GPU Heightfield Terrain · Auto-LOD Meshlets · Wind Foliage · VSM',
+    features: 'Terrain-Following Hike · Timber Bridge & Rock PBR · Wind Foliage · 3D Rapids',
   },
   {
     title: 'Brutalist Foundry PBR & EntropySHARC',
     repo: 'OctoKeights/monorok-showcase-foundry',
     url: 'https://github.com/OctoKeights/monorok-showcase-foundry',
     image: forgeRenderUrl,
-    features: 'ChronoSurfaceHistory Temper Steel · 1,340 K Blackbody Crucible · GPU Sparks',
+    features: 'Diamond-Plate Steel PBR · Temper Iridescence · 1,340 K Crucible · Forge Audio',
   },
 ];
 
@@ -673,8 +673,11 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                   Reproducible Reference Projects · Monorok v0.17.0
                 </p>
                 <h3 className="mt-1 font-display text-2xl font-bold text-[var(--mrk-ink)]">
-                  4 standalone showcase repositories &amp; 29 runnable primitive examples.
+                  4 standalone showcase repositories &amp; 29 walkable primitive examples.
                 </h3>
+                <p className="mt-1 text-xs" style={{ color: 'var(--mrk-ink-secondary)' }}>
+                  Every showcase and primitive example includes 360° Walk / Free-Fly exploration, live Weather, Art-Style &amp; Sun controls, 512×512 normal-mapped PBR textures, and 3D WASAPI spatial sound.
+                </p>
               </div>
               <a
                 href="https://github.com/OctoKeights/monorok-primitive-examples"
