@@ -1,24 +1,24 @@
 # Migrating from Godot 4 to Monorok (`D-015`)
 
-Monorok keeps everything developers appreciate about lightweight workflows—sub-second startup, a single ~1 MB self-contained executable, human-readable Git-friendly text scenes, and fast dynamically-typed scripting—while adding deterministic simulation and a visibility-buffer / hardware ray-traced 3D renderer built in `#![forbid(unsafe_code)]` Safe Rust.
+Monorok embraces the qualities developers value most in **Godot 4**—instant startup, a compact `< 2.00 MiB` (`1,884.5 KiB`) self-contained executable, human-readable Git-friendly text scenes, and sub-millisecond scripted iteration—while adding bit-exact simulation determinism, rollback networking, and a GPU-driven visibility-buffer & hardware ray-traced 3D renderer in `#![forbid(unsafe_code)]` Safe Rust.
 
 ## Concept Mapping
 
-| Godot 4 | Monorok Engine |
-|---|---|
+| Godot 4 | Monorok Engine (`v0.17.0`) |
+| :--- | :--- |
 | `.tscn` text scene | `.mrks` deterministic sorted-key text scene (`serialize_scene_to_mrks` / `deserialize_scene_from_mrks`) |
-| `PackedScene` (`instantiate()`) | `Prefab` (`scene.instantiate_prefab(...)` with `PrefabPropertyOverride`) |
-| `Node3D` hierarchy | `SceneNode` (`add_child_node`, `reparent_node`, breadth-first TRS propagation) + ECS `Parent`/`Children` |
-| `GDScript` (`.gd`) | Gradual-typed **Luau** (`scripts/*.luau` + strict LSP types in `api/monorok.d.luau` + `< 1 ms` hot reload) |
-| `GDExtension` (C++ / Rust) | First-class `monorok::Game` & `Plugin` traits in Safe Rust with direct zero-FFI access to every crate |
+| `PackedScene` (`instantiate()`) | `Prefab` (`instantiate_prefab_with_overrides` keyed by 128-bit `StableId`) |
+| `Node3D` hierarchy | `SceneNode` & ECS `LocalTransform` + `Parent` (`HierarchyPropagateSystem`, `0` steady-state allocs) |
+| `GDScript` (`.gd`) | Gradual-typed **Luau** (`scripts/*.luau` + strict IDE types in [api/monorok.d.luau](../api/monorok.d.luau) + `< 1 ms` hot reload) |
+| `GDExtension` (C++ / Rust) | First-class `monorok::Game` & `Plugin` traits in Safe Rust with direct zero-FFI access to all 28 crates |
 | `CharacterBody3D::move_and_slide` | `monorok_physics::CharacterVirtual::extended_update` / `CharacterController::move_and_slide` + `CoyoteTimer` |
-| `RigidBody3D` + `Area3D` + `RayCast3D` | `PhysicsWorld` (`ctx.spawn_pbr_rigid_body`) + `Sensor` (`CollisionEvent`) + `physics.cast_ray` / `SpatialQuery` |
+| `RigidBody3D` + `Area3D` + `RayCast3D` | `PhysicsWorld` (`ctx.spawn_pbr_rigid_body`) + `Sensor` (`CollisionEvent`) + `physics.cast_ray_filtered` |
 | `Node2D::_draw` + `Camera2D` + `TileMapLayer` | `ctx.canvas_2d` (`Canvas2D::with_camera(&Camera2D, ...)` + `tilemap_layer`, Pure-2D GPU fast-path) |
 | `InputMap` (`Input.get_vector`, `is_action_just_pressed`) | `ctx.wasd_or_arrows_2d()`, `ctx.key_just_pressed(...)`, `ActionMap` (`ctx.axis`, `ctx.just_pressed`) |
-| `Control` containers (`HBoxContainer`, `VBoxContainer`, `NinePatchRect`) | `UiTree` (`FlexDirection::{Row, Column}`, `expand_nine_slice_sprites`, 3-channel `MsdfGlyphAtlas`, `AccessKit` roles) |
+| `Control` (`HBoxContainer`, `VBoxContainer`, `NinePatchRect`) | `UiTree` (`FlexDirection::{Row, Column}`, `expand_nine_slice_sprites`, UTF-8 `DynamicMsdfFontAtlas`, `AccessKit` roles) |
 | `.pck` export pack | LZ4-compressed `.mrkpak` archive (`monorok-cli cook` + `monorok-cli package`) |
 
-## GDScript vs Monorok Luau Example
+## GDScript vs. Monorok Typed Luau
 
 ```lua
 -- scripts/main.luau (hot-reloads in < 1 ms while preserving `state.*`)

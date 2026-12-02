@@ -25,9 +25,9 @@ This document turns the design into numbered, testable requirements. Each requir
 - Requirements that depend on an unanswered question are marked **(depends on Q-xx)**.
 - Numbers marked *provisional* are first estimates. They are re-baselined after M1, once there is something real to measure.
 
-### 0.3 Status of this draft
+### 0.3 Document status
 
-Draft v0.2 reconciles the initial specification with the committed **Monorok** (`monorok-*`) Rust workspace (`D-013`) and fills in key architectural gaps identified after v0.1: deterministic simulation invariants (`DET`), render extraction and temporal motion vectors (`REN-007`..`REN-010`), skeletal animation and GPU skinning (`ANIM`), prefabs and versioned serialization (`SER`), spatial audio DSP and device hot-swap resilience (`AUD-005`..`AUD-008`), input contexts (`INP`), crash/device-lost diagnostics (`RES`), and accessibility/localization (`A11Y`).
+This living specification (`v17.0`) governs all 28 crates of the **Monorok** (`monorok-*`) workspace (`D-013`..`D-037`): deterministic simulation invariants (`DET`), render extraction, GPU-driven visibility buffers, and ray-traced global illumination (`REN`), 6-DOF physics and structural continuum (`PHY`), skeletal animation and neuromuscular IK (`ANIM`), versioned scenes, prefabs, and homomorphic saves (`SER`), spatial audio DSP and solid seismology (`AUD`), input contexts (`INP`), self-healing ACID resilience (`RES`), accessibility/localization (`A11Y`), and 29 first-principles engine primitives.
 
 ---
 
@@ -67,9 +67,9 @@ Consoles, web, mobile, full Linux/macOS shipping certification, built-in authori
 | GEN-012 | Simulation order, entity iteration order, physics contact order, and PRNG streams are deterministic (`DET-001`..`DET-004`). | MUST | M1 |
 | GEN-013 | All workspace crates pass `cargo fmt --all -- --check` (`rustfmt.toml`) and `cargo clippy --workspace --all-targets --all-features -- -D warnings` (with `clippy::all` and `clippy::pedantic` workspace lints configured in `Cargo.toml`). | MUST | M0 |
 
-### 2.2 Budgets (all provisional)
+### 2.2 Performance & Binary Budgets
 
-These budgets exist so that "small and fast" has numbers attached. They are first estimates, and a reference machine still needs to be chosen (Q-12).
+These budgets ensure that "small and fast" remains concrete and continuously verified on every release against the locked Windows 11 x64 + **NVIDIA GeForce RTX 5070 Ti** reference desktop (`D-019`, resolving `Q-12`).
 
 | ID | Budget | Target | Measured Baseline (`v17.0` Release, RTX 5070 Ti) | Milestone |
 |---|---|---|---|---|
@@ -602,7 +602,7 @@ Tracked in [DESIGN.md](DESIGN.md) section 10. Note that `Q-07` (engine name: **M
 
 ## Appendix B: Dependency and reference register
 
-Runtime crates currently compile with **zero external crates (`std` only)**. As native OS/codec bindings are enabled behind feature flags in M1–M2, every dependency is verified by `cargo-deny` (`deny.toml`, `GEN-004`):
+All 28 workspace crates in `v17.0` compile and ship with **zero external Rust crates (`std`-only)**—binding Win32, WASAPI, Vulkan 1.3 (`vulkan-1.dll`), DirectX 12 Ultimate (`d3d12.dll` / `dxgi.dll`), Apple Metal 3 (`Metal.framework` / `libobjc`), and `slangc` dynamically at runtime while implementing clean-room Safe Rust codecs (`PNG`, `JPEG`, `.hdr`, `WAV`, `Ogg`, `GLB`, `LZ4`, `BC1`/`BC6H`/`BC7`), `LuauVm`, and `MSDF` shaping in-house. Should any optional third-party crate ever be enabled behind a future feature flag, it is verified by `cargo-deny` (`deny.toml`, `GEN-004`):
 
 | Name | Purpose | Licence | Wrapped By | Status |
 |---|---|---|---|---|
