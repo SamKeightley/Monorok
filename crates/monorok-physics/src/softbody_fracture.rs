@@ -936,6 +936,57 @@ impl PhysicsWorld {
         }
     }
 
+    /// Evaluates coupled thermo-elastic & Griffith fracture on `target_body` using local
+    /// [`GpuEntropySharcCell`](monorok_core::GpuEntropySharcCell) state (`PHY-011`):
+    /// - Shatters spontaneously (even at `0 N·s` mechanical impulse!) when biaxial thermal-shock
+    ///   stress from quenching exceeds `critical_fracture_stress_mpa`,
+    /// - Shatters at drastically reduced impact impulse under sub-DBTT cryogenic embrittlement or
+    ///   elevated-temperature creep!
+    #[allow(clippy::too_many_arguments)]
+    pub fn fracture_body_under_entropy(
+        &mut self,
+        target_body: BodyHandle,
+        substance: &monorok_core::PhysicalSubstance,
+        entropy_cell: &monorok_core::GpuEntropySharcCell,
+        rapid_thermal_shock_dt_k: f32,
+        impact_world_point: Vec3,
+        impact_world_impulse: Vec3,
+        shard_count: usize,
+        seed: u64,
+    ) -> Vec<BodyHandle> {
+        let Some(he) = self.body(target_body).map(|b| b.shape.half_extents()) else {
+            return Vec::new();
+        };
+        let areas = [4.0 * he.x * he.y, 4.0 * he.y * he.z, 4.0 * he.x * he.z];
+        let min_area = areas[0].min(areas[1]).min(areas[2]).max(1.0e-4);
+        let crit_j = substance.critical_fracture_impulse_under_entropy_ns(
+            min_area,
+            entropy_cell,
+            rapid_thermal_shock_dt_k,
+        );
+        if crit_j <= 0.0 || impact_world_impulse.length() >= crit_j {
+            // For pure thermal-shock shatter with zero external hammer blow, impart a subtle radial
+            // elastic strain-release pop proportional to stored thermal shock!
+            let effective_impulse = if impact_world_impulse.length_sq() > 1.0e-6 {
+                impact_world_impulse
+            } else {
+                Vec3::new(0.0, 1.5, 0.0)
+            };
+            self.fracture_body_voronoi(
+                target_body,
+                impact_world_point,
+                effective_impulse,
+                shard_count,
+                seed,
+            )
+        } else {
+            if impact_world_impulse.length_sq() > 0.0 {
+                self.apply_impulse_at_point(target_body, impact_world_impulse, impact_world_point);
+            }
+            Vec::new()
+        }
+    }
+
     /// Evaluates two-way coupling between a [`RopeChain`] anchored at `anchor_offset_local` on `body`
     /// by pinning the rope tail to the rigid body's world attachment point and applying the rope's
     /// reaction tension impulse back onto `body` (`PHY-008`).

@@ -9,10 +9,20 @@
 //! metres (matching glTF 2.0), paired with **reverse-Z (`[1.0, 0.0]`) infinite far-plane**
 //! clip-space projection for uniform floating-point depth precision across large worlds.
 
+pub mod causal_wave;
+pub mod entropy_continuum;
 pub mod jobs;
 pub mod profiler;
 pub mod substance;
 pub mod wave_probes;
+
+pub use causal_wave::{
+    CausalWaveBus, CausalWaveKind, WaveArrivalEvent, WaveMedium, WaveReceiverSample,
+};
+pub use entropy_continuum::{
+    CoupledSubstanceState, EntropySharcGrid, GpuEntropySharcCell, QuenchInteractionResult,
+    SubstanceThermoProfile, AMBIENT_KELVIN, DRAPER_GLOW_KELVIN, ENTROPY_SHARC_CELL_COUNT,
+};
 
 pub use jobs::{
     global_job_pool, ComponentAccess, JobPool, PersistentJobPool, TaskGraph, TaskGraphError, TaskId,

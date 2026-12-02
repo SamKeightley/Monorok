@@ -852,6 +852,28 @@ mod tests {
             .unwrap();
         assert!(restir_spv.bytecode.len() >= 64);
 
+        let entropy_spv = compiler
+            .compile_file(
+                &shaders_dir.join("entropy_sharc.slang"),
+                Some(&shaders_dir),
+                "csStepEntropySharcContinuum",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(entropy_spv.bytecode.len() >= 64);
+
+        let csg_spv = compiler
+            .compile_file(
+                &shaders_dir.join("sparse_brick_csg.slang"),
+                Some(&shaders_dir),
+                "csEvaluateSparseBrickSdf",
+                ShaderStage::Compute,
+                ShaderTarget::Spirv1_5,
+            )
+            .unwrap();
+        assert!(csg_spv.bytecode.len() >= 64);
+
         // Verify PCI/driver-keyed persistent disk PSO/shader cache (`GPU-011`).
         let temp_cache = std::env::temp_dir().join("monorok_pso_disk_cache_test");
         let _ = std::fs::remove_dir_all(&temp_cache);
@@ -864,7 +886,7 @@ mod tests {
         let restored = cold_compiler
             .load_disk_cache(&temp_cache, 0x10DE, 0x2C05, 0x0057_4000)
             .unwrap();
-        assert_eq!(restored, 3);
+        assert_eq!(restored, 5);
         let _ = std::fs::remove_dir_all(&temp_cache);
     }
 

@@ -23,9 +23,12 @@
 
 #[cfg(feature = "audio")]
 pub mod audio_bridge;
+pub mod inverse_solver;
 pub mod live_overlay;
 pub mod multiverse;
 pub mod plugins;
+pub mod scene_prover;
+pub mod temporal_hot_reload;
 
 /// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
 pub mod runtime_store {
@@ -74,10 +77,17 @@ pub use audio_bridge::{
     AudioClipBinding, AudioClipId, AudioHostQueue, LiveAudioBridge, LoopStreamCmd, OneShotAudioCmd,
     BUILTIN_AUDIO_CLIP_COUNT,
 };
+#[cfg(feature = "physics")]
+pub use inverse_solver::InverseCausalSolution;
+pub use inverse_solver::{InverseSolverConfig, InverseTimelineSolver};
 pub use live_overlay::{LiveGizmoAxis, LiveGizmoMode, LiveInspectorOverlay};
 pub use monorok_2d as gfx2d;
 pub use monorok_core as core;
-pub use monorok_core::{ArtStyleMode, DisplayTonemap, GpuFrameTimings, WeatherMode};
+pub use monorok_core::{
+    ArtStyleMode, CausalWaveBus, CausalWaveKind, CoupledSubstanceState, DisplayTonemap,
+    EntropySharcGrid, GpuEntropySharcCell, GpuFrameTimings, PhysicalSubstance,
+    QuenchInteractionResult, WaveArrivalEvent, WaveMedium, WaveReceiverSample, WeatherMode,
+};
 pub use monorok_ecs as ecs;
 pub use monorok_input as input;
 pub use monorok_math as math;
@@ -120,6 +130,16 @@ pub use multiverse::{
 pub use multiverse::{SpeculativeTrajectoryPoint, TimelineId};
 pub use plugins::{
     AppBuilder, AppState, Plugin, RunIfInState, State, StateMachine, WindowHostControl,
+};
+pub use scene_prover::{
+    InvariantSwarmProver, SceneInvariant, SceneProverConfig, StateCoverageBitmap,
+};
+#[cfg(feature = "physics")]
+pub use scene_prover::{ProverViolationWitness, SceneProofReport};
+#[cfg(feature = "physics")]
+pub use temporal_hot_reload::TemporalHotReloadSession;
+pub use temporal_hot_reload::{
+    EntityTrajectoryComparison, TemporalReprojectionReport, TemporalSpliceMode,
 };
 
 #[cfg(feature = "ai")]

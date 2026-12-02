@@ -7,9 +7,9 @@ use std::process::ExitCode;
 
 use monorok_assets::CookManifest;
 use monorok_cli::{
-    cook_directory, generate_schema_bindings, inspect_flight_capsule, package_cooked_directory,
-    run_budget_benchmarks, run_gpu_benchmarks, run_studio_window, scaffold_project,
-    scan_bevy_project_directory, verify_deterministic_replay,
+    cook_directory, generate_schema_bindings, inspect_flight_capsule, minimize_flight_capsule,
+    package_cooked_directory, prove_scene_file, run_budget_benchmarks, run_gpu_benchmarks,
+    run_studio_window, scaffold_project, scan_bevy_project_directory, verify_deterministic_replay,
 };
 
 fn print_usage() {
@@ -25,6 +25,10 @@ fn print_usage() {
     println!("  monorok-cli verify-replay [ticks]");
     println!("  monorok-cli verify-schemas [repo-root]");
     println!("  monorok-cli inspect-flight <capsule.mrkflight>");
+    println!("  monorok-cli minimize-flight <capsule.mrkflight> [witness.mrkflight] [--bounds M]");
+    println!(
+        "  monorok-cli prove-scene [scene.mrks] [--waves N] [--bounds M] [--out witness.mrkflight]"
+    );
     println!("  monorok-cli bench [--gpu]");
 }
 
@@ -215,6 +219,7 @@ fn cmd_showcase(args: &[String]) -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -273,6 +278,72 @@ fn main() -> ExitCode {
                 Ok(report) => {
                     print!("{report}");
                     ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "minimize-flight" => {
+            let Some(p) = args.get(1) else {
+                eprintln!(
+                    "error: usage: monorok-cli minimize-flight <capsule.mrkflight> [witness.mrkflight]"
+                );
+                return ExitCode::FAILURE;
+            };
+            let out_p = args.get(2).filter(|s| !s.starts_with("--")).map(Path::new);
+            let mut half_ext = 100.0f32;
+            for w in args.windows(2) {
+                if w[0] == "--bounds" {
+                    if let Ok(v) = w[1].parse::<f32>() {
+                        half_ext = v.max(0.1);
+                    }
+                }
+            }
+            let inv = monorok::replay::KinematicFlightInvariant::OutOfBounds {
+                half_extents: monorok::core::Vec3::splat(half_ext),
+            };
+            match minimize_flight_capsule(Path::new(p), out_p, inv) {
+                Ok(report) => {
+                    print!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "prove-scene" => {
+            let scene_p = args.get(1).filter(|s| !s.starts_with("--")).map(Path::new);
+            let mut waves = 12u32;
+            let mut bounds = 60.0f32;
+            let mut out_p: Option<&Path> = None;
+            for w in args.windows(2) {
+                match w[0].as_str() {
+                    "--waves" => {
+                        if let Ok(v) = w[1].parse::<u32>() {
+                            waves = v.max(1);
+                        }
+                    }
+                    "--bounds" => {
+                        if let Ok(v) = w[1].parse::<f32>() {
+                            bounds = v.max(1.0);
+                        }
+                    }
+                    "--out" => out_p = Some(Path::new(&w[1])),
+                    _ => {}
+                }
+            }
+            match prove_scene_file(scene_p, waves, bounds, out_p) {
+                Ok((passed, report)) => {
+                    print!("{report}");
+                    if passed {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
                 }
                 Err(err) => {
                     eprintln!("error: {err}");

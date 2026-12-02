@@ -19,6 +19,7 @@ pub mod high_end;
 pub mod large_world;
 pub mod lighting;
 pub mod modern;
+pub mod procedural_csg;
 pub mod software_presenter;
 pub mod svgf;
 pub mod terrain;
@@ -81,6 +82,10 @@ pub use lighting::{
 pub use modern::{
     compute_uv_motion_vector, halton_taa_jitter_ndc, DiagnosticOverlay, HiZMipLevel, HiZPyramid,
     OverlayTelemetry, VisibilityId64,
+};
+pub use procedural_csg::{
+    BrickCoord, GpuSdfEditOp, ProceduralBlasUpdateBatch, RemeshedCsgBrick, SdfEditKind,
+    SparseBrickCsgVolume, BRICK_VOXEL_DIM,
 };
 pub use software_presenter::{
     composite_3d_gizmo_axes_rgba8, composite_ui_overlays_rgba8, render_world_rgba8_frame,

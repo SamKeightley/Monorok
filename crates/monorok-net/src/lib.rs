@@ -3,10 +3,14 @@
 //! `MRKN` wire protocol, 32-bit sliding sequence/ack reliability, non-blocking `std::net::UdpSocket`
 //! transport, impairment conditioning, and spatial-interest state delta replication.
 
+pub mod causal_rollback;
 pub mod protocol;
 pub mod rollback;
 pub mod transport;
 
+pub use causal_rollback::{
+    CausalIslandRollbackSession, CausalRollbackConfig, CausalRollbackOutcome,
+};
 pub use protocol::{
     EntityDeltaOp, NetError, NetPacket, NetPayload, ReliabilityTracker, NET_MAGIC,
     NET_PROTOCOL_VERSION,
