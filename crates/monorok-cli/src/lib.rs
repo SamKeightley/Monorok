@@ -1294,6 +1294,219 @@ pub fn inspect_flight_capsule(path: &Path) -> Result<String, CliError> {
     Ok(out)
 }
 
+/// Minimizes a `.mrkflight` (`DET-007`) capsule using parallel Zeller `ddmin` over [`JobPool`](monorok::core::JobPool)
+/// against a [`KinematicFlightInvariant`](monorok::replay::KinematicFlightInvariant), optionally writing the
+/// 1-minimal `.mrkflight` regression witness to `out_path` (`monorok-cli minimize-flight`).
+///
+/// # Errors
+/// Returns [`CliError`] if `path` cannot be read, fails `.mrkflight` verification, does not
+/// trigger `invariant`, or `out_path` cannot be written.
+pub fn minimize_flight_capsule(
+    path: &Path,
+    out_path: Option<&Path>,
+    invariant: monorok::replay::KinematicFlightInvariant,
+) -> Result<String, CliError> {
+    use std::fmt::Write as _;
+    let bytes = fs::read(path).map_err(|e| CliError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    let scrubber =
+        monorok::replay::FlightScrubber::open(&bytes).map_err(|e| CliError::CookFailed {
+            path: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    let pool = monorok::core::JobPool::default();
+    let report =
+        monorok::replay::CounterfactualMinimizer::minimize_flight(&scrubber, &pool, |anc, inps| {
+            monorok::replay::CounterfactualMinimizer::evaluate_kinematic_invariant(
+                anc,
+                inps,
+                1.0 / 60.0,
+                20.0,
+                invariant,
+            )
+        })
+        .ok_or_else(|| CliError::CookFailed {
+            path: path.display().to_string(),
+            detail: "specified invariant did not trigger on flight capsule".to_owned(),
+        })?;
+
+    if let Some(dst) = out_path {
+        fs::write(dst, &report.minimized_mrkflight).map_err(|e| CliError::Io {
+            path: dst.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    }
+
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "Monorok Counterfactual Delta-Debugger (DET-007)");
+    let _ = writeln!(out, "  Timelines Tested  : {}", report.timelines_evaluated);
+    let _ = writeln!(
+        out,
+        "  Tick Window       : {} -> {} ticks (anchor {} ..= fail {})",
+        report.original_ticks,
+        report.minimized_ticks,
+        report.root_anchor_tick,
+        report.first_failing_tick
+    );
+    let _ = writeln!(
+        out,
+        "  Causal Entities   : {} -> {} (1-minimal witness {:?})",
+        report.original_entities,
+        report.minimal_entities.len(),
+        report.minimal_entities
+    );
+    let _ = writeln!(
+        out,
+        "  Input Transitions : {} -> {}",
+        report.original_input_atoms, report.minimal_input_atoms
+    );
+    let _ = writeln!(
+        out,
+        "  Witness Capsule   : {} bytes",
+        report.minimized_mrkflight.len()
+    );
+    Ok(out)
+}
+
+/// Runs [`InvariantSwarmProver`](monorok::InvariantSwarmProver) (`DET-010`) across all CPU cores on
+/// an optional `.mrks` scene file, returning `(passed, formatted_report)` and optionally writing a
+/// `.mrkflight` counterexample witness (`monorok-cli prove-scene`).
+///
+/// # Errors
+/// Returns [`CliError`] if `scene_path` fails to parse or `witness_out` cannot be written.
+#[allow(clippy::too_many_lines)]
+pub fn prove_scene_file(
+    scene_path: Option<&Path>,
+    waves: u32,
+    half_bounds_m: f32,
+    witness_out: Option<&Path>,
+) -> Result<(bool, String), CliError> {
+    use std::fmt::Write as _;
+    let (_scene, mut world) = populate_studio_scene_and_world(scene_path)?;
+    let mut physics = monorok::physics::PhysicsWorld::new();
+    physics.add_body(monorok::physics::RigidBodyDesc {
+        position: Vec3::new(0.0, -0.5, 0.0),
+        velocity: Vec3::ZERO,
+        half_extents: Vec3::new(half_bounds_m * 2.0, 0.5, half_bounds_m * 2.0),
+        inv_mass: 0.0,
+        restitution: 0.1,
+        friction: 0.6,
+    });
+    for (_, tr) in world.transforms.iter() {
+        physics.add_body(monorok::physics::RigidBodyDesc {
+            position: tr.position,
+            velocity: Vec3::ZERO,
+            half_extents: (tr.scale * 0.5).max(Vec3::splat(0.25)),
+            inv_mass: 0.0,
+            restitution: 0.2,
+            friction: 0.5,
+        });
+    }
+    let probe_ent = world.spawn();
+    world.transforms.insert_tracked(
+        probe_ent,
+        monorok::ecs::Transform::from_xyz(0.0, 1.0, 2.0),
+        0,
+    );
+    let probe_body = physics.add_body(monorok::physics::RigidBodyDesc {
+        position: Vec3::new(0.0, 1.0, 2.0),
+        velocity: Vec3::ZERO,
+        half_extents: Vec3::splat(0.4),
+        inv_mass: 1.0,
+        restitution: 0.0,
+        friction: 0.3,
+    });
+
+    let invariants = [
+        monorok::SceneInvariant::NoNaNOrInfiniteState,
+        monorok::SceneInvariant::KeepWithinBounds {
+            min: Vec3::new(-half_bounds_m, -5.0, -half_bounds_m),
+            max: Vec3::new(half_bounds_m, half_bounds_m, half_bounds_m),
+        },
+    ];
+    let cfg = monorok::SceneProverConfig {
+        waves: waves.max(1),
+        branches_per_wave: 32,
+        ticks_per_macro: 24,
+        max_corpus_snapshots: 64,
+        coverage_cell_size_m: 1.5,
+        seed: 0x5CE4_2026,
+    };
+
+    let rep = monorok::InvariantSwarmProver::prove_scene(
+        &world,
+        &physics,
+        Some(probe_ent),
+        Some(probe_body),
+        &invariants,
+        &cfg,
+        |tick, inp, w, p| {
+            let ax = inp.axis_f32(ActionId(1));
+            let az = inp.axis_f32(ActionId(3));
+            if let Some(b) = p.body_mut(probe_body) {
+                b.velocity.x = ax * 8.0;
+                b.velocity.z = az * 8.0;
+                if inp.just_pressed(ActionId(2)) && b.position.y < 1.1 {
+                    b.velocity.y = 7.0;
+                }
+            }
+            let _ = p.step_deterministic(1.0 / 60.0);
+            if let Some(pos) = p.body(probe_body).map(|b| b.position) {
+                if let Some(tr) = w.transforms.get_mut_tracked(probe_ent, tick + 1) {
+                    tr.position = pos;
+                }
+            }
+        },
+    );
+
+    if let (Some(dst), Some(v)) = (witness_out, &rep.violation) {
+        fs::write(dst, &v.witness_mrkflight).map_err(|e| CliError::Io {
+            path: dst.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    }
+
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "Monorok Symbiotic Scene Prover (DET-010)");
+    let _ = writeln!(
+        out,
+        "  Verdict           : {}",
+        if rep.passed_all_invariants {
+            "PASSED"
+        } else {
+            "VIOLATION FOUND"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  Ticks Simulated   : {} ({} waves)",
+        rep.total_ticks_simulated, rep.waves_completed
+    );
+    let _ = writeln!(
+        out,
+        "  Swarm Throughput  : {:.0} ticks/sec ({} us wall)",
+        rep.throughput_ticks_per_sec, rep.wall_time_us
+    );
+    let _ = writeln!(
+        out,
+        "  State Coverage    : {} unique cells (corpus {})",
+        rep.unique_coverage_cells, rep.frontier_corpus_size
+    );
+    if let Some(v) = &rep.violation {
+        let _ = writeln!(
+            out,
+            "  Violated Rule     : {} at tick {} (pos {:?}, witness {} B)",
+            v.invariant_description,
+            v.failing_tick,
+            v.violating_position,
+            v.witness_mrkflight.len()
+        );
+    }
+    Ok((rep.passed_all_invariants, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

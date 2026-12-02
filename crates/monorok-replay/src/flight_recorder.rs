@@ -396,6 +396,38 @@ fn serialize_uncompressed_payload(
     buf
 }
 
+/// Encodes an arbitrary slice of [`FlightAnchorKeyframe`]s, [`FlightTickRecord`]s, and
+/// [`FlightBreadcrumb`]s into a valid LZ4-compressed, FNV-64-sealed `.mrkflight` (`MRKF` v1)
+/// binary capsule (`DET-006`).
+#[must_use]
+pub fn encode_mrkflight_slice(
+    seed: u32,
+    anchors: &[FlightAnchorKeyframe],
+    ticks: &[FlightTickRecord],
+    breadcrumbs: &[FlightBreadcrumb],
+) -> Vec<u8> {
+    let anchor_refs: Vec<&FlightAnchorKeyframe> = anchors.iter().collect();
+    let tick_refs: Vec<&FlightTickRecord> = ticks.iter().collect();
+    let bc_deque: VecDeque<FlightBreadcrumb> = breadcrumbs.iter().cloned().collect();
+    let raw = serialize_uncompressed_payload(seed, &anchor_refs, &tick_refs, &bc_deque);
+    let compressed = lz4_compress(&raw);
+    let mut h = Fnv64Hasher::new();
+    h.write_u32(seed);
+    for &b in &raw {
+        h.write_u32(u32::from(b));
+    }
+    let seal = h.finish();
+    let mut out = Vec::with_capacity(24 + compressed.len());
+    out.extend_from_slice(&MRKFLIGHT_MAGIC);
+    out.extend_from_slice(&MRKFLIGHT_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&seed.to_le_bytes());
+    out.extend_from_slice(&seal.to_le_bytes());
+    out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&compressed);
+    out
+}
+
 /// Actionable `.mrkflight` decoding or time-travel scrubbing error (`GEN-010`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlightDecodeError {
@@ -640,6 +672,11 @@ impl FlightScrubber {
     #[must_use]
     pub fn breadcrumbs(&self) -> &[FlightBreadcrumb] {
         &self.breadcrumbs
+    }
+
+    #[must_use]
+    pub fn reconstructed_inputs(&self) -> &[DeterministicInputFrame] {
+        &self.reconstructed_inputs
     }
 
     /// Computes a diagnostic summary across the entire flight capsule (`monorok-cli inspect-flight`).

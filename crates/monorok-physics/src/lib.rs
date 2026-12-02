@@ -664,6 +664,186 @@ impl PhysicsWorld {
         forked
     }
 
+    /// Counts all currently alive dynamic rigid bodies (`inv_mass > 0.0`).
+    #[must_use]
+    pub fn dynamic_body_count(&self) -> usize {
+        self.bodies.iter().filter(|(_, b)| b.inv_mass > 0.0).count()
+    }
+
+    /// Forks a **Butterfly-Clipped Causal Subgraph** (`NET-005`) at `snap`: retains only dynamic
+    /// bodies inside `cone_radius_m` of `cone_centers` (or in `seed_handles`, closed transitively
+    /// over `JointConstraint`s), freezes bodies inside `[cone_radius_m, cone_radius_m + boundary_shell_m]`
+    /// as kinematic boundary obstacles, and prunes all distant dynamic bodies (`> 95%` of open worlds!).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn fork_causal_subgraph(
+        &self,
+        snap: &PhysicsSnapshot,
+        cone_centers: &[Vec3],
+        cone_radius_m: f32,
+        boundary_shell_m: f32,
+        seed_handles: &[BodyHandle],
+    ) -> (Self, Vec<BodyHandle>) {
+        let r_sq = cone_radius_m.max(0.5) * cone_radius_m.max(0.5);
+        let outer = cone_radius_m.max(0.5) + boundary_shell_m.max(0.5);
+        let outer_sq = outer * outer;
+
+        let in_radius_sq = |pos: Vec3, limit_sq: f32| -> bool {
+            cone_centers
+                .iter()
+                .any(|&c| (pos - c).length_sq() <= limit_sq)
+        };
+
+        let mut active_set = std::collections::BTreeSet::new();
+        for &h in seed_handles {
+            if snap.bodies.get(h).is_some_and(|b| b.inv_mass > 0.0) {
+                active_set.insert(h);
+            }
+        }
+        for (h, b) in snap.bodies.iter() {
+            if b.inv_mass <= 0.0 {
+                continue;
+            }
+            let in_past = in_radius_sq(b.position, r_sq);
+            let in_now = self
+                .bodies
+                .get(h)
+                .is_some_and(|cur| in_radius_sq(cur.position, r_sq));
+            if in_past || in_now {
+                active_set.insert(h);
+            }
+        }
+
+        // Transitive closure over joints so ragdolls/bridges straddling the cone stay intact.
+        loop {
+            let mut added = false;
+            for c in &snap.constraints {
+                let (a, b) = c.bodies();
+                let a_in = active_set.contains(&a);
+                let b_in = active_set.contains(&b);
+                if a_in && !b_in && snap.bodies.get(b).is_some_and(|st| st.inv_mass > 0.0) {
+                    active_set.insert(b);
+                    added = true;
+                } else if b_in && !a_in && snap.bodies.get(a).is_some_and(|st| st.inv_mass > 0.0) {
+                    active_set.insert(a);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        let mut sub = Self::new();
+        sub.compute_state_hash = false;
+        sub.frame = snap.frame;
+        sub.gravity = snap.gravity;
+        sub.solver_iterations = snap.solver_iterations;
+        sub.position_iterations = snap.position_iterations;
+        sub.substeps = snap.substeps;
+        sub.sleep_frames_threshold = snap.sleep_frames_threshold;
+        sub.convex_hulls.clone_from(&self.convex_hulls);
+        sub.compounds.clone_from(&self.compounds);
+        sub.trimeshes.clone_from(&self.trimeshes);
+        sub.heightfields.clone_from(&self.heightfields);
+        sub.non_moving_broadphase
+            .clone_from(&self.non_moving_broadphase);
+        sub.non_moving_dirty = self.non_moving_dirty;
+        sub.bodies = snap.bodies.clone();
+
+        let candidates: Vec<(BodyHandle, f32, Vec3)> = snap
+            .bodies
+            .iter()
+            .map(|(h, b)| (h, b.inv_mass, b.position))
+            .collect();
+
+        for (h, inv_m, pos) in candidates {
+            if inv_m <= 0.0 {
+                continue;
+            }
+            if active_set.contains(&h) {
+                if let Some(b) = sub.bodies.get_mut(h) {
+                    b.sleeping = false;
+                    b.sleep_frames = 0;
+                }
+            } else if in_radius_sq(pos, outer_sq) {
+                if let Some(b) = sub.bodies.get_mut(h) {
+                    b.inv_mass = 0.0;
+                    b.velocity = Vec3::ZERO;
+                    b.angular_velocity = Vec3::ZERO;
+                    sub.non_moving_dirty = true;
+                }
+            } else {
+                let _ = sub.bodies.remove(h);
+            }
+        }
+
+        sub.constraints = snap
+            .constraints
+            .iter()
+            .filter(|c| {
+                let (a, b) = c.bodies();
+                sub.bodies.get(a).is_some()
+                    && sub.bodies.get(b).is_some()
+                    && (active_set.contains(&a) || active_set.contains(&b))
+            })
+            .copied()
+            .collect();
+        sub.warm_cache = snap
+            .warm_cache
+            .iter()
+            .filter(|&&((a, b), _)| {
+                sub.bodies.get(a).is_some()
+                    && sub.bodies.get(b).is_some()
+                    && (active_set.contains(&a) || active_set.contains(&b))
+            })
+            .copied()
+            .collect();
+        sub.prev_contacts = snap
+            .prev_contacts
+            .iter()
+            .filter(|&&(a, b)| {
+                sub.bodies.get(a).is_some()
+                    && sub.bodies.get(b).is_some()
+                    && (active_set.contains(&a) || active_set.contains(&b))
+            })
+            .copied()
+            .collect();
+        sub.moving_dirty = true;
+        sub.rebuild_warm_hash_index();
+
+        let active_vec: Vec<BodyHandle> = active_set.into_iter().collect();
+        (sub, active_vec)
+    }
+
+    /// Splices the re-simulated dynamic states & warm-started manifolds of `active_handles` from
+    /// `sub_world` back into `self` in `O(|active_handles|)` (`NET-005`).
+    pub fn splice_causal_subgraph(&mut self, sub_world: &Self, active_handles: &[BodyHandle]) {
+        let active_set: std::collections::BTreeSet<BodyHandle> =
+            active_handles.iter().copied().collect();
+        for &h in active_handles {
+            if let (Some(dst), Some(src)) = (self.bodies.get_mut(h), sub_world.bodies.get(h)) {
+                *dst = *src;
+            }
+        }
+        self.warm_cache
+            .retain(|&((a, b), _)| !active_set.contains(&a) && !active_set.contains(&b));
+        for &(pair, cached) in &sub_world.warm_cache {
+            if active_set.contains(&pair.0) || active_set.contains(&pair.1) {
+                self.warm_cache.push((pair, cached));
+            }
+        }
+        self.warm_cache.sort_by_key(|&((a, b), _)| {
+            (
+                (u64::from(a.index) << 32) | u64::from(b.index),
+                a.generation,
+                b.generation,
+            )
+        });
+        self.moving_dirty = true;
+        self.rebuild_warm_hash_index();
+    }
+
     #[inline]
     fn hash_body_pair(ha: BodyHandle, hb: BodyHandle) -> usize {
         let k = (u64::from(ha.index) << 32)
@@ -1055,6 +1235,11 @@ impl PhysicsWorld {
     #[must_use]
     pub fn body(&self, handle: BodyHandle) -> Option<&RigidBodyState> {
         self.bodies.get(handle)
+    }
+
+    /// Iterates all active `(BodyHandle, &RigidBodyState)` pairs in canonical arena order.
+    pub fn iter_bodies(&self) -> impl Iterator<Item = (BodyHandle, &RigidBodyState)> {
+        self.bodies.iter()
     }
 
     /// Removes `handle` and any joints referencing it from the simulation (`PHY-001`, `PHY-009`).
