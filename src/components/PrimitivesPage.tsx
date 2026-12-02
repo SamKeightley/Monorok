@@ -312,7 +312,7 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
                 </a>
               </div>
               <p className="mt-1.5 text-xs" style={{ color: 'var(--mrk-muted)' }}>
-                Clone <code className="font-mono">OctoKeights/monorok-primitive-examples</code> to run the interactive 3D PBR + HUD visualizer or verify invariants headlessly (<code className="font-mono">-- --headless</code>):
+                Clone <code className="font-mono">OctoKeights/monorok-primitive-examples</code> to explore the 3D acoustic lab with 360° Walk / Free-Fly camera, live Weather &amp; Art-Style controls, 512×512 PBR normal maps, and 3D WASAPI spatial sound—or verify invariants headlessly (<code className="font-mono">-- --headless</code>):
               </p>
               <div className="mt-2.5">
                 <CodeBlock
