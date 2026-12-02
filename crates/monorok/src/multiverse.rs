@@ -2,7 +2,7 @@
 //!
 //! Because Monorok enforces bit-exact `DET-001`..`DET-004` simulation determinism across [`World`],
 //! [`PhysicsWorld`], and [`DeterministicRng`] with compact snapshot rings (`WorldSnapshot`,
-//! `PhysicsSnapshot`) and zero-overhead [`global_job_pool`], timelines are first-class values:
+//! `PhysicsSnapshot`) and zero-overhead [`JobPool`], timelines are first-class values:
 //!
 //! 1. **Live Branching Reality Tree ([`MultiverseEngine`]):**
 //!    Fork `(World, PhysicsWorld)` into arbitrary coexisting causal branches (`fork_timeline`),
@@ -310,7 +310,7 @@ impl MultiverseEngine {
         out
     }
 
-    /// Evaluates `hypotheses` simultaneously across [`global_job_pool`] over `horizon_ticks`
+    /// Evaluates `hypotheses` simultaneously across [`JobPool`] over `horizon_ticks`
     /// starting from `(root_world, root_physics)`, recording 3D trajectory ribbons for
     /// `tracked_entities` every `trajectory_stride_ticks` and returning all outcomes in canonical
     /// hypothesis order (`DET-005`).

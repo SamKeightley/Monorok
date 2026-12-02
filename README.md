@@ -19,8 +19,8 @@ Monorok/
 ├── rust-toolchain.toml         # Pinned stable toolchain (rustfmt + clippy)
 ├── rustfmt.toml                # Canonical formatting rules
 ├── deny.toml                   # Permissive-only license & advisory policy (cargo-deny)
-├── SPEC.md                     # Numbered testable specification & measured budgets (v13.0)
-├── DESIGN.md                   # Architecture rationale, decisions & open questions (v13.0)
+├── SPEC.md                     # Numbered testable specification & measured budgets (v14.0)
+├── DESIGN.md                   # Architecture rationale, decisions & open questions (v14.0)
 ├── api/                        # engine.schema.toml (v2.0) + generated .d.luau, .cs & .wit bindings
 ├── docs/                       # Generated SCRIPT_API.md + Bevy/Unreal/Unity/Godot migration guides
 ├── shaders/                    # Slang shaders (AAAA RT/GI/Atrous-SVGF/Post, Modern Vis64 Raster, DXR, skinning, VFX, UI MSDF)
@@ -62,13 +62,23 @@ Any Rust game (immersive-sim FPS, planetary open-world RPG, 6-DOF spaceflight si
 
 ```toml
 [dependencies]
-# Pin to a release tag for reproducible builds (crate version `0.13.1` == engine `v13.0.1`)
-monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.13.1" }
+# Pin to a release tag for reproducible builds (crate version `0.14.0` == engine `v14.0`)
+monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.14.0" }
 # Optional: include the embeddable 3D level/map editor (`monorok::studio`)
-# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.13.1", features = ["studio"] }
+# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.14.0", features = ["studio"] }
 ```
 
-Crate versions follow the engine release (`v13.0` -> `0.13.0`); while pre-`1.0`, each minor bump may contain breaking API changes. Update with `cargo update -p monorok` after changing the `tag`.
+Crate versions follow the engine release (`v14.0` -> `0.14.0`); while pre-`1.0`, each minor bump may contain breaking API changes. Update with `cargo update -p monorok` after changing the `tag`.
+
+### `v14.0` Highlights (`0.14.0`)
+
+- **Industry-First Monorok Primitives (`DET-005`, `DET-006`, `REN-H10`, `AUD-011`, `PHY-010`, `ENT-012`)**:
+  - **Causal Time-Branching `MultiverseEngine` (`monorok::multiverse`, `monorok_ai::ForesightTacticalPlanner`)**: Fork live `(World, PhysicsWorld)` state into parallel causal timelines (`fork_timeline`, `step_all_branches_parallel`, `evaluate_parallel_futures`, translucent ghost rendering via `extract_ghost_overlay_instances`, and instant reality collapse `commit_timeline`), plus parallel 6-DOF ricochet bank-shot & evasive dodge AI rollouts.
+  - **Always-On `< 512 KiB` Holographic Flight Recorder (`monorok_replay::HolographicFlightRecorder`, `.mrkflight`)**: Rolling 60-second (`3,600`-tick) zero-steady-state-allocation ring of sparse `mm`/`snorm16` anchor keyframes, delta inputs, FNV-64 state digests, and GPU/VM breadcrumbs, LZ4-sealed under `512 KiB` with `O(log K)` bidirectional time-travel scrubbing (`FlightScrubber`, `monorok-cli inspect-flight`).
+  - **Single-`TLAS` Unified Wave-Physics Field (`shaders/wave_field_probes.slang`, `evaluate_hardware_wave_field_probes`)**: Traces gameplay photometric lux (direct sun + sky + 1-bounce GI), 3-bounce Eyring/Sabine acoustic `RT60` & early reflection vectors (`DynamicRoomAcoustics::from_wave_probe_result`), and active radar/lidar range returns in one `VK_KHR_ray_query` pass (`< 4 KiB` readback for 64 probes) with deterministic CPU fallback.
+  - **"One-Truth" `PhysicalSubstance` SI Tensor (`monorok_core::PhysicalSubstance`)**: Single SI tensor (`density_kg_m3`, `youngs_modulus_gpa`, `fracture_toughness_mpa_m05`, complex `IOR` `n + ik`, `internal_loss_tangent`, `spark_flash_kelvin`) deriving Maxwell Fresnel PBR (`RuntimeMaterialDesc::from_physical_substance`), 6-DOF mass/restitution/friction + Griffith Voronoï fracture (`fracture_body_if_exceeds_substance`), 6-mode Kirchhoff modal impact audio (`synthesize_substance_impact_pcm`), and Planck blackbody `GpuVfxEmitterCmd` sparks.
+  - **Perceptually Coupled Simulation LOD (`monorok_ecs::PerceptualLodScheduler`)**: Fuses optical `Hi-Z`/screen coverage, `AcousticPortalGraph` audibility, and causal proximity into deterministic phase-staggered canonical tiers (`60 Hz` / `30 Hz` / `15 Hz` / `5 Hz` / `1 Hz`).
+- **Full CPU/GPU Bottleneck Sweep & High-Impact Feature Expansion**: Persistent parked `PersistentJobPool` (`0` per-frame OS thread spawns), 8-wide 256-bit Safe SIMD (`F32x8`, `Vec3x8`), unified `frame_prep::PreparedFramePacket`, shared `shaders/modules/*.slang`, `CustomGpuComputePassDesc`, dynamic macOS `Metal.framework`/`libobjc` FFI, `16×9×24` 3D Clustered Light Grid + 4-candidate GI RIS + `8×8` tile-coherent branching + batched multi-rig `BLAS` refits + `0`-call steady-state cached descriptors + dedicated Vulkan `AsyncCompute`/`Transfer` queues (`4.566 ms` AAAA / `0.739 ms` Modern with 32 lights via `monorok-cli bench --gpu`), 4-cascade `VSM` shadows, `DBuffer` OBB decals, temporal `80×45×48` froxel volumetric fog, GPU compute `BC1`/`BC7`/`BC6H` compressor, DX12U `ExecuteIndirect` Two-Phase `Hi-Z` + `65K` GPU VFX parity, substepped `XPBD` `ClothPatch` & coupled `RopeChain`, 3D Voronoï convex fracture, `F32x8` `MotionMatchingDatabase` + `LedgeMantleIkRig`, `.mrkvid` `YCoCg420` streaming video, and dynamic multi-script UTF-8 (`Cyrillic`/`Latin-1`/symbols) `DynamicMsdfFontAtlas` (`game-bastion.exe` at **`2,012.5 KiB` / `2,060,800` B** under `BUD-001 <= 2.00 MiB`).
 
 ## Quick Start (Rust CLI)
 
