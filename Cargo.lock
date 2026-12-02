@@ -207,7 +207,9 @@ dependencies = [
 name = "monorok-replay"
 version = "0.13.1"
 dependencies = [
+ "monorok-assets",
  "monorok-core",
+ "monorok-ecs",
  "monorok-input",
 ]
 

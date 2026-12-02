@@ -622,6 +622,24 @@ impl PhysicsWorld {
         self.rebuild_warm_hash_index();
     }
 
+    /// Forks a clean speculative [`PhysicsWorld`] sharing static collider geometry & pre-built
+    /// `non_moving_broadphase` while omitting all 18 transient per-step solver scratch `Vec`s (`DET-005`).
+    #[must_use]
+    pub fn fork_lightweight(&self) -> Self {
+        let mut forked = Self::new();
+        forked.compute_state_hash = self.compute_state_hash;
+        forked.convex_hulls.clone_from(&self.convex_hulls);
+        forked.compounds.clone_from(&self.compounds);
+        forked.trimeshes.clone_from(&self.trimeshes);
+        forked.heightfields.clone_from(&self.heightfields);
+        forked
+            .non_moving_broadphase
+            .clone_from(&self.non_moving_broadphase);
+        forked.restore_compact_snapshot(self.capture_compact_snapshot());
+        forked.non_moving_dirty = self.non_moving_dirty;
+        forked
+    }
+
     #[inline]
     fn hash_body_pair(ha: BodyHandle, hb: BodyHandle) -> usize {
         let k = (u64::from(ha.index) << 32)

@@ -24,6 +24,7 @@
 #[cfg(feature = "audio")]
 pub mod audio_bridge;
 pub mod live_overlay;
+pub mod multiverse;
 pub mod plugins;
 
 /// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
@@ -112,6 +113,11 @@ pub use monorok_scene::{
     RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
     SurfaceInteractionStamp,
 };
+#[cfg(feature = "physics")]
+pub use multiverse::{
+    combined_causal_digest, MultiverseEngine, SpeculativeBranchOutcome, TimelineBranch,
+};
+pub use multiverse::{SpeculativeTrajectoryPoint, TimelineId};
 pub use plugins::{
     AppBuilder, AppState, Plugin, RunIfInState, State, StateMachine, WindowHostControl,
 };

@@ -1,6 +1,14 @@
 #![forbid(unsafe_code)]
-//! `monorok-replay`: Deterministic input stream recorder and 64-bit FNV-1a
-//! simulation state digest verifier for lockstep netcode and CI regression tests.
+//! `monorok-replay`: Deterministic input stream recorder, 64-bit FNV-1a simulation state digest
+//! verifier, and always-on `< 512 KiB` `.mrkflight` time-travel flight recorder (`DET-006`).
+
+pub mod flight_recorder;
+
+pub use flight_recorder::{
+    CompactEntityPose, FlightAnchorKeyframe, FlightBreadcrumb, FlightDecodeError,
+    FlightInspectionSummary, FlightScrubber, FlightTickRecord, HolographicFlightRecorder,
+    MAX_MRKFLIGHT_BYTES, MRKFLIGHT_MAGIC, MRKFLIGHT_VERSION,
+};
 
 use std::error::Error;
 use std::fmt;
