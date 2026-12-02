@@ -1,17 +1,17 @@
 # Monorok Examples Suite (`2D` & `3D`)
 
-Idiomatic, zero-`unsafe`, zero-external-dependency Rust examples inspired by [raylib/examples](https://github.com/raysan5/raylib/tree/master/examples), pairing **every 2D example with its direct 3D counterpart**.
+Fourteen idiomatic, `#![forbid(unsafe_code)]`, zero-external-dependency Safe Rust examples inspired by [raylib/examples](https://github.com/raysan5/raylib/tree/master/examples)—pairing **every 2D example with its direct 3D counterpart** so you can compare 2D and 3D workflows side by side.
 
 ## Quick Start
 
-Run any example interactively on desktop (`Vulkan 1.3` + `WASAPI` audio):
+Launch any example interactively on desktop (`Vulkan 1.3` or `DirectX 12 Ultimate` via `MONOROK_BACKEND=dx12|vulkan` + `WASAPI` audio):
 
 ```powershell
 cargo run --release -p monorok-examples --example shapes_and_splines_2d
 cargo run --release -p monorok-examples --example models_mesh_generation_3d
 ```
 
-Every example also accepts `-- --frames N` for bounded headless/CI verification:
+Every example also accepts `-- --frames N` for bounded headless or CI verification:
 
 ```powershell
 cargo run -p monorok-examples --example collision_arena_2d -- --frames 5
@@ -27,4 +27,4 @@ cargo run -p monorok-examples --example collision_arena_2d -- --frames 5
 | **4. Collisions & Physics** | `collision_arena_2d` | `collision_physics_3d` | `Rect::intersection`, `Circle::overlaps_rect`, `segment_intersection_2d` vs. 6-DOF `PhysicsWorld` (`spawn_pbr_rigid_body`) |
 | **5. Procedural Textures & Terrain** | `textures_and_particles_2d` | `textures_and_terrain_3d` | `ProceduralImage` (`checkerboard`, `voronoi_cellular`, `radial_gradient`, `box_blurred`) + `heightmap` |
 | **6. Palettes, PBR Optics & Post** | `palettes_and_postfx_2d` | `shaders_pbr_and_optics_3d` | `Color::from_hsv`, Cauchy dispersive glass, Airy thin-film iridescence, `ArtStyleMode` |
-| **7. Synth & Spatial Audio** | `audio_synth_and_panning_2d` | `audio_spatial_doppler_3d` | 4-mode resonant modal synthesis, 3D Doppler, `AcousticPortalGraph`, GPU sonar wavefronts |
+| **7. Synth & Spatial Audio** | `audio_synth_and_panning_2d` | `audio_spatial_doppler_3d` | Kirchhoff resonant modal synthesis, 3D Doppler, `AcousticPortalGraph`, GPU sonar wavefronts |

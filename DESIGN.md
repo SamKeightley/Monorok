@@ -87,27 +87,32 @@ Performance and friendliness only fight each other when an engine forces one lev
 ## 5. Architecture overview
 
 ```text
- ┌─────────────────────────────────────────────────────────────────┐
- │ Tools          monorok-cli, cooker, monorok-studio editor (M3)  │  ▲ friendliness
- ├─────────────────────────────────────────────────────────────────┤  │
- │ Friendly API   monorok (Game, EngineContext, prelude, features) │  │
- │                monorok-script (schema codegen, Luau sandbox)    │  │
- ├─────────────────────────────────────────────────────────────────┤  │
- │ Systems        monorok-render (tiers + FrameGraph), monorok-rhi │  │
- │                monorok-physics, monorok-audio, monorok-assets,     │  │
- │                monorok-scene, monorok-input, monorok-replay     │  │
- ├─────────────────────────────────────────────────────────────────┤  │
- │ Core runtime   monorok-ecs (SparseSet, CommandBuffer, Reflect)  │  │
- │                monorok-core (Handle<T>, FrameArena, Math, FNV)  │  │
- ├─────────────────────────────────────────────────────────────────┤  │
- │ Audited HAL    monorok-platform, monorok-rhi-{dx12,vk,metal}    │  ▼ performance
- └─────────────────────────────────────────────────────────────────┘
-   OS Kernel (Win32/WASAPI) & GPU Drivers (DX12 / Vulkan 1.3 / Metal 3)
+ ┌───────────────────────────────────────────────────────────────────────┐
+ │ Tools & Demos  monorok-cli, monorok-studio, examples, game-bastion    │  ▲ friendliness
+ ├───────────────────────────────────────────────────────────────────────┤  │
+ │ Friendly API   monorok (Game, AppBuilder, EngineContext, Multiverse)  │  │
+ │                monorok-script (schema codegen, LuauVm, C#, WIT, DAP)  │  │
+ ├───────────────────────────────────────────────────────────────────────┤  │
+ │ Subsystems     monorok-render (Lite/Modern/HighEnd + FrameGraph)      │  │
+ │                monorok-physics, monorok-ai, monorok-audio,            │  │
+ │                monorok-anim, monorok-ui, monorok-net, monorok-2d      │  │
+ ├───────────────────────────────────────────────────────────────────────┤  │
+ │ Scene & IO     monorok-scene, monorok-assets, monorok-codecs,         │  │
+ │                monorok-shader, monorok-input, monorok-replay          │  │
+ ├───────────────────────────────────────────────────────────────────────┤  │
+ │ Core Runtime   monorok-ecs (SparseSet, Hierarchy, Beliefs, Events)    │  │
+ │                monorok-core (Handle<T>, JobPool, Substance, SHARC)    │  │
+ │                monorok-math (Vec/Quat/Mat4, SIMD4/8, WorldPos64)      │  │
+ │                monorok-rhi (Safe GPU device, encoder & heap traits)   │  │
+ ├───────────────────────────────────────────────────────────────────────┤  │
+ │ Audited HAL    monorok-platform, monorok-rhi-{dx12,vk,metal}          │  ▼ performance
+ └───────────────────────────────────────────────────────────────────────┘
+   OS Kernel (Win32/WASAPI) & GPU Drivers (DX12U / Vulkan 1.3 / Metal 3)
 ```
 
 ---
 
-## 6. Key architectural decisions & filled specification details (v0.2)
+## 6. Key architectural decisions & subsystem contracts
 
 ### 6.1 Hybrid ECS + Object Surface + Change Detection (`monorok-ecs`)
 - Built-in hot components (`Transform`, `PreviousTransform`, `Velocity`, `PhysicsBody`, `Renderable`, `AudioEmitter`, `Parent`, `Children`) sit in deterministic ascending-entity `SparseSet<T>` columns alongside extensible `TypeId`-keyed custom component columns (`World::insert_custom<T>`).
@@ -206,7 +211,7 @@ Performance and friendliness only fight each other when an engine forces one lev
 | Q-02 | Primary early audience (indie/modders vs Unity C# migrants)? | **Resolved (`D-015`)**: Developers seeking a modern, independent alternative to **Bevy** (zero crate-churn Rust), **Unreal** (AAA meshlet/RTGI fidelity without EULA/C++ weight), **Unity** (clean Inspector/Prefab workflow + schema-generated C# bindings `SCR-013`), and **Godot** (tiny single-binary workflow + `.mrks` text scenes + fast typed `Luau` scaling to high-end 3D) |
 | Q-03 | Minimum supported GPU for v1 games? | **Mitigated by `D-010`/`D-013`**: `HighEnd` targets DX12U/VK1.3 RT, while `Modern`/`Lite` support older GPUs automatically |
 | Q-04 | Which native FFI backend wires real OS swapchain first in M0: DX12 or Vulkan 1.3? | **Resolved (`v0.4`)**: **Both Vulkan 1.3 (`vulkan-1.dll`) and DirectX 12 Ultimate (`dxgi.dll` + `d3d12.dll`)** dynamically bind physical GPUs, query RT/MeshShader/VRS tiers, and present live Win32 `HWND` swapchains with zero SDK link-time dependencies |
-| Q-05 | Final engine distribution licence? | **Resolved (`D-016`)**: Dual permissive `MIT OR Apache-2.0` across all 24 workspace crates, verified by `deny.toml` |
+| Q-05 | Final engine distribution licence? | **Resolved (`D-016`)**: Dual permissive `MIT OR Apache-2.0` across all 28 workspace crates, verified by `deny.toml` |
 | Q-06 | Team size & weekly engineering budget? | Open — solo-founder friendly architecture with milestone-gated scope |
 | Q-07 | Engine name? | **Resolved (`D-013`)**: **Monorok** (`monorok-*`) |
 | Q-08 | Lua 5.4, LuaJIT, or Luau? | **Resolved (`D-017`)**: **Luau** (`LuauVm` + `.d.luau` codegen) paired with schema-generated C# `extern "C"` (`CSharpNativeApiTable`) and `WIT` bindings |
