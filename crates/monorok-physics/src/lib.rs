@@ -264,6 +264,30 @@ pub struct RigidBodyDesc {
 }
 
 impl RigidBodyDesc {
+    /// Derives an exact dynamic [`RigidBodyDesc`] (`mass = 8 * hx * hy * hz * density_kg_m3`,
+    /// viscoelastic `restitution`, and Coulomb `friction`) from a [`monorok_core::PhysicalSubstance`] (`PHY-010`).
+    #[must_use]
+    pub fn from_physical_substance(
+        substance: &monorok_core::PhysicalSubstance,
+        position: Vec3,
+        half_extents: Vec3,
+    ) -> Self {
+        let he = half_extents.max(Vec3::splat(0.01));
+        let volume_m3 = 8.0 * he.x * he.y * he.z;
+        let mech = substance.derive_mechanical_props();
+        let mass_kg = (volume_m3 * mech.density_kg_m3).max(1e-3);
+        Self {
+            position,
+            velocity: Vec3::ZERO,
+            half_extents: he,
+            inv_mass: 1.0 / mass_kg,
+            restitution: mech.restitution,
+            friction: mech.static_friction,
+        }
+    }
+}
+
+impl RigidBodyDesc {
     #[must_use]
     pub const fn dynamic_sphere(position: Vec3, radius: f32, mass: f32) -> Self {
         Self {

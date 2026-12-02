@@ -17,9 +17,10 @@ pub use propagation::{
 pub use spatial_graph::{
     compute_doppler_pitch_ratio, compute_multi_ray_obstruction, evaluate_listener_room_acoustics,
     evaluate_reverb_zones, sample_hermite_4pt, synthesize_builtin_sfx_bank,
-    synthesize_footstep_pcm, synthesize_modal_impact_pcm, AudioListener3d, DynamicRoomAcoustics,
-    ListenerRoomProbe, LookaheadTruePeakLimiter, ReverbZone3D, SidechainCompressor,
-    SpatialAudioGraph, SpatialVoiceDesc, TunnelSlapbackDelay, SPEED_OF_SOUND_MPS,
+    synthesize_footstep_pcm, synthesize_modal_impact_pcm, synthesize_substance_impact_pcm,
+    AudioListener3d, DynamicRoomAcoustics, ListenerRoomProbe, LookaheadTruePeakLimiter,
+    ReverbZone3D, SidechainCompressor, SpatialAudioGraph, SpatialVoiceDesc, TunnelSlapbackDelay,
+    SPEED_OF_SOUND_MPS,
 };
 pub use voices::{
     AudioCommand, AudioCommandQueue, PlayVoiceDesc, StreamingAudioTrack, VoicePool,

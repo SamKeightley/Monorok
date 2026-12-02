@@ -5,11 +5,16 @@
 //! parent-child hierarchy components (`ENT-006`), and canonical frame schedules (`API-006`).
 
 pub mod parallel_schedule;
+pub mod perceptual_lod;
 pub mod resources_events;
 
 pub use parallel_schedule::{
     ArchetypeStorage, ArchetypeTable, EcsColumnId, ParallelWaveDelta, ParallelWaveSchedule,
     ParallelWaveSystem,
+};
+pub use perceptual_lod::{
+    PerceptualAttentionSignal, PerceptualLodConfig, PerceptualLodScheduler,
+    PerceptualScheduleStats, PerceptualSimTier,
 };
 pub use resources_events::{ArchetypeFilter, Event, EventBus, Events, Resource, ResourceStore};
 
