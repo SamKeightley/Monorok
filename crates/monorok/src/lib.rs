@@ -51,11 +51,12 @@ pub mod runtime_store {
     pub use monorok_scene::RuntimeSkinnedRig;
     pub use monorok_scene::{
         CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip,
-        CustomGpuComputePassDesc, DirectGpuInstanceDesc, EngineAssetStore, GpuSkinStreamData,
-        GpuXrayParticleCollisionTables, GpuXrayParticleDispatch, GpuXrayParticlePoolClear,
-        GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, MeshLodStep, OverlayLayerDesc,
-        RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc,
-        RuntimeTextureAsset, RuntimeVfxEmitterDesc, SurfaceInteractionStamp,
+        CustomGpuComputePassDesc, DirectGpuInstanceDesc, EngineAssetStore, GpuDecalCmd,
+        GpuFogVolume, GpuSkinStreamData, GpuVsmCascadeDesc, GpuXrayParticleCollisionTables,
+        GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
+        GpuXrayParticleStaticTables, MeshLodStep, OverlayLayerDesc, RuntimeFoliageLayerDesc,
+        RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc, RuntimeTextureAsset,
+        RuntimeVfxEmitterDesc, SurfaceInteractionStamp, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES,
     };
 }
 

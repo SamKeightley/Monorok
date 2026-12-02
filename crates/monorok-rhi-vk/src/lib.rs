@@ -15,15 +15,19 @@ mod vk_hal;
 mod vk_modern_raster;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_rt;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod vk_vsm_decal_fog_bcn;
 
 pub use monorok_rhi::{
     pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, CompressedTextureAsset,
     CompressedTextureFormat, CompressedTextureMip, DisplayTonemap, GpuAaaaFrameUniforms,
-    GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex, GpuFrameTimings,
-    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, GpuVfxEmitterCmd,
-    GpuXrayParticleCollisionTables, GpuXrayParticleDispatch, GpuXrayParticlePoolClear,
-    GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, Visibility64Sample, WeatherMode,
-    GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
+    GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex, GpuDecalCmd, GpuFogVolume,
+    GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, GpuVfxEmitterCmd,
+    GpuVsmCascadeDesc, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
+    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables,
+    Visibility64Sample, WeatherMode, GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES,
+    MAX_GPU_VFX_EMITTERS, VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES, VSM_PAGE_GRID_DIM,
+    VSM_PHYSICAL_PAGE_PX,
 };
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use vk_aaaa::{
@@ -482,6 +486,36 @@ impl Vulkan13Device {
         {
             false
         }
+    }
+
+    /// Compresses an `RGBA8` (`BC1` / `BC7` Mode 6) or linear HDR `RGBA32F` (`BC6H_UF16`) 2D
+    /// image directly on the Vulkan 1.3 GPU (`shaders/gpu_bcn_compress.slang`, `AST-003`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if no hardware GPU is active, dimensions are zero, or SPIR-V execution fails.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub fn compress_texture_gpu(
+        &mut self,
+        bcn_spirv: &[u8],
+        width: u32,
+        height: u32,
+        src_bytes: &[u8],
+        format: CompressedTextureFormat,
+        hdr_scale: f32,
+    ) -> Result<CompressedTextureAsset, RhiError> {
+        let Some(hw) = &self.hardware else {
+            return Err(RhiError::BackendInitFailed);
+        };
+        self.timeline_semaphore += 1;
+        self.breadcrumbs.record(
+            self.timeline_semaphore,
+            "GpuBcnCompress",
+            HardwareQueue::AsyncCompute,
+        );
+        let guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        vk_vsm_decal_fog_bcn::execute_gpu_bcn_compress(
+            &guard, bcn_spirv, width, height, src_bytes, format, hdr_scale,
+        )
     }
 
     /// Returns the currently attached `VkSwapchainKHR` pixel extent `(width, height)`, if any.
@@ -2647,6 +2681,225 @@ mod tests {
                     mod_vfx_cnt[0] >= 200 && mod_vfx_cnt[1] >= 1 && mod_vfx_cnt[2] >= 1,
                     "expected Modern persistent GPU VFX alive/Hi-Z-collided/visible sprites: {mod_vfx_cnt:?}"
                 );
+
+                // Validate GPU `BC1`, `BC7` Mode 6, and `BC6H_UF16` compute compressor (`shaders/gpu_bcn_compress.slang`)!
+                let bcn_path = shaders_dir.join("gpu_bcn_compress.slang");
+                let bcn_bc1 = compiler
+                    .compile_file(
+                        &bcn_path,
+                        Some(&shaders_dir),
+                        "csCompressRgba8ToBc1",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let bcn_bc7 = compiler
+                    .compile_file(
+                        &bcn_path,
+                        Some(&shaders_dir),
+                        "csCompressRgba8ToBc7Mode6",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let bcn_bc6h = compiler
+                    .compile_file(
+                        &bcn_path,
+                        Some(&shaders_dir),
+                        "csCompressRgba16fToBc6hUf16",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap();
+                let mut src_rgba8 = vec![0u8; 8 * 8 * 4];
+                for (pi, px) in src_rgba8.chunks_exact_mut(4).enumerate() {
+                    px[0] = (40 + pi * 3) as u8;
+                    px[1] = 180;
+                    px[2] = 90;
+                    px[3] = 255;
+                }
+                let bc1_asset = gpu
+                    .compress_texture_gpu(
+                        &bcn_bc1.bytecode,
+                        8,
+                        8,
+                        &src_rgba8,
+                        CompressedTextureFormat::Bc1RgbaUnorm,
+                        1.0,
+                    )
+                    .unwrap();
+                assert_eq!(bc1_asset.total_bytes(), 32);
+                let bc7_asset = gpu
+                    .compress_texture_gpu(
+                        &bcn_bc7.bytecode,
+                        8,
+                        8,
+                        &src_rgba8,
+                        CompressedTextureFormat::Bc7Unorm,
+                        1.0,
+                    )
+                    .unwrap();
+                assert_eq!(bc7_asset.total_bytes(), 64);
+                assert_eq!(bc7_asset.mips[0].bytes[0] & 0x7F, 0x40); // Mode 6 bit!
+
+                let mut src_hdr = Vec::with_capacity(8 * 8 * 16);
+                for pi in 0..64u32 {
+                    for ch in [1.5_f32 + (pi as f32) * 0.1, 0.8_f32, 3.2_f32, 1.0_f32] {
+                        src_hdr.extend_from_slice(&ch.to_le_bytes());
+                    }
+                }
+                let bc6h_asset = gpu
+                    .compress_texture_gpu(
+                        &bcn_bc6h.bytecode,
+                        8,
+                        8,
+                        &src_hdr,
+                        CompressedTextureFormat::Bc6hUfloat,
+                        1.0,
+                    )
+                    .unwrap();
+                assert_eq!(bc6h_asset.total_bytes(), 64);
+                assert_eq!(bc6h_asset.mips[0].bytes[0] & 0x1F, 0x03); // BC6H Mode 0x03!
+                if gpu.supports_bc_texture_compression() {
+                    aaaa_pipe
+                        .upload_bindless_textures_batch(1, &[&bc6h_asset])
+                        .unwrap();
+                }
+
+                // Validate 4-cascade `VSM` + GPU `DBuffer` Decals + Temporal 3D Froxel Fog on `Modern`!
+                let decal_spv = compiler
+                    .compile_file(
+                        &shaders_dir.join("gpu_decals.slang"),
+                        Some(&shaders_dir),
+                        "csProjectDbufferDecals",
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::Spirv1_5,
+                    )
+                    .unwrap()
+                    .bytecode;
+                let frox_path = shaders_dir.join("froxel_fog.slang");
+                let frox_spvs = [
+                    compiler
+                        .compile_file(
+                            &frox_path,
+                            Some(&shaders_dir),
+                            "csInjectAndTemporalFroxelFog",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::Spirv1_5,
+                        )
+                        .unwrap()
+                        .bytecode,
+                    compiler
+                        .compile_file(
+                            &frox_path,
+                            Some(&shaders_dir),
+                            "csMarchFroxelRayTransmittance",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::Spirv1_5,
+                        )
+                        .unwrap()
+                        .bytecode,
+                    compiler
+                        .compile_file(
+                            &frox_path,
+                            Some(&shaders_dir),
+                            "csCompositeFroxelAerialPerspective",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::Spirv1_5,
+                        )
+                        .unwrap()
+                        .bytecode,
+                ];
+                let vsm_path = shaders_dir.join("vsm_shadow.slang");
+                let vsm_spvs = [
+                    compiler
+                        .compile_file(
+                            &vsm_path,
+                            Some(&shaders_dir),
+                            "csResetVsmPageTable",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::Spirv1_5,
+                        )
+                        .unwrap()
+                        .bytecode,
+                    compiler
+                        .compile_file(
+                            &vsm_path,
+                            Some(&shaders_dir),
+                            "csMarkNeededVsmPages",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::Spirv1_5,
+                        )
+                        .unwrap()
+                        .bytecode,
+                    compiler
+                        .compile_file(
+                            &vsm_path,
+                            Some(&shaders_dir),
+                            "csClearAllocatedVsmPages",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::Spirv1_5,
+                        )
+                        .unwrap()
+                        .bytecode,
+                    compiler
+                        .compile_file(
+                            &vsm_path,
+                            Some(&shaders_dir),
+                            "csRasterVsmShadowTris",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::Spirv1_5,
+                        )
+                        .unwrap()
+                        .bytecode,
+                    compiler
+                        .compile_file(
+                            &vsm_path,
+                            Some(&shaders_dir),
+                            "csEvaluateVsmDirectionalMask",
+                            monorok_shader::ShaderStage::Compute,
+                            monorok_shader::ShaderTarget::Spirv1_5,
+                        )
+                        .unwrap()
+                        .bytecode,
+                ];
+                modern_pipe
+                    .enable_vsm_decal_fog_stack(Some(&decal_spv), Some(&frox_spvs), Some(&vsm_spvs))
+                    .unwrap();
+                modern_pipe.set_projected_decals(&[GpuDecalCmd::from_box(
+                    monorok_core::Vec3::new(0.0, 0.0, -2.5),
+                    monorok_core::Quat::IDENTITY,
+                    monorok_core::Vec3::splat(1.2),
+                    [0.95, 0.1, 0.05, 0.9],
+                    0.08,
+                    u32::MAX,
+                    0,
+                )]);
+                modern_pipe.set_fog_volumes(&[GpuFogVolume::sphere(
+                    monorok_core::Vec3::new(0.0, 0.5, -3.0),
+                    2.5,
+                    [0.7, 0.85, 1.0],
+                    0.12,
+                    [0.05, 0.12, 0.25],
+                    0.4,
+                )]);
+                let dfv_rgba = modern_pipe
+                    .render_frame(&AaaaFrameDesc {
+                        uniforms: &mod_vfx_uni,
+                        instances: &mod_inst_hiz,
+                        lights: &aaaa_lights,
+                        surface_stamps: &aaaa_stamps,
+                        ui_quad_count: 0,
+                        ui_quads_bytes: &[],
+                        ui_glyph_count: 0,
+                        ui_glyphs_bytes: &[],
+                        overlay_rgba: None,
+                        present_to_swapchain: false,
+                        readback_rgba: true,
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(dfv_rgba.len(), 64 * 36 * 4);
             }
         }
     }

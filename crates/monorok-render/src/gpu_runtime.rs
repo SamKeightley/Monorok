@@ -417,6 +417,9 @@ pub struct WindowedPersistentGpuCache {
     hiz_spirv: Option<Vec<u8>>,
     fsr_spirv: Option<Vec<u8>>,
     gpu_vfx_spirvs: Option<[Vec<u8>; 3]>,
+    decal_spirv: Option<Vec<u8>>,
+    froxel_spirvs: Option<[Vec<u8>; 3]>,
+    vsm_spirvs: Option<[Vec<u8>; 5]>,
     xray_particle_spirvs: Option<[Vec<u8>; 7]>,
     msdf_atlas_w: u32,
     msdf_atlas_h: u32,
@@ -614,6 +617,41 @@ impl WindowedPersistentGpuCache {
             None
         };
 
+        let decal_path = shaders_dir.join("gpu_decals.slang");
+        let decal_spirv = if decal_path.is_file() {
+            compile_entry(&mut sc, &decal_path, "csProjectDbufferDecals")
+        } else {
+            None
+        };
+        let froxel_path = shaders_dir.join("froxel_fog.slang");
+        let froxel_spirvs = if froxel_path.is_file() {
+            match (
+                compile_entry(&mut sc, &froxel_path, "csInjectAndTemporalFroxelFog"),
+                compile_entry(&mut sc, &froxel_path, "csMarchFroxelRayTransmittance"),
+                compile_entry(&mut sc, &froxel_path, "csCompositeFroxelAerialPerspective"),
+            ) {
+                (Some(f0), Some(f1), Some(f2)) => Some([f0, f1, f2]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let vsm_path = shaders_dir.join("vsm_shadow.slang");
+        let vsm_spirvs = if vsm_path.is_file() {
+            match (
+                compile_entry(&mut sc, &vsm_path, "csResetVsmPageTable"),
+                compile_entry(&mut sc, &vsm_path, "csMarkNeededVsmPages"),
+                compile_entry(&mut sc, &vsm_path, "csClearAllocatedVsmPages"),
+                compile_entry(&mut sc, &vsm_path, "csRasterVsmShadowTris"),
+                compile_entry(&mut sc, &vsm_path, "csEvaluateVsmDirectionalMask"),
+            ) {
+                (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4)) => Some([s0, s1, s2, s3, s4]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let xray_part_path = shaders_dir.join("xray_particles_gpu.slang");
         let xray_particle_spirvs = if has_rt && xray_part_path.is_file() {
             match (
@@ -666,6 +704,9 @@ impl WindowedPersistentGpuCache {
             hiz_spirv,
             fsr_spirv,
             gpu_vfx_spirvs,
+            decal_spirv,
+            froxel_spirvs,
+            vsm_spirvs,
             xray_particle_spirvs,
             msdf_atlas_w,
             msdf_atlas_h,
@@ -845,6 +886,9 @@ impl WindowedPersistentGpuCache {
         self.hiz_spirv = fresh.hiz_spirv;
         self.fsr_spirv = fresh.fsr_spirv;
         self.gpu_vfx_spirvs = fresh.gpu_vfx_spirvs;
+        self.decal_spirv = fresh.decal_spirv;
+        self.froxel_spirvs = fresh.froxel_spirvs;
+        self.vsm_spirvs = fresh.vsm_spirvs;
         self.xray_particle_spirvs = fresh.xray_particle_spirvs;
         self.pipeline = None;
         self.modern_pipeline = None;
@@ -1275,6 +1319,16 @@ impl WindowedPersistentGpuCache {
                         }
                         if let Some([ref v0, ref v1, ref v2]) = self.gpu_vfx_spirvs {
                             let _ = mpipe.enable_gpu_vfx_pool(v0, v1, v2);
+                        }
+                        if self.decal_spirv.is_some()
+                            || self.froxel_spirvs.is_some()
+                            || self.vsm_spirvs.is_some()
+                        {
+                            let _ = mpipe.enable_vsm_decal_fog_stack(
+                                self.decal_spirv.as_deref(),
+                                self.froxel_spirvs.as_ref(),
+                                self.vsm_spirvs.as_ref(),
+                            );
                         }
                     }
                     self.modern_pipeline = created;
@@ -2198,6 +2252,9 @@ impl WindowedPersistentGpuCache {
                 return AaaaFrameOutcome::Unavailable;
             };
             mpipe.set_render_scale(store.render_scale(), store.fsr_sharpness());
+            mpipe.set_projected_decals(store.projected_decals());
+            mpipe.set_fog_volumes(store.fog_volumes());
+            mpipe.set_vsm_enabled(store.vsm_enabled());
             match mpipe.render_frame(&frame_desc) {
                 Ok(Some(rgba)) => {
                     self.modern_frames_rendered += 1;
@@ -2250,6 +2307,7 @@ pub struct Dx12PersistentGpuCache {
     dxil_bytecode: Option<Vec<u8>>,
     fsr_dxil_bytecode: Option<Vec<u8>>,
     ui_dxil_bytecode: Option<Vec<u8>>,
+    vfx_dxil_bytecodes: Option<[Vec<u8>; 3]>,
     msdf_atlas_w: u32,
     msdf_atlas_h: u32,
     msdf_atlas_rgba: Vec<u8>,
@@ -2267,6 +2325,7 @@ pub struct Dx12PersistentGpuCache {
     ui_quads_bytes_scratch: Vec<u8>,
     ui_glyphs_bytes_scratch: Vec<u8>,
     dirty_ids_scratch: Vec<u32>,
+    gpu_vfx_cmds_scratch: Vec<monorok_rhi_dx12::GpuVfxEmitterCmd>,
     prev_view_proj: Option<monorok_math::Mat4>,
     prev_time_seconds: Option<f32>,
     direct_instances_scratch: Vec<monorok_scene::DirectGpuInstanceDesc>,
@@ -2288,6 +2347,7 @@ impl std::fmt::Debug for Dx12PersistentGpuCache {
 #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
 impl Dx12PersistentGpuCache {
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn initialize(dx12_gpu: &monorok_rhi_dx12::Dx12Device) -> Self {
         const DX12_CACHE_DRIVER_TAG: u32 = 0xD3D1_2660;
         let mut sc = monorok_shader::SlangCompiler::discover_fast();
@@ -2355,7 +2415,35 @@ impl Dx12PersistentGpuCache {
         } else {
             None
         };
-        if dxil_bytecode.is_some() && sc.cache_hits().saturating_sub(hits_before) < 3 {
+        let vfx_dxil_bytecodes = if has_rt && sc.is_available() {
+            let vfx_dx_path = shaders_dir.join("dx12_vfx_indirect.slang");
+            if vfx_dx_path.is_file() {
+                let mut comp = |e: &str| {
+                    sc.compile_file(
+                        &vfx_dx_path,
+                        Some(&shaders_dir),
+                        e,
+                        monorok_shader::ShaderStage::Compute,
+                        monorok_shader::ShaderTarget::DxilSm6_6,
+                    )
+                    .ok()
+                    .map(|c| c.bytecode)
+                };
+                match (
+                    comp("csDx12ClearVfxTiles"),
+                    comp("csDx12StepAndBinVfxParticles"),
+                    comp("csDx12CompositeVfxTiles"),
+                ) {
+                    (Some(a), Some(b), Some(c)) => Some([a, b, c]),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if dxil_bytecode.is_some() && sc.cache_hits().saturating_sub(hits_before) < 6 {
             let _ =
                 sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, DX12_CACHE_DRIVER_TAG);
         }
@@ -2367,6 +2455,7 @@ impl Dx12PersistentGpuCache {
             dxil_bytecode,
             fsr_dxil_bytecode,
             ui_dxil_bytecode,
+            vfx_dxil_bytecodes,
             msdf_atlas_w,
             msdf_atlas_h,
             msdf_atlas_rgba,
@@ -2384,6 +2473,7 @@ impl Dx12PersistentGpuCache {
             ui_quads_bytes_scratch: Vec::with_capacity(256 * 64),
             ui_glyphs_bytes_scratch: Vec::with_capacity(1024 * 48),
             dirty_ids_scratch: Vec::with_capacity(16),
+            gpu_vfx_cmds_scratch: Vec::new(),
             prev_view_proj: None,
             prev_time_seconds: None,
             direct_instances_scratch: Vec::with_capacity(256),
@@ -2411,6 +2501,7 @@ impl Dx12PersistentGpuCache {
         self.dxil_bytecode = fresh.dxil_bytecode;
         self.fsr_dxil_bytecode = fresh.fsr_dxil_bytecode;
         self.ui_dxil_bytecode = fresh.ui_dxil_bytecode;
+        self.vfx_dxil_bytecodes = fresh.vfx_dxil_bytecodes;
         self.pipeline = None;
         true
     }
@@ -2553,6 +2644,9 @@ impl Dx12PersistentGpuCache {
             if let Some(ref fsr_dxil) = self.fsr_dxil_bytecode {
                 let _ = new_pipe.enable_fsr_upscaler(fsr_dxil);
             }
+            if let Some([ref v0, ref v1, ref v2]) = self.vfx_dxil_bytecodes {
+                let _ = new_pipe.enable_gpu_vfx_pool(v0, v1, v2);
+            }
             self.pipeline = Some(new_pipe);
             self.built_generation = store.topology_generation();
             self.built_extent = (width, height);
@@ -2624,6 +2718,14 @@ impl Dx12PersistentGpuCache {
             }
 
             if let Dx12StoreRef::Mut(ref mut store_mut) = store_arg {
+                if pipe.has_gpu_vfx_pool() {
+                    store_mut.set_gpu_vfx_engaged(true);
+                    let (dt_vfx, _, _) =
+                        store_mut.drain_gpu_vfx_emitter_cmds_into(&mut self.gpu_vfx_cmds_scratch);
+                    if !self.gpu_vfx_cmds_scratch.is_empty() || dt_vfx > 0.0 {
+                        pipe.queue_gpu_vfx_emitters(&self.gpu_vfx_cmds_scratch, dt_vfx);
+                    }
+                }
                 store_mut.drain_dirty_textures_into(&mut self.dirty_ids_scratch);
                 for &dirty_tex in &self.dirty_ids_scratch {
                     let tile_idx = 7 + (dirty_tex as usize);

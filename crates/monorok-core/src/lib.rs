@@ -211,6 +211,7 @@ pub enum CompressedTextureFormat {
     Bc3Srgb,
     Bc4Unorm,
     Bc5Unorm,
+    Bc6hUfloat,
     Bc7Unorm,
     Bc7Srgb,
 }
@@ -228,6 +229,7 @@ impl CompressedTextureFormat {
                 | Self::Bc3Srgb
                 | Self::Bc4Unorm
                 | Self::Bc5Unorm
+                | Self::Bc6hUfloat
                 | Self::Bc7Unorm
                 | Self::Bc7Srgb
         )
@@ -243,6 +245,7 @@ impl CompressedTextureFormat {
             | Self::Bc3Unorm
             | Self::Bc3Srgb
             | Self::Bc5Unorm
+            | Self::Bc6hUfloat
             | Self::Bc7Unorm
             | Self::Bc7Srgb => 16,
         }
@@ -395,6 +398,144 @@ pub struct GpuVfxEmitterCmd {
     pub stretch_seed_blend: [u32; 4],
 }
 const _: () = assert!(core::mem::size_of::<GpuVfxEmitterCmd>() == 128);
+
+/// Maximum GPU projected `DBuffer` decals active per frame (`REN-M09`).
+pub const MAX_GPU_DECALS: usize = 512;
+
+/// 96-byte `#[repr(C, align(16))]` oriented bounding-box (`OBB`) GPU projected `DBuffer` decal command.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuDecalCmd {
+    /// Row 0 of world-to-unit-OBB (`[-0.5, 0.5]^3`) affine transform.
+    pub inv_obb_row0: [f32; 4],
+    /// Row 1 of world-to-unit-OBB (`[-0.5, 0.5]^3`) affine transform.
+    pub inv_obb_row1: [f32; 4],
+    /// Row 2 of world-to-unit-OBB (`[-0.5, 0.5]^3`) affine transform (`-Z` / `-Y` projection axis).
+    pub inv_obb_row2: [f32; 4],
+    /// `xyz = linear_albedo_tint`, `w = opacity` (`[0.0, 1.0]`).
+    pub albedo_opacity: [f32; 4],
+    /// `xyz = hdr_emissive`, `w = roughness_override` (`< 0.0` preserves underlying surface roughness).
+    pub emissive_roughness: [f32; 4],
+    /// `[albedo_atlas_tile (u32::MAX = procedural radial), normal_atlas_tile, blend_mode, normal_fade_cos_bits]`.
+    pub atlas_and_fade: [u32; 4],
+}
+const _: () = assert!(core::mem::size_of::<GpuDecalCmd>() == 96);
+
+impl Default for GpuDecalCmd {
+    fn default() -> Self {
+        Self::from_box(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::splat(0.5),
+            [0.1, 0.1, 0.1, 0.85],
+            -1.0,
+            u32::MAX,
+            0,
+        )
+    }
+}
+
+impl GpuDecalCmd {
+    /// Builds an OBB projected decal mapping world points around `center` into `[-0.5, 0.5]^3`.
+    #[must_use]
+    pub fn from_box(
+        center: Vec3,
+        rotation: Quat,
+        half_extents: Vec3,
+        albedo_opacity: [f32; 4],
+        roughness_override: f32,
+        albedo_tile: u32,
+        blend_mode: u32,
+    ) -> Self {
+        let inv_rot = rotation.conjugate();
+        let rx = inv_rot * Vec3::X;
+        let ry = inv_rot * Vec3::Y;
+        let rz = inv_rot * Vec3::Z;
+        let sx = 0.5 / half_extents.x.abs().max(1e-3);
+        let sy = 0.5 / half_extents.y.abs().max(1e-3);
+        let sz = 0.5 / half_extents.z.abs().max(1e-3);
+        let r0 = rx * sx;
+        let r1 = ry * sy;
+        let r2 = rz * sz;
+        Self {
+            inv_obb_row0: [r0.x, r0.y, r0.z, -r0.dot(center)],
+            inv_obb_row1: [r1.x, r1.y, r1.z, -r1.dot(center)],
+            inv_obb_row2: [r2.x, r2.y, r2.z, -r2.dot(center)],
+            albedo_opacity,
+            emissive_roughness: [0.0, 0.0, 0.0, roughness_override],
+            atlas_and_fade: [albedo_tile, u32::MAX, blend_mode, (0.15_f32).to_bits()],
+        }
+    }
+}
+
+/// Maximum local volumetric fog / anomaly volumes injected into the 3D froxel grid per frame.
+pub const MAX_GPU_FOG_VOLUMES: usize = 64;
+
+/// 64-byte `#[repr(C, align(16))]` local volumetric fog or glowing anomaly volume (`REN-H07`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuFogVolume {
+    /// `xyz = world_center`, `w = sphere_radius_or_edge_softness_m`.
+    pub center_radius: [f32; 4],
+    /// `xyz = box_half_extents`, `w = shape` (`0.0 = sphere`, `1.0 = axis-aligned box`).
+    pub half_extents_shape: [f32; 4],
+    /// `xyz = single_scattering_albedo`, `w = extinction_sigma_t`.
+    pub albedo_density: [f32; 4],
+    /// `xyz = volumetric_emissive_radiance`, `w = anisotropy_g` (`[-0.9, 0.9]`).
+    pub emissive_anisotropy: [f32; 4],
+}
+const _: () = assert!(core::mem::size_of::<GpuFogVolume>() == 64);
+
+impl GpuFogVolume {
+    /// Creates a soft spherical volumetric fog or glowing anomaly cloud.
+    #[must_use]
+    pub const fn sphere(
+        center: Vec3,
+        radius_m: f32,
+        scattering_albedo: [f32; 3],
+        density_sigma_t: f32,
+        emissive_rgb: [f32; 3],
+        anisotropy_g: f32,
+    ) -> Self {
+        Self {
+            center_radius: [center.x, center.y, center.z, radius_m],
+            half_extents_shape: [radius_m, radius_m, radius_m, 0.0],
+            albedo_density: [
+                scattering_albedo[0],
+                scattering_albedo[1],
+                scattering_albedo[2],
+                density_sigma_t,
+            ],
+            emissive_anisotropy: [
+                emissive_rgb[0],
+                emissive_rgb[1],
+                emissive_rgb[2],
+                anisotropy_g,
+            ],
+        }
+    }
+}
+
+/// Number of directional sun clipmap cascades in the Virtual Shadow Map (`VSM`) hierarchy.
+pub const VSM_CLIPMAP_CASCADES: usize = 4;
+/// Virtual page grid resolution per `VSM` cascade (`32 × 32 = 1,024` virtual pages/cascade).
+pub const VSM_PAGE_GRID_DIM: u32 = 32;
+/// Physical `R32_UINT` shadow texel resolution per allocated `VSM` page (`64 × 64` texels).
+pub const VSM_PHYSICAL_PAGE_PX: u32 = 64;
+/// Physical `VSM` page pool capacity (`256` pages × `64 × 64 × 4` B = `4.0 MiB` `DEVICE_LOCAL` VRAM).
+pub const VSM_MAX_PHYSICAL_PAGES: u32 = 256;
+
+/// 96-byte `#[repr(C, align(16))]` per-cascade directional Virtual Shadow Map (`VSM`) clipmap descriptor.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuVsmCascadeDesc {
+    pub light_view_proj: [[f32; 4]; 4],
+    /// `xyz = snapped_world_center`, `w = half_extent_m`.
+    pub cascade_origin_scale: [f32; 4],
+    /// `[virtual_page_base, cascade_index, depth_bias_bits, active_flag]`.
+    pub page_offset_bias: [u32; 4],
+}
+const _: () = assert!(core::mem::size_of::<GpuVsmCascadeDesc>() == 96);
 
 // ============================================================================
 // Fixed-Timestep Clock (`PLAT-005`, `PHY-003`)

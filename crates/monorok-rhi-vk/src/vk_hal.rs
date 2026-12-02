@@ -91,6 +91,7 @@ pub(crate) mod imp {
     pub(crate) const VK_FORMAT_BC3_SRGB_BLOCK: u32 = 138;
     pub(crate) const VK_FORMAT_BC4_UNORM_BLOCK: u32 = 139;
     pub(crate) const VK_FORMAT_BC5_UNORM_BLOCK: u32 = 141;
+    pub(crate) const VK_FORMAT_BC6H_UFLOAT_BLOCK: u32 = 143;
     pub(crate) const VK_FORMAT_BC7_UNORM_BLOCK: u32 = 145;
     pub(crate) const VK_FORMAT_BC7_SRGB_BLOCK: u32 = 146;
     pub(crate) const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;

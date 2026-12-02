@@ -1341,6 +1341,10 @@ pub struct EngineAssetStore {
     xray_particle_status_epoch: u64,
     xray_particles_gpu_supported: bool,
     custom_compute_passes: Vec<CustomGpuComputePassDesc>,
+    projected_decals: Vec<monorok_core::GpuDecalCmd>,
+    decal_ring_cursor: usize,
+    fog_volumes: Vec<monorok_core::GpuFogVolume>,
+    vsm_shadows_enabled: bool,
     active_terrain: Option<RuntimeTerrainDesc>,
     foliage_layers: Vec<(RuntimeFoliageLayerDesc, Vec<FoliageBladeSeed>)>,
     vfx_emitters: Vec<RuntimeVfxEmitterState>,
@@ -1416,6 +1420,10 @@ impl Default for EngineAssetStore {
             xray_particle_status_epoch: 0,
             xray_particles_gpu_supported: false,
             custom_compute_passes: Vec::new(),
+            projected_decals: Vec::new(),
+            decal_ring_cursor: 0,
+            fog_volumes: Vec::new(),
+            vsm_shadows_enabled: true,
             active_terrain: None,
             foliage_layers: Vec::new(),
             vfx_emitters: Vec::new(),
@@ -1451,6 +1459,63 @@ impl Default for EngineAssetStore {
 }
 
 impl EngineAssetStore {
+    /// Spawns a GPU projected `DBuffer` OBB decal (`scorch`, `bullet_hole`, `wet_puddle`, `crack`),
+    /// recycling the oldest decal slot once [`monorok_core::MAX_GPU_DECALS`] (`512`) is reached.
+    pub fn spawn_projected_decal(&mut self, decal: monorok_core::GpuDecalCmd) -> usize {
+        if self.projected_decals.len() < monorok_core::MAX_GPU_DECALS {
+            let slot = self.projected_decals.len();
+            self.projected_decals.push(decal);
+            slot
+        } else {
+            let slot = self.decal_ring_cursor % monorok_core::MAX_GPU_DECALS;
+            self.projected_decals[slot] = decal;
+            self.decal_ring_cursor = (slot + 1) % monorok_core::MAX_GPU_DECALS;
+            slot
+        }
+    }
+
+    /// Clears all active GPU projected `DBuffer` decals.
+    pub fn clear_projected_decals(&mut self) {
+        self.projected_decals.clear();
+        self.decal_ring_cursor = 0;
+    }
+
+    /// Returns the active slice of GPU projected `DBuffer` decals (`<= 512`).
+    #[must_use]
+    pub fn projected_decals(&self) -> &[monorok_core::GpuDecalCmd] {
+        &self.projected_decals
+    }
+
+    /// Replaces the active local 3D froxel volumetric fog / anomaly volumes (`<= 64`).
+    pub fn set_fog_volumes(&mut self, mut volumes: Vec<monorok_core::GpuFogVolume>) {
+        volumes.truncate(monorok_core::MAX_GPU_FOG_VOLUMES);
+        self.fog_volumes = volumes;
+    }
+
+    /// Appends a local 3D froxel volumetric fog / anomaly volume if under [`monorok_core::MAX_GPU_FOG_VOLUMES`].
+    pub fn push_fog_volume(&mut self, volume: monorok_core::GpuFogVolume) {
+        if self.fog_volumes.len() < monorok_core::MAX_GPU_FOG_VOLUMES {
+            self.fog_volumes.push(volume);
+        }
+    }
+
+    /// Returns the active slice of local 3D froxel volumetric fog / anomaly volumes.
+    #[must_use]
+    pub fn fog_volumes(&self) -> &[monorok_core::GpuFogVolume] {
+        &self.fog_volumes
+    }
+
+    /// Enables or disables 4-cascade paged Virtual Shadow Maps (`VSM`) on the `Modern` raster tier.
+    pub fn set_vsm_enabled(&mut self, enabled: bool) {
+        self.vsm_shadows_enabled = enabled;
+    }
+
+    /// Returns whether 4-cascade paged Virtual Shadow Maps (`VSM`) are enabled.
+    #[must_use]
+    pub const fn vsm_enabled(&self) -> bool {
+        self.vsm_shadows_enabled
+    }
+
     /// Queues a domain-specific custom GPU compute pass for execution during the current frame.
     pub fn queue_custom_compute_pass(&mut self, pass: CustomGpuComputePassDesc) {
         self.custom_compute_passes.push(pass);

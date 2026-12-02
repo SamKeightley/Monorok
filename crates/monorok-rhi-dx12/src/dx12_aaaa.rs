@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
     GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuFrameTimings, GpuRtMeshAsset,
-    GpuRtMeshInstance, RhiError,
+    GpuRtMeshInstance, GpuVfxEmitterCmd, RhiError,
 };
+
+use crate::dx12_vfx_indirect::Dx12GpuVfxPool;
 
 use crate::dx12_hal::imp::{
     com_release, load_dll_fn, vtbl_fn, ComObj, D3d12CopyLocationUnion, D3d12HeapProperties,
@@ -727,6 +729,7 @@ pub struct Dx12AaaaPipeline {
     ring_slots: Vec<Dx12RingSlot>,
     rt_insts_scratch: Vec<RtInstanceDesc>,
     metas_scratch: Vec<Dx12InstanceMeta>,
+    gpu_vfx_pool: Option<Dx12GpuVfxPool>,
     fence_seq: u64,
     frames_rendered: u64,
     resizes_executed: u64,
@@ -1585,6 +1588,7 @@ impl Dx12AaaaPipeline {
             ring_slots,
             rt_insts_scratch: Vec::with_capacity(256),
             metas_scratch: Vec::with_capacity(256),
+            gpu_vfx_pool: None,
             fence_seq,
             frames_rendered: 0,
             resizes_executed: 0,
@@ -1637,6 +1641,48 @@ impl Dx12AaaaPipeline {
             lod_switches: 0,
             modern_tier_active: false,
         })
+    }
+
+    /// Attaches the persistent `65,536`-slot `D3D12_HEAP_TYPE_DEFAULT` GPU compute VFX particle pool (`SHD-004`).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if DXIL PSO compilation or VRAM buffer allocation fails.
+    pub fn enable_gpu_vfx_pool(
+        &mut self,
+        clear_dxil: &[u8],
+        step_dxil: &[u8],
+        comp_dxil: &[u8],
+    ) -> Result<(), RhiError> {
+        if self.gpu_vfx_pool.is_some() {
+            return Ok(());
+        }
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let pool = Dx12GpuVfxPool::create(
+            &guard,
+            self.width,
+            self.height,
+            clear_dxil,
+            step_dxil,
+            comp_dxil,
+        )?;
+        drop(guard);
+        self.gpu_vfx_pool = Some(pool);
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn has_gpu_vfx_pool(&self) -> bool {
+        self.gpu_vfx_pool.is_some()
+    }
+
+    pub fn queue_gpu_vfx_emitters(&mut self, emitters: &[GpuVfxEmitterCmd], dt_sec: f32) {
+        if let Some(ref mut pool) = self.gpu_vfx_pool {
+            pool.pending_emitters.clear();
+            pool.pending_emitters.extend_from_slice(
+                &emitters[..emitters.len().min(monorok_rhi::MAX_GPU_VFX_EMITTERS)],
+            );
+            pool.pending_dt = dt_sec;
+        }
     }
 
     /// Compiles and attaches the SM 6.6 `FSR 1.0 EASU+RCAS` compute upscaler PSO (`shaders/temporal_upscale_fsr.slang`).
@@ -1963,6 +2009,9 @@ impl Dx12AaaaPipeline {
         self.width = new_width;
         self.height = new_height;
         self.resizes_executed += 1;
+        if let Some(ref mut vfx) = self.gpu_vfx_pool {
+            vfx.resize(&guard, new_width, new_height)?;
+        }
         Ok(())
     }
 
@@ -2940,6 +2989,13 @@ impl Dx12AaaaPipeline {
                 end_query(list4, slot_qh, D3D12_QUERY_TYPE_TIMESTAMP, 2);
             }
 
+            if let Some(ref mut vfx) = self.gpu_vfx_pool {
+                vfx.record_on_command_list(list4, slot_idx, uniforms, out_uav_res, self.out_uav_va);
+                if run_gpu_ui {
+                    set_rs(list4, root_sig);
+                }
+            }
+
             if run_gpu_ui {
                 let uav_b = D3d12ResourceBarrier {
                     ty: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -3175,6 +3231,9 @@ impl Drop for Dx12AaaaPipeline {
             com_release(self.out_rb_res as *mut ComObj);
             com_release(self.history_bufs[0].0 as *mut ComObj);
             com_release(self.history_bufs[1].0 as *mut ComObj);
+            if let Some(mut vfx) = self.gpu_vfx_pool.take() {
+                vfx.destroy();
+            }
             com_release(self.fsr_pso as *mut ComObj);
             com_release(self.ui_pso as *mut ComObj);
             com_release(self.pso as *mut ComObj);
