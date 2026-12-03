@@ -94,29 +94,45 @@ pub use live_overlay::{LiveGizmoAxis, LiveGizmoMode, LiveInspectorOverlay};
 pub use monorok_2d as gfx2d;
 #[cfg(feature = "ai")]
 pub use monorok_ai::{
-    EpistemicRumor, ForensicCausalGraph, ForensicDeduction, ForensicTraceKind, ForensicTraceNode,
-    GossipChannelEdge, GossipLinkMedium, MemeticGossipNetwork,
+    CamouflageEvaluation, ConditionedResponse, ContingencyDoctrine, CryoBolometricSpaceStealth,
+    DeepSpaceLinkBudget, EpistemicRumor, ErgodicInformationCamouflage, ForensicCausalGraph,
+    ForensicDeduction, ForensicTraceKind, ForensicTraceNode, GossipChannelEdge, GossipLinkMedium,
+    InFlightSpaceOrder, LightSpectrumClass, MemeticGossipNetwork, PavlovianThreatConditioner,
+    RelativisticDeepSpaceComms, RetinalAcuityReport, ScotopicPhotopigmentRetina,
+    SpaceIrSignatureReport, StimulusEvaluation, TacticalTomManeuver, TheoryOfMindDeceptionPlanner,
 };
 #[cfg(feature = "audio")]
 pub use monorok_audio::{
     AcousticReflectorSample, BiosonarMaterialClass, ChronoAcousticEchoTomography,
-    EchoTomographyReturn,
+    EchoTomographyReturn, PhononicBandgapMetamaterial, PhononicTransmission,
 };
 pub use monorok_core as core;
 pub use monorok_core::{
-    evaluate_tof_gated_radiance, paschen_breakdown_volts, q16_mul_exact32, ArtStyleMode,
-    CapacitorBank, CausalLightconeRelativity, CausalWaveBus, CausalWaveKind, ChemosensoryParamsQ16,
-    ChemosensoryPlumeField, ChronoSurfaceHistory, ConfocalNlosScanner, CoronaSignifier,
-    CoupledSubstanceState, DcSourceBranch, DiegeticSpectrumField, DisplayTonemap, ElectrodeMetal,
+    evaluate_tof_gated_radiance, paschen_breakdown_volts, q16_mul_exact32, AerocaptureStepReport,
+    ArtStyleMode, BernoulliCavitationWake, CapacitorBank, CausalLightconeRelativity, CausalWaveBus,
+    CausalWaveKind, CavitationEvaluation, CavitationFluidProps, ChemosensoryParamsQ16,
+    ChemosensoryPlumeField, ChokedBlowdownHullBreach, ChronoSurfaceHistory, ConfocalNlosScanner,
+    CoronaSignifier, CoupledSubstanceState, DcSourceBranch, DiegeticSpectrumField,
+    DilatantFootstepState, DisplayTonemap, ElectrodeMetal, ElectrodynamicTetherGravityGrad,
     ElectrostaticNode, EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, ExposedTerminalPair,
     GalvanicCorrosionCell, GalvanicStepReport, GpuChemosensoryCellQ16, GpuEntropySharcCell,
-    GpuFrameTimings, GpuIsomorphicQ16Cell, IsomorphicComputeField, IsomorphicFieldParamsQ16,
-    KirchhoffGridSolver, KirchhoffStepReport, PaschenArcEvent, PhaseCell, PhaseChangeContinuum,
-    PhaseSignifiers, PhaseState, PhotoelasticEvaluation, PhotoelasticStressOptics,
-    PhysicalSubstance, QuenchInteractionResult, ResistiveBranch, RespiratoryExposure,
-    RetardedObservation, SpectrumPartitionSlab, StressOpticProfile, SubstancePhaseProfile,
-    ThermalMagneticBreaker, TofPulseGateConfig, TriboAffinity, TriboelectricChargeField,
-    WaveArrivalEvent, WaveMedium, WaveReceiverSample, WeatherMode, WorldlineEvent,
+    GpuFrameTimings, GpuIsomorphicQ16Cell, GranularJammingVault, HohmannTransferPlan,
+    HullBlowdownReport, HypervelocityImpactOutcome, InteriorPseudoforceReport,
+    IsomorphicComputeField, IsomorphicFieldParamsQ16, KirchhoffGridSolver, KirchhoffStepReport,
+    KolmogorovProceduralSeedOracle, LorentzEddyBrakeField, LorentzInteractionReport,
+    MagneticConductorProps, MagnetosphericRadiationBelt, MirageRefractiveGradient,
+    NestedInertialFrameBridge, OracleStarSystemState, OrbitalBody64, PaschenArcEvent, PhaseCell,
+    PhaseChangeContinuum, PhaseSignifiers, PhaseState, PhotoelasticEvaluation,
+    PhotoelasticStressOptics, PhotonSailEvaluation, PhotonSailRadiationPressure, PhysicalSubstance,
+    PiezoCrystalProfile, PiezoHarvestPulse, PiezoMechanoElectricCoupler, QuenchInteractionResult,
+    RadiationExposureReport, RadiationShieldLayer, RadiatorThermalReport, RcsAllocationSolution,
+    RcsControlAllocationMatrix, RcsThrusterNozzle, RefractedRayResult, ResistiveBranch,
+    RespiratoryExposure, RetardedObservation, SpectrumPartitionSlab, StefanBoltzmannRadiatorLoop,
+    StellarClass, StressOpticProfile, SubstancePhaseProfile, SuttonGravesAerocaptureSheath,
+    SymplecticOrbitalPropagator, TetherTidalReport, ThermalMagneticBreaker, TmrVoteOutcome,
+    TofPulseGateConfig, TriboAffinity, TriboelectricChargeField, UltrasonicResonanceState,
+    WaveArrivalEvent, WaveMedium, WaveReceiverSample, WeatherMode, WhippleHypervelocitySpall,
+    WorldlineEvent, GRAVITATIONAL_CONSTANT_SI,
 };
 pub use monorok_ecs as ecs;
 pub use monorok_ecs::{
@@ -158,7 +174,7 @@ pub use monorok_scene::{
     PortalTraversalState, PrecognitivePrefetchPlan, PrecognitiveStreamer, PredictedSectorPrefetch,
     PredictedVsmPagePrefetch, RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
     RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
-    SurfaceInteractionStamp,
+    SurfaceInteractionStamp, TuringMorphogenesisShader, TuringPatternPreset,
 };
 #[cfg(feature = "physics")]
 pub use multiverse::{

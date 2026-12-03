@@ -111,7 +111,7 @@ export function Footer({ onNavigate }: FooterProps) {
                     }}
                     className="hover:text-[var(--mrk-ink)] transition-colors"
                   >
-                    41 Industry-First Primitives
+                    65 Industry-First Primitives
                   </a>
                 </li>
                 <li>
@@ -163,7 +163,7 @@ export function Footer({ onNavigate }: FooterProps) {
                     href="./rustdoc/monorok/index.html"
                     className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
                   >
-                    <span>Rustdoc API (v0.18.0)</span>
+                    <span>Rustdoc API (v0.20.0)</span>
                     <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </a>
                 </li>
@@ -210,7 +210,7 @@ export function Footer({ onNavigate }: FooterProps) {
           style={{ borderColor: 'var(--mrk-border)', color: 'var(--mrk-muted)' }}
         >
           <p>
-            Monorok v18.0 (`0.18.0`) · 28 workspace crates · 0 external Rust dependencies · Dual
+            Monorok v20.0 (`0.20.0`) · 28 workspace crates · 0 external Rust dependencies · Dual
             licensed under MIT OR Apache-2.0.
           </p>
           <p className="font-mono tabular-nums">

@@ -8,7 +8,7 @@ Every subsystem is designed in **layers with escape hatches**: high-level gamepl
 
 ---
 
-## At a Glance (`v18.0` / Crates `0.18.0`)
+## At a Glance (`v20.0` / Crates `0.20.0`)
 
 | Dimension | Monorok Baseline |
 | :--- | :--- |
@@ -43,11 +43,11 @@ fn main() { Engine::default().run_windowed::<CubeGame>("Monorok", 1600, 900); }
 
 ```toml
 [dependencies]
-# Engine release v18.0 corresponds to crate version 0.18.0
-monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.18.0" }
+# Engine release v20.0 corresponds to crate version 0.20.0
+monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.20.0" }
 
 # Optional: include the embeddable 3D Studio scene editor
-# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.18.0", features = ["studio"] }
+# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.20.0", features = ["studio"] }
 ```
 
 Built-in `.slang` shaders resolve automatically from the Cargo checkout via `monorok::engine_shaders_dir()`. Select a graphics backend in code via `WindowBackendPreference` or at launch via `MONOROK_BACKEND=vulkan|dx12|auto`.
@@ -71,16 +71,17 @@ Built-in `.slang` shaders resolve automatically from the Cargo checkout via `mon
 
 ---
 
-## 41 First-Principles Engine Primitives (`v14.0` – `v18.0`)
+## 65 First-Principles Engine Primitives (`v14.0` – `v20.0`)
 
-Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI material constants enables **41 built-in primitives** across six domains (documented interactively on the [Official Website](https://octokeights.github.io/Monorok/#/primitives), paired with [10 Flagship Game & Psychology Specifications](docs/FLAGSHIP_GAMES_AND_DESIGN_PSYCHOLOGY.md), and accompanied by **41 standalone walkable examples** in [`OctoKeights/monorok-primitive-examples`](https://github.com/OctoKeights/monorok-primitive-examples)):
+Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI material constants enables **65 built-in primitives** across seven domains (documented interactively on the [Official Website](https://octokeights.github.io/Monorok/#/primitives), paired with [15 Flagship Game & Psychology Specifications](docs/FLAGSHIP_GAMES_AND_DESIGN_PSYCHOLOGY.md), and accompanied by **65 standalone walkable examples** in [`OctoKeights/monorok-primitive-examples`](https://github.com/OctoKeights/monorok-primitive-examples)):
 
-1. **Causal Time, Relativity, Debugging & Balance Proofs (`9`)**: `MultiverseEngine`, `< 512 KiB` `HolographicFlightRecorder`, `TemporalHotReloadSession`, `InverseTimelineSolver`, `CounterfactualMinimizer` (`ddmin`), `InvariantSwarmProver`, `TransactionalTickSandbox`, `CausalLightconeRelativity` (retarded lightcones & Doppler), and `SymplecticContractSynthesizer` (multi-archetype sequence-break prover).
-2. **SI Matter, Phase Change, Electro-Chemistry & Terrain (`11`)**: `PhysicalSubstance`, `EntropySharcGrid`, `PhaseChangeContinuum` (Stefan ice/liquid/steam transitions), `GalvanicCorrosionCell` (seawater rust & sacrificial Zn anodes), `TriboelectricChargeField` (ash static & Paschen arcs), `StructuralEquilibriumGraph`, `ChronoSurfaceHistory`, `SparseBrickCsgVolume`, `KirchhoffGridSolver`, `GeomorphicErosionField` (live storm gullies & talus), and `PhototropicBiomeField` (`SHARC` flora & Rothermel wildfire).
-3. **Wave Transport, `SIM(3)` Portals, Stress-Optics & Lidar (`6`)**: Single-`TLAS` `wave_field_probes.slang`, `DiegeticSpectrumField`, `ConfocalNlosScanner`, `CausalWaveBus`, `MetricPortalManifold` (conformal scale-shifting portals), and `PhotoelasticStressOptics` (Michel-Lévy stress fringes & Kaiser/Voight creaks).
-4. **Procedural Aeroacoustics, Seismology & Biosonar (`3`)**: `AeroAcousticSynth`, `LithicWaveNetwork`, and `ChronoAcousticEchoTomography` (impedance-classified echolocation).
-5. **Embodied AI, Forensics & Non-Telepathic Gossip (`8`)**: `EpistemicBeliefWorld`, `PerceptualSalienceCortex`, `ChemosensoryPlumeField`, `PredictiveMotorCortex`, `PerceptualLodScheduler`, `AdversarialSceneCompiler`, `ForensicCausalGraph` (Newton-cooling crime reconstruction), and `MemeticGossipNetwork` (Faraday-gated rumor & spoofed radios).
+1. **Causal Time, Relativity, Debugging & Balance Proofs (`10`)**: `MultiverseEngine`, `< 512 KiB` `HolographicFlightRecorder`, `TemporalHotReloadSession`, `InverseTimelineSolver`, `CounterfactualMinimizer` (`ddmin`), `InvariantSwarmProver`, `TransactionalTickSandbox`, `CausalLightconeRelativity` (retarded lightcones & Doppler), `SymplecticContractSynthesizer` (multi-archetype sequence-break prover), and `KolmogorovProceduralSeedOracle` (guaranteed-solvable procedural seed oracle).
+2. **SI Matter, Electromagnetism, Phase Change & Morphogenesis (`15`)**: `PhysicalSubstance`, `EntropySharcGrid`, `PhaseChangeContinuum` (Stefan ice/liquid/steam transitions), `GalvanicCorrosionCell` (seawater rust & sacrificial Zn anodes), `TriboelectricChargeField` (ash static & Paschen arcs), `StructuralEquilibriumGraph`, `ChronoSurfaceHistory`, `SparseBrickCsgVolume`, `KirchhoffGridSolver`, `GeomorphicErosionField` (live storm gullies & talus), `PhototropicBiomeField` (`SHARC` flora & Rothermel wildfire), `LorentzEddyBrakeField` (non-contact eddy braking & Joule heat), `PiezoMechanoElectricCoupler` (impact voltage harvesting & acoustic traps), `GranularJammingVault` (vacuum-jammed morphing cover), and `TuringMorphogenesisShader` (Gray-Scott reaction-diffusion growth).
+3. **Wave Transport, Refraction, `SIM(3)` Portals & Stress-Optics (`7`)**: Single-`TLAS` `wave_field_probes.slang`, `DiegeticSpectrumField`, `ConfocalNlosScanner`, `CausalWaveBus`, `MetricPortalManifold` (conformal scale-shifting portals), `PhotoelasticStressOptics` (Michel-Lévy stress fringes & Kaiser/Voight creaks), and `MirageRefractiveGradient` (Edlén Eikonal heat mirages & stealth distortion).
+4. **Aeroacoustics, Cavitation, Phononic Crystals & Biosonar (`5`)**: `AeroAcousticSynth`, `LithicWaveNetwork`, `ChronoAcousticEchoTomography` (impedance-classified echolocation), `BernoulliCavitationWake` (Rayleigh-Plesset hydrofoil cavitation & sonar wake), and `PhononicBandgapMetamaterial` (Bragg acoustic stop-band stealth cloaks).
+5. **Embodied AI, Retinal Vision, Theory-of-Mind & Camouflage (`12`)**: `EpistemicBeliefWorld`, `PerceptualSalienceCortex`, `ChemosensoryPlumeField`, `PredictiveMotorCortex`, `PerceptualLodScheduler`, `AdversarialSceneCompiler`, `ForensicCausalGraph` (Newton-cooling crime reconstruction), `MemeticGossipNetwork` (Faraday-gated rumor & spoofed radios), `ScotopicPhotopigmentRetina` (rhodopsin dark adaptation & 655 nm tactical red light), `PavlovianThreatConditioner` (Rescorla-Wagner conditioned AI phobias & feints), `TheoryOfMindDeceptionPlanner` (2nd-order recursive belief & decoy ambushes), and `ErgodicInformationCamouflage` (KL-divergence information-theoretic camouflage).
 6. **Subgraph Rollback, Lockstep & Save Algebra (`4`)**: `CausalIslandRollbackSession`, `IsomorphicComputeField`, `PrecognitiveStreamer`, and `HomomorphicSaveJournal`.
+7. **Spaceflight, Astrodynamics & Vacuum Physics (`12`)**: `SymplecticOrbitalPropagator` (Yoshida 4th-order N-body, J2, Lambert & Lagrange points), `NestedInertialFrameBridge` (jitter-free `f64`/`f32` EVA-to-spin-ring Coriolis frames), `RcsControlAllocationMatrix` (6-DOF thruster allocation under damage & CoM shift), `ChokedBlowdownHullBreach` (isentropic hull decompression, thrust & vacuum audio cutoff), `StefanBoltzmannRadiatorLoop` ($T^4$ radiator wings & thermal combat budget), `CryoBolometricSpaceStealth` (`LH2` directional cold-baffle IRST stealth), `SuttonGravesAerocaptureSheath` (hypersonic reentry ablation & plasma RF blackout), `WhippleHypervelocitySpall` (Cour-Palais Whipple shields vs monolithic armor), `MagnetosphericRadiationBelt` (Van Allen / Jovian storm-shelter SEU avionics hazards), `ElectrodynamicTetherGravityGrad` (propellantless $\mathbf{I}\times\mathbf{B}$ tether & tidal torque), `PhotonSailRadiationPressure` (solar/laser sails & Poynting-Robertson drag), and `RelativisticDeepSpaceComms` (light-time delayed laser/RF telemetry & Doppler shift).
 
 ### Standalone Showcase & Primitive Example Repositories
 
@@ -90,7 +91,7 @@ Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI m
 | [`OctoKeights/monorok-showcase-cathedral`](https://github.com/OctoKeights/monorok-showcase-cathedral) | Cathedral Hardware RTGI & Wet Speculars — `360°` nave walk, ashlar/slate PBR, stained-glass sunbeams & cathedral reverb |
 | [`OctoKeights/monorok-showcase-canyon`](https://github.com/OctoKeights/monorok-showcase-canyon) | Meshlet Basalt Column Canyon & VSM — terrain-following hike, timber rapids bridge, wind foliage & 4-cascade VSM |
 | [`OctoKeights/monorok-showcase-foundry`](https://github.com/OctoKeights/monorok-showcase-foundry) | Brutalist Foundry PBR & `EntropySHARC` — diamond-plate steel PBR, temper steel, `1,340 K` crucible & 3D forge audio |
-| [`OctoKeights/monorok-primitive-examples`](https://github.com/OctoKeights/monorok-primitive-examples) | **41 walkable Safe Rust examples** (`prim_01_multiverse_engine` .. `prim_41_symplectic_contract_synthesizer`), one per Industry-First Primitive |
+| [`OctoKeights/monorok-primitive-examples`](https://github.com/OctoKeights/monorok-primitive-examples) | **65 walkable Safe Rust examples** (`prim_01_multiverse_engine` .. `prim_65_relativistic_deep_space_comms`), one per Industry-First Primitive |
 
 ---
 

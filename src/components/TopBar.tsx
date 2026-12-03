@@ -28,7 +28,7 @@ interface TopBarProps {
 const PRIMARY_NAV: { id: SitePageId; label: string; icon: typeof Sparkles }[] = [
   { id: 'overview', label: 'Overview', icon: Cpu },
   { id: 'docs', label: 'Developer Docs', icon: BookOpen },
-  { id: 'primitives', label: '41 Primitives', icon: Sparkles },
+  { id: 'primitives', label: '65 Primitives', icon: Sparkles },
   { id: 'labs', label: 'Interactive Labs', icon: FlaskConical },
   { id: 'compare', label: 'Compare', icon: Scale },
 ];
@@ -82,7 +82,7 @@ export function TopBar({
               color: 'var(--mrk-gold)',
             }}
           >
-            v0.18.0
+            v0.20.0
           </span>
         </div>
 

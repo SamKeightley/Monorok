@@ -11,6 +11,7 @@ pub mod phototropic_biome;
 pub mod precognitive_streamer;
 pub mod serialization;
 pub mod streaming;
+pub mod turing_morphogenesis;
 
 pub use geomorphic_erosion::{ErosionStepReport, GeomorphicErosionField};
 pub use homomorphic_save::{
@@ -26,6 +27,7 @@ pub use precognitive_streamer::{
     PlayerIntentBranch, PrecognitivePrefetchPlan, PrecognitiveStreamer, PredictedSectorPrefetch,
     PredictedVsmPagePrefetch,
 };
+pub use turing_morphogenesis::{TuringMorphogenesisShader, TuringPatternPreset};
 
 #[cfg(feature = "animation")]
 pub use asset_store::RuntimeSkinnedRig;

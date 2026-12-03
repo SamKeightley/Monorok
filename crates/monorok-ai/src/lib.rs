@@ -6,12 +6,18 @@
 pub mod acoustic;
 pub mod behavior;
 pub mod crowd;
+pub mod deep_space_comms;
+pub mod ergodic_camouflage;
 pub mod forensic_graph;
 pub mod foresight;
 pub mod memetic_gossip;
 pub mod navmesh;
+pub mod pavlovian_conditioner;
 pub mod rts_grid;
 pub mod salience_cortex;
+pub mod scotopic_retina;
+pub mod space_stealth;
+pub mod theory_of_mind;
 
 pub use acoustic::{
     AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, HeardSoundReport,
@@ -21,6 +27,10 @@ pub use behavior::{
     UtilityConsideration,
 };
 pub use crowd::{CrowdAgent, CrowdSimulator};
+pub use deep_space_comms::{
+    ContingencyDoctrine, DeepSpaceLinkBudget, InFlightSpaceOrder, RelativisticDeepSpaceComms,
+};
+pub use ergodic_camouflage::{CamouflageEvaluation, ErgodicInformationCamouflage};
 pub use forensic_graph::{
     ForensicCausalGraph, ForensicDeduction, ForensicTraceKind, ForensicTraceNode,
 };
@@ -31,6 +41,9 @@ pub use memetic_gossip::{
 pub use navmesh::{
     NavMesh, NavMeshBuildConfig, NavPath, NavPathScratch, NavPoly, NavWaypoint, OffMeshLink,
 };
+pub use pavlovian_conditioner::{
+    ConditionedResponse, PavlovianThreatConditioner, StimulusEvaluation,
+};
 pub use rts_grid::{
     compute_squad_formation_slots, CellVisibility, FlowField2D, FogOfWarGrid, SquadFormation,
     FLOW_COST_IMPASSABLE,
@@ -38,6 +51,9 @@ pub use rts_grid::{
 pub use salience_cortex::{
     ObserverRetinaState, PerceptualSalienceCortex, SalienceEvaluation, VisualTargetSample,
 };
+pub use scotopic_retina::{LightSpectrumClass, RetinalAcuityReport, ScotopicPhotopigmentRetina};
+pub use space_stealth::{CryoBolometricSpaceStealth, SpaceIrSignatureReport};
+pub use theory_of_mind::{TacticalTomManeuver, TheoryOfMindDeceptionPlanner};
 
 #[cfg(test)]
 mod tests {
