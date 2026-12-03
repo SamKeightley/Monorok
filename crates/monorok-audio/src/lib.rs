@@ -9,6 +9,7 @@
 pub mod aeroacoustic;
 pub mod echo_tomography;
 pub mod lithic_seismic;
+pub mod phononic_metamaterial;
 pub mod propagation;
 pub mod spatial_graph;
 pub mod voices;
@@ -19,6 +20,7 @@ pub use echo_tomography::{
     EchoTomographyReturn, AIR_ACOUSTIC_IMPEDANCE_RAYLS,
 };
 pub use lithic_seismic::{LithicWaveNetwork, SeismicArrival, SolidWaveNode};
+pub use phononic_metamaterial::{PhononicBandgapMetamaterial, PhononicTransmission};
 pub use propagation::{
     extract_portals_from_wall_aabbs, AcousticMaterial, AcousticPortal, AcousticPortalGraph,
     AcousticPropagationResult, MAX_ACOUSTIC_PORTALS,

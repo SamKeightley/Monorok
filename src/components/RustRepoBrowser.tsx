@@ -89,7 +89,7 @@ export function RustRepoBrowser() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'monorok-v0.18.0-workspace.zip';
+      a.download = 'monorok-v0.20.0-workspace.zip';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -97,7 +97,7 @@ export function RustRepoBrowser() {
 
       const kb = (zipBytes.byteLength / 1024).toFixed(1);
       setLastZipSummary(
-        `Exported monorok-v0.18.0-workspace.zip (${loaded.length} files · ${kb} KB)`,
+        `Exported monorok-v0.20.0-workspace.zip (${loaded.length} files · ${kb} KB)`,
       );
     } finally {
       setExportingZip(false);
@@ -113,7 +113,7 @@ export function RustRepoBrowser() {
           <div className="flex items-center gap-2">
             <FolderGit2 className="h-4 w-4 text-[#E85D2A]" aria-hidden="true" />
             <h3 className="font-display text-lg font-bold text-[#F4F4F6]">
-              Live Repository Source Explorer (v0.18.0)
+              Live Repository Source Explorer (v0.20.0)
             </h3>
           </div>
           <p className="mt-1 text-xs text-[#9CA3AF]">

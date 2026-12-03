@@ -630,7 +630,7 @@ export function generateCargoWorkspaceToml(config: WorkspaceConfig): string {
 
   const membersBlock = allMembers.map((m) => `  "${m}",`).join('\n');
 
-  return `# Monorok Engine Workspace Manifest (v0.18.0)
+  return `# Monorok Engine Workspace Manifest (v0.20.0)
 # Repository: https://github.com/OctoKeights/Monorok
 
 [workspace]
@@ -640,7 +640,7 @@ ${membersBlock}
 ]
 
 [workspace.package]
-version = "0.18.0"
+version = "0.20.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"

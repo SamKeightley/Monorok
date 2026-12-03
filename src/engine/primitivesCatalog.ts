@@ -4,7 +4,8 @@ export type PrimitiveDomainId =
   | 'optics_and_waves'
   | 'acoustics_and_seismology'
   | 'ai_and_perception'
-  | 'netcode_and_persistence';
+  | 'netcode_and_persistence'
+  | 'space_and_orbital';
 
 export interface MonorokPrimitive {
   id: string;
@@ -13,7 +14,7 @@ export interface MonorokPrimitive {
   rustSymbol: string;
   crateName: string;
   specIds: string;
-  releaseWave: 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0' | 'v18.0';
+  releaseWave: 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0' | 'v18.0' | 'v19.0' | 'v20.0';
   domain: PrimitiveDomainId;
   summary: string;
   whyItMatters: string;
@@ -67,6 +68,10 @@ export const PRIMITIVE_DOMAINS: Record<PrimitiveDomainId, { label: string; short
   netcode_and_persistence: {
     label: 'Subgraph Rollback, Q16 Lockstep & Save Algebra',
     short: 'Net & Streaming',
+  },
+  space_and_orbital: {
+    label: 'Spaceflight, Astrodynamics & Vacuum Physics',
+    short: 'Space & Orbit',
   },
 };
 
@@ -854,5 +859,428 @@ let eval = glass.evaluate_stress(114.0); // Rainbow RGB + rapid Voight creaks!`,
     exampleCode: `let report = SymplecticContractSynthesizer::default()
     .verify_vault_contract(&vault_contract, &job_pool);
 assert!(report.fair_solvable && !report.sequence_break_detected);`,
+  },
+
+  // === Horizon 6 (v19.0): Electrodynamics, Cavitation, Granular Jamming, Retinal & Recursive AI (12) ===
+  {
+    id: 'lorentz-eddy-brake-field',
+    number: 42,
+    title: 'Faraday–Lenz Magnetic Eddy Braking & Railgun Lorentz Field',
+    rustSymbol: 'monorok_core::LorentzEddyBrakeField',
+    crateName: 'monorok-core',
+    specIds: 'PHY-022',
+    releaseWave: 'v19.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Applies contactless Lenz-law eddy braking and inductive Joule heating to moving conductors (Copper/Aluminum) inside 3D magnetic dipoles while yanking ferromagnetic steel toward poles.',
+    whyItMatters:
+      'Enables frictionless magnetic drop-chutes, overheating copper shields, reactor weapon-rip hazards, and 0.5 L’ I² railgun launches.',
+    mechanism:
+      'Inverse-cube 3D dipole B(x) + perpendicular flux-cutting damping (-k sigma B² v_perp V) + Kelvin ferromagnetic gradient pull.',
+    exampleCode: `let rep = magnet.evaluate_body_motion(pos, vel, 0.004, &MagneticConductorProps::COPPER_PLATE);`,
+  },
+  {
+    id: 'piezo-mechano-electric-coupler',
+    number: 43,
+    title: 'Direct & Converse Piezoelectric Mechano-Electric Coupler',
+    rustSymbol: 'monorok_core::PiezoMechanoElectricCoupler',
+    crateName: 'monorok-core',
+    specIds: 'PHY-023',
+    releaseWave: 'v19.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Harvests kilovolt pulses directly from compressive mechanical stress on quartz slabs and shatters brittle crystals via Lorentzian Q-amplified ultrasonic AC resonance.',
+    whyItMatters:
+      'Lets ancient wire-free temples generate power proportional to boulder weight and unlocks sympathetic acoustic shattering.',
+    mechanism:
+      'Constitutive V = g_33 * sigma * d direct harvesting + Lorentzian eigenfrequency strain accumulation.',
+    exampleCode: `let pulse = piezo.harvest_compression(boulder_weight_n);
+let res = piezo.step_converse_drive(380.0, 28_400.0, dt);`,
+  },
+  {
+    id: 'bernoulli-cavitation-wake',
+    number: 44,
+    title: 'Bernoulli Cavitation, Silent-Sub RPM & Supercavitation',
+    rustSymbol: 'monorok_core::BernoulliCavitationWake',
+    crateName: 'monorok-core',
+    specIds: 'PHY-024 · AUD-018',
+    releaseWave: 'v19.0',
+    domain: 'acoustics_and_seismology',
+    summary:
+      'Evaluates hydrostatic cavitation number sigma_c to govern depth-dependent submarine silent-running RPM limits, Rayleigh–Plesset bubble collapse dB spikes, and 90%-drag-reduced supercavitation.',
+    whyItMatters:
+      'Makes diving deeper physically raise maximum silent speed and lets hyper-velocity underwater darts ride vapor envelopes.',
+    mechanism:
+      'sigma_c = (p_0 + rho g z - p_v) / (0.5 rho v²) + Rayleigh-Plesset collapse timing.',
+    exampleCode: `let max_rpm = cav.max_silent_rpm(depth_m, prop_radius_m);
+let wake = cav.evaluate_speed(depth_m, tip_speed_mps);`,
+  },
+  {
+    id: 'mirage-refractive-gradient',
+    number: 45,
+    title: 'Eikonal Thermal Mirage & Invisible-Gas Refractive Ray Tracer',
+    rustSymbol: 'monorok_core::MirageRefractiveGradient',
+    crateName: 'monorok-core',
+    specIds: 'REN-H21',
+    releaseWave: 'v19.0',
+    domain: 'optics_and_waves',
+    summary:
+      'Integrates curved Eikonal optical rays across Gladstone–Dale thermal boundary layers and dense invisible gas pockets, creating inferior ground mirages and laser-tripwire deflections.',
+    whyItMatters:
+      'Prone desert/foundry scouts hide inside real grazing-angle heat mirages while invisible gas leaks betray themselves by bending laser beams.',
+    mechanism:
+      'Multi-step d/ds(n r_hat) = grad(n) ray marching over n(T, rho_gas).',
+    exampleCode: `let ray = mirage.trace_eikonal_ray(eye, gaze_dir, 80.0, 64);`,
+  },
+  {
+    id: 'granular-jamming-vault',
+    number: 46,
+    title: 'Janssen Silo Arching & Shear-Thickening Quicksand Dilatancy',
+    rustSymbol: 'monorok_core::GranularJammingVault',
+    crateName: 'monorok-core',
+    specIds: 'PHY-025',
+    releaseWave: 'v19.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Models Janssen exponential silo pressure saturation, seismic hammer unjamming of rubble arches, and Bagnold shear-thickening quicksand that supports sprinting boots while swallowing stationary ones.',
+    whyItMatters:
+      'Turns sand, rubble arches, and wet silt marshes into tactile non-Newtonian puzzles.',
+    mechanism:
+      'Janssen wall-friction differential saturation + Beverloo orifice discharge + quadratic strain-rate dilatancy.',
+    exampleCode: `let step = silt.evaluate_quicksand_step(foot_impact_mps, 0.25, boot_pa);
+let discharge_kg_s = silt.apply_seismic_shock_and_discharge(hammer_g, 0.6, 9.81);`,
+  },
+  {
+    id: 'phononic-bandgap-metamaterial',
+    number: 47,
+    title: 'Geometry-Only Phononic Bandgap Acoustic Cloaking Lattice',
+    rustSymbol: 'monorok_audio::PhononicBandgapMetamaterial',
+    crateName: 'monorok-audio',
+    specIds: 'AUD-019',
+    releaseWave: 'v19.0',
+    domain: 'acoustics_and_seismology',
+    summary:
+      'Computes Bragg destructive-interference stop-bands (f = c / 2a) across periodic stone/metal colonnades, creating passive frequency-selective silence zones with zero electronics.',
+    whyItMatters:
+      'Architectural column spacing becomes a playable stealth and seismic-shielding mechanic.',
+    mechanism:
+      'Periodic cylinder filling-fraction bandgap width + evanescent per-row dB attenuation.',
+    exampleCode: `let trans = lattice.evaluate_frequency(343.0); // > 24 dB Bragg cloak!`,
+  },
+  {
+    id: 'scotopic-photopigment-retina',
+    number: 48,
+    title: 'Biochemical Rhodopsin Night-Vision & 655 nm Red-Light Retina',
+    rustSymbol: 'monorok_ai::ScotopicPhotopigmentRetina',
+    crateName: 'monorok-ai',
+    specIds: 'AI-015 · REN-H22',
+    releaseWave: 'v19.0',
+    domain: 'ai_and_perception',
+    summary:
+      'Tracks cone and rod rhodopsin bleaching kinetics: campfire guards suffer 45+ s night-blindness when lights go out, while scouts using 655 nm deep-red lanterns preserve 98% scotopic acuity.',
+    whyItMatters:
+      'Makes light color temperature, torch-sniping, and flare flashblindness biologically real for both players and NPCs.',
+    mechanism:
+      'CIE V’(lambda)-weighted rhodopsin bleaching ODE + regeneration tau + flash scotoma decay.',
+    exampleCode: `let acuity = retina.step_exposure(350.0, LightSpectrumClass::DeepRedTactical655nm, dt);`,
+  },
+  {
+    id: 'pavlovian-threat-conditioner',
+    number: 49,
+    title: 'Rescorla–Wagner Associative Fear Conditioning & Habituation',
+    rustSymbol: 'monorok_ai::PavlovianThreatConditioner',
+    crateName: 'monorok-ai',
+    specIds: 'AI-016',
+    releaseWave: 'v19.0',
+    domain: 'ai_and_perception',
+    summary:
+      'NPCs habituate to repeated harmless pebble distractions yet acquire genuine Pavlovian fear responses to neutral bells once paired with traps.',
+    whyItMatters:
+      'Ends static distraction exploits and rewards psychological warfare against enemy patrols.',
+    mechanism:
+      'Rescorla-Wagner prediction-error delta V_i = alpha * beta * (lambda - sum(V)) + novelty decay.',
+    exampleCode: `brain.observe_trial(&[BELL_CUE], 1.0); // Pair bell with shock trap
+assert_eq!(brain.evaluate_cue(BELL_CUE).response, ConditionedResponse::ConditionedFearEvade);`,
+  },
+  {
+    id: 'theory-of-mind-deception-planner',
+    number: 50,
+    title: 'Recursive 2nd-Order Theory-of-Mind Bluff & Feint Planner',
+    rustSymbol: 'monorok_ai::TheoryOfMindDeceptionPlanner',
+    crateName: 'monorok-ai',
+    specIds: 'AI-017',
+    releaseWave: 'v19.0',
+    domain: 'ai_and_perception',
+    summary:
+      'Tracks whether the AI’s own noise leaked to the player ("I know you know I am at the East door"), planting a decoy at the leaked doorway while flanking silently via the maximally orthogonal portal.',
+    whyItMatters:
+      'Creates cunning hunters that hold silent ambushes when undetected and bluff when compromised.',
+    mechanism:
+      'Self-emission audibility radius check + minimum-cosine portal angular separation solver.',
+    exampleCode: `tom.record_self_emission(east_door, 14.0);
+let plan = tom.plan_maneuver(east_door, &room_portals);`,
+  },
+  {
+    id: 'turing-morphogenesis-shader',
+    number: 51,
+    title: 'Gray–Scott Turing Reaction–Diffusion Surface Morphogenesis',
+    rustSymbol: 'monorok_scene::TuringMorphogenesisShader',
+    crateName: 'monorok-scene',
+    specIds: 'REN-H23',
+    releaseWave: 'v19.0',
+    domain: 'optics_and_waves',
+    summary:
+      'Grows self-organizing frost dendrites, mitosis spots, and labyrinthine cave lichen via deterministic 2D Gray–Scott reaction–diffusion PDEs exported directly to RGBA8 PBR maps.',
+    whyItMatters:
+      'Replaces static noise decals with living biological and crystalline surface evolution.',
+    mechanism:
+      'Toroidal 5-point Laplacian Gray-Scott (F, k) solver + RGBA8 substrate/pattern synthesis.',
+    exampleCode: `turing.seed_nucleation_square(16, 16, 2);
+turing.step_reaction_diffusion(180);`,
+  },
+  {
+    id: 'kolmogorov-procedural-seed-oracle',
+    number: 52,
+    title: 'O(1) Invertible 64-Bit Feistel Space-Time Cosmos Oracle',
+    rustSymbol: 'monorok_core::KolmogorovProceduralSeedOracle',
+    crateName: 'monorok-core',
+    specIds: 'DET-014 · AST-011',
+    releaseWave: 'v19.0',
+    domain: 'netcode_and_persistence',
+    summary:
+      'Evaluates star classes, Keplerian planet positions at arbitrary cosmic epoch t, surface Kelvin, and metallicity across millions of parsecs in < 200 ns with 0 MB chunk RAM.',
+    whyItMatters:
+      'Unlocks galaxy-scale space games with exact bijective IDs and zero procedural chunk-generation stutter.',
+    mechanism:
+      'Balanced 4-round invertible 64-bit Feistel network + closed-form Keplerian secular phase.',
+    exampleCode: `let sys = oracle.query_sector_at_epoch([10_420, -812, 99_001], epoch_days);`,
+  },
+  {
+    id: 'ergodic-information-camouflage',
+    number: 53,
+    title: 'Active Chromatophore Bandwidth & Sprint-Shimmer Camouflage',
+    rustSymbol: 'monorok_ai::ErgodicInformationCamouflage',
+    crateName: 'monorok-ai',
+    specIds: 'AI-018 · REN-H24',
+    releaseWave: 'v19.0',
+    domain: 'ai_and_perception',
+    summary:
+      'Matches background color & spatial frequency with finite chromatophore slew rate tau: stationary agents vanish (< 0.03 salience) while sprinting across tile betrays a telltale phase-lag shimmer.',
+    whyItMatters:
+      'Replaces arbitrary stealth percentages with physically legible predator/suit active camouflage.',
+    mechanism:
+      'Exponential chromatophore slew filter + temporal spatial-frequency bandwidth shimmer + watt gate.',
+    exampleCode: `let camo = suit.step_camouflage(slate_rgb, 4.0, sprint_mps, supplied_watts, dt);`,
+  },
+
+  // === Horizon 7 (v20.0): Spaceflight, Astrodynamics & Vacuum Physics Wave (12) ===
+  {
+    id: 'symplectic-orbital-propagator',
+    number: 54,
+    title: '4th-Order Yoshida Symplectic N-Body & Lagrange Propagator',
+    rustSymbol: 'monorok_core::SymplecticOrbitalPropagator',
+    crateName: 'monorok-core',
+    specIds: 'ASTRO-001 · PHY-026',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Propagates f64 multi-body orbits with Haruo Yoshida’s 4th-order symplectic integrator (< 10⁻⁹ energy error), paired with exact L1–L5 Lagrange point and Hohmann delta-v solvers.',
+    whyItMatters:
+      'Moons, stations, and Trojan L4/L5 smuggling outposts never spiral out of orbit across multi-day saves.',
+    mechanism:
+      'f64 Yoshida 4-stage symplectic leapfrog + Hill-sphere L1/L2 + equilateral L4/L5 + vis-viva transfers.',
+    exampleCode: `prop.step_yoshida4(10.0);
+let hohmann = SymplecticOrbitalPropagator::solve_hohmann_transfer(mu, r_leo, r_geo);`,
+  },
+  {
+    id: 'nested-inertial-frame-bridge',
+    number: 55,
+    title: 'Nested Barycentric -> Spin-Ring -> Walking-Deck Frame Bridge',
+    rustSymbol: 'monorok_core::NestedInertialFrameBridge',
+    crateName: 'monorok-core',
+    specIds: 'ASTRO-002 · PHY-027',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Composes millimetre-accurate f64 solar-system coordinates with local f32 ship cabins, injecting exact Coriolis (-2 omega x v), centrifugal spin-gravity, and helm-burn deck lurch pseudoforces.',
+    whyItMatters:
+      'Lets players walk seamlessly inside a 3 RPM spin-ring cruiser moving at 30 km/s with real Coriolis ballistics and combat lurch.',
+    mechanism:
+      'f64/f32 split frame composition + exact non-inertial Euler/Coriolis/centrifugal acceleration synthesis.',
+    exampleCode: `let forces = bridge.evaluate_interior_pseudoforces(cabin_pos, thrown_ball_vel);`,
+  },
+  {
+    id: 'rcs-control-allocation-matrix',
+    number: 56,
+    title: 'Live-CoM 6-DOF RCS Thruster Allocator & Reaction-Wheel Rig',
+    rustSymbol: 'monorok_core::RcsControlAllocationMatrix',
+    crateName: 'monorok-core',
+    specIds: 'ASTRO-003 · PHY-028',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Solves [0..1] firing throttles across physical hull RCS nozzles around a live-shifting Center of Mass, compensating automatically for shot-off thrusters and reaction-wheel saturation.',
+    whyItMatters:
+      'Grappling heavy salvage or losing a port thruster quad authentically alters spacecraft handling without scripted debuffs.',
+    mechanism:
+      '28-step projected gradient constrained allocation + 3-axis CMG angular-momentum saturation tracker.',
+    exampleCode: `let sol = rcs.solve_allocation(desired_force, desired_torque, true, dt);`,
+  },
+  {
+    id: 'choked-blowdown-hull-breach',
+    number: 57,
+    title: 'Sonic Choked Decompression, Breach Thrust & Vacuum Silence',
+    rustSymbol: 'monorok_core::ChokedBlowdownHullBreach',
+    crateName: 'monorok-core',
+    specIds: 'ASTRO-004 · PHY-029 · AUD-020',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Couples hull punctures to compressible sonic mass blowdown, applying real cold-gas reaction thrust to the ship while fading airborne audio to 0 dB vacuum silence (leaving magnetic-boot hull thuds).',
+    whyItMatters:
+      'Makes explosive decompression simultaneously a flight-control hazard, life-support race, and haunting acoustic transition.',
+    mechanism:
+      'Isentropic choked-throat mass flow + exit-momentum reaction force + sqrt(P / P_atm) audio attenuation.',
+    exampleCode: `cabin.puncture_hull(0.08, Vec3::X);
+let rep = cabin.step_decompression(dt);`,
+  },
+  {
+    id: 'stefan-boltzmann-radiator-loop',
+    number: 58,
+    title: 'Vacuum Stefan–Boltzmann Radiator Wings & Heat-Sink Loop',
+    rustSymbol: 'monorok_core::StefanBoltzmannRadiatorLoop',
+    crateName: 'monorok-core',
+    specIds: 'ASTRO-005 · PHY-030',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Models true vacuum thermos physics: reactors and weapons cook the ship unless glowing T⁴ radiator wings reject megawatts to 2.7 K space while staying feathered edge-on to solar flux.',
+    whyItMatters:
+      'Creates tense tactical trade-offs—retracting fragile cherry-red radiator wings for combat starts a real thermal scram clock.',
+    mechanism:
+      'eps * sigma * A * (T⁴ - T_cmb⁴) radiative balance + 1,361 W/m² / r_AU² solar incidence.',
+    exampleCode: `let therm = radiators.step_thermal_loop(2.2e6, 1.0, sun_cos, dt);`,
+  },
+  {
+    id: 'cryo-bolometric-space-stealth',
+    number: 59,
+    title: 'Cryo-LH2 Bolometric 2.7 K CMB Space IR Stealth',
+    rustSymbol: 'monorok_ai::CryoBolometricSpaceStealth',
+    crateName: 'monorok-ai',
+    specIds: 'ASTRO-006 · AI-019',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Computes Wien peak IR wavelength and passive detection range against 2.725 K deep space—proving a 24 K LH2-cooled nosecone baffle slashes detection range > 1,000× vs exposed 920 K aft radiators.',
+    whyItMatters:
+      'Delivers scientifically grounded directional space stealth ("cold nose toward the enemy, hot tail into the void").',
+    mechanism:
+      'Aspect-blended Stefan-Boltzmann radiant intensity (W/sr) vs cooled IRST noise floor & solar glare.',
+    exampleCode: `let sig = stealth.evaluate_ir_detection(ship_fwd, to_sensor_km, glare_mask);`,
+  },
+  {
+    id: 'sutton-graves-aerocapture-sheath',
+    number: 60,
+    title: 'Sutton–Graves Reentry Heating, Ablation & Plasma RF Blackout',
+    rustSymbol: 'monorok_core::SuttonGravesAerocaptureSheath',
+    crateName: 'monorok-core',
+    specIds: 'ASTRO-007 · PHY-031',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Solves sqrt(rho / R_n) * v³ stagnation heating, PICA-X ablator pyrolysis wear, aerodynamic g-loads, and shock-layer electron plasma frequency f_p > f_RF radio blackout during planetary entry.',
+    whyItMatters:
+      'Makes orbital dropship entry and aerocapture a white-knuckle physical flight regime with authentic comms blackout.',
+    mechanism:
+      'Barometric density + Sutton-Graves heat flux + enthalpy-of-ablation recession + plasma cutoff.',
+    exampleCode: `let entry = sheath.step_entry(62_000.0, &mut speed_mps, 2.2, dt);`,
+  },
+  {
+    id: 'whipple-hypervelocity-spall',
+    number: 61,
+    title: 'Christiansen 10 km/s Whipple Shield & Gabbard Debris Rings',
+    rustSymbol: 'monorok_core::WhippleHypervelocitySpall',
+    crateName: 'monorok-core',
+    specIds: 'ASTRO-008 · PHY-032',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Contrasts spaced Whipple bumpers (which shock 10.5 km/s slugs into harmless vapor clouds) against heavier monolithic plates that spall lethal shrapnel, plus half-orbit debris pinch return timing.',
+    whyItMatters:
+      'Brings authentic orbital armor engineering and 46-minute returning Kessler shrapnel belts to space combat.',
+    mechanism:
+      'Christiansen melt/vapor ballistic-limit scaling vs monolithic cratering + pi * sqrt(a³/mu) pinch period.',
+    exampleCode: `let hit = WhippleHypervelocitySpall::STUFFED_WHIPPLE_SHIELD
+    .evaluate_impact(1.1, 2.7, 10.5, r_leo, mu_earth);`,
+  },
+  {
+    id: 'magnetospheric-radiation-belt',
+    number: 62,
+    title: 'Van Allen / Jovian Radiation Belts, Water Shelters & TMR Voting',
+    rustSymbol: 'monorok_core::MagnetosphericRadiationBelt',
+    crateName: 'monorok-core',
+    specIds: 'ASTRO-009 · RES-004',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Models dipole L-shell belts & solar CMEs where 30 cm water shelters beat bare steel (avoiding high-Z Bremsstrahlung X-rays) and 2-of-3 Triple Modular Redundancy scrubs cosmic-ray bit-flips.',
+    whyItMatters:
+      'Rewards routing ship water tanks around crew quarters and installing redundant flight computers for gas-giant missions.',
+    mechanism:
+      'Hydrogen mass-stopping attenuation + Z-dependent Bremsstrahlung factor + bitwise (A&B)|(B&C)|(A&C) voter.',
+    exampleCode: `let dose = belt.evaluate_exposure(2.0, &RadiationShieldLayer::WATER_STORM_SHELTER_30CM);
+let tmr = MagnetosphericRadiationBelt::vote_triple_modular_redundancy(a, b_flipped, c);`,
+  },
+  {
+    id: 'electrodynamic-tether-gravity-grad',
+    number: 63,
+    title: 'Tidal Roche Limit & Propellantless I×B Electrodynamic Tethers',
+    rustSymbol: 'monorok_core::ElectrodynamicTetherGravityGrad',
+    crateName: 'monorok-core',
+    specIds: 'ASTRO-010 · PHY-033',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Evaluates rubble-pile Roche disintegration, 3 mu / r³ skyhook tidal tension, and propellantless Lorentz drag/thrust by sweeping conductive tethers across planetary magnetospheres.',
+    whyItMatters:
+      'Unlocks propellant-free orbital skyhooks, magnetic power harvesting, and comets shredding inside planetary Roche limits.',
+    mechanism:
+      'Motional Faraday EMF ((v x B) . L) + Lorentz force I (L x B) + fluid Roche limit.',
+    exampleCode: `let rep = tether.evaluate_tether_state(r_leo, 600.0, v_orb, b_field, pump_volts);`,
+  },
+  {
+    id: 'photon-sail-radiation-pressure',
+    number: 64,
+    title: 'Solar / Laser Photon-Sail Momentum & Pitted-Mirror Meltdown',
+    rustSymbol: 'monorok_core::PhotonSailRadiationPressure',
+    crateName: 'monorok-core',
+    specIds: 'ASTRO-011 · PHY-034',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Couples Poynting radiation thrust (2 P R / c) with radiative sail cooling: pristine 99.8% dielectric sails ride 5 GW laser beams safely, while dust-pitted 72% sails vaporize.',
+    whyItMatters:
+      'Makes interstellar laser-sailing and mirror maintenance a thrilling physical balancing act.',
+    mechanism:
+      'Specular + absorbed photon momentum transfer + two-sided T⁴ Stefan-Boltzmann equilibrium.',
+    exampleCode: `let prop = sail.evaluate_propulsion(Vec3::Z, Vec3::Z, 1.0, 5.0e9);`,
+  },
+  {
+    id: 'relativistic-deep-space-comms',
+    number: 65,
+    title: 'Light-Lag Command Queues & 1550 nm Tight-Beam Laser Comms',
+    rustSymbol: 'monorok_ai::RelativisticDeepSpaceComms',
+    crateName: 'monorok-ai',
+    specIds: 'ASTRO-012 · NET-007',
+    releaseWave: 'v20.0',
+    domain: 'space_and_orbital',
+    summary:
+      'Delivers fleet orders at exact speed-of-light delay (d / c) over sub-milliradian tight-beam optical lasers immune to off-axis interception while probes run autonomous contingency doctrines.',
+    whyItMatters:
+      'Enables authentic light-minute solar-system strategy where communication geometry and local AI autonomy decide battles.',
+    mechanism:
+      '1.22 * lambda / D diffraction beamwidth + OWLT arrival queue + autonomous fallback state.',
+    exampleCode: `comms.transmit_order(1, ContingencyDoctrine::AutonomousPointDefense, now_s, mars_m);
+let arrived = comms.step_receiver(now_s + 251.0);`,
   },
 ];
