@@ -25,6 +25,8 @@ pub mod adversarial_architect;
 #[cfg(feature = "audio")]
 pub mod audio_bridge;
 pub mod contract_synthesizer;
+#[cfg(all(feature = "ui", feature = "physics"))]
+pub mod creator_editor;
 pub mod inverse_solver;
 pub mod live_overlay;
 pub mod multiverse;
@@ -87,6 +89,8 @@ pub use contract_synthesizer::{
     ContractSynthesisReport, PlayableVaultContract, PlaystyleArchetype,
     SymplecticContractSynthesizer, VaultSolidBox,
 };
+#[cfg(all(feature = "ui", feature = "physics"))]
+pub use creator_editor::CreatorEditor;
 #[cfg(feature = "physics")]
 pub use inverse_solver::InverseCausalSolution;
 pub use inverse_solver::{InverseSolverConfig, InverseTimelineSolver};
@@ -94,12 +98,13 @@ pub use live_overlay::{LiveGizmoAxis, LiveGizmoMode, LiveInspectorOverlay};
 pub use monorok_2d as gfx2d;
 #[cfg(feature = "ai")]
 pub use monorok_ai::{
-    CamouflageEvaluation, ConditionedResponse, ContingencyDoctrine, CryoBolometricSpaceStealth,
-    DeepSpaceLinkBudget, EpistemicRumor, ErgodicInformationCamouflage, ForensicCausalGraph,
-    ForensicDeduction, ForensicTraceKind, ForensicTraceNode, GossipChannelEdge, GossipLinkMedium,
-    InFlightSpaceOrder, LightSpectrumClass, MemeticGossipNetwork, PavlovianThreatConditioner,
-    RelativisticDeepSpaceComms, RetinalAcuityReport, ScotopicPhotopigmentRetina,
-    SpaceIrSignatureReport, StimulusEvaluation, TacticalTomManeuver, TheoryOfMindDeceptionPlanner,
+    BallisticInterceptEnvelope, CamouflageEvaluation, ConditionedResponse, ContingencyDoctrine,
+    CryoBolometricSpaceStealth, DeepSpaceLinkBudget, EpistemicRumor, ErgodicInformationCamouflage,
+    FireControlArc, FireControlSolution, ForensicCausalGraph, ForensicDeduction, ForensicTraceKind,
+    ForensicTraceNode, GossipChannelEdge, GossipLinkMedium, InFlightSpaceOrder, LightSpectrumClass,
+    MemeticGossipNetwork, MrsiSalvoEntry, PavlovianThreatConditioner, RelativisticDeepSpaceComms,
+    RetinalAcuityReport, ScotopicPhotopigmentRetina, SpaceIrSignatureReport, StimulusEvaluation,
+    TacticalTomManeuver, TheoryOfMindDeceptionPlanner,
 };
 #[cfg(feature = "audio")]
 pub use monorok_audio::{
@@ -109,26 +114,29 @@ pub use monorok_audio::{
 pub use monorok_core as core;
 pub use monorok_core::{
     evaluate_tof_gated_radiance, paschen_breakdown_volts, q16_mul_exact32, AerocaptureStepReport,
-    ArtStyleMode, BernoulliCavitationWake, CapacitorBank, CausalLightconeRelativity, CausalWaveBus,
-    CausalWaveKind, CavitationEvaluation, CavitationFluidProps, ChemosensoryParamsQ16,
-    ChemosensoryPlumeField, ChokedBlowdownHullBreach, ChronoSurfaceHistory, ConfocalNlosScanner,
-    CoronaSignifier, CoupledSubstanceState, DcSourceBranch, DiegeticSpectrumField,
-    DilatantFootstepState, DisplayTonemap, ElectrodeMetal, ElectrodynamicTetherGravityGrad,
-    ElectrostaticNode, EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, ExposedTerminalPair,
+    ArtStyleMode, BernoulliCavitationWake, BlastEvaluationReport, CapacitorBank,
+    CausalLightconeRelativity, CausalWaveBus, CausalWaveKind, CavitationEvaluation,
+    CavitationFluidProps, ChemosensoryParamsQ16, ChemosensoryPlumeField, ChokedBlowdownHullBreach,
+    ChronoSurfaceHistory, ConfocalNlosScanner, CoronaSignifier, CoupledSubstanceState,
+    DcSourceBranch, DetonationBlastWaveField, DiegeticSpectrumField, DilatantFootstepState,
+    DisplayTonemap, ElectrodeMetal, ElectrodynamicTetherGravityGrad, ElectrostaticNode,
+    EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, ExposedTerminalPair, FriedlanderSample,
     GalvanicCorrosionCell, GalvanicStepReport, GpuChemosensoryCellQ16, GpuEntropySharcCell,
     GpuFrameTimings, GpuIsomorphicQ16Cell, GranularJammingVault, HohmannTransferPlan,
     HullBlowdownReport, HypervelocityImpactOutcome, InteriorPseudoforceReport,
     IsomorphicComputeField, IsomorphicFieldParamsQ16, KirchhoffGridSolver, KirchhoffStepReport,
     KolmogorovProceduralSeedOracle, LorentzEddyBrakeField, LorentzInteractionReport,
-    MagneticConductorProps, MagnetosphericRadiationBelt, MirageRefractiveGradient,
-    NestedInertialFrameBridge, OracleStarSystemState, OrbitalBody64, PaschenArcEvent, PhaseCell,
-    PhaseChangeContinuum, PhaseSignifiers, PhaseState, PhotoelasticEvaluation,
-    PhotoelasticStressOptics, PhotonSailEvaluation, PhotonSailRadiationPressure, PhysicalSubstance,
-    PiezoCrystalProfile, PiezoHarvestPulse, PiezoMechanoElectricCoupler, QuenchInteractionResult,
-    RadiationExposureReport, RadiationShieldLayer, RadiatorThermalReport, RcsAllocationSolution,
-    RcsControlAllocationMatrix, RcsThrusterNozzle, RefractedRayResult, ResistiveBranch,
-    RespiratoryExposure, RetardedObservation, SpectrumPartitionSlab, StefanBoltzmannRadiatorLoop,
-    StellarClass, StressOpticProfile, SubstancePhaseProfile, SuttonGravesAerocaptureSheath,
+    MagneticConductorProps, MagnetosphericRadiationBelt, MarshallPalmerRainSpectrum,
+    MirageRefractiveGradient, NestedInertialFrameBridge, OracleStarSystemState, OrbitalBody64,
+    PaschenArcEvent, PhaseCell, PhaseChangeContinuum, PhaseSignifiers, PhaseState,
+    PhotoelasticEvaluation, PhotoelasticStressOptics, PhotonSailEvaluation,
+    PhotonSailRadiationPressure, PhysicalSubstance, PiezoCrystalProfile, PiezoHarvestPulse,
+    PiezoMechanoElectricCoupler, QuenchInteractionResult, RadiationExposureReport,
+    RadiationShieldLayer, RadiatorThermalReport, RainSpectrumEvaluation,
+    RainSurfaceAcousticProfile, RcsAllocationSolution, RcsControlAllocationMatrix,
+    RcsThrusterNozzle, RefractedRayResult, ResistiveBranch, RespiratoryExposure,
+    RetardedObservation, SpectrumPartitionSlab, StefanBoltzmannRadiatorLoop, StellarClass,
+    StressOpticProfile, SubstancePhaseProfile, SuttonGravesAerocaptureSheath,
     SymplecticOrbitalPropagator, TetherTidalReport, ThermalMagneticBreaker, TmrVoteOutcome,
     TofPulseGateConfig, TriboAffinity, TriboelectricChargeField, UltrasonicResonanceState,
     WaveArrivalEvent, WaveMedium, WaveReceiverSample, WeatherMode, WhippleHypervelocitySpall,
@@ -165,16 +173,19 @@ pub use monorok_scene as scene;
 #[cfg(feature = "animation")]
 pub use monorok_scene::RuntimeSkinnedRig;
 pub use monorok_scene::{
-    BiomePatch, BiomeStepReport, CompressedTextureAsset, CompressedTextureFormat,
-    CompressedTextureMip, ConformalPortalLink, DirectGpuInstanceDesc, EngineAssetStore,
-    ErosionStepReport, GeomorphicErosionField, GpuXrayParticleCollisionTables,
-    GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
-    GpuXrayParticleStaticTables, MeshLodStep, MetricPortalManifold, OverlayLayerDesc,
-    PhototropicBiomeField, PlayerIntentBranch, PortalAperture, PortalRaySegment,
-    PortalTraversalState, PrecognitivePrefetchPlan, PrecognitiveStreamer, PredictedSectorPrefetch,
+    BiomePatch, BiomeStepReport, CanopyOccluderAabb, CompressedTextureAsset,
+    CompressedTextureFormat, CompressedTextureMip, ConformalPortalLink, CryogenicSurfaceGlazing,
+    CryogenicSurfaceState, DirectGpuInstanceDesc, EngineAssetStore, ErosionStepReport,
+    GeomorphicErosionField, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
+    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, MeshLodStep,
+    MetricPortalManifold, OverlayLayerDesc, PhototropicBiomeField, PlayerIntentBranch,
+    PluvialCanopyHydrology, PortalAperture, PortalRaySegment, PortalTraversalState,
+    PrecipitationPhase, PrecognitivePrefetchPlan, PrecognitiveStreamer, PredictedSectorPrefetch,
     PredictedVsmPagePrefetch, RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
     RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
-    SurfaceInteractionStamp, TuringMorphogenesisShader, TuringPatternPreset,
+    SubstrateThermalBacking, SurfaceInteractionStamp, SynopticFrontTarget,
+    SynopticWeatherFrontContinuum, TuringMorphogenesisShader, TuringPatternPreset,
+    WeatherContinuumReport, WetSurfaceAppearance,
 };
 #[cfg(feature = "physics")]
 pub use multiverse::{
@@ -219,7 +230,10 @@ pub use monorok_net as net;
 pub use monorok_physics as physics;
 #[cfg(feature = "physics")]
 pub use monorok_physics::{
-    CollapseEvaluationReport, StructuralCreakEvent, StructuralEquilibriumGraph, StructuralMember,
+    AcousticShooterFix, AcousticShotArrival, BallisticAtmosphere, BallisticFlightState,
+    BallisticProjectileSpec, CollapseEvaluationReport, DragLawModel, ExternalBallisticsSolver6Dof,
+    StructuralCreakEvent, StructuralEquilibriumGraph, StructuralMember,
+    SupersonicCrackBoomWavefront, TerminalImpactOutcome,
 };
 #[cfg(feature = "render")]
 pub use monorok_render as render;
@@ -348,6 +362,11 @@ pub mod prelude {
         SpatialQueryFilter, VoronoiFractureShard,
     };
     pub use monorok_scene::{Prefab, Scene, SceneId, SceneManager};
+    #[cfg(feature = "ui")]
+    pub use monorok_ui::{
+        eval_math_expr, AreaSplitLayout, CommandPaletteEntry, DragResponse, ImmediateUi, PieSlice,
+        StatusHint, UiId, UiInputFrame, UiLayer, UiTheme, WorkspaceRects,
+    };
 }
 
 /// Borrow-free gameplay context passed to [`Game`] callbacks (`API-002`, `API-003`).
@@ -616,6 +635,15 @@ impl EngineContext {
     pub fn mouse_pos(&self) -> monorok_core::Vec2 {
         let (mx, my) = self.cursor_position_px();
         monorok_core::Vec2::new(mx, my)
+    }
+
+    /// Captures a borrow-free [`monorok_ui::UiInputFrame`] for [`monorok_ui::ImmediateUi::begin_frame`],
+    /// leaving `self.world`, `self.assets`, `self.environment`, and `self.physics_mut()` freely mutable
+    /// inside immediate-mode UI code (`UI-002`).
+    #[cfg(feature = "ui")]
+    #[must_use]
+    pub fn ui_input(&self, dt_sec: f32) -> monorok_ui::UiInputFrame {
+        monorok_ui::UiInputFrame::from_raw_input(&self.raw_input, self.window_extent, dt_sec)
     }
 
     /// Current client viewport size as a [`monorok_core::Vec2`] in pixels.

@@ -4,6 +4,7 @@
 //! crowd avoidance, Behavior Trees, and Infinite-Axis Utility AI (`SPEC.md AI-001`..`AI-004`).
 
 pub mod acoustic;
+pub mod ballistic_fire_control;
 pub mod behavior;
 pub mod crowd;
 pub mod deep_space_comms;
@@ -21,6 +22,9 @@ pub mod theory_of_mind;
 
 pub use acoustic::{
     AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, HeardSoundReport,
+};
+pub use ballistic_fire_control::{
+    BallisticInterceptEnvelope, FireControlArc, FireControlSolution, MrsiSalvoEntry,
 };
 pub use behavior::{
     Blackboard, BlackboardValue, BtNode, BtStatus, ResponseCurve, UtilityAction, UtilityBrain,

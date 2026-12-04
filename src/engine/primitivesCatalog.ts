@@ -14,7 +14,7 @@ export interface MonorokPrimitive {
   rustSymbol: string;
   crateName: string;
   specIds: string;
-  releaseWave: 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0' | 'v18.0' | 'v19.0' | 'v20.0';
+  releaseWave: 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0' | 'v18.0' | 'v19.0' | 'v20.0' | 'v21.0';
   domain: PrimitiveDomainId;
   summary: string;
   whyItMatters: string;
@@ -1282,5 +1282,148 @@ let tmr = MagnetosphericRadiationBelt::vote_triple_modular_redundancy(a, b_flipp
       '1.22 * lambda / D diffraction beamwidth + OWLT arrival queue + autonomous fallback state.',
     exampleCode: `comms.transmit_order(1, ContingencyDoctrine::AutonomousPointDefense, now_s, mars_m);
 let arrived = comms.step_receiver(now_s + 251.0);`,
+  },
+  {
+    id: 'external-ballistics-6dof',
+    number: 66,
+    title: '6-DOF External & Terminal Ballistics (Mach Drag, Spin-Drift & Spall)',
+    rustSymbol: 'monorok_physics::ExternalBallisticsSolver6Dof',
+    crateName: 'monorok-physics',
+    specIds: 'PHY-035',
+    releaseWave: 'v21.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Integrates G1/G7 transonic wave-drag divergence, psychrometric moist-air density, Miller gyroscopic spin-drift, Magnus crosswind lift, Coriolis deflection, and PhysicalSubstance obliquity ricochet vs perforation/spall.',
+    whyItMatters:
+      'Replaces hitscan rays and magic damage cones with authentic supersonic ballistics and cover overpenetration.',
+    mechanism:
+      'RK4 modified point-mass + Mach drag curve + Poncelet cavity-expansion & soft-core mushrooming.',
+    exampleCode: `let mut bullet = solver.launch(muzzle_pos, Vec3::new(0.0, 4.0, -800.0));
+solver.step_rk4(&mut bullet, 0.01);
+let hit = solver.evaluate_terminal_impact(&bullet, Vec3::Z, &PhysicalSubstance::SEASONED_OAK, 0.025);`,
+  },
+  {
+    id: 'supersonic-crack-wavefront',
+    number: 67,
+    title: 'Whitham Supersonic Mach-Cone N-Wave Crack & Sniper Rangefinding',
+    rustSymbol: 'monorok_physics::SupersonicCrackBoomWavefront',
+    crateName: 'monorok-physics',
+    specIds: 'PHY-036 · AUD-021',
+    releaseWave: 'v21.0',
+    domain: 'acoustics_and_seismology',
+    summary:
+      'Separates the Fermat Mach-cone ballistic shock crack (arriving sideways from the trajectory before the shot sound) from the subsonic muzzle thump, enabling dt = t_thump - t_crack acoustic sniper localization.',
+    whyItMatters:
+      'Gives firefights unmistakable physical crack-then-thump acoustics and lets AI triangulate snipers by sound lag.',
+    mechanism:
+      'Mach angle sin(mu) = 1/M detachment + Whitham N-wave overpressure + slowness-difference inversion.',
+    exampleCode: `let shot = wave.evaluate_shot_at_listener(muzzle, Vec3::new(0.0, 0.0, -820.0), 600.0, listener);
+let fix = wave.estimate_shooter_range_from_lag(shot.crack_arrival_s.unwrap(), shot.muzzle_thump_arrival_s, 820.0);`,
+  },
+  {
+    id: 'ballistic-intercept-envelope',
+    number: 68,
+    title: 'Atmospheric High/Low-Arc Fire Control & MRSI Time-On-Target Salvos',
+    rustSymbol: 'monorok_ai::BallisticInterceptEnvelope',
+    crateName: 'monorok-ai',
+    specIds: 'PHY-037 · AI-020',
+    releaseWave: 'v21.0',
+    domain: 'ai_and_perception',
+    summary:
+      'Solves wind- and drag-compensated direct LowArc and plunging HighArc mortar trajectories plus synchronized Multiple Rounds Simultaneous Impact (MRSI) stagger schedules.',
+    whyItMatters:
+      'Allows artillery, mortars, and archers to clear walls in howling crosswinds and land multi-shell salvos simultaneously.',
+    mechanism:
+      'Nested windage + bracketed bisection shooting over ExternalBallisticsSolver6Dof + CEP_50 dispersion.',
+    exampleCode: `let salvo = env.plan_mrsi_salvo(origin, target, &[(110.0, FireControlArc::HighArc), (110.0, FireControlArc::LowArc)]);`,
+  },
+  {
+    id: 'detonation-blast-wave-field',
+    number: 69,
+    title: 'Friedlander Suction Blast Wave, Mach-Stem Reflection & Gurney Shrapnel',
+    rustSymbol: 'monorok_core::DetonationBlastWaveField',
+    crateName: 'monorok-core',
+    specIds: 'PHY-038 · AUD-022',
+    releaseWave: 'v21.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Models Hopkinson-Cranz shock scaling, Friedlander positive crush followed by negative inward suction (pulling shattered window glass toward the blast), airburst Mach stems, Gurney casing velocities, and confined-bunker QSP.',
+    whyItMatters:
+      'Makes airbursts, room-clearing grenades, and shock-suction debris behave with visceral physical realism.',
+    mechanism:
+      'Kinney-Graham overpressure + P_s(1 - tau)e^(-b*tau) + Gurney sqrt(2E)/sqrt(M/C + 0.5) + room QSP.',
+    exampleCode: `let blast = DetonationBlastWaveField::artillery_155mm_he(Vec3::new(0.0, 3.5, 0.0));
+let wave = blast.sample_friedlander_wave(target, elapsed_s);`,
+  },
+  {
+    id: 'marshall-palmer-rain-spectrum',
+    number: 70,
+    title: 'Marshall–Palmer Raindrop Spectrum, Visibility Extinction & Bubble Patter',
+    rustSymbol: 'monorok_core::MarshallPalmerRainSpectrum',
+    crateName: 'monorok-core',
+    specIds: 'PHY-039 · OPT-010 · AUD-023',
+    releaseWave: 'v21.0',
+    domain: 'optics_and_waves',
+    summary:
+      'Integrates N(D) = N_0 exp(-Lambda D) drop-size spectra with Gunn-Kinzer terminal fall speeds to couple wind streak slant, Koschmieder fog visibility, weather-radar dBZ, and tin-roof vs Minnaert water-bubble audio.',
+    whyItMatters:
+      'Unifies rain visuals, wind slant, visibility range, and surface-specific raindrop acoustics from one rain rate.',
+    mechanism:
+      '16-bin Marshall-Palmer quadrature + Mie geometric extinction + Franz/Minnaert bubble resonance.',
+    exampleCode: `let spec = MarshallPalmerRainSpectrum::default();
+let vis = spec.evaluate().meteorological_visibility_m;
+let audio = spec.evaluate_surface_acoustics(&PhysicalSubstance::STRUCTURAL_STEEL, 0.1);`,
+  },
+  {
+    id: 'pluvial-canopy-hydrology',
+    number: 71,
+    title: 'Wind-Tilted Rain Shadows, Lekner Wet Darkening & Puddle Runoff',
+    rustSymbol: 'monorok_scene::PluvialCanopyHydrology',
+    crateName: 'monorok-scene',
+    specIds: 'PHY-040 · REN-H25',
+    releaseWave: 'v21.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Keeps porches and leeward walls dry under wind-tilted rain shadows, darkens porous stone/wood via Lekner-Dorfman internal reflection while sparing metals, pools topographic runoff, and dries via Dalton wind hysteresis.',
+    whyItMatters:
+      'Eliminates fake global wet shaders where floors under roofs turn shiny and concrete dries instantly.',
+    mechanism:
+      'Slanted canopy occlusion + Lekner TIR pore darkening + shallow-sheet runoff + Dalton evaporation.',
+    exampleCode: `hydro.step_hydrology(45.0, Vec3::new(4.0, -8.2, 0.0), 0.82, 4.0, 0.14, dt);
+let look = PluvialCanopyHydrology::evaluate_wet_appearance(&PhysicalSubstance::SEASONED_OAK, 1.0, 2.0);`,
+  },
+  {
+    id: 'synoptic-weather-front-continuum',
+    number: 72,
+    title: 'Synoptic Weather Fronts, LCL Cloudbases & Wet-Bulb Rain-to-Snow',
+    rustSymbol: 'monorok_scene::SynopticWeatherFrontContinuum',
+    crateName: 'monorok-scene',
+    specIds: 'PHY-041 · REN-H26',
+    releaseWave: 'v21.0',
+    domain: 'optics_and_waves',
+    summary:
+      'Advects continuous air masses where falling barometers veer squall winds, Clausius-Clapeyron dewpoints lower LCL cloud ceilings into ground fog, and Stull wet-bulb temperature governs rain-sleet-snow transitions.',
+    whyItMatters:
+      'Replaces abrupt skybox lerps with readable barometric, cloud-ceiling, and evaporative-snow weather physics.',
+    mechanism:
+      'Magnus vapor pressure + Espy z_LCL = 125(T - T_d) + Stull psychrometric wet-bulb phase boundary.',
+    exampleCode: `let report = wx.step_toward_front(SynopticFrontTarget::SharpColdFrontSquall, dt);`,
+  },
+  {
+    id: 'cryogenic-surface-glazing',
+    number: 73,
+    title: 'Freeze-Thaw Black Ice, Bridges-Freeze-First & Raoult Salt De-Icing',
+    rustSymbol: 'monorok_scene::CryogenicSurfaceGlazing',
+    crateName: 'monorok-scene',
+    specIds: 'PHY-042 · REN-H27',
+    releaseWave: 'v21.0',
+    domain: 'matter_and_continuum',
+    summary:
+      'Couples nocturnal clear-sky radiative cooling with geothermal soil conduction so elevated bridges flash-freeze wet puddles into mu = 0.07 black ice before roads, plus traffic snow compaction and NaCl brine melting.',
+    whyItMatters:
+      'Creates emergent winter hazards where wet bridges turn treacherous after sunset unless salted.',
+    mechanism:
+      'Stefan-Boltzmann sky cooling + 333.55 kJ/kg latent fusion plateau + van t Hoff NaCl depression.',
+    exampleCode: `let ice = bridge.step_freeze_thaw(272.65, 0.0, 0.0, 3.5, 0.0, 60.0);`,
   },
 ];

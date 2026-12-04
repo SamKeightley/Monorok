@@ -180,9 +180,11 @@ void csCompositeUiAndMsdf(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
         float2 localUv = (p - gl.rectPx.xy) / max(gl.rectPx.zw, float2(1.0, 1.0));
         float2 atlasUv = lerp(gl.uvRect.xy, gl.uvRect.zw, clamp(localUv, float2(0.0, 0.0), float2(1.0, 1.0)));
-        float3 msdfSample = gMsdfAtlas.SampleLevel(gLinearSampler, atlasUv, 0.0).rgb;
-        float sd = sampleMedian3(msdfSample) - 0.5;
-        float screenPxRange = max(min(gl.rectPx.z, gl.rectPx.w) * 0.35, 2.0);
+        float4 mtsdfSample = gMsdfAtlas.SampleLevel(gLinearSampler, atlasUv, 0.0);
+        float msdfSd = sampleMedian3(mtsdfSample.rgb) - 0.5;
+        float trueSd = mtsdfSample.a - 0.5;
+        float sd = clamp(msdfSd, trueSd - 0.055, trueSd + 0.055);
+        float screenPxRange = max(gl.rectPx.w * 0.25, 1.75);
         float cov = clamp(sd * screenPxRange + 0.5, 0.0, 1.0);
         if (cov > 0.01)
         {
@@ -419,9 +421,11 @@ void shadeOneGlyph(GpuMsdfGlyphCmd gl, float2 p, inout float3 rgb)
     }
     float2 localUv = (p - gl.rectPx.xy) / max(gl.rectPx.zw, float2(1.0, 1.0));
     float2 atlasUv = lerp(gl.uvRect.xy, gl.uvRect.zw, clamp(localUv, float2(0.0, 0.0), float2(1.0, 1.0)));
-    float3 msdfSample = gMsdfAtlas.SampleLevel(gLinearSampler, atlasUv, 0.0).rgb;
-    float sd = sampleMedian3(msdfSample) - 0.5;
-    float screenPxRange = max(min(gl.rectPx.z, gl.rectPx.w) * 0.35, 2.0);
+    float4 mtsdfSample = gMsdfAtlas.SampleLevel(gLinearSampler, atlasUv, 0.0);
+    float msdfSd = sampleMedian3(mtsdfSample.rgb) - 0.5;
+    float trueSd = mtsdfSample.a - 0.5;
+    float sd = clamp(msdfSd, trueSd - 0.055, trueSd + 0.055);
+    float screenPxRange = max(gl.rectPx.w * 0.25, 1.75);
     float cov = clamp(sd * screenPxRange + 0.5, 0.0, 1.0);
     if (cov > 0.01)
     {

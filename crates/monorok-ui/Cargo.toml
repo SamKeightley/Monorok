@@ -10,6 +10,7 @@ repository.workspace = true
 monorok-math = { workspace = true }
 monorok-core = { workspace = true }
 monorok-2d = { workspace = true }
+monorok-input = { workspace = true }
 
 [lints]
 workspace = true

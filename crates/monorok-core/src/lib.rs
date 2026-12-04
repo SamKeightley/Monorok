@@ -13,6 +13,7 @@ pub mod aerocapture_sheath;
 pub mod bernoulli_cavitation;
 pub mod causal_wave;
 pub mod chemosensory_plume;
+pub mod detonation_blast;
 pub mod electrodynamic_tether;
 pub mod entropy_continuum;
 pub mod galvanic_corrosion;
@@ -33,6 +34,7 @@ pub mod photon_sail;
 pub mod piezo_coupler;
 pub mod profiler;
 pub mod radiation_belt;
+pub mod rain_spectrum;
 pub mod rcs_allocator;
 pub mod space_radiators;
 pub mod spectrum_field;
@@ -54,6 +56,7 @@ pub use chemosensory_plume::{
     ChemosensoryParamsQ16, ChemosensoryPlumeField, GpuChemosensoryCellQ16, RespiratoryExposure,
     LIMITING_OXYGEN_Q16,
 };
+pub use detonation_blast::{BlastEvaluationReport, DetonationBlastWaveField, FriedlanderSample};
 pub use electrodynamic_tether::{ElectrodynamicTetherGravityGrad, TetherTidalReport};
 pub use entropy_continuum::{
     CoupledSubstanceState, EntropySharcGrid, GpuEntropySharcCell, QuenchInteractionResult,
@@ -94,6 +97,9 @@ pub use piezo_coupler::{
 };
 pub use radiation_belt::{
     MagnetosphericRadiationBelt, RadiationExposureReport, RadiationShieldLayer, TmrVoteOutcome,
+};
+pub use rain_spectrum::{
+    MarshallPalmerRainSpectrum, RainSpectrumEvaluation, RainSurfaceAcousticProfile,
 };
 pub use rcs_allocator::{RcsAllocationSolution, RcsControlAllocationMatrix, RcsThrusterNozzle};
 pub use space_radiators::{

@@ -192,10 +192,6 @@ pub fn compute_world_aabb(
         ColliderShape::Capsule {
             half_height,
             radius,
-        }
-        | ColliderShape::Cylinder {
-            half_height,
-            radius,
         } => {
             let up = rot * Vec3::Y;
             let p0 = pos - up * half_height;
@@ -205,6 +201,18 @@ pub fn compute_world_aabb(
                 min: p0.min(p1) - r,
                 max: p0.max(p1) + r,
             }
+        }
+        ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => {
+            let u = (rot * Vec3::Y).normalize_or_zero();
+            let ext = Vec3::new(
+                u.x.abs() * half_height + radius * (1.0 - u.x * u.x).max(0.0).sqrt(),
+                u.y.abs() * half_height + radius * (1.0 - u.y * u.y).max(0.0).sqrt(),
+                u.z.abs() * half_height + radius * (1.0 - u.z * u.z).max(0.0).sqrt(),
+            );
+            Aabb::from_center_extents(pos, ext)
         }
         ColliderShape::Compound { .. } => Aabb::from_center_extents(pos, Vec3::splat(1.0)),
         ColliderShape::ConvexHull { hull_id } => {
@@ -387,6 +395,16 @@ fn cast_ray_capsule(
     let mut best: Option<(f32, Vec3)> = None;
 
     // 1. Infinite cylinder along local Y clamped to `[-half_height, +half_height]`.
+    let spine_pt = Vec3::new(0.0, ro.y.clamp(-half_height, half_height), 0.0);
+    let spine_diff = ro - spine_pt;
+    if spine_diff.length_sq() < radius * radius {
+        let ln = if spine_diff.length_sq() > 1e-10 {
+            spine_diff.normalize_or_zero()
+        } else {
+            Vec3::Y
+        };
+        return (ln.dot(rd) < -1e-5).then(|| (0.0, (rot * ln).normalize_or_zero()));
+    }
     let a = rd.x * rd.x + rd.z * rd.z;
     let b = ro.x * rd.x + ro.z * rd.z;
     let c = ro.x * ro.x + ro.z * ro.z - radius * radius;
@@ -437,7 +455,22 @@ fn cast_ray_cylinder(
 
     let a = rd.x * rd.x + rd.z * rd.z;
     let b = ro.x * rd.x + ro.z * rd.z;
-    let c = ro.x * ro.x + ro.z * ro.z - radius * radius;
+    let radial_sq = ro.x * ro.x + ro.z * ro.z;
+    let c = radial_sq - radius * radius;
+    if c < 0.0 && ro.y.abs() < half_height {
+        // Ray origin starts strictly inside cylinder: allow separating rays outward, block inward!
+        let radial = radial_sq.sqrt();
+        let d_side = radius - radial;
+        let d_cap = half_height - ro.y.abs();
+        let ln = if d_cap <= d_side {
+            Vec3::new(0.0, if ro.y >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+        } else if radial > 1e-6 {
+            Vec3::new(ro.x / radial, 0.0, ro.z / radial)
+        } else {
+            Vec3::X
+        };
+        return (ln.dot(rd) < -1e-5).then(|| (0.0, (rot * ln).normalize_or_zero()));
+    }
     if a > 1e-8 {
         let disc = b * b - a * c;
         if disc >= 0.0 {
@@ -453,6 +486,9 @@ fn cast_ray_cylinder(
     }
     if rd.y.abs() > 1e-7 {
         for (cap_y, cap_n) in [(-half_height, Vec3::NEG_Y), (half_height, Vec3::Y)] {
+            if rd.dot(cap_n) >= 0.0 {
+                continue;
+            }
             let t = (cap_y - ro.y) / rd.y;
             if (0.0..=max_t).contains(&t) && best.is_none_or(|(bt, _)| t < bt) {
                 let hit = ro + rd * t;
@@ -509,6 +545,91 @@ fn collide_sphere_obb(
         let world_n = (box_rot * (-local_out)).normalize_or_zero();
         Some(NarrowphaseManifold::single(world_n, pen, sphere_pos))
     }
+}
+
+fn collide_sphere_cylinder(
+    sphere_pos: Vec3,
+    sphere_r: f32,
+    cyl_pos: Vec3,
+    cyl_rot: Quat,
+    cyl_hh: f32,
+    cyl_r: f32,
+) -> Option<NarrowphaseManifold> {
+    let inv_r = cyl_rot.conjugate();
+    let ls = inv_r * (sphere_pos - cyl_pos);
+    let radial = ls.x.hypot(ls.z);
+    let (cx, cz) = if radial > cyl_r && radial > 1e-8 {
+        let s = cyl_r / radial;
+        (ls.x * s, ls.z * s)
+    } else {
+        (ls.x, ls.z)
+    };
+    let cy = ls.y.clamp(-cyl_hh, cyl_hh);
+    let clamped = Vec3::new(cx, cy, cz);
+    let diff = ls - clamped;
+    let dist_sq = diff.length_sq();
+    if dist_sq > sphere_r * sphere_r {
+        return None;
+    }
+    if dist_sq > 1e-8 {
+        let dist = dist_sq.sqrt();
+        // Normal points from A (sphere) toward B (cylinder): `-diff / dist` in cylinder local space.
+        let world_n = (cyl_rot * (-diff / dist)).normalize_or_zero();
+        let world_pt = cyl_pos + cyl_rot * clamped;
+        Some(NarrowphaseManifold::single(
+            world_n,
+            sphere_r - dist,
+            world_pt,
+        ))
+    } else {
+        // Sphere center strictly inside cylinder: push out along shallower of radial side vs flat cap!
+        let d_side = cyl_r - radial;
+        let d_cap = cyl_hh - ls.y.abs();
+        let (local_out, pen) = if d_cap <= d_side {
+            let sy = if ls.y >= 0.0 { 1.0 } else { -1.0 };
+            (Vec3::new(0.0, sy, 0.0), d_cap + sphere_r)
+        } else if radial > 1e-6 {
+            (
+                Vec3::new(ls.x / radial, 0.0, ls.z / radial),
+                d_side + sphere_r,
+            )
+        } else {
+            (Vec3::X, d_side + sphere_r)
+        };
+        let world_n = (cyl_rot * (-local_out)).normalize_or_zero();
+        Some(NarrowphaseManifold::single(world_n, pen, sphere_pos))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collide_capsule_cylinder(
+    cap_pos: Vec3,
+    cap_rot: Quat,
+    cap_hh: f32,
+    cap_r: f32,
+    cyl_pos: Vec3,
+    cyl_rot: Quat,
+    cyl_hh: f32,
+    cyl_r: f32,
+) -> Option<NarrowphaseManifold> {
+    let up_a = cap_rot * Vec3::Y;
+    let up_b = cyl_rot * Vec3::Y;
+    let (ca, _) = closest_points_segment_segment(
+        cap_pos - up_a * cap_hh,
+        cap_pos + up_a * cap_hh,
+        cyl_pos - up_b * cyl_hh,
+        cyl_pos + up_b * cyl_hh,
+    );
+    // Also check bottom & top hemisphere centers so standing flat on a cylinder cap uses exact bottom sphere!
+    let mut best: Option<NarrowphaseManifold> = None;
+    for cand in [ca, cap_pos - up_a * cap_hh, cap_pos + up_a * cap_hh] {
+        if let Some(m) = collide_sphere_cylinder(cand, cap_r, cyl_pos, cyl_rot, cyl_hh, cyl_r) {
+            if best.is_none_or(|b| m.penetrations[0] > b.penetrations[0]) {
+                best = Some(m);
+            }
+        }
+    }
+    best
 }
 
 fn clip_polygon_against_plane(poly: &[Vec3], plane_n: Vec3, plane_d: f32) -> Vec<Vec3> {
@@ -1270,6 +1391,42 @@ pub fn collide_oriented_shapes(
             heightfields,
         )
         .map(NarrowphaseManifold::flipped),
+        (
+            ColliderShape::Sphere { radius: rs },
+            ColliderShape::Cylinder {
+                half_height: chh,
+                radius: cr,
+            },
+        ) => collide_sphere_cylinder(pos_a, rs, pos_b, rot_b, chh, cr),
+        (
+            ColliderShape::Cylinder {
+                half_height: chh,
+                radius: cr,
+            },
+            ColliderShape::Sphere { radius: rs },
+        ) => collide_sphere_cylinder(pos_b, rs, pos_a, rot_a, chh, cr)
+            .map(NarrowphaseManifold::flipped),
+        (
+            ColliderShape::Capsule {
+                half_height: khh,
+                radius: kr,
+            },
+            ColliderShape::Cylinder {
+                half_height: chh,
+                radius: cr,
+            },
+        ) => collide_capsule_cylinder(pos_a, rot_a, khh, kr, pos_b, rot_b, chh, cr),
+        (
+            ColliderShape::Cylinder {
+                half_height: chh,
+                radius: cr,
+            },
+            ColliderShape::Capsule {
+                half_height: khh,
+                radius: kr,
+            },
+        ) => collide_capsule_cylinder(pos_b, rot_b, khh, kr, pos_a, rot_a, chh, cr)
+            .map(NarrowphaseManifold::flipped),
         // Static TriMesh vs convex/sphere/box/capsule
         (ColliderShape::TriMesh { mesh_id }, other) => {
             let mesh = trimeshes.get(mesh_id as usize)?;

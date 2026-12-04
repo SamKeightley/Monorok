@@ -884,6 +884,7 @@ impl DynamicMsdfFontAtlas {
         layout_sdf_text_line(text, origin, font_size_px, &self.atlas.metrics)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn repack_combined_atlas(&mut self) {
         let cell = self.atlas.cell_px.max(12);
         let px_range = self.atlas.px_range;
@@ -900,22 +901,30 @@ impl DynamicMsdfFontAtlas {
         let new_w = new_cols * cell;
         let new_h = new_rows * cell;
         let mut rgb8 = vec![0u8; (new_w * new_h * 3) as usize];
+        let mut sdf8 = vec![0u8; (new_w * new_h) as usize];
         let mut metrics = std::collections::BTreeMap::new();
 
         // Blit existing ASCII cells into `[0 .. base_ascii_cells)`:
         let mut slot = 0u32;
         for (&ch, m) in &base_ascii.metrics {
-            let src_ox = (m.uv_min.x * base_ascii.width as f32).round() as u32;
-            let src_oy = (m.uv_min.y * base_ascii.height as f32).round() as u32;
+            let src_ox = (m.uv_min.x * base_ascii.width as f32).floor().max(0.0) as u32;
+            let src_oy = (m.uv_min.y * base_ascii.height as f32).floor().max(0.0) as u32;
             let dst_ox = (slot % new_cols) * cell;
             let dst_oy = (slot / new_cols) * cell;
             for ly in 0..cell {
-                let s_off = (((src_oy + ly) * base_ascii.width + src_ox) * 3) as usize;
-                let d_off = (((dst_oy + ly) * new_w + dst_ox) * 3) as usize;
+                let s_px = ((src_oy + ly) * base_ascii.width + src_ox) as usize;
+                let d_px = ((dst_oy + ly) * new_w + dst_ox) as usize;
+                let s_off = s_px * 3;
+                let d_off = d_px * 3;
                 let row_bytes = (cell * 3) as usize;
                 if s_off + row_bytes <= base_ascii.rgb8.len() && d_off + row_bytes <= rgb8.len() {
                     rgb8[d_off..(d_off + row_bytes)]
                         .copy_from_slice(&base_ascii.rgb8[s_off..(s_off + row_bytes)]);
+                }
+                let sdf_bytes = cell as usize;
+                if s_px + sdf_bytes <= base_ascii.sdf8.len() && d_px + sdf_bytes <= sdf8.len() {
+                    sdf8[d_px..(d_px + sdf_bytes)]
+                        .copy_from_slice(&base_ascii.sdf8[s_px..(s_px + sdf_bytes)]);
                 }
             }
             metrics.insert(
@@ -924,10 +933,13 @@ impl DynamicMsdfFontAtlas {
                     advance_em: m.advance_em,
                     width_em: m.width_em,
                     height_em: m.height_em,
-                    uv_min: Vec2::new(dst_ox as f32 / new_w as f32, dst_oy as f32 / new_h as f32),
+                    uv_min: Vec2::new(
+                        (dst_ox as f32 + 0.5) / new_w as f32,
+                        (dst_oy as f32 + 0.5) / new_h as f32,
+                    ),
                     uv_max: Vec2::new(
-                        (dst_ox + cell) as f32 / new_w as f32,
-                        (dst_oy + cell) as f32 / new_h as f32,
+                        ((dst_ox + cell) as f32 - 0.5) / new_w as f32,
+                        ((dst_oy + cell) as f32 - 0.5) / new_h as f32,
                     ),
                 },
             );
@@ -939,17 +951,24 @@ impl DynamicMsdfFontAtlas {
             let Some(em) = extra_sheet.metrics.get(&ch) else {
                 continue;
             };
-            let src_ox = (em.uv_min.x * extra_sheet.width as f32).round() as u32;
-            let src_oy = (em.uv_min.y * extra_sheet.height as f32).round() as u32;
+            let src_ox = (em.uv_min.x * extra_sheet.width as f32).floor().max(0.0) as u32;
+            let src_oy = (em.uv_min.y * extra_sheet.height as f32).floor().max(0.0) as u32;
             let dst_ox = (slot % new_cols) * cell;
             let dst_oy = (slot / new_cols) * cell;
             for ly in 0..cell {
-                let s_off = (((src_oy + ly) * extra_sheet.width + src_ox) * 3) as usize;
-                let d_off = (((dst_oy + ly) * new_w + dst_ox) * 3) as usize;
+                let s_px = ((src_oy + ly) * extra_sheet.width + src_ox) as usize;
+                let d_px = ((dst_oy + ly) * new_w + dst_ox) as usize;
+                let s_off = s_px * 3;
+                let d_off = d_px * 3;
                 let row_bytes = (cell * 3) as usize;
                 if s_off + row_bytes <= extra_sheet.rgb8.len() && d_off + row_bytes <= rgb8.len() {
                     rgb8[d_off..(d_off + row_bytes)]
                         .copy_from_slice(&extra_sheet.rgb8[s_off..(s_off + row_bytes)]);
+                }
+                let sdf_bytes = cell as usize;
+                if s_px + sdf_bytes <= extra_sheet.sdf8.len() && d_px + sdf_bytes <= sdf8.len() {
+                    sdf8[d_px..(d_px + sdf_bytes)]
+                        .copy_from_slice(&extra_sheet.sdf8[s_px..(s_px + sdf_bytes)]);
                 }
             }
             metrics.insert(
@@ -958,10 +977,13 @@ impl DynamicMsdfFontAtlas {
                     advance_em: adv,
                     width_em: 0.75,
                     height_em: 0.90,
-                    uv_min: Vec2::new(dst_ox as f32 / new_w as f32, dst_oy as f32 / new_h as f32),
+                    uv_min: Vec2::new(
+                        (dst_ox as f32 + 0.5) / new_w as f32,
+                        (dst_oy as f32 + 0.5) / new_h as f32,
+                    ),
                     uv_max: Vec2::new(
-                        (dst_ox + cell) as f32 / new_w as f32,
-                        (dst_oy + cell) as f32 / new_h as f32,
+                        ((dst_ox + cell) as f32 - 0.5) / new_w as f32,
+                        ((dst_oy + cell) as f32 - 0.5) / new_h as f32,
                     ),
                 },
             );
@@ -974,6 +996,7 @@ impl DynamicMsdfFontAtlas {
             cell_px: cell,
             px_range,
             rgb8,
+            sdf8,
             metrics,
         };
     }
