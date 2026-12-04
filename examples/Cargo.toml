@@ -75,3 +75,8 @@ path = "2d/audio_synth_and_panning_2d.rs"
 [[example]]
 name = "audio_spatial_doppler_3d"
 path = "3d/audio_spatial_doppler_3d.rs"
+
+# 8. Monorok Immediate-Mode GUI & Interactive Game Creator Editor
+[[example]]
+name = "monorok_ui_game_editor"
+path = "3d/monorok_ui_game_editor.rs"

@@ -19,6 +19,7 @@ fn print_usage() {
     println!("  monorok-cli new <project-name> [target-dir]");
     println!("  monorok-cli migrate-bevy <bevy-src-dir> [out-scaffold-dir]");
     println!("  monorok-cli showcase [--frames N]");
+    println!("  monorok-cli editor [--headless]");
     println!("  monorok-cli studio [scene.mrks] [--frames N]");
     println!("  monorok-cli run [ticks]");
     println!("  monorok-cli cook <source-dir> <output-dir>");
@@ -196,6 +197,27 @@ fn cmd_studio(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_editor(args: &[String]) -> ExitCode {
+    if args.iter().skip(1).any(|a| a == "--headless") {
+        let s = monorok::Engine::default().run_headless::<monorok::CreatorEditor>(10);
+        println!(
+            "Monorok Creator Editor headless check passed ({} ticks, {} instances)",
+            s.fixed_ticks_run, s.extracted_instances
+        );
+        return ExitCode::SUCCESS;
+    }
+    let mut engine = monorok::Engine::default().with_title(
+        "Monorok Creator Studio — Monorok Immediate UI (F5 Play · Shift+A Add · F3 Search)",
+    );
+    engine.window.width = 1680;
+    engine.window.height = 1000;
+    if let Err(err) = engine.run_windowed::<monorok::CreatorEditor>(true, None) {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_showcase(args: &[String]) -> ExitCode {
     let sibling_exe = env::current_exe()
         .ok()
@@ -249,6 +271,7 @@ fn main() -> ExitCode {
             }
         }
         "showcase" => cmd_showcase(&args),
+        "editor" | "creator" => cmd_editor(&args),
         "studio" => cmd_studio(&args),
         "cook" => cmd_cook(&args),
         "package" => cmd_package(&args),

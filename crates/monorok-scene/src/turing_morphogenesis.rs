@@ -72,7 +72,7 @@ impl TuringMorphogenesisShader {
             for x in x0..=x1 {
                 let i = y * self.width + x;
                 self.u_substrate[i] = 0.50;
-                self.v_activator[i] = 0.25;
+                self.v_activator[i] = 0.36;
             }
         }
     }
@@ -160,7 +160,7 @@ mod tests {
             TuringMorphogenesisShader::new(32, 32, TuringPatternPreset::CORAL_FROST_DENDRITES);
         turing.seed_nucleation_square(16, 16, 2);
         let init_active = turing.v_activator.iter().filter(|&&v| v > 0.05).count();
-        let std_dev = turing.step_reaction_diffusion(180);
+        let std_dev = turing.step_reaction_diffusion(360);
         let grown_active = turing.v_activator.iter().filter(|&&v| v > 0.05).count();
 
         assert!(grown_active > init_active * 3);

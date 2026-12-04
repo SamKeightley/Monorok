@@ -299,5 +299,6 @@ version = "0.20.0"
 dependencies = [
  "monorok-2d",
  "monorok-core",
+ "monorok-input",
  "monorok-math",
 ]

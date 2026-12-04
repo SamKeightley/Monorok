@@ -1099,11 +1099,11 @@ pub(crate) fn solve_joint_position_ngs(
 }
 
 /// Jolt Physics multi-point Nonlinear Gauss-Seidel (`NGS`) split-impulse position solver (`PHY-002`, `PHY-004`):
-/// resolves contact penetration across all `point_count` manifold points directly on `(position, orientation)`
-/// using lever-arm angular effective mass without injecting energy into rigid-body velocities.
+/// re-evaluates live world-space surface anchors `(a.pos + a.rot * local_a)` and `(b.pos + b.rot * local_b)`
+/// on every point & iteration so floor separation propagates immediately up N-high crate stacks without
+/// interpenetration or velocity energy injection.
 pub(crate) fn solve_6dof_position_ngs(
     m: &ContactManifold,
-    already_resolved: &mut [f32; 4],
     a: &mut RigidBodyState,
     b: &mut RigidBodyState,
     baumgarte: f32,
@@ -1112,26 +1112,20 @@ pub(crate) fn solve_6dof_position_ngs(
     if inv_mass_sum <= 0.0 {
         return;
     }
-    let slop = 0.004;
+    let slop = 0.0015;
     let count = usize::from(m.point_count).clamp(1, 4);
     let use_angular = m.point_count >= 2;
-    let per_pt_gain = baumgarte / (count as f32);
+    let per_pt_gain = ((baumgarte * 1.6) / (count as f32)).clamp(0.24, 0.70);
 
     for k in 0..count {
-        let pen = if m.point_count > 0 {
-            m.penetrations[k]
-        } else {
-            m.penetration
-        };
-        let remaining_pen = (pen - already_resolved[k] - slop).max(0.0);
+        let world_a = a.position + a.orientation * m.local_anchors_a[k];
+        let world_b = b.position + b.orientation * m.local_anchors_b[k];
+        let live_pen = (world_a - world_b).dot(m.normal);
+        let remaining_pen = (live_pen - slop).max(0.0);
         if remaining_pen <= 0.0 {
             continue;
         }
-        let pt = if m.point_count > 0 {
-            m.points[k]
-        } else {
-            m.contact_point
-        };
+        let pt = (world_a + world_b) * 0.5;
         let r_a = pt - a.position;
         let r_b = pt - b.position;
         let i_a = world_inv_inertia_tensor(
@@ -1152,10 +1146,9 @@ pub(crate) fn solve_6dof_position_ngs(
             0.0
         };
         let eff_mass = (inv_mass_sum + ang_n).max(1e-6);
-        let step_corr = remaining_pen * per_pt_gain;
+        let step_corr = (remaining_pen * per_pt_gain).min(0.25);
         let lambda = step_corr / eff_mass;
         let impulse = m.normal * lambda;
-        already_resolved[k] += lambda * inv_mass_sum;
 
         a.position -= a.locked_axes.filter_linear(impulse * a.inv_mass);
         b.position += b.locked_axes.filter_linear(impulse * b.inv_mass);

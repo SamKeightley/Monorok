@@ -4,7 +4,14 @@
 //! retained Flexbox UI layout + `AccessRole` semantic accessibility tree (`UI-001`, `A11Y-002`).
 
 pub mod gpu_batch;
+pub mod immediate;
 pub mod text_bidi;
+
+pub use immediate::{
+    eval_math_expr, AreaSplitLayout, CommandPaletteEntry, DragResponse, GraphLink, GraphNode,
+    GraphPin, ImmediateUi, NodeCanvasResponse, NodeCanvasState, PieSlice, StatusHint, UiId,
+    UiInputFrame, UiLayer, UiTheme, WorkspaceRects,
+};
 
 pub use gpu_batch::{
     append_ui_gpu_batches_into, build_ui_gpu_batches, encode_msdf_glyphs_bytes,

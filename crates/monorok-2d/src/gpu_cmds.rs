@@ -219,13 +219,15 @@ pub fn encode_msdf_glyphs_bytes(glyphs: &[GpuMsdfGlyphCmd]) -> Vec<u8> {
 }
 
 impl MsdfGlyphAtlas {
-    /// Expands the 3-channel `rgb8` MSDF atlas into 4-channel `RGBA8` bytes for GPU `VkImage` upload.
+    /// Expands the 4-channel `MTSDF` (`rgb8` + `sdf8` true Euclidean distance in `Alpha`) into
+    /// `RGBA8` bytes for GPU `VkImage` / `ID3D12Resource` upload.
     #[must_use]
     pub fn to_rgba8_bytes(&self) -> Vec<u8> {
         let px_count = (self.width * self.height) as usize;
         let mut rgba = Vec::with_capacity(px_count * 4);
-        for chunk in self.rgb8.chunks_exact(3) {
-            rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+        for (i, chunk) in self.rgb8.chunks_exact(3).enumerate() {
+            let a = self.sdf8.get(i).copied().unwrap_or(128);
+            rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], a]);
         }
         rgba
     }

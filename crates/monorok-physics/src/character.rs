@@ -97,39 +97,43 @@ impl CharacterController {
         let horiz_len = horiz.length();
         if horiz_len > 1e-5 {
             let dir = horiz / horiz_len;
-            if let Some(hit) = world.cast_shape_filtered(pos, sweep_capsule, dir, horiz_len, filter)
+            // Extend probe by `skin_width * 1.5` to compensate for `sweep_capsule` radial shrink,
+            // ensuring stair step-up triggers even on high-FPS (`> 240 Hz`) sub-skin micro-steps!
+            let probe_horiz = horiz_len + self.skin_width * 1.5;
+            if let Some(hit) =
+                world.cast_shape_filtered(pos, sweep_capsule, dir, probe_horiz, filter)
             {
-                if hit.normal.y < self.max_slope_cos {
+                if hit.distance <= horiz_len + self.skin_width * 1.05
+                    && hit.normal.y < self.max_slope_cos
+                {
                     // Attempt stair step-up if `step_offset > 0` and ceiling above is clear!
                     let mut climbed = false;
-                    if self.step_offset > 1e-3
-                        && world
-                            .cast_shape_filtered(
-                                pos,
-                                sweep_capsule,
-                                Vec3::Y,
-                                self.step_offset,
-                                filter,
-                            )
-                            .is_none()
-                    {
+                    let ceil_clear = world
+                        .cast_shape_filtered(pos, sweep_capsule, Vec3::Y, self.step_offset, filter)
+                        .is_none_or(|ch| ch.normal.y >= -0.1);
+                    if self.step_offset > 1e-3 && ceil_clear {
                         let raised = pos + Vec3::Y * self.step_offset;
+                        let step_fwd_len =
+                            (horiz_len + self.skin_width * 2.5).max(self.skin_width * 4.0);
                         if world
-                            .cast_shape_filtered(raised, sweep_capsule, dir, horiz_len, filter)
+                            .cast_shape_filtered(raised, sweep_capsule, dir, step_fwd_len, filter)
                             .is_none()
                         {
-                            let over_step = raised + horiz;
+                            let over_step = raised + dir * step_fwd_len;
                             if let Some(down_hit) = world.cast_shape_filtered(
                                 over_step,
                                 sweep_capsule,
                                 Vec3::NEG_Y,
-                                self.step_offset + self.skin_width * 2.0,
+                                self.step_offset + self.skin_width * 3.0,
                                 filter,
                             ) {
-                                if down_hit.normal.y >= self.max_slope_cos {
-                                    pos = over_step
-                                        + Vec3::NEG_Y
-                                            * (down_hit.distance - self.skin_width).max(0.0);
+                                // Only count as a real step-up if the landed surface is HIGHER than our current floor!
+                                let landed_y =
+                                    over_step.y - down_hit.distance + self.skin_width * 2.0;
+                                if down_hit.normal.y >= self.max_slope_cos
+                                    && landed_y > pos.y + 0.02
+                                {
+                                    pos = Vec3::new(over_step.x, landed_y, over_step.z);
                                     stepped_up = true;
                                     climbed = true;
                                 }
@@ -139,7 +143,7 @@ impl CharacterController {
 
                     if !climbed {
                         hit_wall = true;
-                        let safe_travel = (hit.distance - self.skin_width).max(0.0);
+                        let safe_travel = (hit.distance - self.skin_width).clamp(0.0, horiz_len);
                         let remainder = horiz - dir * safe_travel;
                         let slide_raw = remainder - hit.normal * remainder.dot(hit.normal);
                         let slide_h = Vec3::new(slide_raw.x, 0.0, slide_raw.z);
@@ -151,10 +155,11 @@ impl CharacterController {
                                 pos,
                                 sweep_capsule,
                                 s_dir,
-                                slide_len,
+                                slide_len + self.skin_width,
                                 filter,
                             ) {
-                                pos += s_dir * (s_hit.distance - self.skin_width).max(0.0);
+                                pos += s_dir
+                                    * (s_hit.distance - self.skin_width).clamp(0.0, slide_len);
                             } else {
                                 pos += slide_h;
                             }
@@ -178,19 +183,42 @@ impl CharacterController {
             if let Some(ceil_hit) =
                 world.cast_shape_filtered(pos, sweep_capsule, Vec3::Y, desired_delta.y, filter)
             {
-                pos.y += (ceil_hit.distance - self.skin_width).max(0.0);
+                if ceil_hit.normal.y < -0.1 {
+                    pos.y += (ceil_hit.distance - self.skin_width).max(0.0);
+                } else {
+                    pos.y += desired_delta.y;
+                }
             } else {
                 pos.y += desired_delta.y;
+            }
+        } else if stepped_up {
+            // Step 1 already swept `sweep_capsule` onto the step top; preserve `pos.y` and record ground body!
+            grounded = true;
+            if let Some(step_ground) = world.cast_shape_filtered(
+                pos + Vec3::Y * 0.15,
+                sweep_capsule,
+                Vec3::NEG_Y,
+                0.25 + self.skin_width * 2.0,
+                filter,
+            ) {
+                ground_body = Some(step_ground.body);
+                if let Some(b) = world.body(step_ground.body) {
+                    ground_velocity = b.velocity;
+                }
             }
         } else {
             let down_step = (-desired_delta.y).max(0.0);
             let probe_origin = pos + Vec3::Y * 0.25;
-            let probe_dist = 0.25 + down_step + foot_distance + self.skin_width + 0.08;
-            if let Some(ground_hit) =
-                world.cast_ray_filtered(probe_origin, Vec3::NEG_Y, probe_dist, filter)
-            {
+            let probe_dist = 0.25 + down_step + self.skin_width * 2.0 + 0.08;
+            if let Some(ground_hit) = world.cast_shape_filtered(
+                probe_origin,
+                sweep_capsule,
+                Vec3::NEG_Y,
+                probe_dist,
+                filter,
+            ) {
                 if ground_hit.normal.y >= self.max_slope_cos {
-                    let candidate_y = ground_hit.point.y + foot_distance;
+                    let candidate_y = probe_origin.y - ground_hit.distance + self.skin_width * 2.0;
                     if pos.y + desired_delta.y <= candidate_y + 0.08 {
                         pos.y = candidate_y;
                         grounded = true;
@@ -205,7 +233,29 @@ impl CharacterController {
                     pos.y += desired_delta.y;
                 }
             } else {
-                pos.y += desired_delta.y;
+                // Fallback centerline ray for TriMesh/HeightField slopes where needed:
+                let ray_dist = 0.25 + down_step + foot_distance + self.skin_width + 0.08;
+                if let Some(ray_hit) =
+                    world.cast_ray_filtered(probe_origin, Vec3::NEG_Y, ray_dist, filter)
+                {
+                    if ray_hit.normal.y >= self.max_slope_cos {
+                        let candidate_y = ray_hit.point.y + foot_distance;
+                        if pos.y + desired_delta.y <= candidate_y + 0.08 {
+                            pos.y = candidate_y;
+                            grounded = true;
+                            ground_body = Some(ray_hit.body);
+                            if let Some(b) = world.body(ray_hit.body) {
+                                ground_velocity = b.velocity;
+                            }
+                        } else {
+                            pos.y += desired_delta.y;
+                        }
+                    } else {
+                        pos.y += desired_delta.y;
+                    }
+                } else {
+                    pos.y += desired_delta.y;
+                }
             }
         }
 
@@ -331,7 +381,16 @@ impl CharacterVirtual {
         let mv = self
             .base
             .move_and_slide_filtered(world, current_pos, desired_delta, filter);
-        let mut final_pos = mv.new_position;
+        let (mut final_pos, depen_pushed) = world.depenetrate_character_capsule(
+            mv.new_position,
+            self.base.half_height,
+            self.base.radius,
+            self.max_push_force_newtons * dt.max(0.0),
+            filter,
+        );
+        if pushed_body.is_none() {
+            pushed_body = depen_pushed;
+        }
         let mut grounded = mv.grounded;
         let mut stuck_to_floor = false;
         let mut ground_body = mv.ground_body;

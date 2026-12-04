@@ -5,6 +5,7 @@
 //! articulated joints (`Fixed`, `Spherical`, `Revolute`, `Prismatic`), ECS `PhysicsSyncBridge`,
 //! zero steady-state heap allocations, and bit-exact FNV-1a replay digests.
 
+pub mod ballistics;
 pub mod bvh;
 pub mod character;
 pub mod dynamics6dof;
@@ -16,8 +17,13 @@ pub mod ragdoll;
 pub mod softbody_fracture;
 pub mod spaceflight;
 pub mod structural_collapse;
+pub mod supersonic_crack;
 pub mod vehicle;
 
+pub use ballistics::{
+    BallisticAtmosphere, BallisticFlightState, BallisticProjectileSpec, DragLawModel,
+    ExternalBallisticsSolver6Dof, TerminalImpactOutcome,
+};
 pub use bvh::{closest_point_on_triangle, BvhAabbTree, HeightFieldCollider, TriMeshCollider};
 pub use character::{
     CharacterController, CharacterMoveResult, CharacterVirtual, CharacterVirtualMoveResult,
@@ -55,6 +61,7 @@ pub use spaceflight::{
 pub use structural_collapse::{
     CollapseEvaluationReport, StructuralCreakEvent, StructuralEquilibriumGraph, StructuralMember,
 };
+pub use supersonic_crack::{AcousticShooterFix, AcousticShotArrival, SupersonicCrackBoomWavefront};
 pub use vehicle::{
     VehicleConstraint, VehicleControlInput, VehicleDriveMode, WheelSettings, WheelState,
 };
@@ -105,9 +112,12 @@ impl Aabb {
     }
 
     /// Slab-method ray vs AABB intersection returning `(t_enter, normal)` in `[0.0, max_toi]`.
+    /// When `origin` starts slightly inside `self`, returns `None` if `dir` is moving *outward*
+    /// away from the nearest face (preventing skin-overlap floor/wall self-locking!), or
+    /// `Some((0.0, outward_normal))` if `dir` is pushing deeper into `self`.
     #[must_use]
     pub fn cast_ray(&self, origin: Vec3, dir: Vec3, max_toi: f32) -> Option<(f32, Vec3)> {
-        let mut t_min = 0.0_f32;
+        let mut latest_enter = f32::NEG_INFINITY;
         let mut t_max = max_toi;
         let mut hit_normal = Vec3::Y;
 
@@ -131,17 +141,43 @@ impl Aabb {
                     std::mem::swap(&mut t1, &mut t2);
                     n = axis_n;
                 }
-                if t1 > t_min {
-                    t_min = t1;
+                if t1 > latest_enter {
+                    latest_enter = t1;
                     hit_normal = n;
                 }
                 t_max = t_max.min(t2);
-                if t_min > t_max {
+                if latest_enter.max(0.0) > t_max || t_max < 0.0 {
                     return None;
                 }
             }
         }
-        Some((t_min, hit_normal))
+
+        if latest_enter < 0.0 {
+            // `origin` is already inside `self`: find nearest boundary face outward normal!
+            let candidates = [
+                (origin.x - self.min.x, Vec3::NEG_X),
+                (self.max.x - origin.x, Vec3::X),
+                (origin.y - self.min.y, Vec3::NEG_Y),
+                (self.max.y - origin.y, Vec3::Y),
+                (origin.z - self.min.z, Vec3::NEG_Z),
+                (self.max.z - origin.z, Vec3::Z),
+            ];
+            let mut min_depth = f32::INFINITY;
+            let mut out_n = Vec3::Y;
+            for (depth, n) in candidates {
+                if depth < min_depth {
+                    min_depth = depth;
+                    out_n = n;
+                }
+            }
+            // If moving outward along `out_n` (e.g. jumping `+Y` off a floor!), do NOT block!
+            if out_n.dot(dir) >= -1e-5 {
+                return None;
+            }
+            return Some((0.0, out_n));
+        }
+
+        Some((latest_enter, hit_normal))
     }
 }
 
@@ -377,6 +413,8 @@ pub struct ContactManifold {
     pub contact_point: Vec3,
     pub points: [Vec3; 4],
     pub penetrations: [f32; 4],
+    pub local_anchors_a: [Vec3; 4],
+    pub local_anchors_b: [Vec3; 4],
     pub normal_impulses: [f32; 4],
     pub tangent_impulses: [Vec2; 4],
     pub restitution_bias: [f32; 4],
@@ -521,8 +559,8 @@ impl PhysicsWorld {
         Self {
             frame: 0,
             gravity: Vec3::new(0.0, -9.81, 0.0),
-            solver_iterations: 8,
-            position_iterations: 2,
+            solver_iterations: 10,
+            position_iterations: 4,
             substeps: 1,
             sleep_frames_threshold: 30,
             compute_state_hash: true,
@@ -1527,6 +1565,7 @@ impl PhysicsWorld {
 
     /// Filtered BVH-accelerated convex shape-cast (`Box`, `Sphere`, `Capsule`) via Minkowski sum (`PHY-006`).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn cast_shape_filtered(
         &self,
         origin: Vec3,
@@ -1572,34 +1611,73 @@ impl PhysicsWorld {
                     min: target_aabb.min - query_ext,
                     max: target_aabb.max + query_ext,
                 };
-                expanded
-                    .cast_ray(origin, dir, best_dist)
-                    .and_then(|(t, n)| match body.shape {
-                        ColliderShape::Box { .. } => cast_ray_oriented_shape(
+                let aabb_hit = expanded.cast_ray(origin, dir, best_dist);
+                if !expanded.contains_point(origin) && aabb_hit.is_none() {
+                    return;
+                }
+                match body.shape {
+                    ColliderShape::Box { .. } => cast_ray_oriented_shape(
+                        origin,
+                        dir,
+                        best_dist + query_ext.length(),
+                        ColliderShape::Box {
+                            half_extents: body.half_extents + query_ext,
+                        },
+                        body.position,
+                        body.orientation,
+                        &self.convex_hulls,
+                        &self.trimeshes,
+                        &self.heightfields,
+                    ),
+                    ColliderShape::Cylinder {
+                        half_height,
+                        radius,
+                    } => cast_ray_oriented_shape(
+                        origin,
+                        dir,
+                        best_dist + query_ext.length(),
+                        ColliderShape::Cylinder {
+                            half_height: half_height + query_ext.y,
+                            radius: radius + query_ext.x.max(query_ext.z),
+                        },
+                        body.position,
+                        body.orientation,
+                        &self.convex_hulls,
+                        &self.trimeshes,
+                        &self.heightfields,
+                    ),
+                    ColliderShape::Capsule {
+                        half_height,
+                        radius,
+                    } => {
+                        let r_add = query_ext.x.max(query_ext.z);
+                        cast_ray_oriented_shape(
                             origin,
                             dir,
                             best_dist + query_ext.length(),
-                            ColliderShape::Box {
-                                half_extents: body.half_extents + query_ext,
+                            ColliderShape::Capsule {
+                                half_height: half_height + (query_ext.y - r_add).max(0.0),
+                                radius: radius + r_add,
                             },
                             body.position,
                             body.orientation,
                             &self.convex_hulls,
                             &self.trimeshes,
                             &self.heightfields,
-                        ),
-                        ColliderShape::TriMesh { .. } | ColliderShape::HeightField { .. } => self
-                            .cast_ray_shape_full(
-                                origin,
-                                dir,
-                                best_dist + query_ext.y,
-                                body.shape,
-                                body.position,
-                                body.orientation,
-                            )
-                            .map(|(tm_t, tm_n)| ((tm_t - query_ext.y).max(0.0), tm_n)),
-                        _ => Some((t, n)),
-                    })
+                        )
+                    }
+                    ColliderShape::TriMesh { .. } | ColliderShape::HeightField { .. } => self
+                        .cast_ray_shape_full(
+                            origin,
+                            dir,
+                            best_dist + query_ext.y,
+                            body.shape,
+                            body.position,
+                            body.orientation,
+                        )
+                        .map(|(tm_t, tm_n)| ((tm_t - query_ext.y).max(0.0), tm_n)),
+                    _ => aabb_hit,
+                }
             };
             if let Some((dist, normal)) = candidate {
                 if dist <= best_dist {
@@ -1737,6 +1815,89 @@ impl PhysicsWorld {
         }
     }
 
+    /// Resolves any residual overlap between a vertical character capsule and nearby solid colliders,
+    /// returning `(resolved_pos, maybe_pushed_dynamic_body)` with zero force when separated (`PHY-001`, `PHY-004`).
+    pub fn depenetrate_character_capsule(
+        &mut self,
+        mut pos: Vec3,
+        half_height: f32,
+        radius: f32,
+        max_push_impulse: f32,
+        filter: SpatialQueryFilter,
+    ) -> (Vec3, Option<BodyHandle>) {
+        let cap = ColliderShape::Capsule {
+            half_height,
+            radius,
+        };
+        let query_ext = Vec3::new(radius + 0.15, half_height + radius + 0.15, radius + 0.15);
+        let mut candidates = Vec::new();
+        self.visit_aabb_intersections(Aabb::from_center_extents(pos, query_ext), filter, |h| {
+            candidates.push(h);
+        });
+        let mut pushed = None;
+        for _iter in 0..3 {
+            let mut any_hit = false;
+            for &h in &candidates {
+                let Some(b) = self.bodies.get(h).copied() else {
+                    continue;
+                };
+                if b.is_sensor {
+                    continue;
+                }
+                if let Some(m) = self.collide_shapes_full(
+                    cap,
+                    pos,
+                    Quat::IDENTITY,
+                    b.shape,
+                    b.position,
+                    b.orientation,
+                ) {
+                    let max_p = m.penetrations[..m.point_count]
+                        .iter()
+                        .copied()
+                        .fold(0.0_f32, f32::max);
+                    if max_p <= 0.001 {
+                        continue;
+                    }
+                    any_hit = true;
+                    if b.inv_mass > 0.0 {
+                        // Split separation: push dynamic crate along `+m.normal` (`capsule -> crate`)
+                        // and push character back along `-m.normal` so neither ever intersects!
+                        let crate_share = 0.45;
+                        if let Some(bm) = self.bodies.get_mut(h) {
+                            let shift = bm
+                                .locked_axes
+                                .filter_linear(m.normal * (max_p * crate_share));
+                            bm.position += shift;
+                            bm.sleeping = false;
+                            bm.sleep_frames = 0;
+                        }
+                        self.moving_dirty = true;
+                        pos -= m.normal * (max_p * (1.0 - crate_share));
+                        if max_push_impulse > 0.0 && m.normal.y > -0.65 {
+                            let horiz_n =
+                                Vec3::new(m.normal.x, 0.0, m.normal.z).normalize_or_zero();
+                            if horiz_n != Vec3::ZERO {
+                                self.apply_impulse_at_point(
+                                    h,
+                                    horiz_n * (max_push_impulse * 0.35),
+                                    m.points[0],
+                                );
+                                pushed = Some(h);
+                            }
+                        }
+                    } else {
+                        pos -= m.normal * max_p;
+                    }
+                }
+            }
+            if !any_hit {
+                break;
+            }
+        }
+        (pos, pushed)
+    }
+
     /// Returns all collider handles overlapping `query_aabb` matching `filter` (`PHY-006`).
     #[must_use]
     pub fn aabb_intersections(
@@ -1817,7 +1978,12 @@ impl PhysicsWorld {
             return;
         }
 
-        if (b.velocity - a.velocity).length_sq() > 0.25 {
+        let max_pen_init = np.penetrations[..np.point_count]
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        let awake_partner = (a.inv_mass > 0.0 && !a.sleeping) || (b.inv_mass > 0.0 && !b.sleeping);
+        if (b.velocity - a.velocity).length_sq() > 0.04 || max_pen_init > 0.008 || awake_partner {
             for handle in [ha, hb] {
                 if let Some(body) = self.bodies.get_mut(handle) {
                     if body.inv_mass > 0.0 {
@@ -1903,6 +2069,18 @@ impl PhysicsWorld {
             .iter()
             .copied()
             .fold(0.0_f32, f32::max);
+        let inv_rot_a = a.orientation.conjugate();
+        let inv_rot_b = b.orientation.conjugate();
+        let mut local_anchors_a = [Vec3::ZERO; 4];
+        let mut local_anchors_b = [Vec3::ZERO; 4];
+        for k in 0..np.point_count {
+            let pt = np.points[k];
+            let pen = np.penetrations[k];
+            let pt_a = pt + np.normal * (pen * 0.5);
+            let pt_b = pt - np.normal * (pen * 0.5);
+            local_anchors_a[k] = inv_rot_a * (pt_a - a.position);
+            local_anchors_b[k] = inv_rot_b * (pt_b - b.position);
+        }
         let manifold = ContactManifold {
             body_a: ha,
             body_b: hb,
@@ -1911,6 +2089,8 @@ impl PhysicsWorld {
             contact_point: np.points[0],
             points: np.points,
             penetrations: np.penetrations,
+            local_anchors_a,
+            local_anchors_b,
             normal_impulses,
             tangent_impulses,
             restitution_bias,
@@ -2047,10 +2227,11 @@ impl PhysicsWorld {
         }
 
         let pos_iters = position_iterations.max(1);
+        let _ = resolved_pens;
         for _ in 0..pos_iters {
-            for (mi_local, &(_, ref m, ia, ib)) in manifolds.iter().enumerate() {
+            for &(_, ref m, ia, ib) in manifolds.iter() {
                 if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
-                    solve_6dof_position_ngs(m, &mut resolved_pens[mi_local], a, b, 0.45);
+                    solve_6dof_position_ngs(m, a, b, 0.50);
                 }
             }
             for &(c_idx, ia, ib) in joint_links {
@@ -2405,13 +2586,7 @@ impl PhysicsWorld {
                         if let Some((a, b)) =
                             Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
                         {
-                            solve_6dof_position_ngs(
-                                m,
-                                &mut self.resolved_pen_scratch[m_idx],
-                                a,
-                                b,
-                                0.45,
-                            );
+                            solve_6dof_position_ngs(m, a, b, 0.50);
                         }
                     }
                     for &c_idx in &isl.constraint_indices {
@@ -3800,5 +3975,173 @@ mod tests {
         );
         let _ = rag_world.step_deterministic(1.0 / 60.0);
         assert!(rag.sample_limb_poses(&rag_world)[0].0.x > 0.005);
+    }
+
+    #[test]
+    fn stacked_and_colliding_crates_never_interpenetrate_or_move_untouched() {
+        let mut world = PhysicsWorld::new();
+        world.substeps = 2;
+        world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -0.5, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(20.0, 0.5, 20.0),
+            inv_mass: 0.0,
+            restitution: 0.05,
+            friction: 0.75,
+        });
+
+        // 1. 2+1 grounded crate pyramid spawned flush (`y = 0.45` and `y = 1.35`): zero phantom XZ drift!
+        let c0 = world.add_body(RigidBodyDesc {
+            position: Vec3::new(-0.52, 0.45, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.45),
+            inv_mass: 1.0 / 12.0,
+            restitution: 0.05,
+            friction: 0.75,
+        });
+        let c1 = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.52, 0.45, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.45),
+            inv_mass: 1.0 / 12.0,
+            restitution: 0.05,
+            friction: 0.75,
+        });
+        let c2 = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 1.35, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.45),
+            inv_mass: 1.0 / 12.0,
+            restitution: 0.05,
+            friction: 0.75,
+        });
+
+        // CharacterVirtual standing 0.25 m away (`x = -1.60`) does NOT wake or push crates!
+        let cv = CharacterVirtual {
+            base: CharacterController {
+                radius: 0.34,
+                half_height: 0.34,
+                ..CharacterController::default()
+            },
+            ..CharacterVirtual::default()
+        };
+        let mut hero_pos = Vec3::new(-1.60, 0.68, 0.0);
+        for _ in 0..60 {
+            let res = cv.extended_update(
+                &mut world,
+                hero_pos,
+                Vec3::new(0.0, -0.05, 0.0),
+                true,
+                1.0 / 60.0,
+                SpatialQueryFilter::DEFAULT,
+            );
+            hero_pos = res.new_position;
+            let _ = world.step_deterministic(1.0 / 60.0);
+        }
+        assert!((world.body(c0).unwrap().position.x - (-0.52)).abs() < 0.005);
+        assert!((world.body(c1).unwrap().position.x - 0.52).abs() < 0.005);
+        assert!((world.body(c2).unwrap().position.y - 1.35).abs() < 0.01);
+
+        // 2. Two crates spawned overlapping by `0.35 m` resolve cleanly to `< 0.005 m` overlap!
+        let ov_a = world.add_body(RigidBodyDesc {
+            position: Vec3::new(5.0, 0.45, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.45),
+            inv_mass: 1.0 / 12.0,
+            restitution: 0.05,
+            friction: 0.75,
+        });
+        let ov_b = world.add_body(RigidBodyDesc {
+            position: Vec3::new(5.55, 0.45, 0.0), // 0.90 - 0.55 = 0.35 m overlap!
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.45),
+            inv_mass: 1.0 / 12.0,
+            restitution: 0.05,
+            friction: 0.75,
+        });
+        for _ in 0..45 {
+            let _ = world.step_deterministic(1.0 / 60.0);
+        }
+        let sep_x =
+            (world.body(ov_b).unwrap().position.x - world.body(ov_a).unwrap().position.x).abs();
+        assert!(
+            sep_x >= 0.895,
+            "overlapping crates must cleanly separate to >= 0.895 m (got {sep_x})"
+        );
+    }
+
+    #[test]
+    fn character_virtual_steps_onto_cylinder_pedestal_and_jumps_off_cleanly() {
+        let mut world = PhysicsWorld::new();
+        let _floor = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -0.25, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(10.0, 0.25, 10.0),
+            inv_mass: 0.0,
+            restitution: 0.1,
+            friction: 0.8,
+        });
+        let _pedestal = world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(0.0, 0.18, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::new(0.9, 0.18, 0.9),
+                inv_mass: 0.0,
+                restitution: 0.95,
+                friction: 0.8,
+            },
+            ColliderShape::Cylinder {
+                half_height: 0.18,
+                radius: 0.90,
+            },
+        );
+        let _ = world.step_deterministic(1.0 / 60.0);
+
+        let cv = CharacterVirtual {
+            base: CharacterController {
+                radius: 0.34,
+                half_height: 0.34,
+                max_slope_cos: 0.707,
+                step_offset: 0.44,
+                skin_width: 0.02,
+            },
+            ..CharacterVirtual::default()
+        };
+
+        // 1. Walk onto the 0.36 m flat-capped cylinder at 240 FPS (`sub-skin-width` steps):
+        let mut pos = Vec3::new(1.50, 0.68, 0.0);
+        let mut grounded = true;
+        for _ in 0..60 {
+            let mv = cv.extended_update(
+                &mut world,
+                pos,
+                Vec3::new(-6.0 / 240.0, -0.005, 0.0),
+                grounded,
+                1.0 / 240.0,
+                SpatialQueryFilter::DEFAULT,
+            );
+            pos = mv.new_position;
+            grounded = mv.grounded;
+        }
+        assert!(
+            pos.x < 0.2 && (pos.y - 1.04).abs() < 0.03 && grounded,
+            "hero must climb onto 0.36 m cylinder top at y ~ 1.04 (got pos={pos:?}, grounded={grounded})"
+        );
+
+        // 2. Jump straight upward (`+Vec3::Y`) from top of cylinder -> must never self-lock at t=0!
+        let jump_mv = cv.extended_update(
+            &mut world,
+            pos,
+            Vec3::new(0.0, 0.23, 0.0),
+            false,
+            1.0 / 60.0,
+            SpatialQueryFilter::DEFAULT,
+        );
+        assert!(
+            jump_mv.new_position.y > pos.y + 0.20,
+            "upward launch from cylinder top must not self-lock (before={}, after={})",
+            pos.y,
+            jump_mv.new_position.y
+        );
     }
 }

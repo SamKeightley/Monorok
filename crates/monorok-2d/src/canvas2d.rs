@@ -57,6 +57,12 @@ impl Canvas2D {
         self.items.clear();
     }
 
+    /// Moves all queued draw items from `other` onto the end of `self` in `O(1)` amortized time,
+    /// preserving allocated capacity in both canvases.
+    pub fn append_from(&mut self, other: &mut Self) {
+        self.items.append(&mut other.items);
+    }
+
     /// Fills the entire 2D viewport background with `color` prior to drawing canvas items.
     pub fn clear(&mut self, color: Color) {
         self.clear_color = Some(color);
@@ -405,7 +411,8 @@ impl Canvas2D {
                     font_size_px,
                     color_rgba,
                 } => {
-                    let mut cursor_x = pos_px.x;
+                    let mut cursor_x = pos_px.x.round();
+                    let baseline_y = pos_px.y.round();
                     for ch in content.chars() {
                         if ch == ' ' {
                             cursor_x += font_size_px * 0.35;
@@ -417,7 +424,7 @@ impl Canvas2D {
                         {
                             let gw = font_size_px * metric.width_em;
                             out_glyphs.push(GpuMsdfGlyphCmd {
-                                rect_px: [cursor_x, pos_px.y, gw, font_size_px],
+                                rect_px: [cursor_x, baseline_y, gw, font_size_px],
                                 uv_rect: [
                                     metric.uv_min.x,
                                     metric.uv_min.y,

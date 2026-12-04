@@ -275,4 +275,61 @@ mod tests {
         assert_eq!(iso.apply_explosion_damage(3, 4, 1, 15), 1);
         assert_eq!(iso.tiles[4 * 8 + 3], iso.rubble_tile_id);
     }
+
+    #[test]
+    fn mtsdf_atlas_eliminates_bilinear_channel_swap_specks_and_cell_border_bleed() {
+        let atlas = build_default_msdf_atlas(48, 6.0);
+        let rgba = atlas.to_rgba8_bytes();
+        assert_eq!(rgba.len(), (atlas.width * atlas.height * 4) as usize);
+
+        for &ch in atlas.metrics.keys() {
+            // 1. Border ring (`uv = 0.0` & `uv = 1.0`) must be strictly 0.0 coverage (zero inter-cell bleed!):
+            for t in 0..=32 {
+                let f = t as f32 / 32.0;
+                for border_uv in [
+                    Vec2::new(f, 0.0),
+                    Vec2::new(f, 1.0),
+                    Vec2::new(0.0, f),
+                    Vec2::new(1.0, f),
+                ] {
+                    let cov = atlas.sample_coverage(ch, border_uv, 4.0);
+                    assert!(
+                        cov < 0.01,
+                        "glyph '{ch}' bled across cell border at uv={border_uv:?}: cov={cov}"
+                    );
+                }
+            }
+
+            // 2. Dense 96x96 sub-texel bilinear sweep: MSDF median must never diverge from true Alpha SDF!
+            let m = atlas.metrics[&ch];
+            for sy in 0..96 {
+                for sx in 0..96 {
+                    let guv = Vec2::new((sx as f32 + 0.5) / 96.0, (sy as f32 + 0.5) / 96.0);
+                    let [r, g, b] = atlas.sample_glyph_rgb_bilinear(ch, guv);
+                    let med = sample_msdf_median(r, g, b);
+
+                    let u = m.uv_min.x + guv.x * (m.uv_max.x - m.uv_min.x);
+                    let v = m.uv_min.y + guv.y * (m.uv_max.y - m.uv_min.y);
+                    let fx = (u * atlas.width as f32 - 0.5).max(0.0);
+                    let fy = (v * atlas.height as f32 - 0.5).max(0.0);
+                    let x0 = (fx.floor() as u32).min(atlas.width - 1);
+                    let y0 = (fy.floor() as u32).min(atlas.height - 1);
+                    let x1 = (x0 + 1).min(atlas.width - 1);
+                    let y1 = (y0 + 1).min(atlas.height - 1);
+                    let tx = fx - x0 as f32;
+                    let ty = fy - y0 as f32;
+                    let fa = |x: u32, y: u32| {
+                        f32::from(atlas.sdf8[(y * atlas.width + x) as usize]) / 255.0
+                    };
+                    let true_sdf = (fa(x0, y0) * (1.0 - tx) + fa(x1, y0) * tx) * (1.0 - ty)
+                        + (fa(x0, y1) * (1.0 - tx) + fa(x1, y1) * tx) * ty;
+
+                    assert!(
+                        (med - true_sdf).abs() < 0.09,
+                        "glyph '{ch}' sub-texel MSDF spike at {guv:?}: med={med}, true_sdf={true_sdf}"
+                    );
+                }
+            }
+        }
+    }
 }

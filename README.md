@@ -66,8 +66,8 @@ Built-in `.slang` shaders resolve automatically from the Cargo checkout via `mon
   - Clean-room Safe Rust 6-DOF solver inspired by Jolt Physics: dual static/dynamic fat-AABB BVHs, parallel `JobPool` narrowphase (`GJK + EPA`, Sutherland-Hodgman OBB clipping, active-edge `TriMesh`, `HeightField`, `Compound`), angular CCD, lock-free parallel island solving, `XPBD` joints/cloth/ropes, `CharacterVirtual`, wheeled & tracked `VehicleConstraint`, active `Ragdoll`s, `FootIkRig`, `LedgeMantleIkRig`, and `F32x8` `MotionMatchingDatabase`.
 - **In-House Spatial Audio & Procedural DSP (`monorok-audio`, `monorok-platform`)**
   - Lock-free WASAPI engine (`0` audio-thread heap allocations) with endpoint hot-swap recovery, `32 KiB` Hermite-resampled `StreamingAudioTrack`s, Woodworth ITD/ILD + 3D Pinna HRTF, 4-voice SIMD Butterworth occlusion, Top-K `AcousticPortalGraph` doorway diffraction, 6-ray Sabine `RT60` room probing, Hadamard FDN reverb, and Kirchhoff modal collision synthesis.
-- **AI, Polyglot Scripting, Netcode & Live Studio (`monorok-ai`, `monorok-script`, `monorok-net`, `monorok-studio`)**
-  - Walkable `NavMesh` + dynamic AABB carving + zero-alloc `SSFA` `find_path_into`, linked-cell `ORCA` `CrowdSimulator`, RTS `FlowField2D`/`FogOfWarGrid`, Behavior Trees, and `UtilityBrain`; register-bytecode `LuauVm` (`< 1 ms` reload) + single-source [api/engine.schema.toml](api/engine.schema.toml) generating `.d.luau`, C# (`api/monorok_bindings.cs`), and WebAssembly `WIT`; compact-snapshot GGPO `RollbackSession`; standalone `monorok-studio` and live in-window **`F12` `LiveInspectorOverlay`** (1-pixel GPU picking, 3D gizmos, 64-step Undo/Redo, PIE rewind, and GPU pass flamebars).
+- **AI, Polyglot Scripting, Netcode & Monorok Immediate UI / Creator Editor (`monorok-ai`, `monorok-script`, `monorok-net`, `monorok-ui`, `monorok-studio`)**
+  - Walkable `NavMesh` + dynamic AABB carving + zero-alloc `SSFA` `find_path_into`, linked-cell `ORCA` `CrowdSimulator`, RTS `FlowField2D`/`FogOfWarGrid`, Behavior Trees, and `UtilityBrain`; register-bytecode `LuauVm` (`< 1 ms` reload) + single-source [api/engine.schema.toml](api/engine.schema.toml) generating `.d.luau`, C# (`api/monorok_bindings.cs`), and WebAssembly `WIT`; compact-snapshot GGPO `RollbackSession`; borrow-free **Monorok Immediate-Mode GUI (`ImmediateUi`)** (`AreaSplitLayout`, math-enabled `DragValue` scrubbers, `Shift+A` radial pie menus, `F3` command palette) powering **`CreatorEditor`** (`monorok-cli editor` — modal `G/R/S` + `X/Y/Z` transforms, 3D gizmos, 64-step Undo, and `< 0.3 ms` `F5` Play-In-Editor) alongside in-window **`F12` `LiveInspectorOverlay`**.
 
 ---
 
@@ -155,6 +155,9 @@ cargo run --release -p monorok-examples --example collision_physics_3d
 # Run CPU & GPU performance budget benchmarks, verify replay, or launch Studio
 cargo run --release -p monorok-cli -- bench --gpu
 cargo run --release -p monorok-cli -- verify-replay 60
+# Launch the Monorok Immediate-Mode Game Creator Editor (or Studio)
+cargo run --release -p monorok-cli -- editor
+cargo run --release -p monorok-examples --example monorok_ui_game_editor
 cargo run --release -p monorok-cli -- studio games/game-bastion/scenes/citadel.mrks
 
 # Launch the interactive AAAA Renderer Showcase or reference vertical slice

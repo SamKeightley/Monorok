@@ -163,21 +163,112 @@ fn eval_channel_distance(segments: &[MsdfSegment], pt: Vec2, channel_bit: u8) ->
     }
 }
 
-/// 3-channel RGB8 Multi-channel Signed Distance Field glyph atlas (`TXT-002`).
+fn polygon_signed_area(verts: &[Vec2]) -> f32 {
+    let n = verts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut area2 = 0.0_f32;
+    for i in 0..n {
+        let a = verts[i];
+        let b = verts[(i + 1) % n];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    area2 * 0.5
+}
+
+fn point_in_polygon(verts: &[Vec2], pt: Vec2) -> bool {
+    let n = verts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let vi = verts[i];
+        let vj = verts[j];
+        if ((vi.y > pt.y) != (vj.y > pt.y))
+            && (pt.x < (vj.x - vi.x) * (pt.y - vi.y) / (vj.y - vi.y) + vi.x)
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn polygon_signed_distance(verts: &[Vec2], pt: Vec2) -> f32 {
+    let n = verts.len();
+    if n < 2 {
+        return -1.0;
+    }
+    let mut min_d2 = f32::INFINITY;
+    for i in 0..n {
+        let a = verts[i];
+        let b = verts[(i + 1) % n];
+        let ab = b - a;
+        let len_sq = ab.length_sq();
+        let closest = if len_sq > 1e-12 {
+            a + ab * ((pt - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+        } else {
+            a
+        };
+        min_d2 = min_d2.min((pt - closest).length_sq());
+    }
+    let d = min_d2.sqrt();
+    if point_in_polygon(verts, pt) {
+        d
+    } else {
+        -d
+    }
+}
+
+/// Exact analytical Euclidean signed distance to the CSG union of CCW outer contours minus CW holes.
+fn eval_true_csg_signed_distance(contours: &[MsdfContour], pt: Vec2) -> f32 {
+    let mut solid_sd = f32::NEG_INFINITY;
+    let mut has_solid = false;
+    for c in contours {
+        if c.vertices.len() < 3 {
+            continue;
+        }
+        if polygon_signed_area(&c.vertices) >= -1e-7 {
+            solid_sd = solid_sd.max(polygon_signed_distance(&c.vertices, pt));
+            has_solid = true;
+        }
+    }
+    if !has_solid {
+        return -1.0;
+    }
+    for c in contours {
+        if c.vertices.len() >= 3 && polygon_signed_area(&c.vertices) < -1e-7 {
+            let hole_sd = polygon_signed_distance(&c.vertices, pt);
+            solid_sd = solid_sd.min(-hole_sd);
+        }
+    }
+    solid_sd
+}
+
+/// 4-channel Multi-channel + True Signed Distance Field (`MTSDF`) glyph atlas (`TXT-002`).
+/// Stores Chlumsky §4.5 bilinear-error-corrected `[R, G, B]` directional distances in `rgb8` and
+/// exact CSG Euclidean signed distance in `sdf8` (uploaded in `Alpha`), preserving razor-sharp 90°
+/// corners while mathematically eliminating stray bilinear interpolation specks around text!
 #[derive(Clone, Debug)]
 pub struct MsdfGlyphAtlas {
     pub width: u32,
     pub height: u32,
     pub cell_px: u32,
     pub px_range: f32,
-    /// Packed 3-byte `[R, G, B]` texels (`width * height * 3`), where `128` (`0.5`) is on-contour.
+    /// Packed 3-byte `[R, G, B]` MSDF texels (`width * height * 3`), where `128` (`0.5`) is on-contour.
     pub rgb8: Vec<u8>,
+    /// Exact 1-byte Euclidean signed distance texels (`width * height`), packed into `Alpha` for `MTSDF`.
+    pub sdf8: Vec<u8>,
     pub metrics: BTreeMap<char, SdfGlyphMetric>,
 }
 
 impl MsdfGlyphAtlas {
-    /// Rasterizes polygonal glyph contours into a 3-channel RGB8 MSDF atlas (`TXT-002`).
+    /// Rasterizes polygonal glyph contours into an error-corrected 4-channel `MTSDF` atlas (`TXT-002`).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn build_from_contours(
         glyphs: &[(char, Vec<MsdfContour>, f32)],
         cell_px: u32,
@@ -189,9 +280,15 @@ impl MsdfGlyphAtlas {
         let width = cols * cell;
         let height = rows * cell;
         let mut rgb8 = vec![0u8; (width * height * 3) as usize];
+        let mut sdf8 = vec![0u8; (width * height) as usize];
         let mut metrics = BTreeMap::new();
         // Normalized distance range corresponding to `px_range` texels.
         let norm_range = (px_range.max(1.0) / (cell as f32)).max(0.05);
+
+        let cell_usize = cell as usize;
+        let mut cell_rgb = vec![[0.0_f32; 3]; cell_usize * cell_usize];
+        let mut cell_sdf = vec![0.0_f32; cell_usize * cell_usize];
+        let mut collapse = vec![false; cell_usize * cell_usize];
 
         for (idx, (ch, contours, advance_em)) in glyphs.iter().enumerate() {
             let col = (idx as u32) % cols;
@@ -202,12 +299,17 @@ impl MsdfGlyphAtlas {
             let contour_segs: Vec<Vec<MsdfSegment>> =
                 contours.iter().map(color_contour_edges).collect();
 
+            collapse.fill(false);
+
             for ly in 0..cell {
                 for lx in 0..cell {
-                    // `y` in contour space increases upward (`0` bottom, `1` top).
+                    // Keep outermost 1-texel border strictly outside (`0.0`) as an inter-cell guard!
                     let u = (lx as f32 + 0.5) / (cell as f32);
                     let v = 1.0 - (ly as f32 + 0.5) / (cell as f32);
                     let pt = Vec2::new(u, v);
+
+                    let true_sd = eval_true_csg_signed_distance(contours, pt);
+                    let norm_sdf = ((true_sd / norm_range) * 0.5 + 0.5).clamp(0.0, 1.0);
 
                     let mut best_med = f32::NEG_INFINITY;
                     let (mut dr, mut dg, mut db) = (-1.0_f32, -1.0_f32, -1.0_f32);
@@ -224,26 +326,103 @@ impl MsdfGlyphAtlas {
                         }
                     }
 
-                    let to_u8 = |d: f32| -> u8 {
-                        (((d / norm_range) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8
-                    };
-                    let dst = (((oy + ly) * width + (ox + lx)) * 3) as usize;
-                    rgb8[dst] = to_u8(dr);
-                    rgb8[dst + 1] = to_u8(dg);
-                    rgb8[dst + 2] = to_u8(db);
+                    let to_norm = |d: f32| ((d / norm_range) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let mut rgb_n = [to_norm(dr), to_norm(dg), to_norm(db)];
+                    let med_n = sample_msdf_median(rgb_n[0], rgb_n[1], rgb_n[2]);
+                    // Single-texel Chlumsky divergence guard (strips concave miter horns & overlap seams):
+                    if (med_n - norm_sdf).abs() > 0.045
+                        || lx == 0
+                        || ly == 0
+                        || lx + 1 == cell
+                        || ly + 1 == cell
+                    {
+                        rgb_n = [norm_sdf; 3];
+                    }
+
+                    let slot = (ly as usize) * cell_usize + (lx as usize);
+                    cell_rgb[slot] = rgb_n;
+                    cell_sdf[slot] = norm_sdf;
                 }
             }
 
+            // Chlumsky §4.5 2x2 sub-texel bilinear interpolation error correction:
+            // Detects adjacent texel pairs where distinct positive RGB channels cross over under
+            // GPU linear filtering (`median(lerp(A, B))` phantom specks) and collapses them to `true_sdf`.
+            for ly in 0..(cell_usize.saturating_sub(1)) {
+                for lx in 0..(cell_usize.saturating_sub(1)) {
+                    let i00 = ly * cell_usize + lx;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + cell_usize;
+                    let i11 = i01 + 1;
+                    let c00 = cell_rgb[i00];
+                    let c10 = cell_rgb[i10];
+                    let c01 = cell_rgb[i01];
+                    let c11 = cell_rgb[i11];
+                    let s00 = cell_sdf[i00];
+                    let s10 = cell_sdf[i10];
+                    let s01 = cell_sdf[i01];
+                    let s11 = cell_sdf[i11];
+
+                    for (tx, ty) in [
+                        (0.5_f32, 0.0_f32),
+                        (0.0, 0.5),
+                        (1.0, 0.5),
+                        (0.5, 1.0),
+                        (0.5, 0.5),
+                    ] {
+                        let bilerp_c = |ch: usize| {
+                            let top = c00[ch] * (1.0 - tx) + c10[ch] * tx;
+                            let bot = c01[ch] * (1.0 - tx) + c11[ch] * tx;
+                            top * (1.0 - ty) + bot * ty
+                        };
+                        let med_bi = sample_msdf_median(bilerp_c(0), bilerp_c(1), bilerp_c(2));
+                        let sdf_bi = (s00 * (1.0 - tx) + s10 * tx) * (1.0 - ty)
+                            + (s01 * (1.0 - tx) + s11 * tx) * ty;
+                        if (med_bi - sdf_bi).abs() > 0.035 {
+                            collapse[i00] = true;
+                            collapse[i10] = true;
+                            collapse[i01] = true;
+                            collapse[i11] = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            for ly in 0..cell {
+                for lx in 0..cell {
+                    let is_border = lx == 0 || ly == 0 || lx + 1 == cell || ly + 1 == cell;
+                    let slot = (ly as usize) * cell_usize + (lx as usize);
+                    let s = if is_border { 0.0 } else { cell_sdf[slot] };
+                    let rgb_n = if is_border || collapse[slot] {
+                        [s; 3]
+                    } else {
+                        cell_rgb[slot]
+                    };
+                    let px_idx = ((oy + ly) * width + (ox + lx)) as usize;
+                    let dst = px_idx * 3;
+                    rgb8[dst] = to_u8(rgb_n[0]);
+                    rgb8[dst + 1] = to_u8(rgb_n[1]);
+                    rgb8[dst + 2] = to_u8(rgb_n[2]);
+                    sdf8[px_idx] = to_u8(s);
+                }
+            }
+
+            // Half-texel UV inset (`+0.5`..`-0.5`) so `gLinearSampler` never bleeds across cell borders!
             metrics.insert(
                 *ch,
                 SdfGlyphMetric {
                     advance_em: *advance_em,
                     width_em: 0.75,
                     height_em: 0.90,
-                    uv_min: Vec2::new(ox as f32 / width as f32, oy as f32 / height as f32),
+                    uv_min: Vec2::new(
+                        (ox as f32 + 0.5) / width as f32,
+                        (oy as f32 + 0.5) / height as f32,
+                    ),
                     uv_max: Vec2::new(
-                        (ox + cell) as f32 / width as f32,
-                        (oy + cell) as f32 / height as f32,
+                        ((ox + cell) as f32 - 0.5) / width as f32,
+                        ((oy + cell) as f32 - 0.5) / height as f32,
                     ),
                 },
             );
@@ -255,6 +434,7 @@ impl MsdfGlyphAtlas {
             cell_px: cell,
             px_range,
             rgb8,
+            sdf8,
             metrics,
         }
     }
@@ -715,6 +895,79 @@ pub fn build_default_msdf_atlas(cell_px: u32, px_range: f32) -> MsdfGlyphAtlas {
                 diag_c(0.32, 0.56, 0.84, 0.15, 0.075),
             ],
             0.68,
+        ),
+        ('_', vec![rect_c(0.14, 0.10, 0.86, 0.22)], 0.62),
+        (
+            '[',
+            vec![
+                rect_c(0.28, 0.12, 0.44, 0.88),
+                rect_c(0.28, 0.75, 0.68, 0.88),
+                rect_c(0.28, 0.12, 0.68, 0.25),
+            ],
+            0.46,
+        ),
+        (
+            ']',
+            vec![
+                rect_c(0.56, 0.12, 0.72, 0.88),
+                rect_c(0.32, 0.75, 0.72, 0.88),
+                rect_c(0.32, 0.12, 0.72, 0.25),
+            ],
+            0.46,
+        ),
+        (
+            '=',
+            vec![
+                rect_c(0.20, 0.56, 0.80, 0.68),
+                rect_c(0.20, 0.32, 0.80, 0.44),
+            ],
+            0.58,
+        ),
+        (
+            '*',
+            vec![
+                rect_c(0.44, 0.26, 0.56, 0.78),
+                diag_c(0.24, 0.34, 0.76, 0.70, 0.06),
+                diag_c(0.24, 0.70, 0.76, 0.34, 0.06),
+            ],
+            0.56,
+        ),
+        (
+            '#',
+            vec![
+                rect_c(0.28, 0.16, 0.40, 0.84),
+                rect_c(0.60, 0.16, 0.72, 0.84),
+                rect_c(0.16, 0.56, 0.84, 0.67),
+                rect_c(0.16, 0.33, 0.84, 0.44),
+            ],
+            0.66,
+        ),
+        (
+            ',',
+            vec![
+                rect_c(0.40, 0.20, 0.58, 0.34),
+                diag_c(0.50, 0.24, 0.38, 0.11, 0.055),
+            ],
+            0.36,
+        ),
+        (
+            '!',
+            vec![
+                rect_c(0.42, 0.38, 0.58, 0.86),
+                rect_c(0.41, 0.14, 0.59, 0.29),
+            ],
+            0.38,
+        ),
+        (
+            '?',
+            vec![
+                top_b(),
+                rect_c(0.66, 0.50, 0.84, 0.85),
+                rect_c(0.42, 0.44, 0.84, 0.57),
+                rect_c(0.42, 0.34, 0.58, 0.56),
+                rect_c(0.41, 0.14, 0.59, 0.28),
+            ],
+            0.62,
         ),
     ];
     MsdfGlyphAtlas::build_from_contours(&glyphs, cell_px, px_range)

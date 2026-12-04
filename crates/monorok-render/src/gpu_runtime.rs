@@ -677,7 +677,7 @@ impl WindowedPersistentGpuCache {
             let _ = sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
         }
 
-        let msdf_atlas = monorok_2d::build_default_msdf_atlas(32, 4.0);
+        let msdf_atlas = monorok_2d::build_default_msdf_atlas(48, 6.0);
         let msdf_atlas_rgba = msdf_atlas.to_rgba8_bytes();
         let (msdf_atlas_w, msdf_atlas_h) = (msdf_atlas.width, msdf_atlas.height);
         let (async_bc7_tx, async_bc7_rx) = std::sync::mpsc::channel();
@@ -2448,7 +2448,7 @@ impl Dx12PersistentGpuCache {
                 sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, DX12_CACHE_DRIVER_TAG);
         }
 
-        let msdf_atlas = monorok_2d::build_default_msdf_atlas(32, 4.0);
+        let msdf_atlas = monorok_2d::build_default_msdf_atlas(48, 6.0);
         let msdf_atlas_rgba = msdf_atlas.to_rgba8_bytes();
         let (msdf_atlas_w, msdf_atlas_h) = (msdf_atlas.width, msdf_atlas.height);
         Self {
