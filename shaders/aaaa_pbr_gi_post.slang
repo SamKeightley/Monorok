@@ -1265,7 +1265,7 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
                     GpuAaaaMaterial candMat = gMaterials[gInstances[candInst].materialIndex];
                     if (isFoliageMaterial(candMat))
                     {
-                        foliageTrans *= float3(0.24, 0.30, 0.16);
+                        foliageTrans *= float3(0.14, 0.18, 0.09);
                         foliageHits += 1u;
                         if (foliageHits >= 3u)
                         {
@@ -1308,7 +1308,7 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
                 GpuAaaaMaterial candMat = gMaterials[gInstances[candInst].materialIndex];
                 if (isFoliageMaterial(candMat))
                 {
-                    foliageTrans *= float3(0.24, 0.30, 0.16);
+                    foliageTrans *= float3(0.14, 0.18, 0.09);
                     foliageHits += 1u;
                     if (foliageHits >= 3u)
                     {
@@ -1702,7 +1702,7 @@ float evalPrecipitationCascade(
         }
         float tNext = min(min(tMax2.x, tMax2.y), segMax);
         uint hCell = pcgHash(uint(cell.x) * 73856093u ^ uint(cell.y) * 19349663u ^ cascadeSeed);
-        float spawnProb = clamp((isSnow ? 0.62 : 0.56) * (0.45 + 0.65 * weatherInt), 0.12, 0.90);
+        float spawnProb = clamp((isSnow ? 0.70 : 0.74) * (0.48 + 0.62 * weatherInt), 0.20, 0.94);
         float hSpawn = float(hCell & 0xFFFFu) / 65535.0;
 
         if (hSpawn < spawnProb)
@@ -1712,11 +1712,11 @@ float evalPrecipitationCascade(
             float jy = float((hJit >> 12u) & 0xFFFu) / 4095.0;
             float hVar = float((hJit >> 24u) & 0xFFu) / 255.0;
 
-            // Keep drop centers inside `[0.18, 0.82]` of each cell so their capsule radius
+            // Keep drop centers inside `[0.16, 0.84]` of each cell so their capsule radius
             // never crosses cell walls (100% seamless single-cell DDA without neighbor checks!).
-            float2 baseDropUV = (float2(cell) + float2(0.18 + 0.64 * jx, 0.18 + 0.64 * jy)) * cellSize;
-            float vPeriod = isSnow ? (1.65 + 0.55 * cellSize) : (2.65 + 0.85 * cellSize);
-            float fallSpeed = isSnow ? (1.55 + 0.75 * hVar) : (10.4 + 3.4 * hVar);
+            float2 baseDropUV = (float2(cell) + float2(0.16 + 0.68 * jx, 0.16 + 0.68 * jy)) * cellSize;
+            float vPeriod = isSnow ? (1.25 + 0.55 * cellSize) : (1.20 + 0.95 * cellSize);
+            float fallSpeed = isSnow ? (1.55 + 0.75 * hVar) : (10.8 + 3.6 * hVar);
             float phaseW = float((hCell >> 16u) & 0xFFFFu) / 65535.0 * vPeriod;
 
             for (uint vs = 0u; vs < verticalSlices; ++vs)
@@ -1740,8 +1740,8 @@ float evalPrecipitationCascade(
                 }
 
                 float halfLen = isSnow
-                    ? (0.014 + 0.006 * cellSize)
-                    : ((0.13 + 0.07 * weatherInt) * (0.85 + 0.35 * hVar));
+                    ? (0.016 + 0.008 * cellSize)
+                    : ((0.20 + 0.11 * weatherInt) * (0.82 + 0.42 * hVar));
                 float3 dropCenter = float3(dropUV.x, dropUV.y, wDrop);
                 float3 d0 = rOrig - dropCenter;
                 float b = rDir.z;
@@ -1754,22 +1754,21 @@ float evalPrecipitationCascade(
                 if (tStar > segMin && tStar < segMax)
                 {
                     float dist3D = length((rOrig + rDir * tStar) - ptOnDrop);
-                    float physRadius = isSnow ? 0.011 : 0.0018;
-                    float optRadius = max(physRadius, tStar * pxAngularRad * (isSnow ? 1.35 : 0.92));
-                    if (dist3D < optRadius * 2.2)
+                    float physRadius = isSnow ? 0.012 : 0.0022;
+                    float optRadius = max(physRadius, tStar * pxAngularRad * (isSnow ? 1.45 : 1.05));
+                    if (dist3D < optRadius * 2.3)
                     {
-                        float radialProfile = exp(-pow(dist3D / optRadius, 2.0) * 1.85);
-                        // Energy conservation when sub-pixel raindrops expand to `~1 px` anti-aliased width:
-                        float subPxAtten = clamp((physRadius * 2.6) / max(optRadius, 1e-4), 0.24, 1.0);
-                        float nearFade = smoothstep(0.38, 1.05, tStar);
-                        float farFade = 1.0 - smoothstep(tEnd * 0.55, tEnd, tStar);
+                        float radialProfile = exp(-pow(dist3D / optRadius, 2.0) * 1.65);
+                        float subPxAtten = clamp((physRadius * 4.6) / max(optRadius, 1e-4), 0.44, 1.0);
+                        float nearFade = smoothstep(0.38, 0.95, tStar);
+                        float farFade = 1.0 - smoothstep(tEnd * 0.60, tEnd, tStar);
                         float longitudinal = 1.0;
                         if (!isSnow)
                         {
                             float sNorm = sStar / max(halfLen, 1e-4);
                             // Bright leading droplet bead at bottom (`sNorm ~ -0.72`), motion-blurred upper wake (`-> +1.0`)!
-                            longitudinal = smoothstep(-1.0, -0.68, sNorm)
-                                * pow(clamp(1.0 - (sNorm + 0.68) / 1.68, 0.0, 1.0), 0.78);
+                            longitudinal = smoothstep(-1.0, -0.72, sNorm)
+                                * pow(clamp(1.0 - (sNorm + 0.72) / 1.72, 0.0, 1.0), 0.70);
                         }
                         float wContrib = radialProfile * longitudinal * subPxAtten * nearFade * farFade;
                         if (wContrib > 0.004)
@@ -1830,14 +1829,20 @@ float3 evalWeatherParticles(
     float nearestDropT = 1e6;
     float nearW = evalPrecipitationCascade(
         rOrig, rDir, maxDist, pxAngularRad, timeSec, weatherInt, isSnow,
-        isSnow ? 0.65 : 0.72, 0.38, 8.2, 11u, 0x27D4EB2Du, nearestDropT
+        isSnow ? 0.34 : 0.26, 0.42, 5.2, 14u, 0x27D4EB2Du, nearestDropT
     );
     float midW = evalPrecipitationCascade(
         rOrig, rDir, maxDist, pxAngularRad, timeSec, weatherInt, isSnow,
-        isSnow ? 1.55 : 1.80, 4.8, 22.0, 10u, 0x165667B1u, nearestDropT
+        isSnow ? 0.68 : 0.52, 2.8, 12.5, 14u, 0x165667B1u, nearestDropT
+    );
+    float farW = evalPrecipitationCascade(
+        rOrig, rDir, maxDist, pxAngularRad, timeSec, weatherInt, isSnow,
+        isSnow ? 1.35 : 1.05, 7.5, 24.0, 11u, 0x85EBCA6Bu, nearestDropT
     );
 
-    float totalW = nearW * (isSnow ? 0.65 : 0.52) + midW * (isSnow ? 0.42 : 0.34);
+    float totalW = nearW * (isSnow ? 0.85 : 0.78)
+        + midW * (isSnow ? 0.62 : 0.56)
+        + farW * (isSnow ? 0.42 : 0.38);
     if (totalW <= 0.005 || nearestDropT >= maxDist)
     {
         return float3(0.0, 0.0, 0.0);
@@ -1880,8 +1885,8 @@ float3 evalWeatherParticles(
         }
     }
 
-    float stormBoost = (weatherMode == 4u) ? 1.18 : 0.92;
-    return (lightTint + localLampTint) * (min(totalW, 1.35) * weatherInt * stormBoost);
+    float stormBoost = (weatherMode == 4u) ? 1.45 : 1.15;
+    return (lightTint + localLampTint) * (min(totalW, 1.65) * weatherInt * stormBoost);
 }
 
 // ============================================================================
@@ -2938,7 +2943,11 @@ void csAaaaPrimaryReStirGiVolumetrics(
             else
             {
                 float hemiUp = 0.42 + 0.58 * clamp(nWorld.y * 0.5 + 0.5, 0.0, 1.0);
-                float openSkyScale = 0.90 + max(0.0, hemiBoost) * 0.55 * hemiUp;
+                bool hasSkyCube = (uint(round(max(0.0, u.skyParams0.w))) & 1u) != 0u;
+                // When an artistic skybox cubemap is active, decouple sky diffuse GI irradiance from raw
+                // cloud/skybox visual luminance so direct sunlight casts crisp, natural outdoor shadows!
+                float cubeGiScale = hasSkyCube ? clamp(skyIntensity * 0.52, 0.20, 0.52) : 0.90;
+                float openSkyScale = cubeGiScale + max(0.0, hemiBoost) * (hasSkyCube ? 0.28 : 0.55) * hemiUp;
                 giSampleIrr = evalPhysicalSky(giDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec) * openSkyScale;
             }
             // Soft-shoulder firefly compression on 1-SPP indirect rays (prevents indoor doorway sky rays from injecting 100x speckle spikes!)
@@ -3231,8 +3240,12 @@ void csAaaaPrimaryReStirGiVolumetrics(
         finalRadiance = lerp(finalRadiance, baseFogCol + sunColor * sunForward, fogAmount);
     }
 
-    float3 weatherLightTint = float3(0.52, 0.60, 0.72) * max(skyIntensity, 0.06)
-        + sunColor * (sunScale * (0.14 + 0.22 * pow(max(0.0, dot(rayDir, toSun)), 4.0)));
+    float3 overheadSky = evalPhysicalSky(
+        normalize(float3(rayDir.x * 0.25, 0.68, rayDir.z * 0.25)),
+        toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec
+    );
+    float3 weatherLightTint = max(float3(0.38, 0.44, 0.52) * max(skyIntensity * 1.9, 0.32), overheadSky * 0.90)
+        + sunColor * (sunScale * (0.18 + 0.28 * pow(max(0.0, dot(rayDir, toSun)), 4.0)));
     float3 weatherVfxRgb = evalWeatherParticles(
         camEye, rayDir, hitDist, fovTan, float(height), timeSec, weatherMode, weatherInt, lightCount, weatherLightTint
     );
