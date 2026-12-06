@@ -228,14 +228,16 @@ float3 evalDisneyMultiLobeBsdf(
 {
     float rawNdl = dot(n, lDir);
     float ndl = max(0.0, rawNdl);
-    float ndv = max(1e-4, dot(n, vDir));
+    float3 nSpec = (subsurface > 0.05 && dot(n, vDir) < 0.0) ? -n : n;
+    float ndv = (subsurface > 0.05) ? max(0.18, abs(dot(n, vDir))) : max(1e-4, dot(n, vDir));
 
     float3 transContrib = float3(0.0, 0.0, 0.0);
     if (subsurface > 0.001)
     {
         float backLight = max(0.0, -rawNdl);
-        float wrapLight = max(0.0, (rawNdl + 0.50) / 1.50);
-        transContrib = albedo * (1.0 - metallic) * subsurface * (backLight * 0.55 + wrapLight * 0.30) / PI;
+        float wrapLight = max(0.0, (rawNdl + 0.55) / 1.55);
+        float3 sssTint = lerp(albedo, albedo * float3(1.10, 1.20, 0.74), clamp(subsurface, 0.0, 1.0));
+        transContrib = sssTint * (1.0 - metallic) * subsurface * (backLight * 0.62 + wrapLight * 0.36) / PI;
     }
     if (ndl <= 0.0)
     {
@@ -243,7 +245,7 @@ float3 evalDisneyMultiLobeBsdf(
     }
 
     float3 h = normalize(vDir + lDir);
-    float ndh = max(0.0, dot(n, h));
+    float ndh = max(0.0, dot(nSpec, h));
     float vdh = max(0.0, dot(vDir, h));
 
     float a = max(0.035, roughness * roughness);
@@ -617,12 +619,17 @@ float3 wavelengthBandTint(int band)
     return float3(0.10, 0.40, 2.45);
 }
 
+bool isFoliageMaterial(GpuAaaaMaterial mat)
+{
+    return !isDielectricGlass(mat) && (mat.roughUvCutoffCoat.z > 0.0) && (mat.coatRoughSheenSubsurf.w > 0.05);
+}
+
 // Phase-varied leaf UV wind flutter for `Foliage` (`alphaCutoff > 0 && subsurface > 0.05`)
 // driven by `gUniforms[0].cloudsOffsetPad.zw` (`windVelocityXZ`), attenuated smoothly near
 // integer UV borders so non-repeating branch cards never wrap across `[0, 1]` tile edges!
 float2 evalFoliageWindUvOffset(GpuAaaaMaterial mat, float3 worldPos, float2 baseUv, float timeSec)
 {
-    if (mat.roughUvCutoffCoat.z <= 0.0 || isDielectricGlass(mat) || mat.coatRoughSheenSubsurf.w <= 0.05)
+    if (!isFoliageMaterial(mat))
     {
         return float2(0.0, 0.0);
     }
@@ -1227,29 +1234,52 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
     ray.TMin = 0.015;
     ray.TMax = max(0.02, tMax);
     bool causticsActive = (uint(round(max(0.0, gUniforms[0].skyParams0.w))) & 4u) != 0u;
+    float3 foliageTrans = float3(1.0, 1.0, 1.0);
+    uint foliageHits = 0u;
+    uint candChecks = 0u;
+
     if (!causticsActive)
     {
-        // Fast hardware first-hit shadow termination when no dielectric glass/caustic caster is active!
+        // Hardware first-hit shadow termination with chlorophyll-filtered translucent leaf layering!
         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqFast;
         rqFast.TraceRayInline(gSceneTlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, ray);
         while (rqFast.Proceed())
         {
             if (rqFast.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
             {
+                if (candChecks >= 16u)
+                {
+                    break;
+                }
+                candChecks += 1u;
+                uint candInst = rqFast.CandidateInstanceID();
                 if (evalAlphaCutoutPasses(
-                        rqFast.CandidateInstanceID(),
+                        candInst,
                         rqFast.CandidatePrimitiveIndex(),
                         rqFast.CandidateTriangleBarycentrics(),
                         texW,
                         tilePx
                     ))
                 {
-                    rqFast.CommitNonOpaqueTriangleHit();
+                    GpuAaaaMaterial candMat = gMaterials[gInstances[candInst].materialIndex];
+                    if (isFoliageMaterial(candMat))
+                    {
+                        foliageTrans *= float3(0.24, 0.30, 0.16);
+                        foliageHits += 1u;
+                        if (foliageHits >= 3u)
+                        {
+                            rqFast.CommitNonOpaqueTriangleHit();
+                        }
+                    }
+                    else
+                    {
+                        rqFast.CommitNonOpaqueTriangleHit();
+                    }
                 }
             }
         }
         return (rqFast.CommittedStatus() == COMMITTED_NOTHING)
-            ? float3(1.0, 1.0, 1.0)
+            ? foliageTrans
             : float3(0.0, 0.0, 0.0);
     }
 
@@ -1259,21 +1289,40 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
     {
         if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
+            if (candChecks >= 16u)
+            {
+                break;
+            }
+            candChecks += 1u;
+            uint candInst = rq.CandidateInstanceID();
             if (evalAlphaCutoutPasses(
-                    rq.CandidateInstanceID(),
+                    candInst,
                     rq.CandidatePrimitiveIndex(),
                     rq.CandidateTriangleBarycentrics(),
                     texW,
                     tilePx
                 ))
             {
-                rq.CommitNonOpaqueTriangleHit();
+                GpuAaaaMaterial candMat = gMaterials[gInstances[candInst].materialIndex];
+                if (isFoliageMaterial(candMat))
+                {
+                    foliageTrans *= float3(0.24, 0.30, 0.16);
+                    foliageHits += 1u;
+                    if (foliageHits >= 3u)
+                    {
+                        rq.CommitNonOpaqueTriangleHit();
+                    }
+                }
+                else
+                {
+                    rq.CommitNonOpaqueTriangleHit();
+                }
             }
         }
     }
     if (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
     {
-        return float3(1.0, 1.0, 1.0);
+        return foliageTrans;
     }
 
     uint hitInst = rq.CommittedInstanceID();
@@ -1294,7 +1343,7 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
     float rimShadow = smoothstep(0.32, 0.72, ndL) * 0.10;
     float causticGain = transmission * (0.015 + rimShadow + pow(ndL, focusPower) * focusPeak);
     float3 glassTint = lerp(float3(1.0, 0.96, 0.88), cMat.baseColor.xyz, 0.90);
-    return glassTint * causticGain;
+    return glassTint * (causticGain * foliageTrans);
 }
 
 float3 evaluateLightAttenuation(GpuAaaaPunctualLight light, float3 worldPos, out float3 outLDir, out float outDist)
@@ -1355,24 +1404,37 @@ float3 shadeSecondaryHit(
         dot(meta.normalRow1.xyz, secObjN),
         dot(meta.normalRow2.xyz, secObjN)
     );
+    bool secIsFoliage = isFoliageMaterial(mat);
     float3 nWorld = interpolateWorldNormal(instIdx, primIdx, bary);
     secFaceN = (dot(secFaceN, secFaceN) > 1e-12) ? normalize(secFaceN) : nWorld;
     if (dot(secFaceN, -inRayDir) < 0.0)
     {
         secFaceN = -secFaceN;
     }
-    if (dot(nWorld, secFaceN) < 0.0)
+    if (secIsFoliage)
     {
-        nWorld = -nWorld;
+        if (nWorld.y < -0.15)
+        {
+            nWorld = -nWorld;
+        }
+        nWorld = normalize(lerp(nWorld, float3(0.0, 1.0, 0.0), 0.28));
     }
-    float secViewDot = dot(nWorld, -inRayDir);
-    if (secViewDot < 0.02)
+    else
     {
-        nWorld = normalize(nWorld + (-inRayDir) * (0.02 - secViewDot));
+        if (dot(nWorld, secFaceN) < 0.0)
+        {
+            nWorld = -nWorld;
+        }
+        float secViewDot = dot(nWorld, -inRayDir);
+        if (secViewDot < 0.02)
+        {
+            nWorld = normalize(nWorld + (-inRayDir) * (0.02 - secViewDot));
+        }
     }
     albedo = evalTerrainSplatAlbedo(mat, albedo, uv, hitPos, nWorld, texW, tilePx, 0.08 * exp2(mipLod));
     float rough = clamp(mat.roughUvCutoffCoat.x, 0.04, 1.0);
     float metal = clamp(mat.emissiveMetallic.w, 0.0, 1.0);
+    float secSubsurf = isDielectricGlass(mat) ? 0.0 : clamp(mat.coatRoughSheenSubsurf.w, 0.0, 1.0);
     float irid;
     float filmNm;
     float disp;
@@ -1383,11 +1445,12 @@ float3 shadeSecondaryHit(
     if (sunScale > 0.001)
     {
         float secFaceSun = dot(secFaceN, toSun);
-        float secTermFade = smoothstep(-0.02, 0.06, secFaceSun);
+        float secTermFade = (secIsFoliage || secSubsurf > 0.05) ? 1.0 : smoothstep(-0.02, 0.06, secFaceSun);
         if (secTermFade > 0.001)
         {
-            float3 sunTr = traceShadowTransmittance(biasPos, toSun, 180.0, texW, tilePx);
-            float3 bsdf = evalDisneyMultiLobeBsdf(nWorld, -inRayDir, toSun, albedo, metal, rough, 0.0, 0.2, 0.0, 0.5, 0.0, irid, filmNm);
+            float3 secSunOrig = secIsFoliage ? (hitPos + toSun * 0.055) : biasPos;
+            float3 sunTr = traceShadowTransmittance(secSunOrig, toSun, 180.0, texW, tilePx);
+            float3 bsdf = evalDisneyMultiLobeBsdf(nWorld, -inRayDir, toSun, albedo, metal, rough, 0.0, 0.2, 0.0, 0.5, secSubsurf, irid, filmNm);
             hdr += bsdf * sunColor * sunScale * sunTr * secTermFade;
         }
     }
@@ -1582,64 +1645,241 @@ float3 shadeSecondaryOrGlassHit(
     return reflCol * fresnel + transCol * beer * (1.0 - fresnel) * trW + specSun + mat.emissiveMetallic.xyz;
 }
 
+// True 3D World-Space Precipitation (`RainLight`, `RainThunderstorm`, `SnowBlizzard`):
+// Traverses wind-tilted 3D world-space columns via 2-cascade Amanatides-Woo DDA (`0.72 m` near + `1.85 m` mid),
+// evaluates exact 3D ray-to-capsule closest approach (foreshortens naturally at zenith/nadir with zero
+// camera-locked cylinder artifacts!), and checks hardware `gSceneTlas` overhead occlusion so roofs,
+// interiors, bridges, and overhangs stay physically dry!
+float evalPrecipitationCascade(
+    float3 rOrig,
+    float3 rDir,
+    float maxDist,
+    float pxAngularRad,
+    float timeSec,
+    float weatherInt,
+    bool isSnow,
+    float cellSize,
+    float tStart,
+    float tEnd,
+    uint maxSteps,
+    uint cascadeSeed,
+    inout float ioNearestHitT
+)
+{
+    float segMin = max(0.38, tStart);
+    float segMax = min(maxDist, tEnd);
+    if (segMax <= segMin + 0.02)
+    {
+        return 0.0;
+    }
+
+    float2 startUV = rOrig.xy + rDir.xy * segMin;
+    int2 cell = int2(floor(startUV / cellSize));
+    int2 stepSign = int2((rDir.x >= 0.0) ? 1 : -1, (rDir.y >= 0.0) ? 1 : -1);
+    float2 invDir = float2(
+        (abs(rDir.x) > 1e-4) ? (cellSize / abs(rDir.x)) : 1e6,
+        (abs(rDir.y) > 1e-4) ? (cellSize / abs(rDir.y)) : 1e6
+    );
+    float nextBoundX = (float(cell.x) + ((rDir.x >= 0.0) ? 1.0 : 0.0)) * cellSize;
+    float nextBoundY = (float(cell.y) + ((rDir.y >= 0.0) ? 1.0 : 0.0)) * cellSize;
+    float2 tMax2 = float2(
+        (abs(rDir.x) > 1e-4) ? (segMin + (nextBoundX - startUV.x) / rDir.x) : 1e6,
+        (abs(rDir.y) > 1e-4) ? (segMin + (nextBoundY - startUV.y) / rDir.y) : 1e6
+    );
+
+    float dirXY2 = dot(rDir.xy, rDir.xy);
+    float cascadeWeight = 0.0;
+    float tCur = segMin;
+    uint verticalSlices = (dirXY2 < 0.06) ? 3u : 1u;
+
+    for (uint step = 0u; step < maxSteps; ++step)
+    {
+        if (tCur >= segMax)
+        {
+            break;
+        }
+        float tNext = min(min(tMax2.x, tMax2.y), segMax);
+        uint hCell = pcgHash(uint(cell.x) * 73856093u ^ uint(cell.y) * 19349663u ^ cascadeSeed);
+        float spawnProb = clamp((isSnow ? 0.62 : 0.56) * (0.45 + 0.65 * weatherInt), 0.12, 0.90);
+        float hSpawn = float(hCell & 0xFFFFu) / 65535.0;
+
+        if (hSpawn < spawnProb)
+        {
+            uint hJit = pcgHash(hCell ^ 0x9E3779B9u);
+            float jx = float(hJit & 0xFFFu) / 4095.0;
+            float jy = float((hJit >> 12u) & 0xFFFu) / 4095.0;
+            float hVar = float((hJit >> 24u) & 0xFFu) / 255.0;
+
+            // Keep drop centers inside `[0.18, 0.82]` of each cell so their capsule radius
+            // never crosses cell walls (100% seamless single-cell DDA without neighbor checks!).
+            float2 baseDropUV = (float2(cell) + float2(0.18 + 0.64 * jx, 0.18 + 0.64 * jy)) * cellSize;
+            float vPeriod = isSnow ? (1.65 + 0.55 * cellSize) : (2.65 + 0.85 * cellSize);
+            float fallSpeed = isSnow ? (1.55 + 0.75 * hVar) : (10.4 + 3.4 * hVar);
+            float phaseW = float((hCell >> 16u) & 0xFFFFu) / 65535.0 * vPeriod;
+
+            for (uint vs = 0u; vs < verticalSlices; ++vs)
+            {
+                float sliceFrac = (float(vs) + 0.5) / float(verticalSlices);
+                float2 relBase = baseDropUV - rOrig.xy;
+                float tRef = (dirXY2 > 0.06)
+                    ? clamp(dot(relBase, rDir.xy) / dirXY2, tCur, tNext)
+                    : lerp(tCur, tNext, sliceFrac);
+
+                float wAtRef = rOrig.z + rDir.z * tRef;
+                float wCycle = (wAtRef + fallSpeed * timeSec + phaseW) / vPeriod;
+                float cycleIdx = floor(wCycle);
+                float wDrop = (cycleIdx + 0.5) * vPeriod - fallSpeed * timeSec - phaseW;
+
+                float2 dropUV = baseDropUV;
+                if (isSnow)
+                {
+                    float flutter = timeSec * 1.9 + hVar * 6.28318 + cycleIdx * 1.7;
+                    dropUV += float2(sin(flutter), cos(flutter * 0.83)) * (0.09 * cellSize);
+                }
+
+                float halfLen = isSnow
+                    ? (0.014 + 0.006 * cellSize)
+                    : ((0.13 + 0.07 * weatherInt) * (0.85 + 0.35 * hVar));
+                float3 dropCenter = float3(dropUV.x, dropUV.y, wDrop);
+                float3 d0 = rOrig - dropCenter;
+                float b = rDir.z;
+                float denom = max(0.0, 1.0 - b * b);
+                float sUnclamped = (denom > 1e-4) ? ((b * dot(rDir, d0) - d0.z) / denom) : 0.0;
+                float sStar = clamp(sUnclamped, -halfLen, halfLen);
+                float3 ptOnDrop = dropCenter + float3(0.0, 0.0, sStar);
+                float tStar = dot(ptOnDrop - rOrig, rDir);
+
+                if (tStar > segMin && tStar < segMax)
+                {
+                    float dist3D = length((rOrig + rDir * tStar) - ptOnDrop);
+                    float physRadius = isSnow ? 0.011 : 0.0018;
+                    float optRadius = max(physRadius, tStar * pxAngularRad * (isSnow ? 1.35 : 0.92));
+                    if (dist3D < optRadius * 2.2)
+                    {
+                        float radialProfile = exp(-pow(dist3D / optRadius, 2.0) * 1.85);
+                        // Energy conservation when sub-pixel raindrops expand to `~1 px` anti-aliased width:
+                        float subPxAtten = clamp((physRadius * 2.6) / max(optRadius, 1e-4), 0.24, 1.0);
+                        float nearFade = smoothstep(0.38, 1.05, tStar);
+                        float farFade = 1.0 - smoothstep(tEnd * 0.55, tEnd, tStar);
+                        float longitudinal = 1.0;
+                        if (!isSnow)
+                        {
+                            float sNorm = sStar / max(halfLen, 1e-4);
+                            // Bright leading droplet bead at bottom (`sNorm ~ -0.72`), motion-blurred upper wake (`-> +1.0`)!
+                            longitudinal = smoothstep(-1.0, -0.68, sNorm)
+                                * pow(clamp(1.0 - (sNorm + 0.68) / 1.68, 0.0, 1.0), 0.78);
+                        }
+                        float wContrib = radialProfile * longitudinal * subPxAtten * nearFade * farFade;
+                        if (wContrib > 0.004)
+                        {
+                            cascadeWeight += wContrib;
+                            ioNearestHitT = min(ioNearestHitT, tStar);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (tMax2.x < tMax2.y)
+        {
+            tCur = tMax2.x;
+            tMax2.x += invDir.x;
+            cell.x += stepSign.x;
+        }
+        else
+        {
+            tCur = tMax2.y;
+            tMax2.y += invDir.y;
+            cell.y += stepSign.y;
+        }
+    }
+    return cascadeWeight;
+}
+
 float3 evalWeatherParticles(
     float3 camEye,
     float3 rayDir,
     float maxDist,
+    float fovTan,
+    float screenHeight,
     float timeSec,
     uint weatherMode,
     float weatherInt,
+    uint lightCount,
     float3 lightTint
 )
 {
-    if ((weatherMode != 3u && weatherMode != 4u && weatherMode != 5u) || weatherInt <= 0.01)
+    if ((weatherMode != 3u && weatherMode != 4u && weatherMode != 5u) || weatherInt <= 0.01 || maxDist <= 0.40)
     {
         return float3(0.0, 0.0, 0.0);
     }
-    float3 accum = float3(0.0, 0.0, 0.0);
-    bool isSnow = (weatherMode == 5u);
 
-    [unroll]
-    for (uint layer = 0u; layer < 3u; ++layer)
+    bool isSnow = (weatherMode == 5u);
+    float2 windVel = gUniforms[0].cloudsOffsetPad.zw;
+    float windTilt = isSnow ? 0.55 : 0.26;
+    float3 upPrecip = normalize(float3(-windVel.x * windTilt, 10.5, -windVel.y * windTilt));
+    float3 axisU = normalize(cross(upPrecip, float3(0.0, 0.0, 1.0)));
+    float3 axisV = cross(axisU, upPrecip);
+
+    float3 rOrig = float3(dot(camEye, axisU), dot(camEye, axisV), dot(camEye, upPrecip));
+    float3 rDir = float3(dot(rayDir, axisU), dot(rayDir, axisV), dot(rayDir, upPrecip));
+    float pxAngularRad = (2.0 * fovTan) / max(screenHeight, 256.0);
+
+    float nearestDropT = 1e6;
+    float nearW = evalPrecipitationCascade(
+        rOrig, rDir, maxDist, pxAngularRad, timeSec, weatherInt, isSnow,
+        isSnow ? 0.65 : 0.72, 0.38, 8.2, 11u, 0x27D4EB2Du, nearestDropT
+    );
+    float midW = evalPrecipitationCascade(
+        rOrig, rDir, maxDist, pxAngularRad, timeSec, weatherInt, isSnow,
+        isSnow ? 1.55 : 1.80, 4.8, 22.0, 10u, 0x165667B1u, nearestDropT
+    );
+
+    float totalW = nearW * (isSnow ? 0.65 : 0.52) + midW * (isSnow ? 0.42 : 0.34);
+    if (totalW <= 0.005 || nearestDropT >= maxDist)
     {
-        float layerDepth = 2.8 + float(layer) * 3.4;
-        if (layerDepth < maxDist)
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    // Hardware overhead roof/bridge/interior occlusion (`gSceneTlas`, opaque casters only so alpha-cutout
+    // tree AABBs never carve artificial rectangular dry boxes; executes ONLY on `< 3%` drop-hit pixels!).
+    float3 dropWorldPos = camEye + rayDir * nearestDropT;
+    RayDesc roofRay;
+    roofRay.Origin = dropWorldPos;
+    roofRay.Direction = upPrecip;
+    roofRay.TMin = 0.08;
+    roofRay.TMax = 28.0;
+    RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqRoof;
+    rqRoof.TraceRayInline(
+        gSceneTlas,
+        RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+        0x02u,
+        roofRay
+    );
+    while (rqRoof.Proceed()) {}
+    if (rqRoof.CommittedStatus() != COMMITTED_NOTHING)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    // Local lamp / campfire illumination on nearby 3D raindrops & snowflakes!
+    float3 localLampTint = float3(0.0, 0.0, 0.0);
+    uint rainLights = min(lightCount, 4u);
+    for (uint li = 0u; li < rainLights; ++li)
+    {
+        GpuAaaaPunctualLight lt = gLights[li];
+        float3 toLt = lt.posRange.xyz - dropWorldPos;
+        float range = max(0.1, lt.posRange.w);
+        if (dot(toLt, toLt) < range * range)
         {
-            float3 samplePt = camEye + rayDir * layerDepth;
-            if (isSnow)
-            {
-                float2 snowGrid = float2(
-                    samplePt.x * 3.2 + sin(timeSec * 1.4 + float(layer) * 2.1 + samplePt.y * 0.8) * 0.9,
-                    samplePt.y * 3.2 + timeSec * (2.2 + float(layer) * 0.4) + samplePt.z * 1.7
-                );
-                float2 cell = floor(snowGrid);
-                float2 local = snowGrid - cell - float2(0.5, 0.5);
-                float rnd = hash2d(cell + float2(float(layer) * 19.0, 7.0));
-                if (rnd > (1.0 - 0.22 * weatherInt))
-                {
-                    float flake = exp(-dot(local, local) * 28.0);
-                    accum += lightTint * (flake * 0.45 * weatherInt);
-                }
-            }
-            else
-            {
-                float2 rainGrid = float2(
-                    (samplePt.x + samplePt.z * 0.73 + samplePt.y * 0.12) * 14.0,
-                    samplePt.y * 1.6 + timeSec * (16.0 + float(layer) * 3.0)
-                );
-                float2 cell = floor(rainGrid);
-                float2 local = rainGrid - cell;
-                float rnd = hash2d(cell + float2(float(layer) * 31.0, 13.0));
-                if (rnd > (1.0 - 0.18 * weatherInt))
-                {
-                    float streakX = exp(-pow((local.x - 0.5) * 11.0, 2.0));
-                    float streakY = smoothstep(0.0, 0.25, local.y) * smoothstep(1.0, 0.55, local.y);
-                    accum += lightTint * (streakX * streakY * 0.28 * weatherInt);
-                }
-            }
+            float3 lDir;
+            float lDist;
+            localLampTint += min(evaluateLightAttenuation(lt, dropWorldPos, lDir, lDist) * 0.16, float3(1.4, 1.4, 1.4));
         }
     }
-    return accum;
+
+    float stormBoost = (weatherMode == 4u) ? 1.18 : 0.92;
+    return (lightTint + localLampTint) * (min(totalW, 1.35) * weatherInt * stormBoost);
 }
 
 // ============================================================================
@@ -1882,23 +2122,37 @@ void csAaaaPrimaryReStirGiVolumetrics(
             dot(meta.normalRow1.xyz, objFaceN),
             dot(meta.normalRow2.xyz, objFaceN)
         );
+        GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
+        bool isFoliage = isFoliageMaterial(mat);
         float3 nGeom = interpolateWorldNormal(instIdx, primIdx, bary);
         nFace = (dot(nFace, nFace) > 1e-12) ? normalize(nFace) : nGeom;
         if (dot(nFace, -rayDir) < 0.0)
         {
             nFace = -nFace;
         }
-        if (dot(nGeom, nFace) < 0.0)
+        if (isFoliage)
         {
-            nGeom = -nGeom;
+            // Preserve outward canopy / upward `[0, 1, 0]` grass normals across intersecting X-cards
+            // instead of flipping 180 deg against flat card `nFace`!
+            if (nGeom.y < -0.15)
+            {
+                nGeom = -nGeom;
+            }
+            nGeom = normalize(lerp(nGeom, float3(0.0, 1.0, 0.0), 0.28));
         }
-        float geomViewDot = dot(nGeom, -rayDir);
-        if (geomViewDot < 0.02)
+        else
         {
-            nGeom = normalize(nGeom + (-rayDir) * (0.02 - geomViewDot));
+            if (dot(nGeom, nFace) < 0.0)
+            {
+                nGeom = -nGeom;
+            }
+            float geomViewDot = dot(nGeom, -rayDir);
+            if (geomViewDot < 0.02)
+            {
+                nGeom = normalize(nGeom + (-rayDir) * (0.02 - geomViewDot));
+            }
         }
 
-        GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
         float uvScale = max(0.05, mat.roughUvCutoffCoat.y);
         float2 uv = (float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * bary.x + float2(v2.u, v2.v) * bary.y) * uvScale;
         float2 foliageWindUv = evalFoliageWindUvOffset(mat, hitPos, uv, timeSec);
@@ -2009,10 +2263,13 @@ void csAaaaPrimaryReStirGiVolumetrics(
         {
             float3 tsNormal = normalize(float3(normalDelta * 2.0, max(0.28, normalTex.z * 2.0 - 1.0)));
             nWorld = normalize(tangent * (tsNormal.x * 0.85) + bitangent * (tsNormal.y * 0.85) + nGeom * tsNormal.z);
-            float viewDot = dot(nWorld, -rayDir);
-            if (viewDot < 0.02)
+            if (!isFoliage)
             {
-                nWorld = normalize(nWorld + (-rayDir) * (0.02 - viewDot));
+                float viewDot = dot(nWorld, -rayDir);
+                if (viewDot < 0.02)
+                {
+                    nWorld = normalize(nWorld + (-rayDir) * (0.02 - viewDot));
+                }
             }
             float3 tReortho = tangent - nWorld * dot(nWorld, tangent);
             if (dot(tReortho, tReortho) > 1e-8)
@@ -2034,11 +2291,11 @@ void csAaaaPrimaryReStirGiVolumetrics(
         if ((weatherMode == 3u || weatherMode == 4u) && weatherInt > 0.01 && !isDielectricGlass(mat))
         {
             float wetness = weatherInt * clamp(nGeom.y * 0.8 + 0.35, 0.0, 1.0);
-            albedo *= lerp(1.0, 0.58, wetness * (1.0 - metallic));
-            clearcoat = max(clearcoat, wetness * 0.94);
-            clearcoatRough = min(clearcoatRough, lerp(0.18, 0.035, wetness));
-            roughness = lerp(roughness, 0.08, wetness * 0.72);
-            if (nGeom.y > 0.82)
+            albedo *= lerp(1.0, isFoliage ? 0.78 : 0.58, wetness * (1.0 - metallic));
+            clearcoat = max(clearcoat, wetness * (isFoliage ? 0.55 : 0.94));
+            clearcoatRough = min(clearcoatRough, lerp(0.18, isFoliage ? 0.12 : 0.035, wetness));
+            roughness = lerp(roughness, isFoliage ? 0.22 : 0.08, wetness * 0.72);
+            if (nGeom.y > 0.82 && !isFoliage)
             {
                 float2 pCell = floor(hitPos.xz * 2.5);
                 float2 pLocal = hitPos.xz * 2.5 - pCell - float2(0.5, 0.5);
@@ -2288,10 +2545,13 @@ void csAaaaPrimaryReStirGiVolumetrics(
             if (sunScale > 0.001)
             {
                 float faceSun = dot(nFace, toSun);
-                float terminatorFade = smoothstep(-0.02, 0.06, faceSun);
+                float terminatorFade = (isFoliage || subsurf > 0.05) ? 1.0 : smoothstep(-0.02, 0.06, faceSun);
                 if (terminatorFade > 0.001)
                 {
-                    float3 sunTrans = traceShadowTransmittance(rayOriginBias, toSun, 220.0, texW, tilePx);
+                    float3 sunRayOrigin = isFoliage
+                        ? (hitPos + toSun * max(0.055, hitDist * 0.003))
+                        : rayOriginBias;
+                    float3 sunTrans = traceShadowTransmittance(sunRayOrigin, toSun, 220.0, texW, tilePx);
                     float3 sunBsdf = evalDisneyMultiLobeBsdf(
                         nWorld, -rayDir, toSun, albedo, metallic, roughness,
                         clearcoat, clearcoatRough, sheenInt, sheenRough, subsurf, iridescenceInt, filmThickNm
@@ -2474,13 +2734,30 @@ void csAaaaPrimaryReStirGiVolumetrics(
             float3 giDir = normalize(tangent * giLocal.x + bitangent * giLocal.y + nWorld * giLocal.z);
 
             RayDesc giRay;
-            giRay.Origin = rayOriginBias;
+            giRay.Origin = isFoliage ? (hitPos + giDir * max(0.045, hitDist * 0.0025)) : rayOriginBias;
             giRay.Direction = giDir;
             giRay.TMin = 0.02;
             giRay.TMax = 32.0;
-            RayQuery<RAY_FLAG_FORCE_OPAQUE> rqGi;
-            rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x02u, giRay);
-            while (rqGi.Proceed()) {}
+            RayQuery<RAY_FLAG_NONE> rqGi;
+            rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, giRay);
+            uint giAlphaChecks = 0u;
+            while (rqGi.Proceed())
+            {
+                if (rqGi.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && giAlphaChecks < 8u)
+                {
+                    giAlphaChecks += 1u;
+                    if (evalAlphaCutoutPasses(
+                            rqGi.CandidateInstanceID(),
+                            rqGi.CandidatePrimitiveIndex(),
+                            rqGi.CandidateTriangleBarycentrics(),
+                            texW,
+                            tilePx
+                        ))
+                    {
+                        rqGi.CommitNonOpaqueTriangleHit();
+                    }
+                }
+            }
 
             float3 giSampleIrr = float3(0.0, 0.0, 0.0);
             float giAo = 1.0;
@@ -2488,13 +2765,16 @@ void csAaaaPrimaryReStirGiVolumetrics(
             if (rqGi.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
                 float giHitT = rqGi.CommittedRayT();
-                giAo = clamp(0.32 + 0.68 * smoothstep(0.0, 2.8, giHitT), 0.32, 1.0);
-                float3 bouncePos = rayOriginBias + giDir * giHitT;
+                float3 bouncePos = giRay.Origin + giDir * giHitT;
                 uint bInst = rqGi.CommittedInstanceID();
                 uint bPrim = rqGi.CommittedPrimitiveIndex();
                 float2 bBary = rqGi.CommittedTriangleBarycentrics();
                 GpuRtInstanceMeta bMeta = gInstances[bInst];
                 GpuAaaaMaterial bMat = gMaterials[bMeta.materialIndex];
+                bool bIsFoliage = isFoliageMaterial(bMat);
+                giAo = bIsFoliage
+                    ? clamp(0.74 + 0.26 * smoothstep(0.0, 1.8, giHitT), 0.74, 1.0)
+                    : clamp(0.32 + 0.68 * smoothstep(0.0, 2.8, giHitT), 0.32, 1.0);
                 uint4 bTri = gTriangles[bMeta.firstTriangle + bPrim];
                 float bb0 = 1.0 - bBary.x - bBary.y;
                 float2 bUv = (float2(gVertices[bTri.x].u, gVertices[bTri.x].v) * bb0
@@ -2517,17 +2797,34 @@ void csAaaaPrimaryReStirGiVolumetrics(
                 else
                 {
                     float3 bounceDirect = bMat.emissiveMetallic.xyz;
-                    float bnSun = dot(bnWorld, toSun);
+                    float bnSun = bIsFoliage ? max(abs(dot(bnWorld, toSun)) * 0.68, 0.26) : dot(bnWorld, toSun);
                     if (sunScale > 0.01 && bnSun > 0.02)
                     {
                         RayDesc bSunRay;
-                        bSunRay.Origin = bouncePos + bnWorld * 0.05;
+                        bSunRay.Origin = bouncePos + (bIsFoliage ? (toSun * 0.055) : (bnWorld * 0.05));
                         bSunRay.Direction = toSun;
                         bSunRay.TMin = 0.02;
                         bSunRay.TMax = 80.0;
-                        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBSun;
-                        rqBSun.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, bSunRay);
-                        while (rqBSun.Proceed()) {}
+                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBSun;
+                        rqBSun.TraceRayInline(gSceneTlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, bSunRay);
+                        uint bSunChecks = 0u;
+                        while (rqBSun.Proceed())
+                        {
+                            if (rqBSun.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && bSunChecks < 6u)
+                            {
+                                bSunChecks += 1u;
+                                if (evalAlphaCutoutPasses(
+                                        rqBSun.CandidateInstanceID(),
+                                        rqBSun.CandidatePrimitiveIndex(),
+                                        rqBSun.CandidateTriangleBarycentrics(),
+                                        texW,
+                                        tilePx
+                                    ))
+                                {
+                                    rqBSun.CommitNonOpaqueTriangleHit();
+                                }
+                            }
+                        }
                         if (rqBSun.CommittedStatus() == COMMITTED_NOTHING)
                         {
                             bounceDirect += bAlbedo * bnSun * sunColor * (sunScale * 0.30);
@@ -2899,9 +3196,26 @@ void csAaaaPrimaryReStirGiVolumetrics(
                     fSunRay.Direction = toSun;
                     fSunRay.TMin = 0.05;
                     fSunRay.TMax = 90.0;
-                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqFSun;
-                    rqFSun.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, fSunRay);
-                    while (rqFSun.Proceed()) {}
+                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqFSun;
+                    rqFSun.TraceRayInline(gSceneTlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, fSunRay);
+                    uint fSunChecks = 0u;
+                    while (rqFSun.Proceed())
+                    {
+                        if (rqFSun.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && fSunChecks < 4u)
+                        {
+                            fSunChecks += 1u;
+                            if (evalAlphaCutoutPasses(
+                                    rqFSun.CandidateInstanceID(),
+                                    rqFSun.CandidatePrimitiveIndex(),
+                                    rqFSun.CandidateTriangleBarycentrics(),
+                                    texW,
+                                    tilePx
+                                ))
+                            {
+                                rqFSun.CommitNonOpaqueTriangleHit();
+                            }
+                        }
+                    }
                     sunVis = (rqFSun.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
                 }
                 float3 inScatter = sunColor * (sunVis * sunScale * sunPhase * godRayScale)
@@ -2954,8 +3268,12 @@ void csAaaaPrimaryReStirGiVolumetrics(
         finalRadiance = lerp(finalRadiance, baseFogCol + sunColor * sunForward, fogAmount);
     }
 
-    float3 weatherLightTint = float3(0.55, 0.64, 0.78) * skyIntensity + sunColor * (sunScale * 0.18);
-    finalRadiance += evalWeatherParticles(camEye, rayDir, hitDist, timeSec, weatherMode, weatherInt, weatherLightTint);
+    float3 weatherLightTint = float3(0.52, 0.60, 0.72) * max(skyIntensity, 0.06)
+        + sunColor * (sunScale * (0.14 + 0.22 * pow(max(0.0, dot(rayDir, toSun)), 4.0)));
+    float3 weatherVfxRgb = evalWeatherParticles(
+        camEye, rayDir, hitDist, fovTan, float(height), timeSec, weatherMode, weatherInt, lightCount, weatherLightTint
+    );
+    finalRadiance += weatherVfxRgb;
 
     // Multi-Layer Depth-Sorted Volumetric Particle, Tracer & Soft Decal Ray-Through Pass (`vis_mask = 0x04u`)!
     // Visits overlapping flame tongues, muzzle flashes, sparks, smoke clouds, anomalies, bullet tracers,
@@ -3202,10 +3520,17 @@ void csAaaaPrimaryReStirGiVolumetrics(
         }
     }
 
+    float weatherVfxLuma = dot(weatherVfxRgb, float3(0.2126, 0.7152, 0.0722));
+    if (weatherVfxLuma > 0.012)
+    {
+        hasForegroundVfx = true;
+    }
+
     // SVGF Albedo Demodulation (`Schied et al. HPG 2017`): store demodulated irradiance in `gGbufferOut`
     // and pack `9+10+9` perceptual `sqrt(demodFactor)` in `worldPosAndHit.w` so temporal accumulation
     // and `9×9` + `5×5` À-Trous spatial denoising never blur 1K/2K primary-hit surface textures!
-    float vfxDemodAtten = particleTransmittance * (1.0 - clamp(dot(particleAccumRgb, float3(0.2126, 0.7152, 0.0722)) * 1.8, 0.0, 1.0));
+    float vfxDemodAtten = particleTransmittance
+        * (1.0 - clamp((dot(particleAccumRgb, float3(0.2126, 0.7152, 0.0722)) + weatherVfxLuma) * 1.8, 0.0, 1.0));
     float modShare = (hitMask > 0.5)
         ? clamp(opaqueRoughMod * fogTransmittance * (1.0 - aerialFogAmount) * vfxDemodAtten, 0.0, 1.0)
         : 0.0;

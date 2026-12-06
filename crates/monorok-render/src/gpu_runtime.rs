@@ -1969,7 +1969,7 @@ impl WindowedPersistentGpuCache {
             let (interp_tr, prev_tr) = self.interp_transforms_scratch[cand_idx];
             let cam_dist =
                 (monorok_math::Vec3::new(sph[0], sph[1], sph[2]) - env.camera_eye).length();
-            let keep_rt_shadow = !want_modern && r.cast_shadows && cam_dist <= 58.0 + sph[3];
+            let keep_rt_shadow = !want_modern && r.cast_shadows && cam_dist <= 130.0 + sph[3];
             if !in_frustum && !keep_rt_shadow {
                 culled_cnt += 1;
                 continue;
