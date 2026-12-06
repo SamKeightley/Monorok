@@ -219,6 +219,7 @@ mod imp {
         ) -> Hwnd;
         fn DestroyWindow(h_wnd: Hwnd) -> Bool;
         fn ShowWindow(h_wnd: Hwnd, n_cmd_show: i32) -> Bool;
+        fn SetForegroundWindow(h_wnd: Hwnd) -> Bool;
         fn DefWindowProcW(h_wnd: Hwnd, msg: Uint, w_param: Wparam, l_param: Lparam) -> Lresult;
         fn PeekMessageW(
             lp_msg: *mut Msg,
@@ -924,6 +925,7 @@ mod imp {
                             SetWindowPos(hwnd, 0, 0, 0, sw, sh, SWP_NOZORDER | SWP_FRAMECHANGED);
                     }
                     let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
                     let mut rc = Rect {
                         left: 0,
                         top: 0,

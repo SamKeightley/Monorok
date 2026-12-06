@@ -1740,8 +1740,8 @@ float evalPrecipitationCascade(
                 }
 
                 float halfLen = isSnow
-                    ? (0.016 + 0.008 * cellSize)
-                    : ((0.19 + 0.10 * weatherInt) * (0.82 + 0.42 * hVar));
+                    ? (0.014 + 0.006 * cellSize)
+                    : ((0.16 + 0.08 * weatherInt) * (0.80 + 0.40 * hVar));
                 float3 dropCenter = float3(dropUV.x, dropUV.y, wDrop);
                 float3 d0 = rOrig - dropCenter;
                 float b = rDir.z;
@@ -1754,21 +1754,22 @@ float evalPrecipitationCascade(
                 if (tStar > segMin && tStar < segMax)
                 {
                     float dist3D = length((rOrig + rDir * tStar) - ptOnDrop);
-                    float physRadius = isSnow ? 0.012 : 0.0022;
-                    float optRadius = max(physRadius, tStar * pxAngularRad * (isSnow ? 1.45 : 1.05));
-                    if (dist3D < optRadius * 2.3)
+                    float physRadius = isSnow ? 0.009 : 0.00085;
+                    float optRadius = max(physRadius, tStar * pxAngularRad * (isSnow ? 1.15 : 0.65));
+                    if (dist3D < optRadius * 2.0)
                     {
-                        float radialProfile = exp(-pow(dist3D / optRadius, 2.0) * 1.65);
-                        float subPxAtten = clamp((physRadius * 4.6) / max(optRadius, 1e-4), 0.44, 1.0);
-                        float nearFade = smoothstep(0.38, 0.95, tStar);
-                        float farFade = 1.0 - smoothstep(tEnd * 0.60, tEnd, tStar);
+                        float radialProfile = exp(-pow(dist3D / optRadius, 2.0) * 2.25);
+                        float subPxAtten = clamp((physRadius * 2.4) / max(optRadius, 1e-4), 0.28, 0.85);
+                        // Out-of-focus camera aperture fade on very close drops (`< 1.8 m`) so foreground
+                        // streaks stay fine, translucent water threads instead of thick bright bars!
+                        float nearFade = smoothstep(0.65, 2.10, tStar);
+                        float farFade = 1.0 - smoothstep(tEnd * 0.55, tEnd, tStar);
                         float longitudinal = 1.0;
                         if (!isSnow)
                         {
                             float sNorm = sStar / max(halfLen, 1e-4);
-                            // Bright leading droplet bead at bottom (`sNorm ~ -0.72`), motion-blurred upper wake (`-> +1.0`)!
-                            longitudinal = smoothstep(-1.0, -0.72, sNorm)
-                                * pow(clamp(1.0 - (sNorm + 0.72) / 1.72, 0.0, 1.0), 0.70);
+                            longitudinal = smoothstep(-1.0, -0.74, sNorm)
+                                * pow(clamp(1.0 - (sNorm + 0.74) / 1.74, 0.0, 1.0), 0.95);
                         }
                         float wContrib = radialProfile * longitudinal * subPxAtten * nearFade * farFade;
                         if (wContrib > 0.004)
@@ -1840,9 +1841,9 @@ float3 evalWeatherParticles(
         isSnow ? 1.35 : 1.22, 8.0, 25.0, 10u, 0x85EBCA6Bu, nearestDropT
     );
 
-    float totalW = nearW * (isSnow ? 0.85 : 0.78)
-        + midW * (isSnow ? 0.62 : 0.56)
-        + farW * (isSnow ? 0.42 : 0.38);
+    float totalW = nearW * (isSnow ? 0.72 : 0.34)
+        + midW * (isSnow ? 0.52 : 0.28)
+        + farW * (isSnow ? 0.36 : 0.20);
     if (totalW <= 0.005 || nearestDropT >= maxDist)
     {
         return float3(0.0, 0.0, 0.0);
@@ -1885,8 +1886,8 @@ float3 evalWeatherParticles(
         }
     }
 
-    float stormBoost = (weatherMode == 4u) ? 1.45 : 1.15;
-    return (lightTint + localLampTint) * (min(totalW, 1.65) * weatherInt * stormBoost);
+    float stormBoost = (weatherMode == 4u) ? 0.95 : 0.72;
+    return (lightTint + localLampTint) * (min(totalW, 0.85) * weatherInt * stormBoost);
 }
 
 // ============================================================================
