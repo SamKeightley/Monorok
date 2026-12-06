@@ -1247,8 +1247,9 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
         {
             if (rqFast.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
             {
-                if (candChecks >= 16u)
+                if (candChecks >= 12u)
                 {
+                    rqFast.Abort();
                     break;
                 }
                 candChecks += 1u;
@@ -1289,8 +1290,9 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
     {
         if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
-            if (candChecks >= 16u)
+            if (candChecks >= 12u)
             {
+                rq.Abort();
                 break;
             }
             candChecks += 1u;
@@ -2738,26 +2740,11 @@ void csAaaaPrimaryReStirGiVolumetrics(
             giRay.Direction = giDir;
             giRay.TMin = 0.02;
             giRay.TMax = 32.0;
-            RayQuery<RAY_FLAG_NONE> rqGi;
-            rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, giRay);
-            uint giAlphaChecks = 0u;
-            while (rqGi.Proceed())
-            {
-                if (rqGi.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && giAlphaChecks < 8u)
-                {
-                    giAlphaChecks += 1u;
-                    if (evalAlphaCutoutPasses(
-                            rqGi.CandidateInstanceID(),
-                            rqGi.CandidatePrimitiveIndex(),
-                            rqGi.CandidateTriangleBarycentrics(),
-                            texW,
-                            tilePx
-                        ))
-                    {
-                        rqGi.CommitNonOpaqueTriangleHit();
-                    }
-                }
-            }
+            // Hardware `RAY_FLAG_CULL_NON_OPAQUE` lets indirect GI rays pass cleanly through empty
+            // bush/tree card borders without black `alpha=0` AO blotches or per-candidate texture stalls!
+            RayQuery<RAY_FLAG_CULL_NON_OPAQUE> rqGi;
+            rqGi.TraceRayInline(gSceneTlas, RAY_FLAG_CULL_NON_OPAQUE, 0x02u, giRay);
+            while (rqGi.Proceed()) {}
 
             float3 giSampleIrr = float3(0.0, 0.0, 0.0);
             float giAo = 1.0;
@@ -2805,26 +2792,14 @@ void csAaaaPrimaryReStirGiVolumetrics(
                         bSunRay.Direction = toSun;
                         bSunRay.TMin = 0.02;
                         bSunRay.TMax = 80.0;
-                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBSun;
-                        rqBSun.TraceRayInline(gSceneTlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, bSunRay);
-                        uint bSunChecks = 0u;
-                        while (rqBSun.Proceed())
-                        {
-                            if (rqBSun.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && bSunChecks < 6u)
-                            {
-                                bSunChecks += 1u;
-                                if (evalAlphaCutoutPasses(
-                                        rqBSun.CandidateInstanceID(),
-                                        rqBSun.CandidatePrimitiveIndex(),
-                                        rqBSun.CandidateTriangleBarycentrics(),
-                                        texW,
-                                        tilePx
-                                    ))
-                                {
-                                    rqBSun.CommitNonOpaqueTriangleHit();
-                                }
-                            }
-                        }
+                        RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBSun;
+                        rqBSun.TraceRayInline(
+                            gSceneTlas,
+                            RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                            0x02u,
+                            bSunRay
+                        );
+                        while (rqBSun.Proceed()) {}
                         if (rqBSun.CommittedStatus() == COMMITTED_NOTHING)
                         {
                             bounceDirect += bAlbedo * bnSun * sunColor * (sunScale * 0.30);
@@ -3196,26 +3171,14 @@ void csAaaaPrimaryReStirGiVolumetrics(
                     fSunRay.Direction = toSun;
                     fSunRay.TMin = 0.05;
                     fSunRay.TMax = 90.0;
-                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqFSun;
-                    rqFSun.TraceRayInline(gSceneTlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, fSunRay);
-                    uint fSunChecks = 0u;
-                    while (rqFSun.Proceed())
-                    {
-                        if (rqFSun.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && fSunChecks < 4u)
-                        {
-                            fSunChecks += 1u;
-                            if (evalAlphaCutoutPasses(
-                                    rqFSun.CandidateInstanceID(),
-                                    rqFSun.CandidatePrimitiveIndex(),
-                                    rqFSun.CandidateTriangleBarycentrics(),
-                                    texW,
-                                    tilePx
-                                ))
-                            {
-                                rqFSun.CommitNonOpaqueTriangleHit();
-                            }
-                        }
-                    }
+                    RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqFSun;
+                    rqFSun.TraceRayInline(
+                        gSceneTlas,
+                        RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                        0x02u,
+                        fSunRay
+                    );
+                    while (rqFSun.Proceed()) {}
                     sunVis = (rqFSun.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
                 }
                 float3 inScatter = sunColor * (sunVis * sunScale * sunPhase * godRayScale)
