@@ -889,7 +889,7 @@ end";
             expected.iter().map(String::as_str).collect::<Vec<_>>()
         );
         for id in HostBuiltinId::ALL {
-            assert_eq!(HostBuiltinId::from_name(id.qualified_name()), Some(*id));
+            assert_eq!(HostBuiltinId::from_name(id.qualified_name()), Some(id));
         }
     }
 
