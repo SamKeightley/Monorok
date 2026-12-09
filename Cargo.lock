@@ -86,6 +86,7 @@ dependencies = [
 name = "monorok-assets"
 version = "0.20.0"
 dependencies = [
+ "monorok-codecs",
  "monorok-core",
 ]
 
@@ -121,7 +122,6 @@ dependencies = [
 name = "monorok-codecs"
 version = "0.20.0"
 dependencies = [
- "monorok-assets",
  "monorok-core",
  "monorok-math",
 ]

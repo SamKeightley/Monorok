@@ -11,7 +11,7 @@
 //! - [`VideoStreamDecoder`] decodes frames into reusable internal `YCoCg` & `RGBA8` scratch planes
 //!   with **zero steady-state heap allocations per frame**.
 
-use monorok_assets::AssetError;
+use crate::AssetError;
 
 pub const MRKVID_MAGIC: [u8; 4] = *b"MRKV";
 pub const MRKVID_VERSION: u16 = 1;
