@@ -5,9 +5,17 @@
 //! All GPU resources are referenced through strongly typed generational handles (`HND-003`) so
 //! buffers, textures, and pipelines cannot be accidentally transposed at compile time.
 
+pub mod gpu_commands;
 pub mod heap;
 pub mod renderer_types;
 
+pub use gpu_commands::{
+    GpuDecalCmd, GpuFogVolume, GpuVfxEmitterCmd, GpuVsmCascadeDesc, GpuXrayParticleCollisionTables,
+    GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
+    GpuXrayParticleStaticTables, GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES,
+    MAX_GPU_VFX_EMITTERS, VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES, VSM_PAGE_GRID_DIM,
+    VSM_PHYSICAL_PAGE_PX,
+};
 pub use heap::{GpuHeapSubAllocator, GpuSubAllocation};
 pub use renderer_types::{
     pack_material_optical_flags, ArtStyleMode, DisplayTonemap, GpuBindSkinVertex, GpuFrameUniforms,
@@ -20,12 +28,7 @@ use std::fmt;
 
 use monorok_core::Handle;
 pub use monorok_core::{
-    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuDecalCmd,
-    GpuFogVolume, GpuFrameTimings, GpuVfxEmitterCmd, GpuVsmCascadeDesc,
-    GpuXrayParticleCollisionTables, GpuXrayParticleDispatch, GpuXrayParticlePoolClear,
-    GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS,
-    MAX_GPU_FOG_VOLUMES, MAX_GPU_VFX_EMITTERS, VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES,
-    VSM_PAGE_GRID_DIM, VSM_PHYSICAL_PAGE_PX,
+    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuFrameTimings,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

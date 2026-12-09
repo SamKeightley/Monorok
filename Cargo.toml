@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/monorok-math",
   "crates/monorok-core",
+  "crates/monorok-sim",
   "crates/monorok-2d",
   "crates/monorok-ecs",
   "crates/monorok-scene",
@@ -62,6 +63,7 @@ cast_sign_loss = "allow"
 [workspace.dependencies]
 monorok-math = { path = "crates/monorok-math" }
 monorok-core = { path = "crates/monorok-core" }
+monorok-sim = { path = "crates/monorok-sim" }
 monorok-2d = { path = "crates/monorok-2d" }
 monorok-ecs = { path = "crates/monorok-ecs" }
 monorok-scene = { path = "crates/monorok-scene" }

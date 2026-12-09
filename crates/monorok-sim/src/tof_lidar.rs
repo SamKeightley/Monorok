@@ -14,7 +14,7 @@
 
 use monorok_math::Vec3;
 
-use crate::JobPool;
+use monorok_core::JobPool;
 
 pub const VACUUM_LIGHT_SPEED_MPS: f32 = 299_792_458.0;
 

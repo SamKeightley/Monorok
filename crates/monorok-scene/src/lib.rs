@@ -47,9 +47,9 @@ pub use asset_store::{
     RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
     SurfaceInteractionStamp,
 };
-pub use monorok_core::{
-    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuDecalCmd,
-    GpuFogVolume, GpuVfxEmitterCmd, GpuVsmCascadeDesc, GpuXrayParticleCollisionTables,
+pub use monorok_core::{CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip};
+pub use monorok_rhi::{
+    GpuDecalCmd, GpuFogVolume, GpuVfxEmitterCmd, GpuVsmCascadeDesc, GpuXrayParticleCollisionTables,
     GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
     GpuXrayParticleStaticTables, GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES,
     MAX_GPU_VFX_EMITTERS, VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES, VSM_PAGE_GRID_DIM,

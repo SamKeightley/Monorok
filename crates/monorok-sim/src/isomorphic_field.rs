@@ -11,7 +11,7 @@
 //!   64-bit GPU shader extensions** while matching `shaders/isomorphic_q16_field.slang` down to the
 //!   least-significant bit across every GPU vendor and CPU thread count!
 
-use crate::{Fnv64Hasher, JobPool};
+use monorok_core::{Fnv64Hasher, JobPool};
 
 pub const Q16_ONE: i32 = 65_536;
 
