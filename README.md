@@ -75,12 +75,12 @@ Built-in `.slang` shaders resolve automatically from the Cargo checkout via `mon
 
 Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI material constants enables **65 built-in primitives** across seven domains (documented interactively on the [Official Website](https://octokeights.github.io/Monorok/#/primitives), paired with [15 Flagship Game & Psychology Specifications](docs/FLAGSHIP_GAMES_AND_DESIGN_PSYCHOLOGY.md), and accompanied by **65 standalone walkable examples** in [`OctoKeights/monorok-primitive-examples`](https://github.com/OctoKeights/monorok-primitive-examples)):
 
-1. **Causal Time, Relativity, Debugging & Balance Proofs (`10`)**: `MultiverseEngine`, `< 512 KiB` `HolographicFlightRecorder`, `TemporalHotReloadSession`, `InverseTimelineSolver`, `CounterfactualMinimizer` (`ddmin`), `InvariantSwarmProver`, `TransactionalTickSandbox`, `CausalLightconeRelativity` (retarded lightcones & Doppler), `SymplecticContractSynthesizer` (multi-archetype sequence-break prover), and `KolmogorovProceduralSeedOracle` (guaranteed-solvable procedural seed oracle).
+1. **Causal Time, Relativity, Debugging & Balance Proofs (`10`)**: `MultiverseEngine`, `< 512 KiB` `HolographicFlightRecorder`, `TemporalHotReloadSession`, `InverseTimelineSolver`, `CounterfactualMinimizer` (`ddmin`), `InvariantSwarmProver`, `TransactionalTickSandbox`, `CausalLightconeRelativity` (retarded lightcones & Doppler), `SymplecticContractSynthesizer` (multi-archetype sequence-break prover), and `FeistelStarField` (guaranteed-solvable procedural seed oracle).
 2. **SI Matter, Electromagnetism, Phase Change & Morphogenesis (`15`)**: `PhysicalSubstance`, `EntropySharcGrid`, `PhaseChangeContinuum` (Stefan ice/liquid/steam transitions), `GalvanicCorrosionCell` (seawater rust & sacrificial Zn anodes), `TriboelectricChargeField` (ash static & Paschen arcs), `StructuralEquilibriumGraph`, `ChronoSurfaceHistory`, `SparseBrickCsgVolume`, `KirchhoffGridSolver`, `GeomorphicErosionField` (live storm gullies & talus), `PhototropicBiomeField` (`SHARC` flora & Rothermel wildfire), `LorentzEddyBrakeField` (non-contact eddy braking & Joule heat), `PiezoMechanoElectricCoupler` (impact voltage harvesting & acoustic traps), `GranularJammingVault` (vacuum-jammed morphing cover), and `TuringMorphogenesisShader` (Gray-Scott reaction-diffusion growth).
 3. **Wave Transport, Refraction, `SIM(3)` Portals & Stress-Optics (`7`)**: Single-`TLAS` `wave_field_probes.slang`, `DiegeticSpectrumField`, `ConfocalNlosScanner`, `CausalWaveBus`, `MetricPortalManifold` (conformal scale-shifting portals), `PhotoelasticStressOptics` (Michel-Lévy stress fringes & Kaiser/Voight creaks), and `MirageRefractiveGradient` (Edlén Eikonal heat mirages & stealth distortion).
 4. **Aeroacoustics, Cavitation, Phononic Crystals & Biosonar (`5`)**: `AeroAcousticSynth`, `LithicWaveNetwork`, `ChronoAcousticEchoTomography` (impedance-classified echolocation), `BernoulliCavitationWake` (Rayleigh-Plesset hydrofoil cavitation & sonar wake), and `PhononicBandgapMetamaterial` (Bragg acoustic stop-band stealth cloaks).
 5. **Embodied AI, Retinal Vision, Theory-of-Mind & Camouflage (`12`)**: `EpistemicBeliefWorld`, `PerceptualSalienceCortex`, `ChemosensoryPlumeField`, `PredictiveMotorCortex`, `PerceptualLodScheduler`, `AdversarialSceneCompiler`, `ForensicCausalGraph` (Newton-cooling crime reconstruction), `MemeticGossipNetwork` (Faraday-gated rumor & spoofed radios), `ScotopicPhotopigmentRetina` (rhodopsin dark adaptation & 655 nm tactical red light), `PavlovianThreatConditioner` (Rescorla-Wagner conditioned AI phobias & feints), `TheoryOfMindDeceptionPlanner` (2nd-order recursive belief & decoy ambushes), and `ErgodicInformationCamouflage` (KL-divergence information-theoretic camouflage).
-6. **Subgraph Rollback, Lockstep & Save Algebra (`4`)**: `CausalIslandRollbackSession`, `IsomorphicComputeField`, `PrecognitiveStreamer`, and `HomomorphicSaveJournal`.
+6. **Subgraph Rollback, Lockstep & Save Algebra (`4`)**: `CausalIslandRollbackSession`, `IsomorphicComputeField`, `SpeculativeSectorStreamer`, and `LandmarkSaveJournal`.
 7. **Spaceflight, Astrodynamics & Vacuum Physics (`12`)**: `SymplecticOrbitalPropagator` (Yoshida 4th-order N-body, J2, Lambert & Lagrange points), `NestedInertialFrameBridge` (jitter-free `f64`/`f32` EVA-to-spin-ring Coriolis frames), `RcsControlAllocationMatrix` (6-DOF thruster allocation under damage & CoM shift), `ChokedBlowdownHullBreach` (isentropic hull decompression, thrust & vacuum audio cutoff), `StefanBoltzmannRadiatorLoop` ($T^4$ radiator wings & thermal combat budget), `CryoBolometricSpaceStealth` (`LH2` directional cold-baffle IRST stealth), `SuttonGravesAerocaptureSheath` (hypersonic reentry ablation & plasma RF blackout), `WhippleHypervelocitySpall` (Cour-Palais Whipple shields vs monolithic armor), `MagnetosphericRadiationBelt` (Van Allen / Jovian storm-shelter SEU avionics hazards), `ElectrodynamicTetherGravityGrad` (propellantless $\mathbf{I}\times\mathbf{B}$ tether & tidal torque), `PhotonSailRadiationPressure` (solar/laser sails & Poynting-Robertson drag), and `RelativisticDeepSpaceComms` (light-time delayed laser/RF telemetry & Doppler shift).
 
 ### Standalone Showcase & Primitive Example Repositories
@@ -104,7 +104,7 @@ Monorok/
 ├── DESIGN.md                   # Architecture rationale, principles & decision log (v17.0)
 ├── api/                        # engine.schema.toml + generated .d.luau, .cs & .wit bindings
 ├── docs/                       # Generated SCRIPT_API.md + Bevy/Unreal/Unity/Godot migration guides
-├── shaders/                    # Modular Slang shaders (AAAA RT/GI/SVGF, Modern Vis64, DXR, VFX, Q16)
+├── shaders/                    # Modular Slang shaders (renderer RT/GI/SVGF, Modern Vis64, DXR, VFX, Q16)
 ├── examples/                   # 14 paired 2D (examples/2d/) & 3D (examples/3d/) runnable demos
 ├── src/                        # Official GitHub Pages website, interactive labs & developer manual
 ├── crates/
@@ -116,7 +116,7 @@ Monorok/
 │   ├── monorok-2d/             # Canvas2D, CameraCanvas2D, SpriteBatcher, TilemapLayer & MSDF
 │   ├── monorok-codecs/         # Clean-room PNG/JPEG/HDR/WAV/Ogg/GLB, BC1/BC6H/BC7 & ProceduralImage
 │   ├── monorok-ecs/            # Bitmask SparseSet ECS, Hierarchy, Resources/Events & EpistemicBeliefWorld
-│   ├── monorok-scene/          # SceneEnvironment, EngineAssetStore, PrecognitiveStreamer & HomomorphicSave
+│   ├── monorok-scene/          # SceneEnvironment, EngineAssetStore, SpeculativeSectorStreamer & LandmarkSave
 │   ├── monorok-input/          # KeyCode/Mouse/XInput, ActionMap contexts, InputBuffer & CoyoteTimer
 │   ├── monorok-physics/        # 6-DOF PhysicsWorld, BVH, Vehicles, Ragdoll, MotorCortex & CollapseGraph
 │   ├── monorok-ai/             # NavMesh + SSFA, ORCA crowd, BT/Utility AI & PerceptualSalienceCortex
@@ -126,16 +126,16 @@ Monorok/
 │   ├── monorok-anim/           # AnimStateMachine, BlendSpaces, Foot/Mantle IK & MotionMatching
 │   ├── monorok-ui/             # Retained Flexbox UiTree, AccessKit semantics, BiDi & GPU UI batcher
 │   ├── monorok-script/         # Register-bytecode LuauVm, CSharpNativeApiTable, Timers & TCP DAP
-│   ├── monorok-rhi/            # Backend-agnostic GPU handles, AAAA uniform PODs, Heap & Breadcrumbs
+│   ├── monorok-rhi/            # Backend-agnostic GPU handles, renderer uniform PODs, Heap & Breadcrumbs
 │   ├── monorok-render/         # FrameGraph, PersistentGpuCache, Terrain, Foliage, VSM, Fog & SparseCSG
 │   ├── monorok-rhi-dx12/       # Audited DirectX 12 Ultimate HAL (DXGI/D3D12 + DXIL + DXR 1.1)
-│   ├── monorok-rhi-vk/         # Audited Vulkan 1.3 HAL (VulkanAaaaPipeline & VulkanModernRasterPipeline)
+│   ├── monorok-rhi-vk/         # Audited Vulkan 1.3 HAL (VulkanRenderer & VulkanModernRasterPipeline)
 │   ├── monorok-rhi-metal/      # Audited Apple Metal 3 HAL (dynamic Metal.framework & libobjc)
 │   ├── monorok-platform/       # Audited Win32 HWND, DPI, raw HID, XInput, WASAPI & mmap IO
 │   ├── monorok-replay/         # Deterministic ReplayLog, .mrkflight recorder & CounterfactualMinimizer
 │   └── monorok-net/            # GGPO RollbackSession, CausalIslandRollbackSession & MRKN UDP codec
 └── games/
-    └── game-bastion/           # Reference vertical slice & interactive AAAA Renderer Showcase
+    └── game-bastion/           # Reference vertical slice & interactive renderer Renderer Showcase
 ```
 
 ---
@@ -160,7 +160,7 @@ cargo run --release -p monorok-cli -- editor
 cargo run --release -p monorok-examples --example monorok_ui_game_editor
 cargo run --release -p monorok-cli -- studio games/game-bastion/scenes/citadel.mrks
 
-# Launch the interactive AAAA Renderer Showcase or reference vertical slice
+# Launch the interactive renderer Renderer Showcase or reference vertical slice
 cargo run --release -p game-bastion -- --showcase
 cargo run --release -p game-bastion
 ```

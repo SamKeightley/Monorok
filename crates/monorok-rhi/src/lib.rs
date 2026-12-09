@@ -5,15 +5,15 @@
 //! All GPU resources are referenced through strongly typed generational handles (`HND-003`) so
 //! buffers, textures, and pipelines cannot be accidentally transposed at compile time.
 
-pub mod aaaa_types;
 pub mod heap;
+pub mod renderer_types;
 
-pub use aaaa_types::{
-    pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex,
-    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, Visibility64Sample, WeatherMode,
-};
 pub use heap::{GpuHeapSubAllocator, GpuSubAllocation};
+pub use renderer_types::{
+    pack_material_optical_flags, ArtStyleMode, DisplayTonemap, GpuBindSkinVertex, GpuFrameUniforms,
+    GpuMaterial, GpuPhysicsSurfaceStamp, GpuPunctualLight, GpuRtMeshAsset, GpuRtMeshInstance,
+    Visibility64Sample, WeatherMode,
+};
 
 use std::error::Error;
 use std::fmt;

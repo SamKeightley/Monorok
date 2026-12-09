@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
-//! `monorok-core`: Zero-dependency deterministic primitives, typed generational handles,
-//! per-frame linear & pool allocators, right-handed Y-up 3D math (`Vec2`, `Vec3`, `Vec4`,
-//! `Quat`, `Mat4` with reverse-Z infinite projection), structured logging, and 64-bit FNV-1a
-//! state hashing.
+//! `monorok-core`: Deterministic primitives, typed generational handles, per-frame allocators,
+//! the job pool, structured logging, and 64-bit FNV-1a state hashing.
+//!
+//! Vectors, quaternions, and matrices live in `monorok-math` and are re-exported here.
+//! The domain simulators in this crate (aerocapture, cavitation, orbital propagation, and
+//! the rest) are gameplay models, not the foundation types.
 //!
 //! # Coordinate Convention (`MATH-002`, `REN-005`)
 //! Monorok uses a **right-handed, +Y up, -Z forward** world and view coordinate system in
@@ -16,13 +18,13 @@ pub mod chemosensory_plume;
 pub mod detonation_blast;
 pub mod electrodynamic_tether;
 pub mod entropy_continuum;
+pub mod feistel_star_field;
 pub mod galvanic_corrosion;
 pub mod granular_jamming;
 pub mod hull_blowdown;
 pub mod isomorphic_field;
 pub mod jobs;
 pub mod kirchhoff_grid;
-pub mod kolmogorov_oracle;
 pub mod lightcone_relativity;
 pub mod lorentz_eddy;
 pub mod mirage_refraction;
@@ -62,6 +64,7 @@ pub use entropy_continuum::{
     CoupledSubstanceState, EntropySharcGrid, GpuEntropySharcCell, QuenchInteractionResult,
     SubstanceThermoProfile, AMBIENT_KELVIN, DRAPER_GLOW_KELVIN, ENTROPY_SHARC_CELL_COUNT,
 };
+pub use feistel_star_field::{FeistelStarField, OracleStarSystemState, StellarClass};
 pub use galvanic_corrosion::{
     ElectrodeMetal, GalvanicCorrosionCell, GalvanicStepReport, FARADAY_CONSTANT_C_MOL,
     WATER_ELECTROLYSIS_THRESHOLD_V,
@@ -76,7 +79,6 @@ pub use kirchhoff_grid::{
     CapacitorBank, DcSourceBranch, ExposedTerminalPair, KirchhoffGridSolver, KirchhoffStepReport,
     ResistiveBranch, ThermalMagneticBreaker,
 };
-pub use kolmogorov_oracle::{KolmogorovProceduralSeedOracle, OracleStarSystemState, StellarClass};
 pub use lightcone_relativity::{CausalLightconeRelativity, RetardedObservation, WorldlineEvent};
 pub use lorentz_eddy::{LorentzEddyBrakeField, LorentzInteractionReport, MagneticConductorProps};
 pub use mirage_refraction::{MirageRefractiveGradient, RefractedRayResult};
@@ -238,7 +240,7 @@ impl DisplayTonemap {
 }
 
 /// Dynamic procedural GPU weather & atmospheric preset packed into bits `6..=15` of
-/// `GpuAaaaFrameUniforms::counts_and_flags[3]` (`REN-M08`).
+/// `GpuFrameUniforms::counts_and_flags[3]` (`REN-M08`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WeatherMode {
     #[default]

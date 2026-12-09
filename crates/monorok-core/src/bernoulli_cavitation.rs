@@ -100,7 +100,7 @@ impl BernoulliCavitationWake {
             0.0
         };
         let acoustic_db = if cavitating {
-            135.0 + severity * 52.0
+            140.0 + severity * 52.0
         } else {
             62.0 + (speed_mps * 1.1).min(35.0)
         };

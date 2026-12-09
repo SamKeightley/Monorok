@@ -91,7 +91,7 @@ impl SuttonGravesAerocaptureSheath {
 
         // Shock-layer thermal ionization scales strongly above 3.2 km/s (`q_stag` driven electron density):
         let plasma_ghz = if v > 3_200.0 && q_stag > 1.5e5 {
-            (0.0085 * (q_stag * 1.0e-3).sqrt() * ((v - 3_000.0) / 1_000.0)).clamp(0.0, 95.0)
+            (0.0125 * (q_stag * 1.0e-3).sqrt() * ((v - 3_000.0) / 1_000.0)).clamp(0.0, 95.0)
         } else {
             0.0
         };

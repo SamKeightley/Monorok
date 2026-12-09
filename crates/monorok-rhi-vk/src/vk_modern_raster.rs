@@ -12,13 +12,10 @@ use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex, GpuDecalCmd,
-    GpuFogVolume, GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuVfxEmitterCmd, RhiError,
+    GpuBindSkinVertex, GpuDecalCmd, GpuFogVolume, GpuFrameTimings, GpuFrameUniforms, GpuMaterial,
+    GpuPhysicsSurfaceStamp, GpuPunctualLight, GpuVfxEmitterCmd, RhiError,
 };
 
-use crate::vk_aaaa::{
-    resolve_slot_gpu_timings, AaaaFrameDesc, FRAMES_IN_FLIGHT, PASS_TIMESTAMP_COUNT,
-};
 use crate::vk_common::{
     compile_cached_pso, update_mipmapped_rgba8_atlas_tile, upload_mipmapped_rgba8_sampled_atlas,
     upload_rgba8_sampled_atlas, upload_sparse_tiled_rgba8_atlas, CachedComputePso,
@@ -53,6 +50,9 @@ use crate::vk_hal::imp::{
     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_QUERY_TYPE_TIMESTAMP, VK_SHADER_STAGE_COMPUTE_BIT,
     VK_SUCCESS,
 };
+use crate::vk_renderer::{
+    resolve_slot_gpu_timings, RendererFrameDesc, FRAMES_IN_FLIGHT, PASS_TIMESTAMP_COUNT,
+};
 use crate::vk_rt::{
     inverse_transpose_3x3_rows, VkBufferImageCopy, VkImageSubresourceLayers, VkOffset3D,
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -85,7 +85,7 @@ fn modern_tile_bins_byte_size(width: u32, height: u32) -> u64 {
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct ModernGpuUniforms {
-    frame: GpuAaaaFrameUniforms,
+    frame: GpuFrameUniforms,
     prev_cam_eye_fov: [f32; 4],
     prev_cam_fwd_aspect: [f32; 4],
     prev_cam_right_pad: [f32; 4],
@@ -302,7 +302,7 @@ pub struct ModernRasterInitDesc<'a> {
     pub height: u32,
     pub meshes: &'a [GpuRtMeshAsset],
     pub deformable_flags: &'a [bool],
-    pub materials: &'a [GpuAaaaMaterial],
+    pub materials: &'a [GpuMaterial],
     pub pbr_atlas_w: u32,
     pub pbr_atlas_h: u32,
     pub pbr_atlas_tile_px: u32,
@@ -604,9 +604,9 @@ impl VulkanModernRasterPipeline {
 
         let mats_bytes = as_pod_bytes(desc.materials);
         let mats_cap = if interactive_slack {
-            mats_bytes.len().max(size_of::<GpuAaaaMaterial>() * 4_096)
+            mats_bytes.len().max(size_of::<GpuMaterial>() * 4_096)
         } else {
-            mats_bytes.len().max(size_of::<GpuAaaaMaterial>() * 256)
+            mats_bytes.len().max(size_of::<GpuMaterial>() * 256)
         };
         let mats_upload =
             create_persistent_upload(&guard, mats_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?;
@@ -975,7 +975,7 @@ impl VulkanModernRasterPipeline {
                 )?,
                 lights_upload: create_persistent_upload(
                     &guard,
-                    MAX_MODERN_LIGHTS * size_of::<GpuAaaaPunctualLight>(),
+                    MAX_MODERN_LIGHTS * size_of::<GpuPunctualLight>(),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 )?,
                 stamps_upload: create_persistent_upload(
@@ -1631,11 +1631,11 @@ impl VulkanModernRasterPipeline {
 
     #[must_use]
     pub const fn material_capacity(&self) -> usize {
-        self.mats_upload.cap_bytes / size_of::<GpuAaaaMaterial>()
+        self.mats_upload.cap_bytes / size_of::<GpuMaterial>()
     }
 
     /// Updates materials in-place without rebuilding meshes, atlases, or PSOs.
-    pub fn update_materials(&mut self, materials: &[GpuAaaaMaterial]) {
+    pub fn update_materials(&mut self, materials: &[GpuMaterial]) {
         self.mats_upload.write_bytes(as_pod_bytes(materials));
     }
 
@@ -2000,17 +2000,17 @@ impl VulkanModernRasterPipeline {
 
     fn vfx_attachments(&self) -> VfxPipelineAttachments {
         VfxPipelineAttachments {
-            is_aaaa: false,
+            is_primary_renderer: false,
             out_width: self.width,
             out_height: self.height,
             modern_depth_buf: self.depth_buf,
             modern_depth_size: self.depth_size,
             modern_hiz_buf: self.hiz_buf,
             modern_hiz_size: self.hiz_size,
-            aaaa_gbuffer_buf: 0,
-            aaaa_gbuffer_size: 0,
-            aaaa_sharc_buf: 0,
-            aaaa_sharc_size: 0,
+            primary_gbuffer_buf: 0,
+            primary_gbuffer_size: 0,
+            primary_sharc_buf: 0,
+            primary_sharc_size: 0,
             final_rgba_buf: self.final_rgba_buf,
             final_rgba_size: self.final_rgba_size,
         }
@@ -2596,7 +2596,10 @@ impl VulkanModernRasterPipeline {
     /// # Errors
     /// Returns [`RhiError`] on device loss or command submission failure.
     #[allow(clippy::too_many_lines)]
-    pub fn render_frame(&mut self, frame: &AaaaFrameDesc<'_>) -> Result<Option<Vec<u8>>, RhiError> {
+    pub fn render_frame(
+        &mut self,
+        frame: &RendererFrameDesc<'_>,
+    ) -> Result<Option<Vec<u8>>, RhiError> {
         let slot_idx = (self.frames_rendered as usize) % FRAMES_IN_FLIGHT;
         let mut guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
 
@@ -2792,7 +2795,7 @@ impl VulkanModernRasterPipeline {
         let prev_hiz_coherent = self.prev_hiz_ready
             && !scale_changed
             && (self.two_phase_psos.is_some() || (!any_dynamic_moved && cam_same_eye))
-            && (frame_uni.counts_and_flags[3] & GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET) == 0;
+            && (frame_uni.counts_and_flags[3] & GpuFrameUniforms::FLAG_CAMERA_CUT_RESET) == 0;
         let packed_inst_and_hiz = (self.gpu_instances_scratch.len() as u32 & 0x7FFF_FFFF)
             | if prev_hiz_coherent { 0x8000_0000 } else { 0 };
         let modern_uni = ModernGpuUniforms {

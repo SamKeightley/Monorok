@@ -1,4 +1,4 @@
-//! Complete Monorok v6.0 Hardened Zero-Allocation AAAA Vulkan 1.3 GPU Pipeline (`VulkanAaaaPipeline`):
+//! Complete Monorok v6.0 Hardened Zero-Allocation renderer Vulkan 1.3 GPU Pipeline (`VulkanRenderer`):
 //! - **Zero-Alloc `FRAMES_IN_FLIGHT = 2` Ring**: Dedicated per-slot `VkCommandPool`, `VkCommandBuffer`,
 //!   `VkDescriptorSet`s, reusable `TLAS` + `BLAS` scratch, and persistently mapped upload buffers
 //!   (`0` `vkAllocateMemory`/`vkCreateBuffer`/`vkCreateDescriptorPool`/`vkDeviceWaitIdle` calls per frame!).
@@ -15,9 +15,8 @@ use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
-    CompressedTextureAsset, GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight,
-    GpuBindSkinVertex, GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuVfxEmitterCmd,
-    GpuXrayParticleDispatch, RhiError,
+    CompressedTextureAsset, GpuBindSkinVertex, GpuFrameTimings, GpuFrameUniforms, GpuMaterial,
+    GpuPhysicsSurfaceStamp, GpuPunctualLight, GpuVfxEmitterCmd, GpuXrayParticleDispatch, RhiError,
 };
 
 use crate::vk_common::{
@@ -207,7 +206,7 @@ unsafe fn emit_batched_blas_refits(
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
-struct AaaaPackedVertex {
+struct RendererVertex {
     position: [f32; 3],
     u: f32,
     normal: [f32; 3],
@@ -215,11 +214,11 @@ struct AaaaPackedVertex {
     prev_position: [f32; 3],
     packed_color: u32,
 }
-const _: () = assert!(size_of::<AaaaPackedVertex>() == 48);
+const _: () = assert!(size_of::<RendererVertex>() == 48);
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
-struct AaaaInstanceMeta {
+struct RendererInstance {
     normal_row0: [f32; 4],
     normal_row1: [f32; 4],
     normal_row2: [f32; 4],
@@ -231,7 +230,7 @@ struct AaaaInstanceMeta {
     selection_id: u32,
     pad0: u32,
 }
-const _: () = assert!(size_of::<AaaaInstanceMeta>() == 112);
+const _: () = assert!(size_of::<RendererInstance>() == 112);
 
 pub const FRAMES_IN_FLIGHT: usize = 2;
 pub(crate) const PASS_TIMESTAMP_COUNT: u32 = 5;
@@ -384,9 +383,9 @@ struct XrayGpuParticleSimState {
     render_data_size: u64,
 }
 
-/// Creation parameters for [`VulkanAaaaPipeline`].
+/// Creation parameters for [`VulkanRenderer`].
 #[derive(Clone, Copy, Debug)]
-pub struct AaaaPipelineInitDesc<'a> {
+pub struct RendererInitDesc<'a> {
     pub photon_spirv: &'a [u8],
     pub photon_entry: &'a str,
     pub rt_spirv: &'a [u8],
@@ -408,7 +407,7 @@ pub struct AaaaPipelineInitDesc<'a> {
     pub meshes: &'a [GpuRtMeshAsset],
     pub deformable_flags: &'a [bool],
     pub opaque_flags: &'a [bool],
-    pub materials: &'a [GpuAaaaMaterial],
+    pub materials: &'a [GpuMaterial],
     pub pbr_atlas_w: u32,
     pub pbr_atlas_h: u32,
     pub pbr_atlas_tile_px: u32,
@@ -420,7 +419,7 @@ pub struct AaaaPipelineInitDesc<'a> {
 
 /// Dynamic `RGBA8` HUD / Split-Screen overlay composited directly on GPU in Pass 3.
 #[derive(Clone, Copy, Debug)]
-pub struct AaaaOverlayDesc<'a> {
+pub struct RendererOverlayDesc<'a> {
     pub width: u32,
     pub height: u32,
     /// Target viewport rectangle `[x, y, width, height]` in swapchain/render pixels.
@@ -432,16 +431,16 @@ pub struct AaaaOverlayDesc<'a> {
 
 /// Per-frame render + physics stamps + UI/sprite composite + zero-copy presentation inputs.
 #[derive(Clone, Copy, Debug)]
-pub struct AaaaFrameDesc<'a> {
-    pub uniforms: &'a GpuAaaaFrameUniforms,
+pub struct RendererFrameDesc<'a> {
+    pub uniforms: &'a GpuFrameUniforms,
     pub instances: &'a [GpuRtMeshInstance],
-    pub lights: &'a [GpuAaaaPunctualLight],
+    pub lights: &'a [GpuPunctualLight],
     pub surface_stamps: &'a [GpuPhysicsSurfaceStamp],
     pub ui_quad_count: u32,
     pub ui_quads_bytes: &'a [u8],
     pub ui_glyph_count: u32,
     pub ui_glyphs_bytes: &'a [u8],
-    pub overlay_rgba: Option<AaaaOverlayDesc<'a>>,
+    pub overlay_rgba: Option<RendererOverlayDesc<'a>>,
     pub present_to_swapchain: bool,
     pub readback_rgba: bool,
 }
@@ -500,7 +499,7 @@ struct QueuedTileUpdate {
     rgba8: Vec<u8>,
 }
 
-struct QueuedAaaaMeshStream {
+struct QueuedMeshStream {
     stage_buf: VkBuffer,
     stage_mem: VkDeviceMemory,
     vtx_copy: VkBufferCopy,
@@ -552,9 +551,9 @@ struct FrameInFlightSlot {
     in_flight_timeline: u64,
 }
 
-/// Complete hardened GPU-resident AAAA ray-tracing, photon caustics, `ReSTIR GI`, cascaded `SHARC`,
+/// Complete hardened GPU-resident renderer ray-tracing, photon caustics, `ReSTIR GI`, cascaded `SHARC`,
 /// `ReBLUR`, tiled UI/Sprite/MSDF, and zero-copy swapchain presentation pipeline (`GPU-001`..`GPU-011`).
-pub struct VulkanAaaaPipeline {
+pub struct VulkanRenderer {
     hw: Arc<Mutex<VulkanHardwareRuntime>>,
     width: u32,
     height: u32,
@@ -612,12 +611,12 @@ pub struct VulkanAaaaPipeline {
     skin_bind_cursor: u32,
     mesh_skin_ranges: BTreeMap<usize, (u32, u32)>,
     queued_gpu_skin_jobs: Vec<QueuedGpuSkinJob>,
-    queued_mesh_streams: Vec<QueuedAaaaMeshStream>,
+    queued_mesh_streams: Vec<QueuedMeshStream>,
     pending_deform_pos_bytes: Vec<u8>,
     pending_deform_ssbo_bytes: Vec<u8>,
     pending_blas_refits: Vec<usize>,
     vk_instances_scratch: Vec<VkAsInstanceKHR>,
-    instance_metas_scratch: Vec<AaaaInstanceMeta>,
+    instance_metas_scratch: Vec<RendererInstance>,
     total_packed_verts: u32,
     total_packed_tris: u32,
     verts_buf: VkBuffer,
@@ -698,9 +697,9 @@ pub struct VulkanAaaaPipeline {
     last_gpu_timings: GpuFrameTimings,
 }
 
-impl std::fmt::Debug for VulkanAaaaPipeline {
+impl std::fmt::Debug for VulkanRenderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VulkanAaaaPipeline")
+        f.debug_struct("VulkanRenderer")
             .field("width", &self.width)
             .field("height", &self.height)
             .field("atlas_tile_px", &self.atlas_tile_px)
@@ -714,7 +713,7 @@ impl std::fmt::Debug for VulkanAaaaPipeline {
     }
 }
 
-fn is_caustic_material(m: &GpuAaaaMaterial) -> bool {
+fn is_caustic_material(m: &GpuMaterial) -> bool {
     (m.base_color[3] < 0.98 && m.rough_uv_cutoff_coat[2] <= 0.0)
         || (m.emissive_metallic[3] > 0.78 && m.rough_uv_cutoff_coat[0] < 0.22)
 }
@@ -804,11 +803,11 @@ fn create_present_blit_image(
     Ok((img, mem))
 }
 
-impl VulkanAaaaPipeline {
+impl VulkanRenderer {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn create(
         hw: Arc<Mutex<VulkanHardwareRuntime>>,
-        desc: &AaaaPipelineInitDesc<'_>,
+        desc: &RendererInitDesc<'_>,
     ) -> Result<Self, RhiError> {
         let pixel_count = desc.width.saturating_mul(desc.height);
         if pixel_count == 0 || desc.meshes.is_empty() || desc.materials.is_empty() {
@@ -818,7 +817,7 @@ impl VulkanAaaaPipeline {
         let guard = hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         let rt = guard.load_rt_fns().ok_or(RhiError::BackendInitFailed)?;
 
-        let mut packed_vertices: Vec<AaaaPackedVertex> = Vec::new();
+        let mut packed_vertices: Vec<RendererVertex> = Vec::new();
         let mut packed_triangles: Vec<[u32; 4]> = Vec::new();
         let mut blas_entries = Vec::with_capacity(desc.meshes.len());
         let mut blas_opaque_flags = Vec::with_capacity(desc.meshes.len());
@@ -834,7 +833,7 @@ impl VulkanAaaaPipeline {
             for (vi, &pos) in mesh.positions.iter().enumerate() {
                 let nrm = mesh.normals.get(vi).copied().unwrap_or([0.0, 1.0, 0.0]);
                 let uv = mesh.uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
-                packed_vertices.push(AaaaPackedVertex {
+                packed_vertices.push(RendererVertex {
                     position: pos,
                     u: uv[0],
                     normal: nrm,
@@ -859,7 +858,7 @@ impl VulkanAaaaPipeline {
             if deformable {
                 blas_deform_offsets.push((deform_pos_total_bytes, deform_ssbo_total_bytes));
                 deform_pos_total_bytes += mesh.positions.len() * 12;
-                deform_ssbo_total_bytes += mesh.positions.len() * size_of::<AaaaPackedVertex>();
+                deform_ssbo_total_bytes += mesh.positions.len() * size_of::<RendererVertex>();
                 max_deform_scratch = max_deform_scratch.max(entry.update_scratch_size);
                 sum_deform_scratch += (entry.update_scratch_size.max(256) + 255) & !255;
             } else {
@@ -940,9 +939,9 @@ impl VulkanAaaaPipeline {
         )?;
         // Persistently mapped materials buffer (`update_materials` is a single `memcpy`!).
         let mats_cap = if interactive_slack {
-            mats_bytes.len().max(4_096 * size_of::<GpuAaaaMaterial>())
+            mats_bytes.len().max(4_096 * size_of::<GpuMaterial>())
         } else {
-            mats_bytes.len().max(1_024 * size_of::<GpuAaaaMaterial>())
+            mats_bytes.len().max(1_024 * size_of::<GpuMaterial>())
         };
         let mats_upload =
             alloc_persistent_upload(&guard, mats_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, None)?;
@@ -1418,19 +1417,19 @@ impl VulkanAaaaPipeline {
             )?;
             let meta_upload = alloc_persistent_upload(
                 &guard,
-                MAX_RING_INSTANCES * size_of::<AaaaInstanceMeta>(),
+                MAX_RING_INSTANCES * size_of::<RendererInstance>(),
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 None,
             )?;
             let uni_upload = alloc_persistent_upload(
                 &guard,
-                size_of::<GpuAaaaFrameUniforms>(),
+                size_of::<GpuFrameUniforms>(),
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 None,
             )?;
             let lights_upload = alloc_persistent_upload(
                 &guard,
-                MAX_RING_LIGHTS * size_of::<GpuAaaaPunctualLight>(),
+                MAX_RING_LIGHTS * size_of::<GpuPunctualLight>(),
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 None,
             )?;
@@ -2446,17 +2445,17 @@ impl VulkanAaaaPipeline {
 
     fn vfx_attachments(&self) -> VfxPipelineAttachments {
         VfxPipelineAttachments {
-            is_aaaa: true,
+            is_primary_renderer: true,
             out_width: self.width,
             out_height: self.height,
             modern_depth_buf: 0,
             modern_depth_size: 0,
             modern_hiz_buf: 0,
             modern_hiz_size: 0,
-            aaaa_gbuffer_buf: self.gbuffer_buf,
-            aaaa_gbuffer_size: self.gbuffer_size,
-            aaaa_sharc_buf: self.radiance_cache_buf,
-            aaaa_sharc_size: self.radiance_cache_size,
+            primary_gbuffer_buf: self.gbuffer_buf,
+            primary_gbuffer_size: self.gbuffer_size,
+            primary_sharc_buf: self.radiance_cache_buf,
+            primary_sharc_size: self.radiance_cache_size,
             final_rgba_buf: self.final_rgba_buf,
             final_rgba_size: self.final_rgba_size,
         }
@@ -2551,7 +2550,7 @@ impl VulkanAaaaPipeline {
         let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
         let (stage_b, stage_m) =
             guard.create_host_buffer(48, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
-        // SAFETY: Copies 48 bytes (`1` `GpuAaaaGbufferSample` pixel) from `gbuffer_buf` to `stage_b`.
+        // SAFETY: Copies 48 bytes (`1` `GpuGbufferSample` pixel) from `gbuffer_buf` to `stage_b`.
         let raw_floats = unsafe {
             let _ = (guard.dev_fns.device_wait_idle)(guard.device);
             let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
@@ -3301,7 +3300,7 @@ impl VulkanAaaaPipeline {
         if meshes.is_empty() {
             return Ok(());
         }
-        let mut new_verts: Vec<AaaaPackedVertex> = Vec::new();
+        let mut new_verts: Vec<RendererVertex> = Vec::new();
         let mut new_tris: Vec<[u32; 4]> = Vec::new();
         let base_vtx = self.total_packed_verts;
         let base_tri = self.total_packed_tris;
@@ -3316,7 +3315,7 @@ impl VulkanAaaaPipeline {
             for (vi, &pos) in mesh.positions.iter().enumerate() {
                 let nrm = mesh.normals.get(vi).copied().unwrap_or([0.0, 1.0, 0.0]);
                 let uv = mesh.uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
-                new_verts.push(AaaaPackedVertex {
+                new_verts.push(RendererVertex {
                     position: pos,
                     u: uv[0],
                     normal: nrm,
@@ -3335,11 +3334,11 @@ impl VulkanAaaaPipeline {
             }
             if deformable_flags.get(mi).copied().unwrap_or(false) {
                 extra_deform_pos += mesh.positions.len() * 12;
-                extra_deform_ssbo += mesh.positions.len() * size_of::<AaaaPackedVertex>();
+                extra_deform_ssbo += mesh.positions.len() * size_of::<RendererVertex>();
             }
         }
 
-        let vtx_dst_off = u64::from(base_vtx) * (size_of::<AaaaPackedVertex>() as u64);
+        let vtx_dst_off = u64::from(base_vtx) * (size_of::<RendererVertex>() as u64);
         let vtx_byte_len = std::mem::size_of_val(new_verts.as_slice()) as u64;
         let tri_dst_off = u64::from(base_tri) * (size_of::<[u32; 4]>() as u64);
         let tri_byte_len = std::mem::size_of_val(new_tris.as_slice()) as u64;
@@ -3444,7 +3443,7 @@ impl VulkanAaaaPipeline {
         )?;
         drop(guard);
 
-        self.queued_mesh_streams.push(QueuedAaaaMeshStream {
+        self.queued_mesh_streams.push(QueuedMeshStream {
             stage_buf,
             stage_mem,
             vtx_copy: VkBufferCopy {
@@ -3469,7 +3468,7 @@ impl VulkanAaaaPipeline {
                 self.pending_deform_pos_bytes
                     .resize(pos_off + (entry.vertex_count as usize) * 12, 0);
                 self.pending_deform_ssbo_bytes.resize(
-                    ssbo_off + (entry.vertex_count as usize) * size_of::<AaaaPackedVertex>(),
+                    ssbo_off + (entry.vertex_count as usize) * size_of::<RendererVertex>(),
                     0,
                 );
             } else {
@@ -3513,17 +3512,17 @@ impl VulkanAaaaPipeline {
         self.zero_copy_presents
     }
 
-    /// Updates the persistently mapped `GpuAaaaMaterial` buffer in place (`memcpy` — zero Vulkan API
+    /// Updates the persistently mapped `GpuMaterial` buffer in place (`memcpy` — zero Vulkan API
     /// calls, zero `BLAS` rebuilds, zero temporal GI resets!).
     ///
     /// # Errors
     /// Returns [`RhiError::InvalidDescriptorSlot`] if `materials` is empty or exceeds capacity.
-    pub fn update_materials(&mut self, materials: &[GpuAaaaMaterial]) -> Result<(), RhiError> {
+    pub fn update_materials(&mut self, materials: &[GpuMaterial]) -> Result<(), RhiError> {
         let byte_len = std::mem::size_of_val(materials);
         if materials.is_empty() || byte_len > self.mats_upload.cap_bytes {
             return Err(RhiError::InvalidDescriptorSlot);
         }
-        // SAFETY: `GpuAaaaMaterial` is an 80-byte `#[repr(C, align(16))]` POD struct.
+        // SAFETY: `GpuMaterial` is an 80-byte `#[repr(C, align(16))]` POD struct.
         let bytes =
             unsafe { std::slice::from_raw_parts(materials.as_ptr().cast::<u8>(), byte_len) };
         self.mats_upload.write_bytes(bytes);
@@ -3678,7 +3677,7 @@ impl VulkanAaaaPipeline {
         let (pos_off, ssbo_off) = self.blas_deform_offsets[mesh_index];
         let v_count = new_positions.len();
         let pos_byte_len = v_count * 12;
-        let ssbo_stride = size_of::<AaaaPackedVertex>();
+        let ssbo_stride = size_of::<RendererVertex>();
         let ssbo_byte_len = v_count * ssbo_stride;
         if pos_off + pos_byte_len > self.pending_deform_pos_bytes.len()
             || ssbo_off + ssbo_byte_len > self.pending_deform_ssbo_bytes.len()
@@ -3687,7 +3686,7 @@ impl VulkanAaaaPipeline {
         }
 
         // SAFETY: `new_positions` is a contiguous `&[[f32; 3]]` POD slice of `pos_byte_len` bytes,
-        // and each `AaaaPackedVertex` is a 48-byte `#[repr(C, align(16))]` POD struct written in bounds.
+        // and each `RendererVertex` is a 48-byte `#[repr(C, align(16))]` POD struct written in bounds.
         unsafe {
             copy_nonoverlapping(
                 new_positions.as_ptr().cast::<u8>(),
@@ -3702,7 +3701,7 @@ impl VulkanAaaaPipeline {
                     .and_then(|u| u.get(i).copied())
                     .unwrap_or(entry.uvs[i]);
                 let packed_color = packed_colors.and_then(|c| c.get(i).copied()).unwrap_or(0);
-                let packed = AaaaPackedVertex {
+                let packed = RendererVertex {
                     position: pos,
                     u: uv[0],
                     normal: nrm,
@@ -3734,7 +3733,10 @@ impl VulkanAaaaPipeline {
     /// # Errors
     /// Returns [`RhiError`] on invalid instance/dimension inputs or GPU device loss.
     #[allow(clippy::too_many_lines)]
-    pub fn render_frame(&mut self, frame: &AaaaFrameDesc<'_>) -> Result<Option<Vec<u8>>, RhiError> {
+    pub fn render_frame(
+        &mut self,
+        frame: &RendererFrameDesc<'_>,
+    ) -> Result<Option<Vec<u8>>, RhiError> {
         let pure_2d_only = frame.instances.is_empty();
         let has_pending_vfx = self
             .gpu_vfx_pool
@@ -3801,7 +3803,7 @@ impl VulkanAaaaPipeline {
                 instance_sbt_offset_and_flags: inst_flags << 24,
                 acceleration_structure_reference: blas_entry.blas_addr,
             });
-            self.instance_metas_scratch.push(AaaaInstanceMeta {
+            self.instance_metas_scratch.push(RendererInstance {
                 normal_row0,
                 normal_row1,
                 normal_row2,
@@ -4538,12 +4540,12 @@ impl VulkanAaaaPipeline {
         eff_uni.counts_and_flags[2] = light_count | (stamp_count << 10) | (frame_idx_u16 << 16);
         let mut flags_low = eff_uni.counts_and_flags[3] & 0xFFFF;
         if self.frames_rendered == 0 || scale_changed {
-            flags_low |= GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
+            flags_low |= GpuFrameUniforms::FLAG_CAMERA_CUT_RESET;
         }
         if swapchain_is_bgra {
-            flags_low |= GpuAaaaFrameUniforms::FLAG_BGRA_SWAPCHAIN_SWIZZLE;
+            flags_low |= GpuFrameUniforms::FLAG_BGRA_SWAPCHAIN_SWIZZLE;
         } else {
-            flags_low &= !GpuAaaaFrameUniforms::FLAG_BGRA_SWAPCHAIN_SWIZZLE;
+            flags_low &= !GpuFrameUniforms::FLAG_BGRA_SWAPCHAIN_SWIZZLE;
         }
         eff_uni.counts_and_flags[3] = flags_low
             | ((self.atlas_tile_px & 0x7FFF) << 16)
@@ -4567,13 +4569,13 @@ impl VulkanAaaaPipeline {
         }
         eff_uni.sky_params0[3] = sky_flags as f32;
 
-        let dummy_light = GpuAaaaPunctualLight {
+        let dummy_light = GpuPunctualLight {
             pos_range: [0.0, 0.0, 0.0, 0.1],
             color_intensity: [0.0; 4],
             dir_inner_cos: [0.0, -1.0, 0.0, -2.0],
             outer_radius_shadow_vol: [-2.0, 0.0, 0.0, 0.0],
         };
-        let lights_slice: &[GpuAaaaPunctualLight] = if frame.lights.is_empty() {
+        let lights_slice: &[GpuPunctualLight] = if frame.lights.is_empty() {
             std::slice::from_ref(&dummy_light)
         } else {
             &frame.lights[..frame.lights.len().min(MAX_RING_LIGHTS)]
@@ -4590,7 +4592,7 @@ impl VulkanAaaaPipeline {
             let slot_ref = &self.ring_slots[slot_idx];
             slot_ref.uni_upload.write_bytes(std::slice::from_raw_parts(
                 addr_of!(eff_uni).cast::<u8>(),
-                size_of::<GpuAaaaFrameUniforms>(),
+                size_of::<GpuFrameUniforms>(),
             ));
             slot_ref.inst_upload.write_bytes(std::slice::from_raw_parts(
                 self.vk_instances_scratch.as_ptr().cast::<u8>(),
@@ -4713,7 +4715,7 @@ impl VulkanAaaaPipeline {
             let uni_bi = VkDescriptorBufferInfo {
                 buffer: slot.uni_upload.buf,
                 offset: 0,
-                range: size_of::<GpuAaaaFrameUniforms>() as u64,
+                range: size_of::<GpuFrameUniforms>() as u64,
             };
             let gbuf_bi = VkDescriptorBufferInfo {
                 buffer: self.gbuffer_buf,
@@ -6280,7 +6282,7 @@ impl VulkanAaaaPipeline {
                             let (pos_off, ssbo_off) = self.blas_deform_offsets[mi];
                             let pos_len = (entry.vertex_count as usize) * 12;
                             let ssbo_len =
-                                (entry.vertex_count as usize) * size_of::<AaaaPackedVertex>();
+                                (entry.vertex_count as usize) * size_of::<RendererVertex>();
                             pos_up.write_at(
                                 pos_off,
                                 &self.pending_deform_pos_bytes[pos_off..pos_off + pos_len],
@@ -6322,9 +6324,9 @@ impl VulkanAaaaPipeline {
                             let ssbo_copy = VkBufferCopy {
                                 src_offset: ssbo_off as u64,
                                 dst_offset: u64::from(entry.first_vtx)
-                                    * (size_of::<AaaaPackedVertex>() as u64),
+                                    * (size_of::<RendererVertex>() as u64),
                                 size: u64::from(entry.vertex_count)
-                                    * (size_of::<AaaaPackedVertex>() as u64),
+                                    * (size_of::<RendererVertex>() as u64),
                             };
                             (guard.dev_fns.cmd_copy_buffer)(
                                 slot.cmd_buf,
@@ -6535,7 +6537,7 @@ impl VulkanAaaaPipeline {
                 );
 
                 // Step D (`Pass 1.5`): 256-Bin Luminance Histogram + Outlier-Trimmed Auto-Exposure!
-                if (flags_low & GpuAaaaFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE) != 0 {
+                if (flags_low & GpuFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE) != 0 {
                     let hist_gx = render_w.div_ceil(32);
                     let hist_gy = render_h.div_ceil(32);
                     (guard.dev_fns.cmd_bind_pipeline)(
@@ -7224,7 +7226,7 @@ impl VulkanAaaaPipeline {
     }
 }
 
-impl Drop for VulkanAaaaPipeline {
+impl Drop for VulkanRenderer {
     #[allow(clippy::too_many_lines)]
     fn drop(&mut self) {
         let Ok(guard) = self.hw.lock() else {

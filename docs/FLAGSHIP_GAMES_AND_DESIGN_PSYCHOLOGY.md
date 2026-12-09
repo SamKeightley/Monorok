@@ -132,12 +132,12 @@ Every showcase scene, flagship game vertical slice, and runnable primitive examp
 
 ### Game 06 — *ESCHER'S BASTION (`SIM(3)`)*
 - **Genre:** Non-Euclidean Scale-Shifting & Finite-Speed-of-Light Architectural Puzzle Adventure
-- **Core Primitives:** `MetricPortalManifold` (`#33`), `CausalLightconeRelativity` (`#34`), `WaveFieldProbes` (`#14`), `PhysicalSubstance` (`#08`), `HomomorphicSaveJournal` (`#29`)
+- **Core Primitives:** `MetricPortalManifold` (`#33`), `CausalLightconeRelativity` (`#34`), `WaveFieldProbes` (`#14`), `PhysicalSubstance` (`#08`), `LandmarkSaveJournal` (`#29`)
 - **Psychological Hook:** *Mind-expanding spatial epiphanies (*Portal* meets *Superliminal* meets *Outer Wilds*) with true hardware ray-traced reflections and physics continuity.*
 - **Core Loop & Reward Cycle:**
   - *Micro:* Look through a `MetricPortalManifold` archway and see full `ReSTIR GI` sunlight and hear `RT60` cathedral choir acoustics streaming seamlessly through curved space; toss a `2 kg` basalt block through a `2.0×` conformal portal loop and catch a `16 kg` boulder (`m \propto s^3`)!
   - *Meso:* Enter the *Slow-Light Courtyard* ($c_{\text{eff}} = 18\text{ m/s}$ via `CausalLightconeRelativity`): sprint past a photonic pressure sensor *faster* than your own retarded optical image reaches the sensor, Doppler-shifting red laser barriers into harmless infrared!
-  - *Macro:* Reconnect shifting architectural wings whose save states survive topological rotations seamlessly via `HomomorphicSaveJournal`.
+  - *Macro:* Reconnect shifting architectural wings whose save states survive topological rotations seamlessly via `LandmarkSaveJournal`.
 - **Signature Level Setpiece:** *The Recursive Bell Foundry*—ringing a tabletop bronze bell next to a `4×` scale portal so the acoustic wave emerges on the giant side as a sub-bass `LithicWaveNetwork` shockwave that shatters a pre-stressed crystal barrier.
 
 ---
@@ -168,12 +168,12 @@ Every showcase scene, flagship game vertical slice, and runnable primitive examp
 
 ### Game 09 — *BLIND LABYRINTH OF LITHOS*
 - **Genre:** Acoustic-Impedance Biosonar & Scent-Discipline Atmospheric Horror
-- **Core Primitives:** `ChronoAcousticEchoTomography` (`#40`), `LithicWaveNetwork` (`#19`), `WaveFieldProbes` (`#14`), `ChemosensoryPlumeField` (`#22`), `EpistemicBeliefWorld` (`#20`), `PrecognitiveStreamer` (`#28`)
+- **Core Primitives:** `ChronoAcousticEchoTomography` (`#40`), `LithicWaveNetwork` (`#19`), `WaveFieldProbes` (`#14`), `ChemosensoryPlumeField` (`#22`), `EpistemicBeliefWorld` (`#20`), `SpeculativeSectorStreamer` (`#28`)
 - **Psychological Hook:** *Transforming terror of total darkness into heightened sensory mastery—using sound as your flashlight when your predator hears the same waves.*
 - **Core Loop & Reward Cycle:**
   - *Micro:* Tap a tuning fork gently against stone (`LithicWaveNetwork`) for short-range silent floor sense, or clap (`ChronoAcousticEchoTomography`) to reveal a `25 m` cathedral cavern painted in acoustic-impedance colors (`amber` timber bridge, `cobalt` water pool, `slate` granite, `crimson` chitinous stalker).
   - *Meso:* Watch faint bioluminescent spores drift to read air currents (`ChemosensoryPlumeField`), staying strictly **downwind** of the blind hunter while tossing a stone across a flooded gallery so `EpistemicBeliefWorld` updates its belief ghost `20 m` away from you!
-  - *Macro:* Seamless zero-hitch labyrinth traversal (`PrecognitiveStreamer` prefetches `90°` tunnel branches ahead of sprints) ascending toward surface twilight (`Volcanic Basalt Monoliths` vista payoff!).
+  - *Macro:* Seamless zero-hitch labyrinth traversal (`SpeculativeSectorStreamer` prefetches `90°` tunnel branches ahead of sprints) ascending toward surface twilight (`Volcanic Basalt Monoliths` vista payoff!).
 - **Signature Level Setpiece:** *The Whispering Colonnade*—crossing a shallow ankle-deep pool where every step emits both `SurfaceInteractionStamp` ripples and acoustic pings, timing your steps strictly inside rhythmic waterfall bursts.
 
 ---
@@ -203,7 +203,7 @@ Every showcase scene, flagship game vertical slice, and runnable primitive examp
 
 ### Game 12 — *AEROCAPTURE (`MACH 24`)*
 - **Genre:** Seamless Star-to-Canyon Survey, Reentry Survival & Planetary Terraforming
-- **Core Primitives:** `SuttonGravesAerocaptureSheath` (`#60`), `KolmogorovProceduralSeedOracle` (`#52`), `SymplecticOrbitalPropagator` (`#54`), `GeomorphicErosionField` (`#37`), `PhototropicBiomeField` (`#38`)
+- **Core Primitives:** `SuttonGravesAerocaptureSheath` (`#60`), `FeistelStarField` (`#52`), `SymplecticOrbitalPropagator` (`#54`), `GeomorphicErosionField` (`#37`), `PhototropicBiomeField` (`#38`)
 - **Core Loop:** Warp across `O(1)` zero-RAM Feistel star sectors (`#52`), plot a symplectic Oberth capture (`#54`), and pilot manual `7.8 km/s` atmospheric aerocaptures (`#60`)—riding ablative PICA-X shield wear through `90 s` of ionized plasma RF blackout before landing in a volcanic canyon to seed living watersheds!
 
 ### Game 13 — *JOVIAN TETHER (`IO TORUS`)*
@@ -258,7 +258,7 @@ Every new primitive in `v18.0` adheres strictly to `#![forbid(unsafe_code)]`, **
 | `49` | `PavlovianThreatConditioner` | `monorok-ai` (`AI-016`) | Rescorla–Wagner associative learning ($\Delta V = \alpha \beta (\lambda - \sum V)$) conditioning AI phobias, blocking, and bell-only feints. | **`prim_49_pavlovian_threat_conditioner`**: Pair steam bell with hazard until AI flees the harmless bell feint alone (`[G]` ring feint bell). |
 | `50` | `TheoryOfMindDeceptionPlanner` | `monorok-ai` (`AI-017`) | Depth-2 recursive belief modeling (*"I model what you think I saw"*) driving feigned ignorance, bait staging, and ambush flanks. | **`prim_50_theory_of_mind_deception_planner`**: Depth-2 sentinel feigns walking past player's hiding pillar to spring a flank trap (`[G]` reveal decoy). |
 | `51` | `TuringMorphogenesisShader` | `monorok-scene` (`REN-H23`) | Gray–Scott reaction-diffusion PDE ($\partial_t u = D_u \nabla^2 u - uv^2 + F(1-u)$) growing coral/lichen heightfields & PBR masks. | **`prim_51_turing_morphogenesis_shader`**: Mitosis spots vs labyrinthine coral ridges morphing live under chemical feed shifts (`[G]` seed reagent). |
-| `52` | `KolmogorovProceduralSeedOracle` | `monorok-core` (`DET-014 · AST-011`) | Bijective 64-bit Feistel permutation + constructive invariant projection guaranteeing `O(1)` zero-RAM solvable star sectors & vaults. | **`prim_52_kolmogorov_procedural_seed_oracle`**: Instant random-access warp across guaranteed-solvable Feistel star vaults (`[G]` jump galaxy coordinates). |
+| `52` | `FeistelStarField` | `monorok-core` (`DET-014 · AST-011`) | Bijective 64-bit Feistel permutation + constructive invariant projection guaranteeing `O(1)` zero-RAM solvable star sectors & vaults. | **`prim_52_kolmogorov_procedural_seed_oracle`**: Instant random-access warp across guaranteed-solvable Feistel star vaults (`[G]` jump galaxy coordinates). |
 | `53` | `ErgodicInformationCamouflage` | `monorok-ai` (`AI-018 · REN-H24`) | Kullback–Leibler spatial-spectral divergence $D_{\text{KL}}(P_{\text{fg}} \parallel P_{\text{bg}})$ + cephalopod chromatophore adaptation lag. | **`prim_53_ergodic_information_camouflage`**: Active-camo stalker blends at `0 m/s` on basalt but shimmers on high-speed sprint (`[G]` pulse sprint). |
 | `54` | `SymplecticOrbitalPropagator` | `monorok-core` (`ASTRO-001 · PHY-026`) | Yoshida 4th-order symplectic N-body integrator ($|\Delta E / E_0| < 10^{-9}$), $J_2$ nodal precession, Lambert solver & $L_1..L_5$ points. | **`prim_54_symplectic_orbital_propagator`**: Multi-body planet + moons + $L_4/L_5$ Trojan beacons & live Hohmann/Lambert transfer (`[G]` fire Δv burn). |
 | `55` | `NestedInertialFrameBridge` | `monorok-core` (`ASTRO-002 · PHY-027`) | Exact `f64`/`f32` rotating-frame bridge injecting $-2\boldsymbol{\omega}\times\mathbf{v}$ Coriolis & centrifugal terms across EVA airlocks. | **`prim_55_nested_inertial_frame_bridge`**: `3 RPM` O'Neill spin-ring bay showing spinward Coriolis curve vs `0-g` inertial hub (`[G]` toss test sphere). |

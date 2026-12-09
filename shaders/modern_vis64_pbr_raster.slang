@@ -16,7 +16,7 @@
 //                                       splat atlas sampling, Cook-Torrance GGX Sun + Punctual Lights +
 //                                       Screen-Space Contact Shadows + Surface Stamps + Fog + Art Styles + AgX.
 
-struct GpuAaaaFrameUniforms
+struct GpuFrameUniforms
 {
     column_major float4x4 viewProj;
     column_major float4x4 prevViewProj;
@@ -44,7 +44,7 @@ struct GpuAaaaFrameUniforms
 
 struct ModernGpuUniforms
 {
-    GpuAaaaFrameUniforms frame;
+    GpuFrameUniforms frame;
     float4 prevCamEyeFov;     // xyz = prevCameraEye, w = prevFovTanHalf
     float4 prevCamFwdAspect;  // xyz = prevCameraForward, w = prevAspect
     float4 prevCamRightPad;   // xyz = prevCameraRight, w = 0
@@ -88,7 +88,7 @@ struct GpuModernProjectedTri
     float4 alphaCutParams;  // x = alphaCutoff, y = uvScale, z = baseAlpha, w = asfloat(albedoTileIdx)
 };
 
-struct GpuAaaaMaterial
+struct GpuMaterial
 {
     float4 baseColor;
     float4 emissiveMetallic;
@@ -99,7 +99,7 @@ struct GpuAaaaMaterial
     float4 splatParams;
 };
 
-struct GpuAaaaPunctualLight
+struct GpuPunctualLight
 {
     float4 posRange;
     float4 colorIntensity;
@@ -135,10 +135,10 @@ StructuredBuffer<uint2> gMeshletJobs;
 StructuredBuffer<GpuModernInstance> gInstances;
 
 [[vk::binding(4, 0)]]
-StructuredBuffer<GpuAaaaMaterial> gMaterials;
+StructuredBuffer<GpuMaterial> gMaterials;
 
 [[vk::binding(5, 0)]]
-StructuredBuffer<GpuAaaaPunctualLight> gLights;
+StructuredBuffer<GpuPunctualLight> gLights;
 
 [[vk::binding(6, 0)]]
 StructuredBuffer<GpuPhysicsSurfaceStamp> gStamps;
@@ -225,7 +225,7 @@ float3 transformNormal3x3(GpuModernInstance inst, float3 n)
     return (lenSq > 1e-8) ? (wn * rsqrt(lenSq)) : float3(0.0, 1.0, 0.0);
 }
 
-float3 worldToCameraBasis(GpuAaaaFrameUniforms u, float3 worldPos)
+float3 worldToCameraBasis(GpuFrameUniforms u, float3 worldPos)
 {
     float3 rel = worldPos - u.cameraEyeFov.xyz;
     return float3(
@@ -234,7 +234,7 @@ float3 worldToCameraBasis(GpuAaaaFrameUniforms u, float3 worldPos)
         dot(rel, u.cameraForwardAspect.xyz));
 }
 
-float2 projectCamToScreenPx(GpuAaaaFrameUniforms u, float3 camPos)
+float2 projectCamToScreenPx(GpuFrameUniforms u, float3 camPos)
 {
     float invZ = 1.0 / max(camPos.z, NEAR_CLIP_Z);
     float fovTan = max(u.cameraEyeFov.w, 1e-3);
@@ -330,7 +330,7 @@ float2 projectPrevCamToScreenPx(ModernGpuUniforms mu, uint width, uint height, f
 [numthreads(256, 1, 1)]
 void csClearModernVisBuffers(uint3 dtid : SV_DispatchThreadID)
 {
-    GpuAaaaFrameUniforms u = gModernUniforms[0].frame;
+    GpuFrameUniforms u = gModernUniforms[0].frame;
     uint tilesX = (u.countsAndFlags.x + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
     uint tilesY = (u.countsAndFlags.y + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
     uint numTiles = tilesX * tilesY;
@@ -351,7 +351,7 @@ void csClearModernVisBuffers(uint3 dtid : SV_DispatchThreadID)
 [numthreads(256, 1, 1)]
 void csClearPhase2TileBins(uint3 dtid : SV_DispatchThreadID)
 {
-    GpuAaaaFrameUniforms u = gModernUniforms[0].frame;
+    GpuFrameUniforms u = gModernUniforms[0].frame;
     uint tilesX = (u.countsAndFlags.x + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
     uint tilesY = (u.countsAndFlags.y + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
     uint numTiles = tilesX * tilesY;
@@ -414,7 +414,7 @@ bool isSphereOccludedAgainstHiZ(
 
 void clipAndBinMeshletTriangle(
     ModernGpuUniforms mu,
-    GpuAaaaFrameUniforms u,
+    GpuFrameUniforms u,
     uint width,
     uint height,
     uint tilesX,
@@ -505,7 +505,7 @@ void clipAndBinMeshletTriangle(
     }
 
     uint matIdx = uint(max(0.0, inst.normalRow0.w));
-    GpuAaaaMaterial mat = gMaterials[matIdx];
+    GpuMaterial mat = gMaterials[matIdx];
     float alphaCutoff = mat.roughUvCutoffCoat.z;
     float uvScale = max(mat.roughUvCutoffCoat.y, 0.01);
     uint hasAlphaCut = (alphaCutoff > 0.0) ? 0x80000000u : 0u;
@@ -634,7 +634,7 @@ void csClassifyMeshletsPhase1(uint3 dtid : SV_DispatchThreadID)
     {
         return;
     }
-    GpuAaaaFrameUniforms u = mu.frame;
+    GpuFrameUniforms u = mu.frame;
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
     if (width == 0u || height == 0u)
@@ -720,7 +720,7 @@ void csBinCompactedPhase1(
         return;
     }
     ModernGpuUniforms mu = gModernUniforms[0];
-    GpuAaaaFrameUniforms u = mu.frame;
+    GpuFrameUniforms u = mu.frame;
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
     uint tilesX = (width + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
@@ -753,7 +753,7 @@ void csRetestAndBinPhase2(
         return;
     }
     ModernGpuUniforms mu = gModernUniforms[0];
-    GpuAaaaFrameUniforms u = mu.frame;
+    GpuFrameUniforms u = mu.frame;
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
     uint tilesX = (width + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
@@ -812,7 +812,7 @@ void csRasterDepthPrepass(
     {
         return;
     }
-    GpuAaaaFrameUniforms u = mu.frame;
+    GpuFrameUniforms u = mu.frame;
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
     if (width == 0u || height == 0u)
@@ -971,7 +971,7 @@ void runTileVis64Raster(
     uint groupIndex,
     bool mergeExisting)
 {
-    GpuAaaaFrameUniforms u = gModernUniforms[0].frame;
+    GpuFrameUniforms u = gModernUniforms[0].frame;
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
     uint tilesX = (width + MODERN_TILE_PX - 1u) / MODERN_TILE_PX;
@@ -1095,7 +1095,7 @@ void csRasterVis64MergePhase2(
 [numthreads(8, 8, 1)]
 void csBuildModernHiZMip(uint3 dtid : SV_DispatchThreadID)
 {
-    GpuAaaaFrameUniforms u = gModernUniforms[0].frame;
+    GpuFrameUniforms u = gModernUniforms[0].frame;
     uint srcW = u.countsAndFlags.x;
     uint srcH = u.countsAndFlags.y;
     uint dstW = max(1u, srcW >> 1u);
@@ -1142,7 +1142,7 @@ float modernValueNoise2D(float2 p)
     return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
 }
 
-float3 evalProceduralSky(GpuAaaaFrameUniforms u, float3 rayDir)
+float3 evalProceduralSky(GpuFrameUniforms u, float3 rayDir)
 {
     float3 toSun = normalize(u.sunDirLux.xyz);
     float sunAmt = max(dot(rayDir, toSun), 0.0);
@@ -1174,7 +1174,7 @@ float3 agxFilmTonemap(float3 hdr)
     return clamp(num / max(den, float3(1e-4, 1e-4, 1e-4)), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
 }
 
-float evalScreenSpaceContactShadow(GpuAaaaFrameUniforms u, float3 worldPos, float3 toSun)
+float evalScreenSpaceContactShadow(GpuFrameUniforms u, float3 worldPos, float3 toSun)
 {
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
@@ -1253,7 +1253,7 @@ float3 shadeCookTorranceBrdf(
 void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
 {
     ModernGpuUniforms mu = gModernUniforms[0];
-    GpuAaaaFrameUniforms u = mu.frame;
+    GpuFrameUniforms u = mu.frame;
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
     if (dtid.x >= width || dtid.y >= height)
@@ -1306,7 +1306,7 @@ void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
         }
 
         uint matIdx = uint(max(0.0, inst.normalRow0.w));
-        GpuAaaaMaterial mat = gMaterials[matIdx];
+        GpuMaterial mat = gMaterials[matIdx];
         float uvScale = max(mat.roughUvCutoffCoat.y, 0.01);
         float2 uv = baseUv * uvScale;
         float camDist = length(worldPos - u.cameraEyeFov.xyz);
@@ -1363,7 +1363,7 @@ void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
         [loop]
         for (uint li = 0u; li < lightCount; ++li)
         {
-            GpuAaaaPunctualLight pl = gLights[li];
+            GpuPunctualLight pl = gLights[li];
             float3 toL = pl.posRange.xyz - worldPos;
             float distSq = dot(toL, toL);
             float range = max(pl.posRange.w, 0.1);

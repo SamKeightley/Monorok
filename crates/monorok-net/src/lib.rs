@@ -248,7 +248,7 @@ mod tests {
         assert!(got_delta);
         assert!(client.reliability.srtt_ms > 0.0);
 
-        // Tampered datagram fails HMAC-SHA256 cleanly (`NetError::ChecksumMismatch`).
+        // Tampered datagram fails HMAC-SHA256 cleanly (`NetError::MacMismatch`).
         let mut raw = NetPacket {
             sequence: 1,
             ack: 0,
@@ -260,7 +260,7 @@ mod tests {
         raw[last] ^= 0xFF;
         assert!(matches!(
             NetPacket::decode(&raw, TEST_MAC_KEY),
-            Err(NetError::ChecksumMismatch { .. })
+            Err(NetError::MacMismatch { .. })
         ));
         assert!(NetPacket::decode(&raw, b"other-key").is_err());
     }

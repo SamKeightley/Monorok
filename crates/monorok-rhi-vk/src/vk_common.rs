@@ -1,5 +1,5 @@
 //! Shared Vulkan 1.3 ray-tracing (`BLAS` build/refit), compute PSO compilation, and mipmapped
-//! `RGBA8` PBR/sprite texture atlas infrastructure used by `VulkanAaaaPipeline` (`GPU-011`, `REN-H05`, `REN-H06`).
+//! `RGBA8` PBR/sprite texture atlas infrastructure used by `VulkanRenderer` (`GPU-011`, `REN-H05`, `REN-H06`).
 
 use std::ffi::{c_void, CString};
 use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
@@ -111,7 +111,7 @@ pub fn build_default_pbr_atlas_rgba8() -> (u32, u32, Vec<u8>) {
 
 /// Dynamic `N×N` `RGBA8` PBR & 2D sprite texture atlas packer scaling automatically to `2x2`, `4x4`,
 /// `8x8`, or `16x16` (`256` textures) at configurable `tile_px` resolution (`32x32` default or
-/// `256x256` high-res via [`Self::new_high_res_256`]) for `VulkanAaaaPipeline`.
+/// `256x256` high-res via [`Self::new_high_res_256`]) for `VulkanRenderer`.
 #[derive(Clone, Debug)]
 pub struct PbrAtlasPacker {
     tile_px: u32,

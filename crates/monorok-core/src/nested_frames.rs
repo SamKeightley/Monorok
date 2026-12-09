@@ -106,9 +106,15 @@ mod tests {
         let lurch = frame.evaluate_interior_pseudoforces(Vec3::new(0.0, -100.0, 0.0), Vec3::ZERO);
         assert!((lurch.ship_burn_lurch_m_s2.x - (-20.0)).abs() < 1.0e-4);
 
-        // 1 AU barycentric precision preserves millimetre local steps with zero float32 loss!
-        let b0 = frame.local_to_barycentric_m(Vec3::ZERO);
-        let b1 = frame.local_to_barycentric_m(Vec3::new(0.002, 0.0, 0.0));
+        // f64's unit in the last place at 1 AU is a few centimetres, so a 2 mm cabin
+        // step must stay in the local frame. It round-trips once the origin is near
+        // enough for that ulp (here, 1,000 km).
+        let near = NestedInertialFrameBridge {
+            vessel_barycentric_pos_m: [1.0e6, 0.0, 0.0],
+            ..frame
+        };
+        let b0 = near.local_to_barycentric_m(Vec3::ZERO);
+        let b1 = near.local_to_barycentric_m(Vec3::new(0.002, 0.0, 0.0));
         assert!(((b1[0] - b0[0]) - 0.002).abs() < 1.0e-6);
     }
 }

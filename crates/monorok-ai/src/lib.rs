@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! `monorok-ai`: Deterministic 3D navigation meshes (`TriMesh` + `HeightField` generation, dynamic
-//! obstacle carving, off-mesh links, A* + Simple Stupid Funnel string-pulling), ORCA/RVO local
-//! crowd avoidance, Behavior Trees, and Infinite-Axis Utility AI (`SPEC.md AI-001`..`AI-004`).
+//! `monorok-ai`: Navigation meshes, crowd avoidance, behavior trees, and utility AI
+//! (`SPEC.md AI-001`..`AI-004`), plus standalone perception and comms models (acoustics,
+//! fire control, camouflage, forensics, gossip, and deep-space links).
 
 pub mod acoustic;
 pub mod ballistic_fire_control;

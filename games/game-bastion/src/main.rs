@@ -56,10 +56,10 @@ use monorok_physics::{
 use monorok_platform::{AudioStreamConfig, DesktopPlatform, WindowConfig};
 use monorok_render::{
     adapt_exposure_ev100_temporal, build_3d_billboard_quad, build_camera_view_proj_matrix,
-    select_8way_sprite_angle, AaaaPostProcessConfig, AccelStructureManager, BillboardLockMode,
-    ClipmapTerrain, ColorGradingLut3D, DiagnosticOverlay, FoliageScatterField, FrameGraph,
-    FsrTemporalUpscaler, GpuAaaaPunctualLight, HiZPyramid, MeshletLodDag, OverlayTelemetry,
-    ParticleEmitterDesc, PostProcessSettings, PostProcessStack, RenderExtractPacket,
+    select_8way_sprite_angle, AccelStructureManager, BillboardLockMode, ClipmapTerrain,
+    ColorGradingLut3D, DiagnosticOverlay, FoliageScatterField, FrameGraph, FsrTemporalUpscaler,
+    GpuPunctualLight, HiZPyramid, MeshletLodDag, OverlayTelemetry, ParticleEmitterDesc,
+    PostProcessConfig, PostProcessSettings, PostProcessStack, RenderExtractPacket,
     RenderQualitySettings, RenderTier, RestirReservoir, RestirSample, ShProbe9, SvgfDenoiser,
     SvgfPixelSample, TemporalUpscaler, TlasInstance, UpscaleInput, VfxSimulation,
     VirtualShadowMapCache, VisibilityId64, VolumetricAtmosphereConfig, WorldRadianceCache,
@@ -239,8 +239,8 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
     let _ = sh_probe.evaluate_irradiance(Vec3::Y);
     let _ = RenderQualitySettings::default().scaled_render_extent(3840, 2160);
     let _ = VolumetricAtmosphereConfig::default();
-    let _ = AaaaPostProcessConfig::default();
-    let _ = GpuAaaaPunctualLight::point(Vec3::Y * 3.0, Vec3::ONE, 20.0, 15.0, 0.08, true);
+    let _ = PostProcessConfig::default();
+    let _ = GpuPunctualLight::point(Vec3::Y * 3.0, Vec3::ONE, 20.0, 15.0, 0.08, true);
     let _ = build_camera_view_proj_matrix(
         Vec3::new(0.0, 2.0, 5.0),
         Vec3::NEG_Z,
@@ -1139,7 +1139,7 @@ impl Game for InteractiveBastionWindow {
         let _ = ctx.ui_tree.add_child(
             UiNodeId(0),
             AccessRole::Heading,
-            "MONOROK V6.5 AAAA RT + RESTIR + GI + VOLUMETRICS",
+            "MONOROK V6.5 renderer RT + RESTIR + GI + VOLUMETRICS",
             UiStyle {
                 fixed_width: Some(420.0),
                 fixed_height: Some(28.0),
@@ -1201,7 +1201,7 @@ fn main() {
         );
         let engine = Engine {
             window: WindowConfig {
-                title: "Monorok v6.5 — Interactive AAAA Renderer Showcase".to_string(),
+                title: "Monorok v6.5 — Interactive renderer Renderer Showcase".to_string(),
                 width: 1600,
                 height: 900,
                 borderless_fullscreen: false,
@@ -1211,10 +1211,10 @@ fn main() {
             fixed_dt_nanos: FixedClock::HZ_60_NANOS,
         };
         let summary = engine
-            .run_windowed::<showcase::AaaaInteractiveShowcase>(true, max_frames)
-            .expect("interactive AAAA showcase window ran cleanly");
+            .run_windowed::<showcase::InteractiveShowcase>(true, max_frames)
+            .expect("interactive renderer showcase window ran cleanly");
         println!(
-            "Monorok AAAA Showcase closed cleanly after {} frames ({} fixed ticks)",
+            "Monorok renderer Showcase closed cleanly after {} frames ({} fixed ticks)",
             summary.frames_rendered, summary.fixed_ticks_run
         );
         return;
@@ -1294,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn aaaa_interactive_showcase_cycles_all_5_presets_weather_and_live_hud_cleanly() {
+    fn interactive_showcase_cycles_all_5_presets_weather_and_live_hud_cleanly() {
         let sphere = showcase::build_uv_sphere_mesh(16, 24, 0.5);
         assert!(sphere.indices.len() >= 36);
         let n0 = sphere.normals[0];
@@ -1308,7 +1308,7 @@ mod tests {
         assert!(cyl.indices.len() >= 36);
 
         let mut ctx = EngineContext::default();
-        let mut sc = showcase::AaaaInteractiveShowcase::setup(&mut ctx);
+        let mut sc = showcase::InteractiveShowcase::setup(&mut ctx);
         assert_eq!(
             sc.active_preset(),
             showcase::ShowcasePreset::OpticsAndCornellLab
@@ -1338,7 +1338,7 @@ mod tests {
             sc.update(&mut ctx, 1.0 / 60.0);
         }
 
-        // Also verify off-screen Vulkan 1.3 AAAA showcase window execution!
+        // Also verify off-screen Vulkan 1.3 renderer showcase window execution!
         let offscreen = Engine {
             window: WindowConfig {
                 title: "Monorok Showcase Offscreen Test".to_string(),
@@ -1350,7 +1350,7 @@ mod tests {
             },
             fixed_dt_nanos: FixedClock::HZ_60_NANOS,
         }
-        .run_windowed::<showcase::AaaaInteractiveShowcase>(false, Some(3))
+        .run_windowed::<showcase::InteractiveShowcase>(false, Some(3))
         .expect("offscreen showcase window runs cleanly");
         assert_eq!(offscreen.frames_rendered, 3);
     }

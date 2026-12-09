@@ -5,23 +5,22 @@
 //! Isolates raw D3D12/DXGI COM vtables behind `monorok-rhi`'s 100% safe `GraphicsDevice` and
 //! `CommandEncoder` traits.
 
-#[cfg(target_os = "windows")]
-mod dx12_aaaa;
 mod dx12_hal;
+#[cfg(target_os = "windows")]
+mod dx12_renderer;
 #[cfg(target_os = "windows")]
 mod dx12_rt;
 #[cfg(target_os = "windows")]
 mod dx12_vfx_indirect;
 
 #[cfg(target_os = "windows")]
-pub use dx12_aaaa::{Dx12AaaaPipeline, Dx12Bc7MaterialArray, Dx12UiCompositeDesc};
+pub use dx12_renderer::{Dx12Bc7MaterialArray, Dx12Renderer, Dx12UiCompositeDesc};
 #[cfg(target_os = "windows")]
 pub use dx12_vfx_indirect::{Dx12GpuVfxPool, Dx12TwoPhaseCullStats};
 pub use monorok_rhi::{
-    pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, DisplayTonemap,
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuFrameTimings,
-    GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, GpuVfxEmitterCmd, WeatherMode,
-    GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
+    pack_material_optical_flags, ArtStyleMode, DisplayTonemap, GpuFrameTimings, GpuFrameUniforms,
+    GpuMaterial, GpuPhysicsSurfaceStamp, GpuPunctualLight, GpuRtMeshAsset, GpuRtMeshInstance,
+    GpuVfxEmitterCmd, WeatherMode, GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
 };
 
 use std::sync::{Arc, Mutex};
@@ -367,24 +366,24 @@ impl Dx12Device {
         Ok(self.fence_counter)
     }
 
-    /// Creates a persistent DirectX 12 Ultimate + DXR 1.1 AAAA ray-traced renderer (`Dx12AaaaPipeline`)
-    /// from compiled SM 6.6 `DXIL` (`shaders/dx12_aaaa_rt.slang`) and mesh assets (`GPU-002`, `REN-H06`).
+    /// Creates a persistent DirectX 12 Ultimate + DXR 1.1 renderer ray-traced renderer (`Dx12Renderer`)
+    /// from compiled SM 6.6 `DXIL` (`shaders/dx12_rt.slang`) and mesh assets (`GPU-002`, `REN-H06`).
     ///
     /// # Errors
     /// Returns [`RhiError`] if live DX12/DXR hardware is unavailable or PSO/BLAS creation fails.
     #[cfg(target_os = "windows")]
-    pub fn create_aaaa_pipeline(
+    pub fn create_renderer(
         &mut self,
         dxil_bytes: &[u8],
         width: u32,
         height: u32,
         meshes: &[GpuRtMeshAsset],
-    ) -> Result<Dx12AaaaPipeline, RhiError> {
+    ) -> Result<Dx12Renderer, RhiError> {
         let Some(hw) = &self.hardware else {
             return Err(RhiError::BackendInitFailed);
         };
         self.fence_counter += 1;
-        Dx12AaaaPipeline::new(
+        Dx12Renderer::new(
             Arc::clone(hw),
             dxil_bytes,
             width,
@@ -394,14 +393,14 @@ impl Dx12Device {
         )
     }
 
-    /// Creates a persistent DirectX 12 Ultimate + DXR 1.1 AAAA renderer with integrated SM 6.6
+    /// Creates a persistent DirectX 12 Ultimate + DXR 1.1 renderer with integrated SM 6.6
     /// GPU UI/MSDF/overlay compositing (`shaders/dx12_ui_composite.slang`, `GPU-002`, `UI-001`).
     ///
     /// # Errors
     /// Returns [`RhiError`] if live DX12/DXR hardware is unavailable or PSO/BLAS creation fails.
     #[cfg(target_os = "windows")]
     #[allow(clippy::too_many_arguments)]
-    pub fn create_aaaa_pipeline_with_ui(
+    pub fn create_renderer_with_ui(
         &mut self,
         dxil_bytes: &[u8],
         ui_dxil_bytes: Option<&[u8]>,
@@ -411,12 +410,12 @@ impl Dx12Device {
         width: u32,
         height: u32,
         meshes: &[GpuRtMeshAsset],
-    ) -> Result<Dx12AaaaPipeline, RhiError> {
+    ) -> Result<Dx12Renderer, RhiError> {
         let Some(hw) = &self.hardware else {
             return Err(RhiError::BackendInitFailed);
         };
         self.fence_counter += 1;
-        Dx12AaaaPipeline::new_with_ui(
+        Dx12Renderer::new_with_ui(
             Arc::clone(hw),
             dxil_bytes,
             ui_dxil_bytes,
@@ -722,17 +721,17 @@ mod tests {
                     println!("Executed live DX12 DXIL + DXR 1.1 TraceRayInline: vis={vis:?}");
                     assert_eq!(vis, vec![0, 1]);
 
-                    // Live DirectX 12 Ultimate AAAA Ray-Tracing Pipeline (`shaders/dx12_aaaa_rt.slang`)!
-                    let aaaa_dxil = compiler
+                    // Live DirectX 12 Ultimate renderer Ray-Tracing Pipeline (`shaders/dx12_rt.slang`)!
+                    let renderer_dxil = compiler
                         .compile_file(
-                            &shaders_dir.join("dx12_aaaa_rt.slang"),
+                            &shaders_dir.join("dx12_rt.slang"),
                             Some(&shaders_dir),
-                            "csDx12AaaaPrimaryPbrGiPost",
+                            "csDx12PrimaryPbrGiPost",
                             monorok_shader::ShaderStage::Compute,
                             monorok_shader::ShaderTarget::DxilSm6_6,
                         )
                         .unwrap();
-                    let aaaa_ui_dxil = compiler
+                    let ui_dxil = compiler
                         .compile_file(
                             &shaders_dir.join("dx12_ui_composite.slang"),
                             Some(&shaders_dir),
@@ -741,7 +740,7 @@ mod tests {
                             monorok_shader::ShaderTarget::DxilSm6_6,
                         )
                         .unwrap();
-                    let aaaa_fsr_dxil = compiler
+                    let fsr_dxil = compiler
                         .compile_file(
                             &shaders_dir.join("temporal_upscale_fsr.slang"),
                             Some(&shaders_dir),
@@ -766,10 +765,10 @@ mod tests {
                         uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                         indices: vec![0, 1, 2, 0, 2, 3],
                     };
-                    let mut dx12_aaaa = dx12
-                        .create_aaaa_pipeline_with_ui(
-                            &aaaa_dxil.bytecode,
-                            Some(&aaaa_ui_dxil.bytecode),
+                    let mut dx12_renderer = dx12
+                        .create_renderer_with_ui(
+                            &renderer_dxil.bytecode,
+                            Some(&ui_dxil.bytecode),
                             4,
                             4,
                             &[255u8; 64],
@@ -778,10 +777,10 @@ mod tests {
                             &[quad_mesh],
                         )
                         .unwrap();
-                    assert_eq!(dx12_aaaa.per_frame_dx12_allocations(), 0);
-                    assert!(dx12_aaaa.is_default_vram_resident());
-                    dx12_aaaa
-                        .enable_fsr_upscaler(&aaaa_fsr_dxil.bytecode)
+                    assert_eq!(dx12_renderer.per_frame_dx12_allocations(), 0);
+                    assert!(dx12_renderer.is_default_vram_resident());
+                    dx12_renderer
+                        .enable_fsr_upscaler(&fsr_dxil.bytecode)
                         .unwrap();
                     let id4 = [
                         [1.0, 0.0, 0.0, 0.0],
@@ -789,7 +788,7 @@ mod tests {
                         [0.0, 0.0, 1.0, 0.0],
                         [0.0, 0.0, 0.0, 1.0],
                     ];
-                    let uni = GpuAaaaFrameUniforms {
+                    let uni = GpuFrameUniforms {
                         view_proj: id4,
                         prev_view_proj: id4,
                         camera_eye_fov: [0.0, 0.0, 4.0, 0.55],
@@ -804,7 +803,7 @@ mod tests {
                         fog_color_start: [-1.0, 0.0, 0.0, 0.0],
                         color_grade_params: [0.0, 1.0, 1.0, 0.0],
                         counts_and_flags: [64, 36, 1 << 16, 0],
-                        ..GpuAaaaFrameUniforms::default()
+                        ..GpuFrameUniforms::default()
                     };
                     let inst = GpuRtMeshInstance::stationary(
                         0,
@@ -816,7 +815,7 @@ mod tests {
                             [0.0, 0.0, 1.0, 0.0],
                         ],
                     );
-                    let mat = GpuAaaaMaterial {
+                    let mat = GpuMaterial {
                         base_color: [0.85, 0.25, 0.15, 1.0],
                         emissive_metallic: [0.05, 0.01, 0.0, 0.2],
                         rough_uv_cutoff_coat: [0.35, 1.0, 0.0, 0.2],
@@ -825,14 +824,14 @@ mod tests {
                         splat_detail_tiles: [0; 4],
                         splat_params: [0.0; 4],
                     };
-                    let rb = dx12_aaaa
+                    let rb = dx12_renderer
                         .render_frame(&uni, &[inst], &[mat], &[], true, true)
                         .unwrap()
                         .unwrap();
                     assert_eq!(rb.len(), 64 * 36 * 4);
                     let center_px = ((18 * 64 + 32) * 4) as usize;
                     assert!(rb[center_px] > rb[center_px + 2]); // Warm lit red/orange quad at screen center!
-                    assert_eq!(dx12_aaaa.frames_rendered(), 1);
+                    assert_eq!(dx12_renderer.frames_rendered(), 1);
 
                     // Validate GPU UI quad + textured/rotated 2D sprite compositing, `append_meshes`,
                     // deformable `BLAS` refits (`update_deformable_mesh`), and `resize_attachments`!
@@ -840,7 +839,7 @@ mod tests {
                     for px in green_tile.chunks_exact_mut(4) {
                         px.copy_from_slice(&[12, 245, 28, 255]);
                     }
-                    dx12_aaaa
+                    dx12_renderer
                         .upload_pbr_atlas_tile(7, 4, 4, &green_tile)
                         .unwrap();
 
@@ -860,7 +859,7 @@ mod tests {
                     {
                         ui_quad_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
                     }
-                    let rb_ui = dx12_aaaa
+                    let rb_ui = dx12_renderer
                         .render_frame_with_ui(
                             &uni,
                             &[inst],
@@ -883,7 +882,7 @@ mod tests {
                         rb_ui[sprite_center + 1] > 180
                             && rb_ui[sprite_center + 1] > rb_ui[sprite_center]
                     ); // Textured rotated sprite painted green!
-                    let dx12_timings = dx12_aaaa.last_gpu_timings();
+                    let dx12_timings = dx12_renderer.last_gpu_timings();
                     assert!(
                         dx12_timings.total_gpu_ms > 0.0 && !dx12_timings.modern_tier_active,
                         "expected positive DirectX 12 hardware timestamp telemetry: {dx12_timings:?}"
@@ -895,10 +894,10 @@ mod tests {
                         uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
                         indices: vec![0, 1, 2],
                     };
-                    dx12_aaaa.append_meshes(&[extra_tri]).unwrap();
-                    assert_eq!(dx12_aaaa.mesh_count(), 2);
+                    dx12_renderer.append_meshes(&[extra_tri]).unwrap();
+                    assert_eq!(dx12_renderer.mesh_count(), 2);
                     let deformed_pos = [[-0.5, -0.4, 0.5], [0.5, -0.4, 0.5], [0.0, 0.6, 0.5]];
-                    dx12_aaaa
+                    dx12_renderer
                         .update_deformable_mesh(
                             1,
                             &deformed_pos,
@@ -906,21 +905,21 @@ mod tests {
                             &[[0.0, 0.0, 1.0]; 3],
                         )
                         .unwrap();
-                    assert_eq!(dx12_aaaa.blas_refits_executed(), 1);
+                    assert_eq!(dx12_renderer.blas_refits_executed(), 1);
 
-                    dx12_aaaa.resize_attachments(640, 360).unwrap();
-                    assert_eq!(dx12_aaaa.extent(), (640, 360));
-                    assert_eq!(dx12_aaaa.resizes_executed(), 1);
-                    dx12_aaaa.set_render_scale(0.5, 0.45);
+                    dx12_renderer.resize_attachments(640, 360).unwrap();
+                    assert_eq!(dx12_renderer.extent(), (640, 360));
+                    assert_eq!(dx12_renderer.resizes_executed(), 1);
+                    dx12_renderer.set_render_scale(0.5, 0.45);
                     let mut uni_640 = uni;
                     uni_640.counts_and_flags[0] = 640;
                     uni_640.counts_and_flags[1] = 360;
-                    let zero_copy_res = dx12_aaaa
+                    let zero_copy_res = dx12_renderer
                         .render_frame(&uni_640, &[inst], &[mat], &[], true, false)
                         .unwrap();
                     assert!(zero_copy_res.is_none());
-                    assert_eq!(dx12_aaaa.zero_copy_presents(), 1);
-                    assert_eq!(dx12_aaaa.mesh_streams_executed(), 1);
+                    assert_eq!(dx12_renderer.zero_copy_presents(), 1);
+                    assert_eq!(dx12_renderer.mesh_streams_executed(), 1);
 
                     // Validate DirectX 12 Ultimate `ExecuteIndirect` Two-Phase `Hi-Z` disocclusion
                     // rescue + `65,536`-slot persistent `Dx12GpuVfxPool` (`shaders/dx12_vfx_indirect.slang`)!
@@ -1005,15 +1004,15 @@ mod tests {
                             monorok_shader::ShaderTarget::DxilSm6_6,
                         )
                         .unwrap();
-                    dx12_aaaa
+                    dx12_renderer
                         .enable_gpu_vfx_pool(
                             &vfx_clr.bytecode,
                             &vfx_stp.bytecode,
                             &vfx_cmp.bytecode,
                         )
                         .unwrap();
-                    assert!(dx12_aaaa.has_gpu_vfx_pool());
-                    dx12_aaaa.queue_gpu_vfx_emitters(
+                    assert!(dx12_renderer.has_gpu_vfx_pool());
+                    dx12_renderer.queue_gpu_vfx_emitters(
                         &[GpuVfxEmitterCmd {
                             origin_spread: [0.0, 0.0, 1.0, 0.35],
                             dir_speed_min: [0.0, 1.0, 0.0, 1.5],
@@ -1026,7 +1025,7 @@ mod tests {
                         }],
                         1.0 / 60.0,
                     );
-                    let vfx_rb = dx12_aaaa
+                    let vfx_rb = dx12_renderer
                         .render_frame(&uni_640, &[inst], &[mat], &[], false, true)
                         .unwrap()
                         .unwrap();

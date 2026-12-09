@@ -108,7 +108,7 @@ fn unescape_mrks_name(raw: &str) -> String {
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
-                Some('\\') => out.push('\\'),
+                Some('\\') | None => out.push('\\'),
                 Some('|') => out.push('|'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
@@ -116,7 +116,6 @@ fn unescape_mrks_name(raw: &str) -> String {
                     out.push('\\');
                     out.push(other);
                 }
-                None => out.push('\\'),
             }
         } else {
             out.push(c);

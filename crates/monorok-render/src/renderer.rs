@@ -1,15 +1,12 @@
-//! Complete AAAA GPU Renderer settings, multi-lobe Disney/glTF 2.0 BSDF math, volumetric
+//! Renderer settings, multi-lobe Disney/glTF 2.0 BSDF math, volumetric
 //! atmosphere & god-ray configuration, and 16-byte-aligned `#[repr(C, align(16))]` GPU structs
-//! matching `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`, `REN-M03`, `REN-M07`, `REN-M08`, `REN-H02`..`REN-H06`).
+//! matching `shaders/pbr_gi_post.slang` (`SHD-004`, `REN-M03`, `REN-M07`, `REN-M08`, `REN-H02`..`REN-H06`).
 
-pub use monorok_core::{
-    ArtStyleMode, ArtStyleMode as AaaaArtStyleMode, DisplayTonemap,
-    DisplayTonemap as AaaaTonemapMode, WeatherMode,
-};
+pub use monorok_core::{ArtStyleMode, DisplayTonemap, DisplayTonemap as TonemapMode, WeatherMode};
 use monorok_core::{Mat4, Vec3};
 pub use monorok_rhi::{
-    pack_material_optical_flags, GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight,
-    GpuPhysicsSurfaceStamp,
+    pack_material_optical_flags, GpuFrameUniforms, GpuMaterial, GpuPhysicsSurfaceStamp,
+    GpuPunctualLight,
 };
 
 /// Physical Rayleigh/Mie atmosphere, procedural GPU weather, & ray-marched volumetric fog configuration (`REN-M08`).
@@ -49,7 +46,7 @@ impl Default for VolumetricAtmosphereConfig {
 /// Cinematic post-processing, temporal AA, and auto-exposure settings (`REN-M06`, `REN-M07`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
-pub struct AaaaPostProcessConfig {
+pub struct PostProcessConfig {
     pub manual_exposure_ev100: f32,
     pub auto_exposure: bool,
     pub enable_taa_jitter: bool,
@@ -63,10 +60,10 @@ pub struct AaaaPostProcessConfig {
     pub aperture_coc_scale: f32,
     /// Camera/object motion-vector blur strength (`0.0` disables motion blur).
     pub motion_blur_strength: f32,
-    pub tonemap_mode: AaaaTonemapMode,
+    pub tonemap_mode: TonemapMode,
 }
 
-impl Default for AaaaPostProcessConfig {
+impl Default for PostProcessConfig {
     fn default() -> Self {
         Self {
             manual_exposure_ev100: 0.35,
@@ -80,7 +77,7 @@ impl Default for AaaaPostProcessConfig {
             focus_distance_m: 8.0,
             aperture_coc_scale: 0.0,
             motion_blur_strength: 0.35,
-            tonemap_mode: AaaaTonemapMode::AgxPunchy,
+            tonemap_mode: TonemapMode::AgxPunchy,
         }
     }
 }

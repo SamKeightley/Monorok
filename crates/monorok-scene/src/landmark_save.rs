@@ -1,10 +1,10 @@
-//! Topology-Invariant Semantic Causal Save Algebra (`HomomorphicSaveJournal`, `SPEC.md SER-004`).
+//! Topology-Invariant Semantic Causal Save Algebra (`LandmarkSaveJournal`, `SPEC.md SER-004`).
 //!
 //! Traditional save files serialize brittle `(Entity, world_xyz)` dumps—so patching a level in
 //! `v1.1` (moving a room `25 m` East, rotating a wing `90°`, inserting new scene nodes, or
 //! thickening a table) corrupts player saves or traps items inside walls.
 //!
-//! [`HomomorphicSaveJournal`] records saves as a `< 8 KiB` LZ-compact, `FNV-64`-sealed **Causal
+//! [`LandmarkSaveJournal`] records saves as a `< 8 KiB` LZ-compact, `FNV-64`-sealed **Causal
 //! Fact & CSG Journal** anchored to `StableId` semantic landmarks:
 //! - Resolves local-frame item poses, `LiveProceduralBlas` CSG wall breaches, and `EntropySHARC`
 //!   thermal damage through each landmark's **redesigned** `world_transform` (`T_new, R_new`),
@@ -21,7 +21,7 @@ use crate::Scene;
 pub const MRKSAVE_MAGIC: [u8; 4] = *b"MRKH";
 pub const MRKSAVE_VERSION: u16 = 1;
 
-/// Landmark-relative semantic fact inside a [`HomomorphicSaveJournal`] (`SER-004`).
+/// Landmark-relative semantic fact inside a [`LandmarkSaveJournal`] (`SER-004`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum CausalSaveFact {
     /// Dynamic prop/actor pose stored in the local coordinate frame of `landmark_id`.
@@ -53,7 +53,7 @@ pub enum CausalSaveFact {
     QuestStateInt { fact_id: StableId, value: i64 },
 }
 
-/// Actionable error when decoding a `.mrksave` [`HomomorphicSaveJournal`] (`GEN-010`).
+/// Actionable error when decoding a `.mrksave` [`LandmarkSaveJournal`] (`GEN-010`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveJournalError {
     Truncated,
@@ -65,7 +65,7 @@ pub enum SaveJournalError {
 impl std::fmt::Display for SaveJournalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Truncated => write!(f, "truncated .mrksave homomorphic journal"),
+            Self::Truncated => write!(f, "truncated .mrksave landmark journal"),
             Self::InvalidMagic(m) => write!(f, "invalid .mrksave magic {m:?} (expected b\"MRKH\")"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported .mrksave version {v}"),
             Self::SealMismatch { expected, actual } => write!(
@@ -78,9 +78,9 @@ impl std::fmt::Display for SaveJournalError {
 
 impl std::error::Error for SaveJournalError {}
 
-/// Outcome of re-projecting a [`HomomorphicSaveJournal`] onto a redesigned [`Scene`].
+/// Outcome of re-projecting a [`LandmarkSaveJournal`] onto a redesigned [`Scene`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct HomomorphicRestoreReport {
+pub struct LandmarkRestoreReport {
     pub spawned_entities: Vec<(StableId, Entity, Vec3)>,
     pub depenetrated_adjustments: usize,
     /// Re-projected world-space CSG breaches `(world_start, world_end, radius_m)`.
@@ -92,12 +92,12 @@ pub struct HomomorphicRestoreReport {
 
 /// Topology-invariant landmark-relative save journal (`SER-004`).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct HomomorphicSaveJournal {
+pub struct LandmarkSaveJournal {
     pub schema_revision: u32,
     facts: Vec<CausalSaveFact>,
 }
 
-impl HomomorphicSaveJournal {
+impl LandmarkSaveJournal {
     #[must_use]
     pub fn new(schema_revision: u32) -> Self {
         Self {
@@ -201,7 +201,7 @@ impl HomomorphicSaveJournal {
         new_scene: &Scene,
         new_world: &mut World,
         solid_obstacle_aabbs: &[(Vec3, Vec3)],
-    ) -> HomomorphicRestoreReport {
+    ) -> LandmarkRestoreReport {
         let mut spawned_entities = Vec::new();
         let mut depenetrated_adjustments = 0usize;
         let mut world_breaches = Vec::new();
@@ -296,7 +296,7 @@ impl HomomorphicSaveJournal {
             }
         }
 
-        HomomorphicRestoreReport {
+        LandmarkRestoreReport {
             spawned_entities,
             depenetrated_adjustments,
             world_breaches,
@@ -397,7 +397,7 @@ impl HomomorphicSaveJournal {
         out
     }
 
-    /// Decodes & verifies a `.mrksave` binary buffer back into a [`HomomorphicSaveJournal`].
+    /// Decodes & verifies a `.mrksave` binary buffer back into a [`LandmarkSaveJournal`].
     ///
     /// # Errors
     /// Returns [`SaveJournalError`] if truncated, magic/version invalid, or `FNV-64` seal mismatches.
@@ -545,8 +545,7 @@ fn find_landmark_world_transform(
     landmark_name: &str,
     maybe_id: Option<StableId>,
 ) -> Option<Transform> {
-    let target_key =
-        maybe_id.unwrap_or_else(|| HomomorphicSaveJournal::landmark_key(landmark_name));
+    let target_key = maybe_id.unwrap_or_else(|| LandmarkSaveJournal::landmark_key(landmark_name));
     scene
         .nodes()
         .iter()
@@ -554,7 +553,7 @@ fn find_landmark_world_transform(
             n.active
                 && (n.name == landmark_name
                     || n.stable_id == target_key
-                    || HomomorphicSaveJournal::landmark_key(&n.name) == target_key)
+                    || LandmarkSaveJournal::landmark_key(&n.name) == target_key)
         })
         .map(|n| n.world_transform)
 }
@@ -596,8 +595,8 @@ mod tests {
     use crate::SceneId;
 
     #[test]
-    fn homomorphic_save_survives_room_relocation_90deg_rotation_node_renumbering_and_thickened_table(
-    ) {
+    fn landmark_save_survives_room_relocation_90deg_rotation_node_renumbering_and_thickened_table()
+    {
         // 1. Author `v1.0` map: `VaultWing` at `(0, 0, 0)` (node #1), `LabTable` child at `(2, 0.5, 0)`!
         let mut scene_v1 = Scene::new(SceneId(1), "BastionV1", "scenes/bastion.mrk");
         let wing_v1 = scene_v1
@@ -615,7 +614,7 @@ mod tests {
 
         // Player places `Keycard` atop `LabTable` at `(2.0, 1.0, 0.0)` (`+0.5 m` above table center),
         // carves a CSG breach through `VaultWing` from `(-1, 1, 0)` to `(+1, 1, 0)`, and saves!
-        let mut journal = HomomorphicSaveJournal::new(1);
+        let mut journal = LandmarkSaveJournal::new(1);
         assert!(journal.record_entity_relative_to_landmark(
             &scene_v1,
             "SecurityKeycard",
@@ -640,7 +639,7 @@ mod tests {
             "save journal is tiny ({} B < 8 KiB)!",
             save_bytes.len()
         );
-        let decoded = HomomorphicSaveJournal::decode_bytes(&save_bytes).expect("valid .mrksave");
+        let decoded = LandmarkSaveJournal::decode_bytes(&save_bytes).expect("valid .mrksave");
         assert_eq!(decoded, journal);
 
         // 2. Designer radically overhauls `v2.0` map:

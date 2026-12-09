@@ -1,9 +1,9 @@
-// Monorok Engine v10.0 — DirectX 12 Ultimate SM 6.6 DXIL + DXR 1.1 AAAA Ray-Tracing Pipeline
+// Monorok Engine v10.0 — DirectX 12 Ultimate SM 6.6 DXIL + DXR 1.1 renderer Ray-Tracing Pipeline
 // (`SPEC.md GPU-002, REN-H02..REN-H06`): Primary Visibility + Cook-Torrance GGX PBR +
 // DXR Shadow Rays (Sun & Punctual/Spot Lights) + Cosine-Hemisphere GI Bounce +
 // Exponential/Linear Fog + Stylized Art Modes + Color Grading + AgX Tonemap!
 
-#include "modules/aaaa_shared_pod.slang"
+#include "modules/shared_pod.slang"
 
 struct GpuRtPackedVertex
 {
@@ -15,13 +15,13 @@ struct GpuRtPackedVertex
     float pad0;
 };
 
-ConstantBuffer<GpuAaaaFrameUniforms> gUni : register(b0);
+ConstantBuffer<GpuFrameUniforms> gUni : register(b0);
 RaytracingAccelerationStructure gDxrTlas : register(t0);
 StructuredBuffer<GpuRtPackedVertex> gVertices : register(t1);
 StructuredBuffer<uint3> gTriangles : register(t2);
 StructuredBuffer<GpuRtInstanceMeta> gInstances : register(t3);
-StructuredBuffer<GpuAaaaMaterial> gMaterials : register(t4);
-StructuredBuffer<GpuAaaaPunctualLight> gLights : register(t5);
+StructuredBuffer<GpuMaterial> gMaterials : register(t4);
+StructuredBuffer<GpuPunctualLight> gLights : register(t5);
 StructuredBuffer<uint> gPbrAtlasTexels : register(t6);
 StructuredBuffer<uint> gUiHiResTexels : register(t7);
 StructuredBuffer<float4> gHistoryIn : register(t8);
@@ -171,7 +171,7 @@ float3 evalCookTorrance(float3 N, float3 V, float3 L, float3 albedo, float metal
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void csDx12AaaaPrimaryPbrGiPost(uint3 px : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID)
+void csDx12PrimaryPbrGiPost(uint3 px : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID)
 {
     uint width = gUni.countsAndFlags.x;
     uint height = gUni.countsAndFlags.y;
@@ -246,7 +246,7 @@ void csDx12AaaaPrimaryPbrGiPost(uint3 px : SV_DispatchThreadID, uint3 gtid : SV_
             float2 baseUv = float2(v0.u, v0.v) * w0 + float2(v1.u, v1.v) * bary.x + float2(v2.u, v2.v) * bary.y;
             uint pbrTilePx = max(16u, (gUni.countsAndFlags.w >> 16u) & 0x7FFFu);
 
-            GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
+            GpuMaterial mat = gMaterials[meta.materialIndex];
             float uvScale = max(mat.roughUvCutoffCoat.y, 0.01);
             float2 texUv = baseUv * uvScale;
             float nDotVAniso = max(abs(dot(N, V)), 0.08);
@@ -296,7 +296,7 @@ void csDx12AaaaPrimaryPbrGiPost(uint3 px : SV_DispatchThreadID, uint3 gtid : SV_
             [loop]
             for (uint li = 0u; li < min(lightCount, 32u); ++li)
             {
-                GpuAaaaPunctualLight pl = gLights[li];
+                GpuPunctualLight pl = gLights[li];
                 float3 toL = pl.posRange.xyz - hitPos;
                 float dist = length(toL);
                 if (dist > 1e-3 && dist < pl.posRange.w)

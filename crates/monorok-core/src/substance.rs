@@ -19,7 +19,7 @@ use monorok_math::Vec3;
 
 use crate::GpuVfxEmitterCmd;
 
-/// Derived optical BSDF parameters mapped onto `RuntimeMaterialDesc` / `GpuAaaaMaterial`.
+/// Derived optical BSDF parameters mapped onto `RuntimeMaterialDesc` / `GpuMaterial`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SubstanceOpticalProps {
     pub base_color_rgba: [f32; 4],

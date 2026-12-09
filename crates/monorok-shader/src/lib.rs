@@ -830,22 +830,22 @@ mod tests {
 
         for entry in [
             "csEmitCausticPhotons",
-            "csAaaaPrimaryReStirGiVolumetrics",
+            "csPrimaryReStirGiVolumetrics",
             "csBuildLuminanceHistogram",
             "csResolveLuminanceHistogram",
-            "csAaaaSvgfAtrousWavelet",
-            "csAaaaSvgfTemporalAndCinematicPost",
+            "csSvgfAtrousWavelet",
+            "csSvgfTemporalAndCinematicPost",
         ] {
-            let aaaa_spv = compiler
+            let renderer_spv = compiler
                 .compile_file(
-                    &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                    &shaders_dir.join("pbr_gi_post.slang"),
                     Some(&shaders_dir),
                     entry,
                     ShaderStage::Compute,
                     ShaderTarget::Spirv1_5,
                 )
                 .unwrap();
-            assert!(aaaa_spv.bytecode.len() >= 64);
+            assert!(renderer_spv.bytecode.len() >= 64);
         }
     }
 

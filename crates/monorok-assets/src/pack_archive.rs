@@ -101,6 +101,10 @@ pub fn lz4_decompress(compressed: &[u8]) -> Result<Vec<u8>, AssetError> {
 }
 
 /// Same as [`lz4_decompress`], additionally clamping to `toc_uncompressed` when the pack TOC recorded it.
+///
+/// # Errors
+/// Returns [`AssetError::PayloadOutOfBounds`] if the stream is truncated, claims more than `hard_cap`
+/// or `toc_uncompressed`, or is malformed.
 pub fn lz4_decompress_capped(
     compressed: &[u8],
     hard_cap: usize,

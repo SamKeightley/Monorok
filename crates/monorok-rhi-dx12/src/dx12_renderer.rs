@@ -1,5 +1,5 @@
-//! Persistent DirectX 12 Ultimate + DXR 1.1 Zero-Alloc Ring AAAA Ray-Tracing & Shared-Memory
-//! Tiled GPU UI/MSDF Pipeline (`Dx12AaaaPipeline`, `shaders/dx12_aaaa_rt.slang` +
+//! Persistent DirectX 12 Ultimate + DXR 1.1 Zero-Alloc Ring renderer Ray-Tracing & Shared-Memory
+//! Tiled GPU UI/MSDF Pipeline (`Dx12Renderer`, `shaders/dx12_rt.slang` +
 //! `shaders/dx12_ui_composite.slang`, `SPEC.md GPU-002, REN-H02..REN-H06, GEN-008`).
 
 use std::ffi::c_void;
@@ -8,7 +8,7 @@ use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 use std::sync::{Arc, Mutex};
 
 use monorok_rhi::{
-    GpuAaaaFrameUniforms, GpuAaaaMaterial, GpuAaaaPunctualLight, GpuFrameTimings, GpuRtMeshAsset,
+    GpuFrameTimings, GpuFrameUniforms, GpuMaterial, GpuPunctualLight, GpuRtMeshAsset,
     GpuRtMeshInstance, GpuVfxEmitterCmd, RhiError,
 };
 
@@ -93,7 +93,7 @@ struct D3d12QueryHeapDesc {
 }
 
 /// Optional GPU-side UI quad, 3-channel MSDF vector glyph, and `RGBA8` overlay payload composited
-/// directly onto `out_uav_res` inside [`Dx12AaaaPipeline::render_frame_with_ui`].
+/// directly onto `out_uav_res` inside [`Dx12Renderer::render_frame_with_ui`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Dx12UiCompositeDesc<'a> {
     pub ui_quad_count: u32,
@@ -678,11 +678,11 @@ fn scale_dx12_tile_rgba(tile_px: u32, src_w: u32, src_h: u32, rgba8: &[u8]) -> V
     out
 }
 
-/// Persistent DirectX 12 Ultimate + DXR 1.1 AAAA ray-traced renderer with pure `DEFAULT`-heap GDDR
+/// Persistent DirectX 12 Ultimate + DXR 1.1 renderer ray-traced renderer with pure `DEFAULT`-heap GDDR
 /// VRAM geometry/atlas residency, a zero-alloc `FRAMES_IN_FLIGHT = 2` mapped `UPLOAD` + `DEFAULT`
 /// `TLAS` ring, GPU `FSR 1.0 EASU+RCAS` upscaling, zero-stall inline `append_meshes`, GPU UI/MSDF
 /// compositing, and direct VRAM swapchain presentation (`GPU-002`).
-pub struct Dx12AaaaPipeline {
+pub struct Dx12Renderer {
     hw: Arc<Mutex<Dx12HardwareRuntime>>,
     width: u32,
     height: u32,
@@ -738,9 +738,9 @@ pub struct Dx12AaaaPipeline {
     zero_copy_presents: u64,
 }
 
-impl std::fmt::Debug for Dx12AaaaPipeline {
+impl std::fmt::Debug for Dx12Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Dx12AaaaPipeline")
+        f.debug_struct("Dx12Renderer")
             .field("width", &self.width)
             .field("height", &self.height)
             .field("blas_count", &self.blas_entries.len())
@@ -751,7 +751,7 @@ impl std::fmt::Debug for Dx12AaaaPipeline {
     }
 }
 
-impl Dx12AaaaPipeline {
+impl Dx12Renderer {
     pub(crate) fn new(
         hw: Arc<Mutex<Dx12HardwareRuntime>>,
         dxil_bytes: &[u8],
@@ -2211,7 +2211,7 @@ impl Dx12AaaaPipeline {
         Ok(())
     }
 
-    /// Renders a complete DirectX 12 Ultimate + DXR 1.1 AAAA ray-traced frame using the zero-alloc
+    /// Renders a complete DirectX 12 Ultimate + DXR 1.1 renderer ray-traced frame using the zero-alloc
     /// 2-frame-in-flight ring (`GPU-002`, `GEN-008`).
     ///
     /// # Errors
@@ -2219,10 +2219,10 @@ impl Dx12AaaaPipeline {
     #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
-        uniforms: &GpuAaaaFrameUniforms,
+        uniforms: &GpuFrameUniforms,
         instances: &[GpuRtMeshInstance],
-        materials: &[GpuAaaaMaterial],
-        lights: &[GpuAaaaPunctualLight],
+        materials: &[GpuMaterial],
+        lights: &[GpuPunctualLight],
         present_to_swapchain: bool,
         readback_rgba: bool,
     ) -> Result<Option<Vec<u8>>, RhiError> {
@@ -2237,7 +2237,7 @@ impl Dx12AaaaPipeline {
         )
     }
 
-    /// Renders a complete DirectX 12 Ultimate + DXR 1.1 AAAA ray-traced frame + optional GPU-side
+    /// Renders a complete DirectX 12 Ultimate + DXR 1.1 renderer ray-traced frame + optional GPU-side
     /// shared-memory tiled UI/MSDF/overlay pass, presenting directly from `out_uav_res` to
     /// `IDXGISwapChain3` via `CopyTextureRegion` without CPU readback whenever dimensions align!
     ///
@@ -2246,10 +2246,10 @@ impl Dx12AaaaPipeline {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn render_frame_with_ui(
         &mut self,
-        uniforms: &GpuAaaaFrameUniforms,
+        uniforms: &GpuFrameUniforms,
         instances: &[GpuRtMeshInstance],
-        materials: &[GpuAaaaMaterial],
-        lights: &[GpuAaaaPunctualLight],
+        materials: &[GpuMaterial],
+        lights: &[GpuPunctualLight],
         ui: Option<&Dx12UiCompositeDesc<'_>>,
         present_to_swapchain: bool,
         readback_rgba: bool,
@@ -2327,7 +2327,7 @@ impl Dx12AaaaPipeline {
             });
         }
 
-        let dummy_light = GpuAaaaPunctualLight::point(
+        let dummy_light = GpuPunctualLight::point(
             monorok_core::Vec3::ZERO,
             monorok_core::Vec3::ZERO,
             0.0,
@@ -2413,7 +2413,7 @@ impl Dx12AaaaPipeline {
         local_uni.counts_and_flags[1] = render_h;
         let mut flags_low = uniforms.counts_and_flags[3] & 0xFFFF;
         if self.frames_rendered == 0 || self.history_states == [D3D12_RESOURCE_STATE_COMMON; 2] {
-            flags_low |= GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
+            flags_low |= GpuFrameUniforms::FLAG_CAMERA_CUT_RESET;
         }
         local_uni.counts_and_flags[3] = flags_low | ((self.pbr_tile_px & 0x7FFF) << 16);
 
@@ -3186,7 +3186,7 @@ impl Dx12AaaaPipeline {
     }
 }
 
-impl Drop for Dx12AaaaPipeline {
+impl Drop for Dx12Renderer {
     fn drop(&mut self) {
         type UnmapFn = unsafe extern "system" fn(*mut ComObj, u32, *const c_void);
         if let Ok(guard) = self.hw.lock() {

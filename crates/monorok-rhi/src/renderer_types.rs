@@ -1,18 +1,16 @@
-//! Shared 16-byte-aligned `#[repr(C, align(16))]` POD structs for the Monorok v5.0 AAAA GPU
-//! rendering pipeline (`shaders/aaaa_pbr_gi_post.slang`, `SHD-004`, `REN-H02`..`REN-H06`).
+//! Shared 16-byte-aligned `#[repr(C, align(16))]` POD structs for the renderer
+//! (`shaders/pbr_gi_post.slang`, `SHD-004`, `REN-H02`..`REN-H06`).
 
 use std::mem::size_of;
 
 use monorok_core::Vec3;
-pub use monorok_core::{
-    ArtStyleMode, ArtStyleMode as AaaaArtStyleMode, DisplayTonemap, WeatherMode,
-};
+pub use monorok_core::{ArtStyleMode, DisplayTonemap, WeatherMode};
 
-/// 448-byte `#[repr(C, align(16))]` frame uniform block matching `GpuAaaaFrameUniforms` in
-/// `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`).
+/// 448-byte `#[repr(C, align(16))]` frame uniform block matching `GpuFrameUniforms` in
+/// `shaders/pbr_gi_post.slang` (`SHD-004`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GpuAaaaFrameUniforms {
+pub struct GpuFrameUniforms {
     pub view_proj: [[f32; 4]; 4],
     pub prev_view_proj: [[f32; 4]; 4],
     pub camera_eye_fov: [f32; 4],
@@ -37,9 +35,9 @@ pub struct GpuAaaaFrameUniforms {
     pub counts_and_flags: [u32; 4],
 }
 
-const _: () = assert!(size_of::<GpuAaaaFrameUniforms>() == 448);
+const _: () = assert!(size_of::<GpuFrameUniforms>() == 448);
 
-impl Default for GpuAaaaFrameUniforms {
+impl Default for GpuFrameUniforms {
     fn default() -> Self {
         let id4 = [
             [1.0, 0.0, 0.0, 0.0],
@@ -74,7 +72,7 @@ impl Default for GpuAaaaFrameUniforms {
     }
 }
 
-impl GpuAaaaFrameUniforms {
+impl GpuFrameUniforms {
     pub const FLAG_CAMERA_CUT_RESET: u32 = 1 << 0;
     pub const FLAG_BGRA_SWAPCHAIN_SWIZZLE: u32 = 1 << 1;
     pub const FLAG_ENABLE_RT_REFLECTIONS: u32 = 1 << 2;
@@ -85,7 +83,7 @@ impl GpuAaaaFrameUniforms {
 
 /// Packs per-material highlight (`bit 0`), Belcour-Barla thin-film iridescence intensity (`bits 8..=15`),
 /// film thickness `200..800 nm` (`bits 16..=23`), and Cauchy spectral dispersion (`bits 24..=31`)
-/// into `GpuAaaaMaterial::tiles[3]` without increasing the 80-byte material footprint.
+/// into `GpuMaterial::tiles[3]` without increasing the 80-byte material footprint.
 #[must_use]
 pub fn pack_material_optical_flags(
     selected_highlight: bool,
@@ -115,10 +113,10 @@ pub struct GpuPhysicsSurfaceStamp {
 const _: () = assert!(size_of::<GpuPhysicsSurfaceStamp>() == 32);
 
 /// 112-byte `#[repr(C, align(16))]` multi-lobe Disney/glTF 2.0 + 4-channel terrain splat material
-/// matching `GpuAaaaMaterial` in `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`, `REN-M03`).
+/// matching `GpuMaterial` in `shaders/pbr_gi_post.slang` (`SHD-004`, `REN-M03`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GpuAaaaMaterial {
+pub struct GpuMaterial {
     pub base_color: [f32; 4],
     pub emissive_metallic: [f32; 4],
     pub rough_uv_cutoff_coat: [f32; 4],
@@ -128,22 +126,22 @@ pub struct GpuAaaaMaterial {
     pub splat_params: [f32; 4],
 }
 
-const _: () = assert!(size_of::<GpuAaaaMaterial>() == 112);
+const _: () = assert!(size_of::<GpuMaterial>() == 112);
 
-/// 64-byte `#[repr(C, align(16))]` GPU punctual/spot light matching `GpuAaaaPunctualLight` in
-/// `shaders/aaaa_pbr_gi_post.slang` (`SHD-004`, `REN-M04`, `REN-H04`).
+/// 64-byte `#[repr(C, align(16))]` GPU punctual/spot light matching `GpuPunctualLight` in
+/// `shaders/pbr_gi_post.slang` (`SHD-004`, `REN-M04`, `REN-H04`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GpuAaaaPunctualLight {
+pub struct GpuPunctualLight {
     pub pos_range: [f32; 4],
     pub color_intensity: [f32; 4],
     pub dir_inner_cos: [f32; 4],
     pub outer_radius_shadow_vol: [f32; 4],
 }
 
-const _: () = assert!(size_of::<GpuAaaaPunctualLight>() == 64);
+const _: () = assert!(size_of::<GpuPunctualLight>() == 64);
 
-impl GpuAaaaPunctualLight {
+impl GpuPunctualLight {
     /// Builds an omnidirectional GPU point light (`dir_inner_cos[3] = -2.0`).
     #[must_use]
     pub fn point(

@@ -16,7 +16,7 @@ struct GpuFogVolume
     float4 emissiveAnisotropy;
 };
 
-struct GpuAaaaPunctualLight
+struct GpuPunctualLight
 {
     float4 posRange;
     float4 colorIntensity;
@@ -49,7 +49,7 @@ StructuredBuffer<GpuFroxelUniforms> gFroxelUni;
 StructuredBuffer<GpuFogVolume> gFogVolumes;
 
 [[vk::binding(2, 0)]]
-StructuredBuffer<GpuAaaaPunctualLight> gLights;
+StructuredBuffer<GpuPunctualLight> gLights;
 
 [[vk::binding(3, 0)]]
 StructuredBuffer<float4> gFroxelHistoryIn;
@@ -154,7 +154,7 @@ void csInjectAndTemporalFroxelFog(uint3 tid : SV_DispatchThreadID)
         uint lightCount = min((u.counts.z >> 8u) & 0xFFu, 64u);
         for (uint li = 0u; li < lightCount; ++li)
         {
-            GpuAaaaPunctualLight pl = gLights[li];
+            GpuPunctualLight pl = gLights[li];
             float3 toL = pl.posRange.xyz - worldPos;
             float d2 = dot(toL, toL);
             float range = max(pl.posRange.w, 0.1);
