@@ -378,8 +378,8 @@ fn cook_bastion_pak_materials_and_high_end_dag() -> (usize, usize) {
         ack_bits: 0,
         payload: NetPayload::Ping { sent_nanos: 100 },
     }
-    .encode();
-    let _ = NetPacket::decode(&net_raw).expect("valid MRKN packet");
+    .encode(b"bastion-session");
+    let _ = NetPacket::decode(&net_raw, b"bastion-session").expect("valid MRKN packet");
 
     let stub_ui = StudioEditor::new().build_dock_ui_with_subsystems(
         &monorok_scene::Scene::new(SceneId(99), "Preview", "scenes/p.mrk"),

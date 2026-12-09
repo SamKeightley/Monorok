@@ -354,8 +354,12 @@ impl AppBuilder {
         self.plugin_count
     }
 
-    /// Steps one frame through `Input -> FixedUpdate -> Update -> LateUpdate -> RenderExtract`,
-    /// advances skeletal animation rigs, and rotates double-buffered events (`API-006`, `ENT-008`).
+    /// Steps one simulation tick of exactly `dt` through
+    /// `Input -> FixedUpdate -> Update -> LateUpdate -> RenderExtract`.
+    ///
+    /// Hosts that receive a variable frame time accumulate with [`monorok_core::FixedClock`] and
+    /// call this once per fixed tick (the same policy as headless and windowed `Game` loops).
+    /// This method itself does not substep.
     pub fn step_frame(&mut self, dt: f32) {
         for stage in [
             ScheduleStage::Input,

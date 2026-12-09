@@ -1228,6 +1228,17 @@ pub(crate) fn execute_bytecode_chunk(
                 argc,
                 line,
             } => {
+                if let Some(capability) = host_builtin_capability(builtin) {
+                    if !sandbox.host_capability_allowed(capability) {
+                        return Err(make_err(
+                            file,
+                            line,
+                            format!(
+                                "sandbox blocked unauthorized access to '{capability}'; grant permission in SandboxPolicy if intended"
+                            ),
+                        ));
+                    }
+                }
                 let a0 = frame_base + usize::from(arg_base);
                 let out = exec_host_builtin_fast(
                     file,
@@ -1291,6 +1302,33 @@ pub(crate) fn execute_bytecode_chunk(
         }
     }
     Ok(LuauValue::Nil)
+}
+
+/// Capability required by a host builtin. `None` means the builtin is in-engine and not a
+/// filesystem, network, or OS-environment call. A new host builtin must name its capability here.
+fn host_builtin_capability(builtin: HostBuiltinId) -> Option<&'static str> {
+    match builtin {
+        HostBuiltinId::Tostring
+        | HostBuiltinId::Vec3New
+        | HostBuiltinId::WorldSpawn
+        | HostBuiltinId::WorldDespawn
+        | HostBuiltinId::WorldPosition
+        | HostBuiltinId::WorldTranslate
+        | HostBuiltinId::WorldSetVelocity
+        | HostBuiltinId::WorldIntegrateVelocitiesBatch
+        | HostBuiltinId::InputAxis
+        | HostBuiltinId::InputJustPressed
+        | HostBuiltinId::PhysicsCastRay
+        | HostBuiltinId::PhysicsCastSphere
+        | HostBuiltinId::PhysicsApplyImpulse
+        | HostBuiltinId::PhysicsApplyTorqueImpulse
+        | HostBuiltinId::AudioPlaySfx
+        | HostBuiltinId::AudioSetEmitter
+        | HostBuiltinId::AnimSetParam
+        | HostBuiltinId::VfxSpawnBurst
+        | HostBuiltinId::AiFindPathNext
+        | HostBuiltinId::UiPushCaption => None,
+    }
 }
 
 #[inline]

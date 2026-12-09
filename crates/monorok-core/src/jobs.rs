@@ -130,15 +130,23 @@ impl PersistentJobPool {
             job();
             return;
         }
-        if let Ok(mut guard) = self.inner.state.lock() {
-            guard.jobs.push_back(Box::new(job));
+        match self.inner.state.lock() {
+            Ok(mut guard) => {
+                guard.jobs.push_back(Box::new(job));
+                drop(guard);
+                self.inner.cv.notify_one();
+            }
+            Err(_) => job(),
         }
-        self.inner.cv.notify_one();
     }
 
     /// Executes `tasks` in parallel across pre-parked persistent worker threads (plus caller stealing)
     /// and returns outputs in exact canonical input order (`DET-004`, `0` OS thread spawns!).
-    pub fn execute_batch_deterministic<T, R, F>(&self, tasks: Vec<T>, f: F) -> Vec<R>
+    pub fn execute_batch_deterministic<T, R, F>(
+        &self,
+        tasks: Vec<T>,
+        f: F,
+    ) -> Result<Vec<R>, IncompleteJobBatch<R>>
     where
         T: Send + 'static,
         R: Send + 'static,
@@ -146,14 +154,14 @@ impl PersistentJobPool {
     {
         let total = tasks.len();
         if total == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if total == 1 || self.workers.is_empty() {
-            return tasks
+            return Ok(tasks
                 .into_iter()
                 .enumerate()
                 .map(|(i, t)| f(i, t))
-                .collect();
+                .collect());
         }
 
         let func = Arc::new(f);
@@ -178,19 +186,12 @@ impl PersistentJobPool {
                         if idx >= total {
                             break;
                         }
-                        let item_opt = s_cl[idx].lock().ok().and_then(|mut g| g.take());
+                        let item_opt = take_mutex_opt(&s_cl[idx]);
                         if let Some(item) = item_opt {
                             let val = f_cl(idx, item);
-                            if let Ok(mut out_g) = r_cl[idx].lock() {
-                                *out_g = Some(val);
-                            }
-                            if let Ok(mut cnt) = rem_cl.0.lock() {
-                                *cnt = cnt.saturating_sub(1);
-                                if *cnt == 0 {
-                                    rem_cl.1.notify_all();
-                                }
-                            }
+                            store_mutex_opt(&r_cl[idx], val);
                         }
+                        decrement_remaining(&rem_cl);
                     }));
                 }
             }
@@ -203,39 +204,71 @@ impl PersistentJobPool {
             if idx >= total {
                 break;
             }
-            let item_opt = slots[idx].lock().ok().and_then(|mut g| g.take());
+            let item_opt = take_mutex_opt(&slots[idx]);
             if let Some(item) = item_opt {
                 let val = func(idx, item);
-                if let Ok(mut out_g) = results[idx].lock() {
-                    *out_g = Some(val);
-                }
-                if let Ok(mut cnt) = remaining.0.lock() {
-                    *cnt = cnt.saturating_sub(1);
-                    if *cnt == 0 {
-                        remaining.1.notify_all();
-                    }
-                }
+                store_mutex_opt(&results[idx], val);
             }
+            decrement_remaining(&remaining);
         }
 
-        if let Ok(mut cnt) = remaining.0.lock() {
-            while *cnt > 0 {
-                let Ok(waited) = remaining.1.wait(cnt) else {
-                    break;
-                };
-                cnt = waited;
-            }
+        let mut cnt = match remaining.0.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while *cnt > 0 {
+            cnt = match remaining.1.wait(cnt) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
         }
+        drop(cnt);
 
-        let mut out = Vec::with_capacity(total);
+        let mut slots_out = Vec::with_capacity(total);
+        let mut missing = false;
         for slot in results.iter() {
-            if let Ok(mut g) = slot.lock() {
-                if let Some(v) = g.take() {
-                    out.push(v);
-                }
+            let val = take_mutex_opt(slot);
+            if val.is_none() {
+                missing = true;
             }
+            slots_out.push(val);
         }
-        out
+        if missing {
+            Err(IncompleteJobBatch { slots: slots_out })
+        } else {
+            Ok(slots_out.into_iter().flatten().collect())
+        }
+    }
+}
+
+/// A parallel batch that finished without a result in every slot.
+#[derive(Debug)]
+pub struct IncompleteJobBatch<R> {
+    pub slots: Vec<Option<R>>,
+}
+
+fn take_mutex_opt<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+    match slot.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    }
+}
+
+fn store_mutex_opt<T>(slot: &Mutex<Option<T>>, value: T) {
+    match slot.lock() {
+        Ok(mut guard) => *guard = Some(value),
+        Err(poisoned) => *poisoned.into_inner() = Some(value),
+    }
+}
+
+fn decrement_remaining(rem: &(Mutex<usize>, Condvar)) {
+    let mut cnt = match rem.0.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *cnt = cnt.saturating_sub(1);
+    if *cnt == 0 {
+        rem.1.notify_all();
     }
 }
 
@@ -565,10 +598,12 @@ mod tests {
     fn persistent_job_pool_executes_batches_in_exact_canonical_order() {
         let pool = PersistentJobPool::new(4);
         let inputs: Vec<u64> = (0..64).collect();
-        let out = pool.execute_batch_deterministic(inputs, |idx, val| {
-            assert_eq!(idx as u64, val);
-            val * val + 3
-        });
+        let out = pool
+            .execute_batch_deterministic(inputs, |idx, val| {
+                assert_eq!(idx as u64, val);
+                val * val + 3
+            })
+            .expect("deterministic batch");
         assert_eq!(out.len(), 64);
         for (i, &v) in out.iter().enumerate() {
             let expected = (i as u64) * (i as u64) + 3;

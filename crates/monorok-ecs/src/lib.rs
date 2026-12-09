@@ -119,7 +119,11 @@ impl<T> SparseSet<T> {
         self.presence_words[word_idx] |= 1u64 << (idx & 63);
 
         if let Some(dense_idx) = self.sparse[idx] {
-            self.dense_entities[dense_idx] = entity;
+            // A live occupant with a different generation is a stale or future handle.
+            // Leave the slot untouched so a despawn/reuse cannot clobber the new entity.
+            if self.dense_entities[dense_idx].generation != entity.generation {
+                return;
+            }
             self.dense_values[dense_idx] = value;
             self.changed_ticks[dense_idx] = tick;
             return;
@@ -385,6 +389,9 @@ trait ErasedColumn: fmt::Debug + Send + Sync {
     fn remove_entity(&mut self, entity: Entity);
     fn contains_entity(&self, entity: Entity) -> bool;
     fn clone_box(&self) -> Box<dyn ErasedColumn>;
+    fn clone_empty(&self) -> Box<dyn ErasedColumn>;
+    fn copy_entity_into(&self, dst: &mut dyn ErasedColumn, entity: Entity, tick: u64);
+    fn contribute_state_hash(&self, hasher: &mut Fnv64Hasher);
 }
 
 impl Clone for Box<dyn ErasedColumn> {
@@ -412,6 +419,30 @@ impl<T: Component> ErasedColumn for SparseSet<T> {
 
     fn clone_box(&self) -> Box<dyn ErasedColumn> {
         Box::new(self.clone())
+    }
+
+    fn clone_empty(&self) -> Box<dyn ErasedColumn> {
+        Box::new(SparseSet::<T>::new())
+    }
+
+    fn copy_entity_into(&self, dst: &mut dyn ErasedColumn, entity: Entity, tick: u64) {
+        let Some(dst_set) = dst.as_any_mut().downcast_mut::<SparseSet<T>>() else {
+            return;
+        };
+        if let Some(v) = self.get(entity) {
+            dst_set.insert_tracked(entity, v.clone(), tick);
+        } else {
+            dst_set.remove(entity);
+        }
+    }
+
+    fn contribute_state_hash(&self, hasher: &mut Fnv64Hasher) {
+        hasher.write_u64(self.len() as u64);
+        for (entity, value) in self.iter() {
+            hasher.write_u32(entity.index);
+            hasher.write_u32(entity.generation);
+            hasher.write_str(&format!("{value:?}"));
+        }
     }
 }
 
@@ -1164,11 +1195,15 @@ impl World {
                         continue;
                     }
                 }
+                // Parentless `LocalTransform` is the world pose. Physics-driven roots omit
+                // `LocalTransform`, so their `Transform` is left alone.
                 if let Some(&LocalTransform(local)) = self.local_transforms.get(node) {
-                    if !self.transforms.contains(node) {
+                    if let Some(slot) = self.transforms.get_mut_tracked(node, tick) {
+                        *slot = local;
+                    } else {
                         self.transforms.insert_tracked(node, local, tick);
-                        propagated += 1;
                     }
+                    propagated += 1;
                 }
             }
         }
@@ -1478,6 +1513,32 @@ impl World {
                 hasher.write_quantized_f32(sl.intensity_lumens);
                 hasher.write_quantized_f32(sl.range_m);
             }
+            if let Some(ae) = self.audio_emitters.get(entity) {
+                hasher.write_u32(u32::from(ae.bus_id));
+                hasher.write_quantized_f32(ae.gain_db);
+                hasher.write_u32(u32::from(ae.occluded));
+                hasher.write_quantized_f32(ae.attenuation);
+            }
+            if let Some(LocalTransform(local)) = self.local_transforms.get(entity) {
+                hasher.write_vec3(local.position);
+                hasher.write_quat(local.rotation);
+                hasher.write_vec3(local.scale);
+            }
+            if let Some(Parent(parent)) = self.parents.get(entity) {
+                hasher.write_u32(parent.index);
+                hasher.write_u32(parent.generation);
+            }
+            if let Some(Children(kids)) = self.children.get(entity) {
+                hasher.write_u32(kids.len() as u32);
+                for child in kids {
+                    hasher.write_u32(child.index);
+                    hasher.write_u32(child.generation);
+                }
+            }
+        }
+        hasher.write_u64(self.custom_columns.len() as u64);
+        for col in self.custom_columns.values() {
+            col.contribute_state_hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -1507,6 +1568,7 @@ impl World {
             children: self.children.clone(),
             custom_columns: self.custom_columns.clone(),
             reflection: self.reflection.clone(),
+            resources: self.resources.clone(),
         }
     }
 
@@ -1533,7 +1595,72 @@ impl World {
         self.children = snap.children;
         self.custom_columns = snap.custom_columns;
         self.reflection = snap.reflection;
+        self.resources = snap.resources;
         self.events.clear_all();
+    }
+
+    /// Copies every built-in and custom component of `entity` from `src`, removing components `src` lacks.
+    pub fn copy_entity_state_from(&mut self, src: &World, entity: Entity) {
+        let tick = self.tick;
+        copy_column(&mut self.transforms, &src.transforms, entity, tick);
+        copy_column(
+            &mut self.local_transforms,
+            &src.local_transforms,
+            entity,
+            tick,
+        );
+        copy_column(
+            &mut self.previous_transforms,
+            &src.previous_transforms,
+            entity,
+            tick,
+        );
+        copy_column(
+            &mut self.world_positions_64,
+            &src.world_positions_64,
+            entity,
+            tick,
+        );
+        copy_column(&mut self.velocities, &src.velocities, entity, tick);
+        copy_column(&mut self.physics_bodies, &src.physics_bodies, entity, tick);
+        copy_column(&mut self.renderables, &src.renderables, entity, tick);
+        copy_column(&mut self.audio_emitters, &src.audio_emitters, entity, tick);
+        copy_column(&mut self.point_lights, &src.point_lights, entity, tick);
+        copy_column(&mut self.spot_lights, &src.spot_lights, entity, tick);
+        copy_column(&mut self.parents, &src.parents, entity, tick);
+        copy_column(&mut self.children, &src.children, entity, tick);
+        if let Some(stable) = src.entity_stable_ids.get(entity).copied() {
+            self.entity_stable_ids.insert_tracked(entity, stable, tick);
+            self.stable_ids.insert(stable, entity);
+        }
+
+        let src_types: Vec<TypeId> = src.custom_columns.keys().copied().collect();
+        for tid in &src_types {
+            let Some(src_col) = src.custom_columns.get(tid) else {
+                continue;
+            };
+            let dst_col = self
+                .custom_columns
+                .entry(*tid)
+                .or_insert_with(|| src_col.clone_empty());
+            src_col.copy_entity_into(dst_col.as_mut(), entity, tick);
+        }
+        let extra: Vec<TypeId> = self
+            .custom_columns
+            .keys()
+            .copied()
+            .filter(|tid| !src_types.contains(tid))
+            .collect();
+        for tid in extra {
+            if let Some(col) = self.custom_columns.get_mut(&tid) {
+                col.remove_entity(entity);
+            }
+        }
+    }
+
+    /// Replaces this world's resources with a clone of `src`'s resources (score, ammo, cooldowns).
+    pub fn copy_resources_from(&mut self, src: &World) {
+        self.resources = src.resources.clone();
     }
 
     /// Materializes a fresh isolated [`World`] from a captured [`WorldSnapshot`] (`DET-005`).
@@ -1569,6 +1696,20 @@ pub struct WorldSnapshot {
     pub children: SparseSet<Children>,
     custom_columns: BTreeMap<TypeId, Box<dyn ErasedColumn>>,
     pub reflection: ReflectionRegistry,
+    resources: ResourceStore,
+}
+
+fn copy_column<T: Component>(
+    dst: &mut SparseSet<T>,
+    src: &SparseSet<T>,
+    entity: Entity,
+    tick: u64,
+) {
+    if let Some(v) = src.get(entity) {
+        dst.insert_tracked(entity, v.clone(), tick);
+    } else {
+        dst.remove(entity);
+    }
 }
 
 type BoxedWorldCommand = Box<dyn FnOnce(&mut World) + Send>;
@@ -2063,7 +2204,7 @@ mod tests {
 
     #[test]
     fn transform_interpolation_blends_between_fixed_ticks() {
-        #[derive(Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq)]
         struct MatchClock(u32);
         #[derive(Debug, PartialEq)]
         struct DamageDealt {
@@ -2236,5 +2377,74 @@ mod tests {
         assert!((barrel_world.position.x - 4.0).abs() < 1e-4);
         assert!((barrel_world.position.y - 4.0).abs() < 1e-4);
         assert!(barrel_world.position.z.abs() < 1e-4);
+    }
+
+    #[test]
+    fn stale_generation_insert_leaves_live_component() {
+        let mut world = World::new();
+        let first = world.spawn();
+        world
+            .transforms
+            .insert_tracked(first, Transform::from_xyz(1.0, 0.0, 0.0), 0);
+        assert!(world.despawn(first));
+        let second = world.spawn();
+        assert_eq!(second.index, first.index);
+        assert_ne!(second.generation, first.generation);
+        world
+            .transforms
+            .insert_tracked(second, Transform::from_xyz(2.0, 0.0, 0.0), 1);
+        world
+            .transforms
+            .insert_tracked(first, Transform::from_xyz(9.0, 0.0, 0.0), 2);
+        assert_eq!(world.transforms.get(second).unwrap().position.x, 2.0);
+        assert!(world.transforms.get(first).is_none());
+    }
+
+    #[test]
+    fn parentless_local_transform_moves_children_on_second_edit() {
+        let mut world = World::new();
+        let root = world.spawn();
+        let child = world.spawn();
+        world
+            .local_transforms
+            .insert(root, LocalTransform::from_xyz(1.0, 0.0, 0.0));
+        world
+            .local_transforms
+            .insert(child, LocalTransform::from_xyz(0.0, 2.0, 0.0));
+        assert!(world.set_parent(child, root));
+        world.propagate_hierarchy();
+        world
+            .local_transforms
+            .insert(root, LocalTransform::from_xyz(5.0, 0.0, 0.0));
+        world.propagate_hierarchy();
+        assert!((world.transforms.get(root).unwrap().position.x - 5.0).abs() < 1e-4);
+        assert!((world.transforms.get(child).unwrap().position.x - 5.0).abs() < 1e-4);
+        assert!((world.transforms.get(child).unwrap().position.y - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn snapshot_restores_resources_and_hash_includes_audio() {
+        #[derive(Clone, Debug, PartialEq)]
+        struct Ammo(u32);
+        let mut world = World::new();
+        let e = world.spawn();
+        world.audio_emitters.insert(
+            e,
+            AudioEmitter {
+                bus_id: 3,
+                gain_db: -6.0,
+                occluded: false,
+                attenuation: 0.5,
+            },
+        );
+        world.insert_resource(Ammo(4));
+        let hash_a = world.state_hash();
+        let snap = world.capture_snapshot();
+        world.resource_mut::<Ammo>().unwrap().0 = 9;
+        world.audio_emitters.get_mut(e).unwrap().gain_db = 0.0;
+        assert_ne!(world.state_hash(), hash_a);
+        world.restore_snapshot(snap);
+        assert_eq!(world.resource::<Ammo>(), Some(&Ammo(4)));
+        assert_eq!(world.state_hash(), hash_a);
     }
 }

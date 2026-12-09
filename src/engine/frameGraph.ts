@@ -301,6 +301,12 @@ export const FRAME_GRAPH_PASSES: FrameGraphPass[] = [
   },
 ];
 
+/** Reported budget ratio. Values above 100 stay above 100; only the bar width is clamped. */
+export function uncappedBudgetUtilizationPct(totalGpuMs: number, frameBudgetMs: number): number {
+  if (frameBudgetMs <= 0) return 0;
+  return Number(((totalGpuMs / frameBudgetMs) * 100).toFixed(1));
+}
+
 export function computeFrameGraph(
   backendId: GraphicsBackendId,
   presetId: QualityPresetId,
@@ -351,9 +357,7 @@ export function computeFrameGraph(
   const totalGpuMs = Number(Math.max(graphicsCursor, computeCursor).toFixed(2));
   const serialSumMs = Number(serialSum.toFixed(2));
   const asyncOverlapSavedMs = Number(Math.max(0, serialSumMs - totalGpuMs).toFixed(2));
-  const budgetUtilizationPct = Number(
-    Math.min(100, (totalGpuMs / preset.frameBudgetMs) * 100).toFixed(1),
-  );
+  const budgetUtilizationPct = uncappedBudgetUtilizationPct(totalGpuMs, preset.frameBudgetMs);
   const estimatedFps = Math.round(1000 / Math.max(0.1, totalGpuMs));
 
   return {

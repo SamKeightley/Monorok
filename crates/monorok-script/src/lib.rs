@@ -176,12 +176,36 @@ impl EngineApiSchema {
 // ============================================================================
 
 /// Capability sandbox policy enforced on script modules (`SCR-007`).
+///
+/// `allow_filesystem`, `allow_network`, and `allow_os_env` default to deny. The VM has no
+/// filesystem, network, or environment builtins today. Host calls must go through
+/// [`SandboxPolicy::host_capability_allowed`] so a future builtin cannot skip the check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SandboxPolicy {
     pub allow_filesystem: bool,
     pub allow_network: bool,
     pub allow_os_env: bool,
     pub max_ops_per_tick: u32,
+}
+
+impl SandboxPolicy {
+    /// Returns whether a host builtin named `capability` may run.
+    ///
+    /// Unknown capabilities are denied. Names containing `fs`/`file`, `net`/`http`/`socket`, or
+    /// `env` map onto the three flags. Call this before any host side effect.
+    #[must_use]
+    pub fn host_capability_allowed(&self, capability: &str) -> bool {
+        let cap = capability.to_ascii_lowercase();
+        if cap.contains("fs") || cap.contains("file") {
+            self.allow_filesystem
+        } else if cap.contains("net") || cap.contains("http") || cap.contains("socket") {
+            self.allow_network
+        } else if cap.contains("env") {
+            self.allow_os_env
+        } else {
+            false
+        }
+    }
 }
 
 impl Default for SandboxPolicy {
@@ -413,13 +437,17 @@ impl ScriptRuntime {
                     completed += 1;
                 }
                 ScriptBatchOp::DenySandboxCapability { capability } => {
-                    self.record_error(
-                        source_file,
-                        (idx + 1) as u32,
-                        format!(
-                            "sandbox blocked unauthorized access to '{capability}'; grant permission in SandboxPolicy if intended"
-                        ),
-                    );
+                    if self.sandbox.host_capability_allowed(capability) {
+                        completed += 1;
+                    } else {
+                        self.record_error(
+                            source_file,
+                            (idx + 1) as u32,
+                            format!(
+                                "sandbox blocked unauthorized access to '{capability}'; grant permission in SandboxPolicy if intended"
+                            ),
+                        );
+                    }
                 }
             }
             if self.paused_by_error {
@@ -514,6 +542,14 @@ mod tests {
             },
             ScriptBatchOp::IntegrateAllVelocities { dt: 0.5 },
         ];
+
+        assert!(!runtime.sandbox.host_capability_allowed("std.fs.open"));
+        assert!(!runtime.sandbox.host_capability_allowed("net.http"));
+        assert!(!runtime.sandbox.host_capability_allowed("os.env"));
+        let mut granted = SandboxPolicy::default();
+        granted.allow_filesystem = true;
+        assert!(granted.host_capability_allowed("std.fs.open"));
+        assert!(!granted.host_capability_allowed("net.http"));
 
         let ok_ops = runtime.execute_batch("scripts/player.luau", &ops, &mut world);
         assert_eq!(ok_ops, 2);
