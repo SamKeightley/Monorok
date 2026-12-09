@@ -7,8 +7,7 @@
 use std::f32::consts::{PI, TAU};
 
 use monorok::ai::{
-    AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, NavMesh,
-    NavMeshBuildConfig,
+    AcousticAiSensor, AcousticStimulusKind, AiAlertState, HeardEvent, NavMesh, NavMeshBuildConfig,
 };
 use monorok::{
     prelude::*, ArtStyleMode, AudioClipBinding, AudioClipId, EngineContext, RuntimeMaterialDesc,
@@ -929,14 +928,14 @@ impl InteractiveShowcase {
         if self.preset != ShowcasePreset::AcousticTunnels || self.sentinel_body_entity.is_none() {
             return;
         }
-        let s_right = Vec3::new(self.sentinel_yaw.cos(), 0.0, self.sentinel_yaw.sin());
-        let stim = AcousticStimulus::new(source_pos, power_db, kind);
+        let agent_pos = self.sentinel_pos + Vec3::Y * 1.5;
+        let agent_right = Vec3::new(self.sentinel_yaw.cos(), 0.0, self.sentinel_yaw.sin());
         let pw_opt = ctx.world.resource::<PhysicsWorld>();
-        let _ = self.sentinel_sensor.ingest_stimulus(
-            self.sentinel_pos + Vec3::Y * 1.5,
-            s_right,
-            &stim,
-            &mut self.local_portal_graph,
+        let prop = self.local_portal_graph.solve_propagation_with_material(
+            agent_pos,
+            agent_right,
+            source_pos,
+            AcousticMaterial::Stone,
             |o, d| {
                 let delta = d - o;
                 let dist = delta.length();
@@ -944,6 +943,26 @@ impl InteractiveShowcase {
                     && pw_opt.is_some_and(|pw| pw.cast_ray(o, delta / dist, dist - 0.03).is_some())
             },
         );
+        let dist_loss_db = 20.0 * (1.0 + prop.path_distance_m * 0.42).log10();
+        let diff_loss_db = -20.0 * prop.dry_transmission_gain.max(0.02).log10();
+        let sealed_penalty_db = if prop.sealed { 22.0 } else { 0.0 };
+        let perceived_db = power_db - dist_loss_db - diff_loss_db - sealed_penalty_db;
+        // Portal mouth nearest the sentinel (`waypoints[len - 2]`) when the path diffracts.
+        let apparent = if prop.portal_hops > 0 && prop.waypoints.len() >= 3 {
+            prop.waypoints[prop.waypoints.len() - 2]
+        } else {
+            source_pos
+        };
+        let heard = HeardEvent {
+            position: apparent,
+            true_source: source_pos,
+            kind,
+            loudness_db: perceived_db,
+            portal_hops: prop.portal_hops,
+            sealed: prop.sealed,
+            arrival_delay_ms: prop.arrival_delay_ms,
+        };
+        let _ = self.sentinel_sensor.ingest_stimulus(&heard);
         if self.sentinel_sensor.alert_state != self.sentinel_prev_alert {
             let new_state = self.sentinel_sensor.alert_state;
             self.sentinel_prev_alert = new_state;
@@ -1250,7 +1269,7 @@ impl InteractiveShowcase {
                     .iter()
                     .any(|p| (p.position - np.position).length_sq() < 2.2 * 2.2)
             {
-                portals.push(np);
+                portals.push(AcousticPortal::new(np.id, np.position, np.half_width));
             }
         }
         // Remove any auto-portal overlapping the dynamic Bulkhead Door (`id = 10` at `(0, 1.5, -2.5)`),
