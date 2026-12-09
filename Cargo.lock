@@ -265,11 +265,9 @@ dependencies = [
 name = "monorok-script"
 version = "0.20.0"
 dependencies = [
- "monorok-ai",
  "monorok-core",
  "monorok-ecs",
  "monorok-input",
- "monorok-physics",
 ]
 
 [[package]]

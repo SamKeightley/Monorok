@@ -34,6 +34,8 @@ pub mod plugins;
 pub mod scene_prover;
 pub mod temporal_hot_reload;
 pub mod transactional_tick;
+#[cfg(feature = "scripting")]
+mod script_host;
 
 /// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
 pub mod runtime_store {
@@ -2816,6 +2818,7 @@ impl HotReloadCoordinator {
                 {
                     #[cfg(feature = "scripting")]
                     if let Some(vm) = luau_vm.as_deref_mut() {
+                        vm.set_host(script_host::MonorokScriptHost::new());
                         if let Ok(src) = std::fs::read_to_string(&ev.full_path) {
                             if vm
                                 .load_or_reload(&ev.relative_path, &src, world, input)
@@ -2968,7 +2971,10 @@ mod tests {
             .unwrap();
 
             let mut ctx = EngineContext::default();
-            let mut vm = monorok_script::LuauVm::new(monorok_script::SandboxPolicy::default());
+            let mut vm = monorok_script::LuauVm::with_host(
+                monorok_script::SandboxPolicy::default(),
+                script_host::MonorokScriptHost::new(),
+            );
             let initial_src = std::fs::read_to_string(&script_path).unwrap();
             vm.load_or_reload(
                 "live.luau",
