@@ -43,7 +43,9 @@ impl Default for StefanBoltzmannRadiatorLoop {
             wings_deployed: true,
             ir_emissivity: 0.92,
             solar_absorptivity: 0.14,
-            thermal_capacity_j_k: 4.5e6,
+            // 0.45 MJ/K heat sink: retracted wings at 2.2 MW cross the 1,180 K scram
+            // inside three minutes. Deployed 180 m² wings still equilibrate near 700 K.
+            thermal_capacity_j_k: 4.5e5,
             coolant_kelvin: 650.0,
             scram_limit_kelvin: 1_180.0,
         }

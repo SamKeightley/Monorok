@@ -89,12 +89,9 @@ impl SuttonGravesAerocaptureSheath {
             self.ablator_thickness_mm = (self.ablator_thickness_mm - lost_mm).max(0.0);
         }
 
-        // Shock-layer thermal ionization scales strongly above 3.2 km/s (`q_stag` driven electron density):
-        let plasma_ghz = if v > 3_200.0 && q_stag > 1.5e5 {
-            (0.0085 * (q_stag * 1.0e-3).sqrt() * ((v - 3_000.0) / 1_000.0)).clamp(0.0, 95.0)
-        } else {
-            0.0
-        };
+        // Plasma frequency `f_p = 8.98 * sqrt(n_e)` Hz with `n_e` in m^-3.
+        // See `shock_plasma_freq_ghz`.
+        let plasma_ghz = shock_plasma_freq_ghz(v, q_stag);
         let blackout = plasma_ghz > comms_freq_ghz.max(0.1);
 
         AerocaptureStepReport {
@@ -109,6 +106,29 @@ impl SuttonGravesAerocaptureSheath {
             heatshield_burned_through: self.ablator_thickness_mm <= 0.01,
         }
     }
+}
+
+/// Shock-layer plasma frequency in GHz.
+///
+/// `n_e` is normalized so the documented 7.8 km/s, 62 km Earth entry
+/// (`q_stag` ≈ 1.61 MW/m²) reaches `2e18 m^-3`. That blacks out S-band
+/// (2.2 GHz) and leaves Ka-band (32 GHz) open. Below 3.2 km/s the sheath
+/// is not ionizing.
+#[must_use]
+fn shock_plasma_freq_ghz(speed_mps: f32, q_stag_w_m2: f32) -> f32 {
+    const LEO_ENTRY_Q_STAG_W_M2: f64 = 1.61e6;
+    const LEO_ENTRY_SPEED_ABOVE_3KMS: f64 = 4_800.0;
+    const LEO_ENTRY_ELECTRON_DENSITY_M3: f64 = 2.0e18;
+
+    let speed = f64::from(speed_mps);
+    let q_stag = f64::from(q_stag_w_m2);
+    if speed <= 3_200.0 || q_stag <= 1.5e5 {
+        return 0.0;
+    }
+    let q_scale = (q_stag / LEO_ENTRY_Q_STAG_W_M2).powi(2);
+    let v_scale = ((speed - 3_000.0) / LEO_ENTRY_SPEED_ABOVE_3KMS).powi(2);
+    let n_e = LEO_ENTRY_ELECTRON_DENSITY_M3 * q_scale * v_scale;
+    (8.98e-9 * n_e.sqrt()) as f32
 }
 
 #[cfg(test)]

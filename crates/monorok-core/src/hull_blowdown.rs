@@ -91,11 +91,22 @@ impl ChokedBlowdownHullBreach {
                 * p0
                 * (g / (r_spec * self.temperature_kelvin.max(20.0))).sqrt()
                 * choked_factor;
+            let mass_before = self.gas_mass_kg;
+            let t0 = self.temperature_kelvin;
             let lost = (m_dot * dt).min(self.gas_mass_kg);
             self.gas_mass_kg = (self.gas_mass_kg - lost).max(0.0);
+            if mass_before > 1.0e-8 {
+                // Adiabatic tank: the gas that remains expands isentropically,
+                // `T ∝ m^(γ-1)`, which is the flash-chill of a vacuum blowdown.
+                let ratio = (self.gas_mass_kg / mass_before).clamp(0.0, 1.0);
+                self.temperature_kelvin =
+                    (t0 * ratio.powf(self.adiabatic_gamma - 1.0)).clamp(20.0, 5_000.0);
+            }
 
-            // Sonic throat exit speed `v_exit = sqrt(2 * gamma / (gamma + 1) * R_spec * T_0)`:
-            let v_exit = (2.0 * g / (g + 1.0) * r_spec * self.temperature_kelvin).sqrt();
+            // Sonic throat exit speed of the gas that left this step, at the
+            // pre-expansion stagnation temperature:
+            // `v_exit = sqrt(2 * gamma / (gamma + 1) * R_spec * T_0)`.
+            let v_exit = (2.0 * g / (g + 1.0) * r_spec * t0.max(20.0)).sqrt();
             reaction_thrust = -self.breach_outward_normal * (m_dot * v_exit);
         }
 
@@ -128,13 +139,15 @@ mod tests {
         assert!(first.mass_loss_rate_kg_s > 10.0);
         assert!(first.uncommanded_thrust_force_n.x < -3_000.0);
 
-        // Vent for 15 seconds to near-vacuum -> airborne sound drops to ~0, bone conduction stays 1.0!
+        // A 50 m³ bay through a 0.08 m² choked orifice is still ~1.5 kPa after 15 s.
+        // Isentropic blowdown crosses 200 Pa (airborne gain < 0.05) at about 26 s.
         let mut last = first;
-        for _ in 0..30 {
+        for _ in 0..60 {
             last = cabin.step_decompression(0.5);
         }
         assert!(last.cabin_pressure_pa < 200.0);
         assert!(last.airborne_audio_gain_01 < 0.05);
+        assert!(cabin.temperature_kelvin < 100.0);
         assert_eq!(last.boot_bone_conduction_gain_01, 1.0);
         assert!(last.hypoxia_hazard);
     }

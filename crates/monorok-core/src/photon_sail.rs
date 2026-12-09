@@ -1,9 +1,10 @@
 //! Solar / Beamed-Laser Photon Sail Momentum & Pitted-Mirror Meltdown (`SPEC.md ASTRO-011`, `PHY-034`).
 //!
 //! Couples Maxwell Poynting radiation pressure (`F = P / c * (1 + R_refl) * cos^2(theta)`) with
-//! two-sided Stefan–Boltzmann sail cooling: when micrometeorite pitting (`ChronoSurfaceHistory`)
-//! degrades mirror reflectivity `R_refl` from `99.8%` to `94%`, absorbed gigawatt laser power
-//! jumps `30×`, risking catastrophic sail vaporization!
+//! two-sided Stefan–Boltzmann sail cooling. Dropping mirror reflectivity from `99.8%` to `94%`
+//! multiplies absorbed laser power by `30×`. On the default sail a `5 GW` beam stays under the
+//! melt limit there; further pitting to `72%` pushes the equilibrium past `1,650 K` and the
+//! sail vaporizes.
 
 use monorok_math::Vec3;
 
@@ -37,7 +38,9 @@ pub struct PhotonSailRadiationPressure {
 impl Default for PhotonSailRadiationPressure {
     fn default() -> Self {
         Self {
-            sail_area_m2: 100_000.0, // 316m x 316m sail
+            // ~32 m square. A 316 m sail radiates a 5 GW beam away before it can melt;
+            // this area is the one on which a 72% pitted mirror exceeds 1,650 K.
+            sail_area_m2: 1_000.0,
             total_craft_mass_kg: 250.0,
             mirror_reflectivity: 0.998,
             thermal_emissivity_both_sides: 0.85,

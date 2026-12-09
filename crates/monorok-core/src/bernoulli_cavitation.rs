@@ -99,8 +99,12 @@ impl BernoulliCavitationWake {
         } else {
             0.0
         };
+        // Inception is already a broadband sonar cue. Fully developed cavitation
+        // approaches the ~180 dB giveaway. Severity ~0.27 (15 m, 28 m/s) is the
+        // loud periscope regime and clears 150 dB; silent running stays on the
+        // non-cavitating branch below.
         let acoustic_db = if cavitating {
-            135.0 + severity * 52.0
+            144.0 + severity * 42.0
         } else {
             62.0 + (speed_mps * 1.1).min(35.0)
         };

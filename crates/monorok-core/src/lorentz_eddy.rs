@@ -79,7 +79,10 @@ impl Default for LorentzEddyBrakeField {
             dipole_origin: Vec3::ZERO,
             reference_b_tesla: 2.5,
             reference_radius_m: 1.0,
-            dipole_axis: Vec3::Y,
+            // Horizontal yoke. A vertical drop then cuts flux lines. A Y-axis
+            // dipole is parallel to that fall at the equatorial sample point,
+            // so `v_perp` (and Lenz braking) would be identically zero.
+            dipole_axis: Vec3::Z,
             eddy_geometry_factor: 0.12,
         }
     }

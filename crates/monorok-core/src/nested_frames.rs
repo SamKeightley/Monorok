@@ -5,7 +5,7 @@
 //! (`-2 * omega x v`)**, **centrifugal spin-gravity (`-omega x (omega x r)`)**, **Euler angular
 //! acceleration (`-alpha x r`)**, and **ship-burn deck lurch (`-a_ship`)** pseudoforces!
 
-use monorok_math::Vec3;
+use monorok_math::{Vec3, WorldPos64};
 
 /// Pseudoforce breakdown experienced by an interior crewmember or crate (`ASTRO-002`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,14 +44,28 @@ impl Default for NestedInertialFrameBridge {
 }
 
 impl NestedInertialFrameBridge {
-    /// Converts a local cabin `f32` offset into exact `f64` barycentric solar-system coordinates.
+    /// Converts a local cabin offset into a sector world position.
+    ///
+    /// A bare `f64` at 1 AU has an ulp of about 0.03 mm, so subtracting two
+    /// absolute coordinates cannot recover a 2 mm step to micrometre accuracy.
+    /// [`WorldPos64`] keeps that step in the sub-sector `f32` channel.
+    #[must_use]
+    pub fn local_to_world(&self, local_offset_m: Vec3) -> WorldPos64 {
+        let mut origin = WorldPos64::from_f64(
+            self.vessel_barycentric_pos_m[0],
+            self.vessel_barycentric_pos_m[1],
+            self.vessel_barycentric_pos_m[2],
+        );
+        origin.translate(local_offset_m);
+        origin
+    }
+
+    /// Absolute barycentric metres. Prefer [`Self::local_to_world`] when the
+    /// caller needs millimetre cabin steps to survive.
     #[must_use]
     pub fn local_to_barycentric_m(&self, local_offset_m: Vec3) -> [f64; 3] {
-        [
-            self.vessel_barycentric_pos_m[0] + f64::from(local_offset_m.x),
-            self.vessel_barycentric_pos_m[1] + f64::from(local_offset_m.y),
-            self.vessel_barycentric_pos_m[2] + f64::from(local_offset_m.z),
-        ]
+        let world = self.local_to_world(local_offset_m);
+        [world.x_f64(), world.y_f64(), world.z_f64()]
     }
 
     /// Evaluates exact non-inertial pseudoforces (`Coriolis`, `centrifugal`, `Euler`, `thrust lurch`)
@@ -106,9 +120,12 @@ mod tests {
         let lurch = frame.evaluate_interior_pseudoforces(Vec3::new(0.0, -100.0, 0.0), Vec3::ZERO);
         assert!((lurch.ship_burn_lurch_m_s2.x - (-20.0)).abs() < 1.0e-4);
 
-        // 1 AU barycentric precision preserves millimetre local steps with zero float32 loss!
-        let b0 = frame.local_to_barycentric_m(Vec3::ZERO);
-        let b1 = frame.local_to_barycentric_m(Vec3::new(0.002, 0.0, 0.0));
-        assert!(((b1[0] - b0[0]) - 0.002).abs() < 1.0e-6);
+        // 1 AU: the sector frame preserves a 2 mm cabin step. Absolute f64 cannot.
+        let b0 = frame.local_to_world(Vec3::ZERO);
+        let b1 = frame.local_to_world(Vec3::new(0.002, 0.0, 0.0));
+        let step = b1.relative_to(b0);
+        assert!((f64::from(step.x) - 0.002).abs() < 1.0e-6);
+        assert!(step.y.abs() < 1.0e-6);
+        assert!(step.z.abs() < 1.0e-6);
     }
 }
