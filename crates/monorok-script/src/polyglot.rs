@@ -8,6 +8,7 @@ use monorok_core::{HandleError, RawHandle, Vec3};
 use monorok_ecs::{Transform, World};
 use monorok_input::{ActionId, DeterministicInputFrame};
 
+use crate::host::ScriptHost;
 use crate::{EngineApiSchema, SchemaFunction, ScriptRuntime};
 
 fn map_csharp_type(schema_ty: &str) -> &'static str {
@@ -279,19 +280,23 @@ impl CSharpHostBridge {
         input.just_pressed(ActionId(action_id))
     }
 
+    /// Casts a ray through `host`. A miss or a host error returns the historical `-1.0` sentinel.
     #[must_use]
     pub fn physics_cast_ray(
+        host: &mut dyn ScriptHost,
         world: &World,
         origin: FfiVec3,
         direction: FfiVec3,
         max_distance: f32,
     ) -> f32 {
-        crate::vm::cast_world_ray_distance(
+        match host.cast_ray(
             world,
             origin.into_vec3(),
             direction.into_vec3(),
             max_distance,
-        )
-        .unwrap_or(-1.0)
+        ) {
+            Ok(Some(dist)) => dist,
+            Ok(None) | Err(_) => -1.0,
+        }
     }
 }
