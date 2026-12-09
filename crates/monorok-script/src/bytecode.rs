@@ -5,10 +5,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::host::ScriptHost;
 use crate::vm::{
-    apply_entity_linear_impulse, apply_entity_torque_impulse, cast_world_ray_distance,
-    cast_world_sphere_distance, eval_binary_values, make_err, query_world_navmesh_next,
-    set_entity_audio_emitter, BinOp, Expr, LuauFunc, LuauTable, LuauValue, Stmt,
+    eval_binary_values, host_apply_impulse, host_apply_torque, host_cast_ray, host_cast_sphere,
+    host_find_path, make_err, set_entity_audio_emitter, BinOp, Expr, LuauFunc, LuauTable,
+    LuauValue, Stmt,
 };
 use crate::{
     SandboxPolicy, ScriptAnimParamEvent, ScriptCaptionEvent, ScriptError, ScriptRuntime,
@@ -875,6 +876,7 @@ pub(crate) fn execute_bytecode_chunk(
     args: &[LuauValue],
     world: &mut World,
     input: &DeterministicInputFrame,
+    host: &mut dyn ScriptHost,
     ops_count: &mut u32,
 ) -> Result<LuauValue, ScriptError> {
     let needed = frame_base + usize::from(chunk.num_registers);
@@ -1257,17 +1259,7 @@ pub(crate) fn execute_bytecode_chunk(
                 argc,
                 line,
             } => {
-                if let Some(capability) = host_builtin_capability(builtin) {
-                    if !sandbox.host_capability_allowed(capability) {
-                        return Err(make_err(
-                            file,
-                            line,
-                            format!(
-                                "sandbox blocked unauthorized access to '{capability}'; grant permission in SandboxPolicy if intended"
-                            ),
-                        ));
-                    }
-                }
+                reject_blocked_capability(*sandbox, builtin, file, line)?;
                 let a0 = frame_base + usize::from(arg_base);
                 let out = exec_host_builtin_fast(
                     file,
@@ -1276,6 +1268,7 @@ pub(crate) fn execute_bytecode_chunk(
                     &reg_stack[a0..a0 + usize::from(argc)],
                     world,
                     input,
+                    host,
                 )?;
                 reg_stack[frame_base + usize::from(dst)] = out;
             }
@@ -1318,6 +1311,7 @@ pub(crate) fn execute_bytecode_chunk(
                     &call_args[..n],
                     world,
                     input,
+                    host,
                     ops_count,
                 )?;
                 reg_stack[frame_base + usize::from(dst)] = ret;
@@ -1335,7 +1329,7 @@ pub(crate) fn execute_bytecode_chunk(
 
 /// Capability required by a host builtin. `None` means the builtin is in-engine and not a
 /// filesystem, network, or OS-environment call. A new host builtin must name its capability here.
-fn host_builtin_capability(builtin: HostBuiltinId) -> Option<&'static str> {
+pub(crate) fn host_builtin_capability(builtin: HostBuiltinId) -> Option<&'static str> {
     match builtin {
         HostBuiltinId::Tostring
         | HostBuiltinId::Vec3New
@@ -1360,6 +1354,30 @@ fn host_builtin_capability(builtin: HostBuiltinId) -> Option<&'static str> {
     }
 }
 
+/// Runs the sandbox check that every host dispatch path must pass before a side effect.
+///
+/// # Errors
+/// Returns [`ScriptError`] when `builtin` names a capability this sandbox denies.
+pub(crate) fn reject_blocked_capability(
+    sandbox: SandboxPolicy,
+    builtin: HostBuiltinId,
+    file: &str,
+    line: u32,
+) -> Result<(), ScriptError> {
+    if let Some(capability) = host_builtin_capability(builtin) {
+        if !sandbox.host_capability_allowed(capability) {
+            return Err(make_err(
+                file,
+                line,
+                format!(
+                    "sandbox blocked unauthorized access to '{capability}'; grant permission in SandboxPolicy if intended"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 #[allow(clippy::too_many_lines)]
 fn exec_host_builtin_fast(
@@ -1369,6 +1387,7 @@ fn exec_host_builtin_fast(
     args: &[LuauValue],
     world: &mut World,
     input: &DeterministicInputFrame,
+    host: &mut dyn ScriptHost,
 ) -> Result<LuauValue, ScriptError> {
     let first = args.first().unwrap_or(&LuauValue::Nil);
     match builtin {
@@ -1471,8 +1490,7 @@ fn exec_host_builtin_fast(
             let o = args[0].as_vec3(file, line)?;
             let d = args[1].as_vec3(file, line)?;
             let max_d = args[2].as_f32(file, line)?;
-            Ok(cast_world_ray_distance(world, o, d, max_d)
-                .map_or(LuauValue::Nil, |dist| LuauValue::Number(f64::from(dist))))
+            host_cast_ray(host, world, file, line, o, d, max_d)
         }
         HostBuiltinId::PhysicsCastSphere => {
             if args.len() != 4 {
@@ -1486,8 +1504,7 @@ fn exec_host_builtin_fast(
             let r = args[1].as_f32(file, line)?;
             let d = args[2].as_vec3(file, line)?;
             let max_d = args[3].as_f32(file, line)?;
-            Ok(cast_world_sphere_distance(world, o, r, d, max_d)
-                .map_or(LuauValue::Nil, |dist| LuauValue::Number(f64::from(dist))))
+            host_cast_sphere(host, world, file, line, o, r, d, max_d)
         }
         HostBuiltinId::PhysicsApplyImpulse => {
             if args.len() != 2 {
@@ -1500,7 +1517,7 @@ fn exec_host_builtin_fast(
             let e = ScriptRuntime::validate_entity_handle(args[0].as_handle(file, line)?)
                 .map_err(|err| make_err(file, line, err.to_string()))?;
             let imp = args[1].as_vec3(file, line)?;
-            Ok(LuauValue::Bool(apply_entity_linear_impulse(world, e, imp)))
+            host_apply_impulse(host, world, file, line, e, imp)
         }
         HostBuiltinId::PhysicsApplyTorqueImpulse => {
             if args.len() != 2 {
@@ -1513,7 +1530,7 @@ fn exec_host_builtin_fast(
             let e = ScriptRuntime::validate_entity_handle(args[0].as_handle(file, line)?)
                 .map_err(|err| make_err(file, line, err.to_string()))?;
             let tq = args[1].as_vec3(file, line)?;
-            Ok(LuauValue::Bool(apply_entity_torque_impulse(world, e, tq)))
+            host_apply_torque(host, world, file, line, e, tq)
         }
         HostBuiltinId::AudioPlaySfx => {
             if args.len() != 2 {
@@ -1598,9 +1615,7 @@ fn exec_host_builtin_fast(
             }
             let start = args[0].as_vec3(file, line)?;
             let goal = args[1].as_vec3(file, line)?;
-            Ok(LuauValue::Vec3(query_world_navmesh_next(
-                world, start, goal,
-            )))
+            host_find_path(host, world, file, line, start, goal)
         }
         HostBuiltinId::UiPushCaption => {
             if args.len() != 2 {

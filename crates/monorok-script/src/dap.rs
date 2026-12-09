@@ -180,7 +180,7 @@ impl DapDebugSession {
         let snap = self.last_pause.as_ref()?;
         let seq = self.seq;
         self.seq += 1;
-        let reason = json_escape(&snap.reason);
+        let reason = json_escape(snap.reason);
         let file = json_escape(&snap.file);
         let mut out = String::new();
         let _ = write!(
@@ -438,7 +438,7 @@ mod tests {
         assert!(DapTcpServer::bind_allowing_remote("127.0.0.1:0").is_ok());
         let mut buf = b"Content-Length: 99999999\r\n\r\n".to_vec();
         assert!(try_pop_dap_frame(&mut buf).is_none());
-        assert!(buf.is_empty());
+        assert_eq!(buf, Vec::<u8>::new());
         assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
         assert_eq!(json_escape("\u{0001}"), "\\u0001");
     }
