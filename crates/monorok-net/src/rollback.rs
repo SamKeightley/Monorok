@@ -41,6 +41,9 @@ pub struct RollbackStepOutcome {
     pub rolled_back_from: Option<u64>,
     pub resimulated_ticks: u64,
     pub state_digest: u64,
+    /// Set when the mispredicted tick was older than the snapshot ring (or missing) and could not
+    /// be restored exactly. The step still rewinds from the oldest buffered snapshot when one exists.
+    pub hard_desync_tick: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -109,7 +112,13 @@ impl RollbackSession {
 
     /// Integrates authoritative remote inputs; marks `earliest_mispredicted_tick` if any past
     /// predicted input differed from the newly received authoritative frame.
+    ///
+    /// `player_id` must already be the session id (`0..player_count`). Payload ids outside that
+    /// range are rejected and are not stored as confirmed input.
     pub fn receive_remote_inputs(&mut self, player_id: u8, frames: &[DeterministicInputFrame]) {
+        if player_id >= self.config.player_count {
+            return;
+        }
         for frame in frames {
             let key = (frame.tick, player_id);
             if self.confirmed_inputs.contains_key(&key) {
@@ -202,23 +211,33 @@ impl RollbackSession {
 
         let mut rolled_back_from = None;
         let mut resim_ticks = 0u64;
+        let mut hard_desync_tick = None;
 
-        if let Some(rb_tick) = self.earliest_mispredicted_tick.take() {
-            if let Some(snap_idx) = self.snapshots.iter().position(|s| s.tick == rb_tick) {
+        if let Some(rb_tick) = self.earliest_mispredicted_tick {
+            let (snap_idx, inexact) = self.resolve_rollback_index(rb_tick);
+            if let Some(snap_idx) = snap_idx {
+                let restore_tick = self.snapshots[snap_idx].tick;
                 let saved_world = self.snapshots[snap_idx].world.clone();
                 let saved_physics = self.snapshots[snap_idx].physics.clone();
                 world.restore_snapshot(saved_world);
                 physics.restore_compact_snapshot(saved_physics);
-                rolled_back_from = Some(rb_tick);
+                rolled_back_from = Some(restore_tick);
+                if inexact {
+                    hard_desync_tick = Some(rb_tick);
+                }
+                self.earliest_mispredicted_tick = None;
                 self.total_rollbacks += 1;
 
-                for t in rb_tick..self.current_tick {
+                for t in restore_tick..self.current_tick {
                     let inputs = self.gather_tick_inputs(t);
                     simulate_tick(t, &inputs, world, physics);
                     self.save_snapshot(t + 1, world, physics);
                     resim_ticks += 1;
                 }
                 self.total_resimulated_ticks += resim_ticks;
+            } else {
+                hard_desync_tick = Some(rb_tick);
+                self.earliest_mispredicted_tick = None;
             }
         }
 
@@ -227,13 +246,38 @@ impl RollbackSession {
         simulate_tick(tick, &live_inputs, world, physics);
         self.current_tick += 1;
         let state_digest = self.save_snapshot(self.current_tick, world, physics);
+        self.prune_input_history();
 
         RollbackStepOutcome {
             simulated_tick: tick,
             rolled_back_from,
             resimulated_ticks: resim_ticks,
             state_digest,
+            hard_desync_tick,
         }
+    }
+
+    /// Latest snapshot at or before `rb_tick`, or the oldest snapshot when `rb_tick` fell out of the ring.
+    /// The bool is `true` when the exact tick was not buffered.
+    fn resolve_rollback_index(&self, rb_tick: u64) -> (Option<usize>, bool) {
+        if let Some(i) = self.snapshots.iter().position(|s| s.tick == rb_tick) {
+            return (Some(i), false);
+        }
+        if let Some(i) = self.snapshots.iter().rposition(|s| s.tick <= rb_tick) {
+            return (Some(i), true);
+        }
+        if self.snapshots.front().is_some_and(|s| rb_tick < s.tick) {
+            return (Some(0), true);
+        }
+        (None, true)
+    }
+
+    fn prune_input_history(&mut self) {
+        let Some(oldest) = self.snapshots.front().map(|s| s.tick) else {
+            return;
+        };
+        self.confirmed_inputs.retain(|&(t, _), _| t >= oldest);
+        self.predicted_inputs.retain(|&(t, _), _| t >= oldest);
     }
 
     /// Compares a peer's state digest at `tick` against our saved snapshot ring (`DET-003`).

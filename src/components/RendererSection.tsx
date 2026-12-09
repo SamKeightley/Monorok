@@ -194,7 +194,7 @@ export function RendererSection() {
               <div className="mt-2 h-2 w-full overflow-hidden rounded-sm bg-white/[0.08]">
                 <div
                   className="h-full bg-[#E85D2A] transition-all duration-150"
-                  style={{ width: `${summary.budgetUtilizationPct}%` }}
+                  style={{ width: `${Math.min(100, summary.budgetUtilizationPct)}%` }}
                 />
               </div>
             </div>

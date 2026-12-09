@@ -69,14 +69,24 @@ impl JsonVal {
     }
 }
 
+const JSON_MAX_DEPTH: usize = 64;
+const JSON_MAX_VALUES: usize = 1_000_000;
+
 pub(crate) struct JsonParser<'a> {
     src: &'a [u8],
     pos: usize,
+    depth: usize,
+    values: usize,
 }
 
 impl<'a> JsonParser<'a> {
     pub(crate) const fn new(src: &'a [u8]) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+            values: 0,
+        }
     }
 
     fn skip_ws(&mut self) {
@@ -138,10 +148,24 @@ impl<'a> JsonParser<'a> {
     }
 
     pub(crate) fn parse_value(&mut self) -> Option<JsonVal> {
+        if self.values >= JSON_MAX_VALUES || self.depth > JSON_MAX_DEPTH {
+            return None;
+        }
+        self.values += 1;
         match self.peek()? {
             b'"' => self.parse_string().map(JsonVal::Str),
-            b'{' => self.parse_object(),
-            b'[' => self.parse_array(),
+            b'{' => {
+                self.depth += 1;
+                let value = self.parse_object();
+                self.depth -= 1;
+                value
+            }
+            b'[' => {
+                self.depth += 1;
+                let value = self.parse_array();
+                self.depth -= 1;
+                value
+            }
             b't' if self.src[self.pos..].starts_with(b"true") => {
                 self.pos += 4;
                 Some(JsonVal::Bool)
@@ -649,4 +673,31 @@ pub fn unpack_meshlet_set_binary(bytes: &[u8]) -> Result<Vec<MeshletCluster>, As
         });
     }
     Ok(clusters)
+}
+
+#[cfg(test)]
+mod json_cap_tests {
+    use super::*;
+
+    fn nested_arrays(depth: usize) -> Vec<u8> {
+        let mut src = Vec::new();
+        for _ in 0..depth {
+            src.push(b'[');
+        }
+        src.push(b'1');
+        for _ in 0..depth {
+            src.push(b']');
+        }
+        src
+    }
+
+    #[test]
+    fn json_parser_rejects_nesting_past_64() {
+        let ok_src = nested_arrays(64);
+        let mut ok = JsonParser::new(&ok_src);
+        assert!(ok.parse_value().is_some());
+        let deep_src = nested_arrays(65);
+        let mut too_deep = JsonParser::new(&deep_src);
+        assert!(too_deep.parse_value().is_none());
+    }
 }

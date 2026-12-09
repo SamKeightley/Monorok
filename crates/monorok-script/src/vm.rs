@@ -959,6 +959,13 @@ impl LuauVm {
         self.state_vars.get(key).cloned().unwrap_or(LuauValue::Nil)
     }
 
+    /// Gate for host builtins. Filesystem, network, and OS-environment access stay denied until the
+    /// matching [`SandboxPolicy`] flag is set.
+    #[must_use]
+    pub fn host_capability_allowed(&self, capability: &str) -> bool {
+        self.sandbox.host_capability_allowed(capability)
+    }
+
     /// Compiles and hot-swaps `.luau` code while preserving all `state.*` variables (`SCR-005`).
     ///
     /// # Errors

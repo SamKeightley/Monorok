@@ -803,7 +803,7 @@ impl PhysicsWorld {
             .map(|(h, b)| (h, b.inv_mass, b.position))
             .collect();
 
-        for (h, inv_m, pos) in candidates {
+        for (h, inv_m, snap_pos) in candidates {
             if inv_m <= 0.0 {
                 continue;
             }
@@ -812,15 +812,26 @@ impl PhysicsWorld {
                     b.sleeping = false;
                     b.sleep_frames = 0;
                 }
-            } else if in_radius_sq(pos, outer_sq) {
-                if let Some(b) = sub.bodies.get_mut(h) {
-                    b.inv_mass = 0.0;
-                    b.velocity = Vec3::ZERO;
-                    b.angular_velocity = Vec3::ZERO;
-                    sub.non_moving_dirty = true;
-                }
             } else {
-                let _ = sub.bodies.remove(h);
+                // Shell membership follows the live pose. Bodies that moved into the shell are
+                // frozen there; bodies that left it are dropped instead of stuck at the snapshot pose.
+                let live = self.bodies.get(h);
+                let live_pos = live.map(|b| b.position).unwrap_or(snap_pos);
+                if in_radius_sq(live_pos, outer_sq) {
+                    if let Some(b) = sub.bodies.get_mut(h) {
+                        if let Some(cur) = live {
+                            b.position = cur.position;
+                            b.orientation = cur.orientation;
+                        }
+                        b.inv_mass = 0.0;
+                        b.velocity = Vec3::ZERO;
+                        b.angular_velocity = Vec3::ZERO;
+                        b.sleeping = true;
+                        sub.non_moving_dirty = true;
+                    }
+                } else {
+                    let _ = sub.bodies.remove(h);
+                }
             }
         }
 
@@ -886,6 +897,21 @@ impl PhysicsWorld {
                 b.generation,
             )
         });
+        self.prev_contacts
+            .retain(|&(a, b)| !active_set.contains(&a) && !active_set.contains(&b));
+        for &pair in &sub_world.prev_contacts {
+            if active_set.contains(&pair.0) || active_set.contains(&pair.1) {
+                self.prev_contacts.push(pair);
+            }
+        }
+        self.prev_contacts.sort_by(|a, b| {
+            a.0.index
+                .cmp(&b.0.index)
+                .then_with(|| a.0.generation.cmp(&b.0.generation))
+                .then_with(|| a.1.index.cmp(&b.1.index))
+                .then_with(|| a.1.generation.cmp(&b.1.generation))
+        });
+        self.prev_contacts.dedup();
         self.moving_dirty = true;
         self.rebuild_warm_hash_index();
     }
@@ -1950,6 +1976,7 @@ impl PhysicsWorld {
         };
         if (a.inv_mass == 0.0 && b.inv_mass == 0.0 && !a.is_sensor && !b.is_sensor)
             || !a.layers.interacts_with(b.layers)
+            || (a.sleeping && b.sleeping)
         {
             return None;
         }
@@ -2801,12 +2828,12 @@ impl PhysicsWorld {
                         excluded: Some(h),
                     };
                     let step_dt = sub_dt / (steps as f32);
+                    let mut orient = body.orientation;
                     for _ in 0..steps {
-                        let next_q =
-                            integrate_orientation(body.orientation, body.angular_velocity, step_dt);
-                        let mut hit_obstacle = false;
+                        let next_q = integrate_orientation(orient, body.angular_velocity, step_dt);
+                        let mut hit_handle: Option<BodyHandle> = None;
                         self.visit_aabb_intersections(query_box, filter, |oh| {
-                            if hit_obstacle {
+                            if hit_handle.is_some() {
                                 return;
                             }
                             if let Some(ob) = self.bodies.get(oh) {
@@ -2823,15 +2850,51 @@ impl PhysicsWorld {
                                         )
                                         .is_some()
                                 {
-                                    hit_obstacle = true;
+                                    hit_handle = Some(oh);
                                 }
                             }
                         });
-                        body.orientation = next_q;
-                        if hit_obstacle {
+                        if let Some(oh) = hit_handle {
+                            // Rotational TOI: keep a pose just inside the first overlap, the way
+                            // linear CCD stops inside the contact skin instead of tunneling through.
+                            let mut lo = 0.0f32;
+                            let mut hi = 1.0f32;
+                            if let Some(ob) = self.bodies.get(oh).copied() {
+                                for _ in 0..8 {
+                                    let mid = (lo + hi) * 0.5;
+                                    let q = integrate_orientation(
+                                        orient,
+                                        body.angular_velocity,
+                                        step_dt * mid,
+                                    );
+                                    let overlaps = self
+                                        .collide_shapes_full(
+                                            body.shape,
+                                            body.position,
+                                            q,
+                                            ob.shape,
+                                            ob.position,
+                                            ob.orientation,
+                                        )
+                                        .is_some();
+                                    if overlaps {
+                                        hi = mid;
+                                    } else {
+                                        lo = mid;
+                                    }
+                                }
+                            }
+                            let advance = (hi + 0.08).min(1.0);
+                            orient = integrate_orientation(
+                                orient,
+                                body.angular_velocity,
+                                step_dt * advance,
+                            );
                             break;
                         }
+                        orient = next_q;
                     }
+                    body.orientation = orient;
                 } else {
                     body.orientation =
                         integrate_orientation(body.orientation, body.angular_velocity, sub_dt);
@@ -2921,11 +2984,11 @@ impl PhysicsWorld {
                 self.dynamic_handles_scratch.push(h);
             }
         }
-        self.curr_contacts.clear();
-
         let sub_count = self.substeps.max(1);
         let sub_dt = dt / (sub_count as f32);
         for _ in 0..sub_count {
+            // Contact Started/Ended is reported from the final substep only.
+            self.curr_contacts.clear();
             self.integrate_substep(sub_dt);
             self.collect_manifolds(pool);
             self.solve_velocity_and_position_constraints(sub_dt, pool);

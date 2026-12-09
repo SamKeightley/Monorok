@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeFrameGraph, GRAPHICS_BACKENDS, QUALITY_PRESETS } from './frameGraph';
+import {
+  computeFrameGraph,
+  GRAPHICS_BACKENDS,
+  QUALITY_PRESETS,
+  uncappedBudgetUtilizationPct,
+} from './frameGraph';
 
 test('computeFrameGraph schedules all passes across DX12, Vulkan, and Metal', () => {
   for (const backend of ['dx12', 'vulkan', 'metal'] as const) {
@@ -23,4 +28,12 @@ test('4K AAAA Path takes longer per frame than 120Hz Competitive preset', () => 
   assert.ok(fourK.totalGpuMs > perf.totalGpuMs);
   assert.equal(perf.withinBudget, true);
   assert.equal(fourK.withinBudget, true);
+  assert.equal(
+    fourK.budgetUtilizationPct,
+    uncappedBudgetUtilizationPct(fourK.totalGpuMs, fourK.preset.frameBudgetMs),
+  );
+});
+
+test('budget utilization is not clamped at 100 percent', () => {
+  assert.ok(uncappedBudgetUtilizationPct(20, 8.33) > 100);
 });

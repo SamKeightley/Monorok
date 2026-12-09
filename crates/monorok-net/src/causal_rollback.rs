@@ -60,6 +60,9 @@ pub struct CausalRollbackOutcome {
     /// Ratio `active_subgraph_bodies / total_dynamic_bodies` (`0.0` when no rollback occurred).
     pub resimulated_body_fraction: f32,
     pub state_digest: u64,
+    /// Set when the earliest mispredicted tick was not in the snapshot ring.
+    /// `player_id >= 32` is rejected at bind time; the active-player mask stays a `u32`.
+    pub hard_desync_tick: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,7 +80,9 @@ pub struct CausalIslandRollbackSession {
     pub current_tick: u64,
     pub total_rollbacks: u64,
     pub total_resimulated_ticks: u64,
-    player_avatars: Vec<(Entity, BodyHandle)>,
+    /// Slot `pid` is `Some` only after a successful [`Self::bind_player_avatar`]. Unbound slots stay `None`
+    /// so resizing never copies another player's avatar into the gap. `player_id >= 32` is rejected.
+    player_avatars: Vec<Option<(Entity, BodyHandle)>>,
     body_to_entity: BTreeMap<BodyHandle, Entity>,
     snapshots: VecDeque<SavedCausalState>,
     confirmed_inputs: BTreeMap<(u64, u8), DeterministicInputFrame>,
@@ -90,7 +95,7 @@ impl CausalIslandRollbackSession {
     pub fn new(config: CausalRollbackConfig) -> Self {
         Self {
             config: CausalRollbackConfig {
-                player_count: config.player_count.max(1),
+                player_count: config.player_count.clamp(1, 32),
                 max_rollback_ticks: config.max_rollback_ticks.max(2),
                 ..config
             },
@@ -107,13 +112,20 @@ impl CausalIslandRollbackSession {
     }
 
     /// Binds player `player_id`'s avatar `(Entity, BodyHandle)` so Butterfly Cones anchor around it.
-    pub fn bind_player_avatar(&mut self, player_id: u8, entity: Entity, body: BodyHandle) {
+    ///
+    /// Returns `false` without mutating state when `player_id >= 32` (the active-player mask is a `u32`).
+    /// Only slot `player_id` is written; gaps stay unbound.
+    pub fn bind_player_avatar(&mut self, player_id: u8, entity: Entity, body: BodyHandle) -> bool {
+        if player_id >= 32 || player_id >= self.config.player_count {
+            return false;
+        }
         let idx = player_id as usize;
         if self.player_avatars.len() <= idx {
-            self.player_avatars.resize(idx + 1, (entity, body));
+            self.player_avatars.resize(idx + 1, None);
         }
-        self.player_avatars[idx] = (entity, body);
+        self.player_avatars[idx] = Some((entity, body));
         self.body_to_entity.insert(body, entity);
+        true
     }
 
     /// Registers an additional `(BodyHandle -> Entity)` sync link so subgraph splicing updates ECS
@@ -145,6 +157,9 @@ impl CausalIslandRollbackSession {
     }
 
     pub fn receive_remote_inputs(&mut self, player_id: u8, frames: &[DeterministicInputFrame]) {
+        if player_id >= self.config.player_count {
+            return;
+        }
         for frame in frames {
             let key = (frame.tick, player_id);
             if self.confirmed_inputs.contains_key(&key) {
@@ -186,16 +201,33 @@ impl CausalIslandRollbackSession {
         let mut rolled_back_from = None;
         let mut resim_ticks = 0u64;
         let mut active_subgraph_bodies = 0usize;
+        let mut hard_desync_tick = None;
 
-        let pending_mispredictions = std::mem::take(&mut self.mispredicted_players_by_tick);
-        if let Some((&earliest_tick, _)) = pending_mispredictions.iter().next() {
-            if let Some(snap_pos) = self.snapshots.iter().position(|s| s.tick == earliest_tick) {
+        let earliest_tick = self.mispredicted_players_by_tick.keys().next().copied();
+        if let Some(earliest_tick) = earliest_tick {
+            let (snap_pos, inexact) = self.resolve_snapshot_index(earliest_tick);
+            if let Some(snap_pos) = snap_pos {
+                let restore_tick = self.snapshots[snap_pos].tick;
+                if inexact {
+                    hard_desync_tick = Some(earliest_tick);
+                }
+                let pending_mispredictions: BTreeMap<u64, BTreeSet<u8>> = self
+                    .mispredicted_players_by_tick
+                    .range(restore_tick..self.current_tick)
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect();
+                for tick_key in pending_mispredictions.keys() {
+                    self.mispredicted_players_by_tick.remove(tick_key);
+                }
+                self.mispredicted_players_by_tick
+                    .retain(|&t, _| t >= restore_tick);
+
                 let saved_base = self.snapshots[snap_pos].clone();
-                let depth_ticks = self.current_tick.saturating_sub(earliest_tick);
+                let depth_ticks = self.current_tick.saturating_sub(restore_tick);
                 let cone_radius = self.config.base_interaction_radius_m
                     + (depth_ticks as f32 * self.config.dt) * self.config.max_signal_speed_mps;
 
-                // Union all mispredicted player avatar positions & handles across `[earliest_tick..current_tick)`.
+                // Union all mispredicted player avatar positions & handles across `[restore_tick..current_tick)`.
                 let mut mispredicted_pids = BTreeSet::new();
                 for pids in pending_mispredictions.values() {
                     mispredicted_pids.extend(pids.iter().copied());
@@ -206,9 +238,9 @@ impl CausalIslandRollbackSession {
                     if let Some(&pos) = saved_base.player_positions.get(pid as usize) {
                         cone_centers.push(pos);
                     }
-                    if let Some(&(_, bh)) = self.player_avatars.get(pid as usize) {
-                        seed_handles.push(bh);
-                        if let Some(cur_b) = physics.body(bh) {
+                    if let Some(Some((_, bh))) = self.player_avatars.get(pid as usize) {
+                        seed_handles.push(*bh);
+                        if let Some(cur_b) = physics.body(*bh) {
                             cone_centers.push(cur_b.position);
                         }
                     }
@@ -227,19 +259,22 @@ impl CausalIslandRollbackSession {
                 let active_handle_set: BTreeSet<BodyHandle> =
                     active_handles.iter().copied().collect();
                 let mut active_player_mask = 0u32;
-                for (pid, &(_, bh)) in self.player_avatars.iter().enumerate() {
-                    if active_handle_set.contains(&bh) {
+                for (pid, slot) in self.player_avatars.iter().enumerate() {
+                    let Some((_, bh)) = slot else {
+                        continue;
+                    };
+                    if pid < 32 && active_handle_set.contains(bh) {
                         active_player_mask |= 1u32 << pid;
                     }
                 }
 
                 let mut sub_world = World::from_snapshot(saved_base.world);
                 self.snapshots.truncate(snap_pos);
-                rolled_back_from = Some(earliest_tick);
+                rolled_back_from = Some(restore_tick);
                 self.total_rollbacks += 1;
 
-                // Re-simulate ONLY `sub_phys` (`active_handles`) from `earliest_tick .. current_tick`!
-                for t in earliest_tick..self.current_tick {
+                // Re-simulate ONLY `sub_phys` (`active_handles`) from `restore_tick .. current_tick`!
+                for t in restore_tick..self.current_tick {
                     let p_positions = self.sample_player_positions(&sub_phys);
                     self.snapshots.push_back(SavedCausalState {
                         tick: t,
@@ -267,7 +302,14 @@ impl CausalIslandRollbackSession {
                     self.total_resimulated_ticks += 1;
                 }
 
-                // Splice the `O(|active_handles|)` re-simulated bodies & ECS transforms into `live` `(world, physics)`!
+                // Corrected inputs were applied to `sub_world`. Copy every component of active
+                // entities (not just Transform) and resources back before splicing physics.
+                for &bh in &active_handles {
+                    if let Some(&ent) = self.body_to_entity.get(&bh) {
+                        world.copy_entity_state_from(&sub_world, ent);
+                    }
+                }
+                world.copy_resources_from(&sub_world);
                 physics.splice_causal_subgraph(&sub_phys, &active_handles);
                 for &bh in &active_handles {
                     if let Some(&ent) = self.body_to_entity.get(&bh) {
@@ -278,6 +320,8 @@ impl CausalIslandRollbackSession {
                         }
                     }
                 }
+            } else {
+                hard_desync_tick = Some(earliest_tick);
             }
         }
 
@@ -298,7 +342,12 @@ impl CausalIslandRollbackSession {
             self.predicted_inputs.retain(|&(t, _), _| t >= oldest);
         }
 
-        let all_players_mask = (1u32 << self.config.player_count.min(31)) - 1;
+        let player_bits = u32::from(self.config.player_count.min(32));
+        let all_players_mask = if player_bits >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << player_bits) - 1
+        };
         let inputs = self.gather_tick_inputs(tick);
         world.tick = tick;
         apply_player_inputs(tick, &inputs, all_players_mask, world, physics);
@@ -328,7 +377,21 @@ impl CausalIslandRollbackSession {
             total_dynamic_bodies: total_dyn,
             resimulated_body_fraction: frac,
             state_digest: digest,
+            hard_desync_tick,
         }
+    }
+
+    fn resolve_snapshot_index(&self, tick: u64) -> (Option<usize>, bool) {
+        if let Some(i) = self.snapshots.iter().position(|s| s.tick == tick) {
+            return (Some(i), false);
+        }
+        if let Some(i) = self.snapshots.iter().rposition(|s| s.tick <= tick) {
+            return (Some(i), true);
+        }
+        if self.snapshots.front().is_some_and(|s| tick < s.tick) {
+            return (Some(0), true);
+        }
+        (None, true)
     }
 
     fn gather_tick_inputs(&mut self, tick: u64) -> Vec<DeterministicInputFrame> {
@@ -365,7 +428,11 @@ impl CausalIslandRollbackSession {
     fn sample_player_positions(&self, physics: &PhysicsWorld) -> Vec<Vec3> {
         self.player_avatars
             .iter()
-            .map(|&(_, bh)| physics.body(bh).map_or(Vec3::ZERO, |b| b.position))
+            .map(|slot| {
+                slot.as_ref()
+                    .and_then(|pair| physics.body(pair.1).map(|b| b.position))
+                    .unwrap_or(Vec3::ZERO)
+            })
             .collect()
     }
 
@@ -592,5 +659,31 @@ mod tests {
             );
             assert_eq!(b_lag.velocity, b_ref.velocity);
         }
+    }
+
+    #[test]
+    fn bind_player_avatar_rejects_ids_past_the_mask_and_leaves_gaps_empty() {
+        use monorok_core::GenerationId;
+        let mut cfg = CausalRollbackConfig::default();
+        cfg.player_count = 32;
+        let mut session = CausalIslandRollbackSession::new(cfg);
+        let avatar = GenerationId {
+            index: 1,
+            generation: 1,
+        };
+        let body = GenerationId {
+            index: 4,
+            generation: 1,
+        };
+        assert!(session.bind_player_avatar(2, avatar, body));
+        assert_eq!(session.player_avatars.len(), 3);
+        assert!(session.player_avatars[0].is_none());
+        assert!(session.player_avatars[1].is_none());
+        assert!(session.player_avatars[2].is_some());
+        assert!(!session.bind_player_avatar(32, avatar, body));
+        assert_eq!(session.player_avatars.len(), 3);
+        cfg.player_count = 2;
+        let mut small = CausalIslandRollbackSession::new(cfg);
+        assert!(!small.bind_player_avatar(2, avatar, body));
     }
 }

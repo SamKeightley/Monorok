@@ -66,3 +66,34 @@ test('transform propagation cascades parent translation to descendants and block
   assert.equal(removed.error, null);
   assert.equal(removed.state.scenes[0].nodes.length, initialNodes.length);
 });
+
+test('scene node ids stay unique after a non-tail delete and missing parents are rejected', () => {
+  let state = createInitialSceneManagerState();
+  const first = addSceneNode(state, 'fjord-monolith', 'fm-ruins', 'ArchA', 'mesh', {
+    x: 0,
+    y: 0,
+    z: 0,
+  });
+  const second = addSceneNode(first.state, 'fjord-monolith', 'fm-ruins', 'ArchB', 'mesh', {
+    x: 1,
+    y: 0,
+    z: 0,
+  });
+  const firstId = first.state.scenes[0].nodes[first.state.scenes[0].nodes.length - 1].id;
+  const secondId = second.state.scenes[0].nodes[second.state.scenes[0].nodes.length - 1].id;
+  state = removeSceneNode(second.state, 'fjord-monolith', firstId).state;
+  const third = addSceneNode(state, 'fjord-monolith', 'fm-ruins', 'ArchC', 'mesh', {
+    x: 2,
+    y: 0,
+    z: 0,
+  });
+  const ids = third.state.scenes[0].nodes.map((n) => n.id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(ids.includes(secondId));
+  const thirdId = ids[ids.length - 1];
+  assert.notEqual(thirdId, secondId);
+  assert.notEqual(thirdId, firstId);
+
+  const missing = reparentSceneNode(third.state, 'fjord-monolith', 'fm-ruins', 'missing-parent');
+  assert.ok(missing.error !== null);
+});

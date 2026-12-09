@@ -245,6 +245,72 @@ pub struct CompiledShaderBlob {
     pub bytecode: Vec<u8>,
 }
 
+/// Keeps only ASCII identifier characters so an entry point cannot escape a cache path.
+#[must_use]
+pub fn sanitize_shader_entry_point(entry_point: &str) -> String {
+    let mut out = String::with_capacity(entry_point.len());
+    for b in entry_point.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            out.push(b as char);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("main");
+    }
+    out
+}
+
+/// Per-user shader cache directory. Avoids the world-readable system temp directory.
+#[must_use]
+pub fn user_private_shader_cache_dir() -> std::path::PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return std::path::PathBuf::from(local)
+            .join("monorok")
+            .join("shader-cache");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        return std::path::PathBuf::from(xdg)
+            .join("monorok")
+            .join("shader-cache");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return std::path::PathBuf::from(home)
+            .join(".cache")
+            .join("monorok")
+            .join("shader-cache");
+    }
+    std::env::temp_dir().join("monorok-shader-cache-private")
+}
+
+fn restrict_cache_permissions(dir: &std::path::Path, file: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, file);
+    }
+}
+
+fn cache_file_is_owner_private(file: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(file) {
+            Ok(meta) => meta.permissions().mode() & 0o077 == 0,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        true
+    }
+}
+
 /// Discovers `slangc`, compiles `.slang` modules into SPIR-V/DXIL/MSL, and caches results (`SHD-001`..`SHD-003`).
 #[derive(Clone, Debug)]
 pub struct SlangCompiler {
@@ -380,6 +446,8 @@ impl SlangCompiler {
         stage: ShaderStage,
         target: ShaderTarget,
     ) -> Result<CompiledShaderBlob, ShaderError> {
+        let entry_owned = sanitize_shader_entry_point(entry_point);
+        let entry_point = entry_owned.as_str();
         let src_bytes = std::fs::read(shader_file).map_err(|e| ShaderError::IoFailure {
             path: shader_file.display().to_string(),
             detail: e.to_string(),
@@ -556,6 +624,7 @@ impl SlangCompiler {
             path: file_path.display().to_string(),
             detail: e.to_string(),
         })?;
+        restrict_cache_permissions(cache_dir, &file_path);
         Ok(file_path)
     }
 
@@ -574,6 +643,9 @@ impl SlangCompiler {
             "pso_cache_{vendor_id:04x}_{device_id:04x}_{driver_version:08x}.mrkpso"
         ));
         if !file_path.is_file() {
+            return Ok(0);
+        }
+        if !cache_file_is_owner_private(&file_path) {
             return Ok(0);
         }
         let bytes = std::fs::read(&file_path).map_err(|e| ShaderError::IoFailure {
@@ -933,6 +1005,47 @@ mod tests {
             .unwrap();
         assert_eq!(restored, 9);
         let _ = std::fs::remove_dir_all(&temp_cache);
+    }
+
+    #[test]
+    fn entry_points_are_sanitized_and_world_readable_caches_are_ignored() {
+        assert_eq!(sanitize_shader_entry_point("csShadePbr"), "csShadePbr");
+        assert_eq!(sanitize_shader_entry_point("../csShadePbr"), "csShadePbr");
+        assert_eq!(sanitize_shader_entry_point(".."), "main");
+
+        let dir = std::env::temp_dir().join("monorok_cache_privacy_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut compiler = SlangCompiler::discover();
+        compiler.cache.insert(
+            CacheKey {
+                source_fnv64: 7,
+                entry_point: "csShadePbr".to_string(),
+                target: ShaderTarget::Spirv1_5,
+            },
+            CompiledShaderBlob {
+                entry_point: "csShadePbr".to_string(),
+                target: ShaderTarget::Spirv1_5,
+                stage: ShaderStage::Compute,
+                source_fnv64: 7,
+                reload_generation: 1,
+                bytecode: vec![0x03, 0x02, 0x23, 0x07],
+            },
+        );
+        let saved = compiler.save_disk_cache(&dir, 0x1002, 0x0001, 0x1).unwrap();
+        let mut cold = SlangCompiler::discover();
+        assert_eq!(cold.load_disk_cache(&dir, 0x1002, 0x0001, 0x1).unwrap(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let mut rejected = SlangCompiler::discover();
+            assert_eq!(
+                rejected.load_disk_cache(&dir, 0x1002, 0x0001, 0x1).unwrap(),
+                0
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

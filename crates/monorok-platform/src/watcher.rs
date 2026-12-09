@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use monorok_core::Fnv64Hasher;
 
@@ -50,45 +50,100 @@ pub struct FileChangeEvent {
     pub content_fnv64: u64,
 }
 
-fn scan_directory_hashes(root: &Path, current: &Path, out: &mut BTreeMap<String, (PathBuf, u64)>) {
+#[derive(Clone, Debug)]
+struct FileStamp {
+    path: PathBuf,
+    len: u64,
+    mtime_key: u128,
+    hash: u64,
+}
+
+fn mtime_key(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t: SystemTime| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| ((d.as_secs() as u128) << 32) | u128::from(d.subsec_nanos()))
+        .unwrap_or(0)
+}
+
+fn hash_file(path: &Path) -> Option<u64> {
+    let bytes = fs::read(path).ok()?;
+    let mut hasher = Fnv64Hasher::new();
+    hasher.write_bytes(&bytes);
+    Some(hasher.finish())
+}
+
+fn relative_key(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn scan_directory_hashes(
+    root: &Path,
+    current: &Path,
+    prev: &BTreeMap<String, FileStamp>,
+    out: &mut BTreeMap<String, FileStamp>,
+) {
     let Ok(entries) = fs::read_dir(current) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            scan_directory_hashes(root, &p, out);
+            scan_directory_hashes(root, &p, prev, out);
         } else if p.is_file() {
-            if let Ok(bytes) = fs::read(&p) {
-                let mut h = Fnv64Hasher::new();
-                h.write_bytes(&bytes);
-                let rel = p
-                    .strip_prefix(root)
-                    .unwrap_or(&p)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                out.insert(rel, (p, h.finish()));
-            }
+            let Ok(meta) = fs::metadata(&p) else {
+                continue;
+            };
+            let len = meta.len();
+            let mtime = mtime_key(&meta);
+            let rel = relative_key(root, &p);
+            let hash = if let Some(old) = prev.get(&rel) {
+                if old.len == len && old.mtime_key == mtime && mtime != 0 {
+                    old.hash
+                } else {
+                    let Some(hash) = hash_file(&p) else {
+                        continue;
+                    };
+                    hash
+                }
+            } else {
+                let Some(hash) = hash_file(&p) else {
+                    continue;
+                };
+                hash
+            };
+            out.insert(
+                rel,
+                FileStamp {
+                    path: p,
+                    len,
+                    mtime_key: mtime,
+                    hash,
+                },
+            );
         }
     }
 }
 
 fn diff_snapshots(
-    prev: &mut BTreeMap<String, (PathBuf, u64)>,
+    prev: &mut BTreeMap<String, FileStamp>,
     root: &Path,
     queue: &Mutex<VecDeque<FileChangeEvent>>,
 ) {
     let mut next = BTreeMap::new();
-    scan_directory_hashes(root, root, &mut next);
+    scan_directory_hashes(root, root, prev, &mut next);
     let mut emitted = Vec::new();
-    for (rel, (full_path, hash)) in &next {
-        let changed = prev.get(rel).is_none_or(|(_, old_hash)| *old_hash != *hash);
+    for (rel, stamp) in &next {
+        let changed = prev.get(rel).is_none_or(|old| old.hash != stamp.hash);
         if changed {
             emitted.push(FileChangeEvent {
                 relative_path: rel.clone(),
-                full_path: full_path.clone(),
-                kind: WatchedFileKind::from_path(full_path),
-                content_fnv64: *hash,
+                full_path: stamp.path.clone(),
+                kind: WatchedFileKind::from_path(&stamp.path),
+                content_fnv64: stamp.hash,
             });
         }
     }
@@ -100,15 +155,96 @@ fn diff_snapshots(
     }
 }
 
+fn scan_stats(root: &Path, current: &Path, out: &mut BTreeMap<String, FileStamp>) {
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            scan_stats(root, &p, out);
+        } else if p.is_file() {
+            let Ok(meta) = fs::metadata(&p) else {
+                continue;
+            };
+            out.insert(
+                relative_key(root, &p),
+                FileStamp {
+                    path: p,
+                    len: meta.len(),
+                    mtime_key: mtime_key(&meta),
+                    hash: 0,
+                },
+            );
+        }
+    }
+}
+
+/// Stats the tree, lets `watch()` return, then hashes. A write that lands after the stat and
+/// before the hash is re-read and emitted so the first real change is not swallowed.
+fn arm_baseline(
+    root: &Path,
+    queue: &Mutex<VecDeque<FileChangeEvent>>,
+    ready: &AtomicBool,
+) -> BTreeMap<String, FileStamp> {
+    let mut stat_before = BTreeMap::new();
+    scan_stats(root, root, &mut stat_before);
+    ready.store(true, Ordering::Release);
+    let mut baseline = BTreeMap::new();
+    scan_directory_hashes(root, root, &BTreeMap::new(), &mut baseline);
+    let mut stat_after = BTreeMap::new();
+    scan_stats(root, root, &mut stat_after);
+    let mut emitted = Vec::new();
+    for (rel, after) in &stat_after {
+        let changed = match stat_before.get(rel) {
+            Some(before) => before.len != after.len || before.mtime_key != after.mtime_key,
+            None => true,
+        };
+        if !changed {
+            continue;
+        }
+        let Some(hash) = hash_file(&after.path) else {
+            continue;
+        };
+        if let Some(slot) = baseline.get_mut(rel) {
+            slot.len = after.len;
+            slot.mtime_key = after.mtime_key;
+            slot.hash = hash;
+        } else {
+            baseline.insert(
+                rel.clone(),
+                FileStamp {
+                    path: after.path.clone(),
+                    len: after.len,
+                    mtime_key: after.mtime_key,
+                    hash,
+                },
+            );
+        }
+        emitted.push(FileChangeEvent {
+            relative_path: rel.clone(),
+            full_path: after.path.clone(),
+            kind: WatchedFileKind::from_path(&after.path),
+            content_fnv64: hash,
+        });
+    }
+    if !emitted.is_empty() {
+        if let Ok(mut guard) = queue.lock() {
+            guard.extend(emitted);
+        }
+    }
+    baseline
+}
+
 #[cfg(target_os = "windows")]
 mod os_notify {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::VecDeque;
     use std::path::Path;
     use std::ptr::null;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::{diff_snapshots, scan_directory_hashes, FileChangeEvent};
+    use super::FileChangeEvent;
 
     type Handle = isize;
     const INVALID_HANDLE_VALUE: Handle = -1;
@@ -185,9 +321,6 @@ mod os_notify {
         queue: &Arc<Mutex<VecDeque<FileChangeEvent>>>,
         ready: &Arc<AtomicBool>,
     ) {
-        let mut baseline = BTreeMap::new();
-        scan_directory_hashes(root, root, &mut baseline);
-
         let wide_path: Vec<u16> = root
             .as_os_str()
             .to_string_lossy()
@@ -198,25 +331,33 @@ mod os_notify {
             FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
         // SAFETY: `wide_path` is NUL-terminated UTF-16 directory path.
         let notify = unsafe { FindFirstChangeNotificationW(wide_path.as_ptr(), 1, filter) };
-        ready.store(true, Ordering::Release);
+        let mut baseline = super::arm_baseline(root, queue, ready);
 
         if notify == INVALID_HANDLE_VALUE || notify == 0 {
             while !stop.stop_flag.load(Ordering::Acquire) {
                 std::thread::sleep(std::time::Duration::from_millis(25));
-                diff_snapshots(&mut baseline, root, queue);
+                super::diff_snapshots(&mut baseline, root, queue);
             }
             return;
         }
 
         let handles = [stop.stop_event, notify];
+        // Drain a notification that arrived while the baseline was hashing.
+        let primed = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 0) };
+        if primed == WAIT_OBJECT_0 + 1 {
+            super::diff_snapshots(&mut baseline, root, queue);
+            unsafe {
+                let _ = FindNextChangeNotification(notify);
+            }
+        }
         while !stop.stop_flag.load(Ordering::Acquire) {
-            // SAFETY: Waits on valid `[stop_event, notify]` handles with 40ms poll fallback.
-            let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 40) };
+            // SAFETY: Waits until the directory changes or the stop event is signaled.
+            let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 0xFFFF_FFFF) };
             if wait_res == WAIT_OBJECT_0 {
                 break;
             }
-            diff_snapshots(&mut baseline, root, queue);
             if wait_res == WAIT_OBJECT_0 + 1 {
+                super::diff_snapshots(&mut baseline, root, queue);
                 // SAFETY: Rearms `notify` handle for subsequent directory notifications.
                 unsafe {
                     let _ = FindNextChangeNotification(notify);
@@ -233,13 +374,13 @@ mod os_notify {
 
 #[cfg(not(target_os = "windows"))]
 mod os_notify {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::VecDeque;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use super::{diff_snapshots, scan_directory_hashes, FileChangeEvent};
+    use super::FileChangeEvent;
 
     pub(super) struct StopSignal {
         stop_flag: AtomicBool,
@@ -263,12 +404,10 @@ mod os_notify {
         queue: &Arc<Mutex<VecDeque<FileChangeEvent>>>,
         ready: &Arc<AtomicBool>,
     ) {
-        let mut baseline = BTreeMap::new();
-        scan_directory_hashes(root, root, &mut baseline);
-        ready.store(true, Ordering::Release);
+        let mut baseline = super::arm_baseline(root, queue, ready);
         while !stop.stop_flag.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(20));
-            diff_snapshots(&mut baseline, root, queue);
+            super::diff_snapshots(&mut baseline, root, queue);
         }
     }
 }

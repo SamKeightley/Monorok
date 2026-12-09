@@ -498,7 +498,7 @@ impl WindowedPersistentGpuCache {
         let shaders_dir = engine_shaders_dir();
         let has_rt = monorok_rhi::GraphicsDevice::capabilities(vk_gpu).hardware_ray_tracing;
         let (vendor_id, device_id, driver_ver) = vk_gpu.pci_and_driver_ids();
-        let disk_cache_dir = std::env::temp_dir().join("monorok_shader_cache");
+        let disk_cache_dir = monorok_shader::user_private_shader_cache_dir();
         let _ = sc.load_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
         let hits_before = sc.cache_hits();
 
@@ -2354,7 +2354,7 @@ impl Dx12PersistentGpuCache {
         let shaders_dir = engine_shaders_dir();
         let has_rt = monorok_rhi::GraphicsDevice::capabilities(dx12_gpu).hardware_ray_tracing;
         let (vendor_id, device_id) = dx12_gpu.pci_ids();
-        let disk_cache_dir = std::env::temp_dir().join("monorok_shader_cache");
+        let disk_cache_dir = monorok_shader::user_private_shader_cache_dir();
         let _ = sc.load_disk_cache(&disk_cache_dir, vendor_id, device_id, DX12_CACHE_DRIVER_TAG);
         let hits_before = sc.cache_hits();
 

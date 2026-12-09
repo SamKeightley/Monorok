@@ -1,13 +1,16 @@
 //! Non-blocking `std::net::UdpSocket` endpoint, deterministic packet-loss/jitter conditioner,
 //! and spatial interest entity delta replication for massive open worlds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, UdpSocket};
 
 use monorok_core::Vec3;
 use monorok_ecs::{Entity, Transform, Velocity, World};
 
 use crate::protocol::{EntityDeltaOp, NetPacket, NetPayload, ReliabilityTracker};
+
+/// Hard cap on entities spawned from a single state-delta packet.
+pub const MAX_SPAWNS_PER_PACKET: usize = 64;
 
 /// Deterministic network link impairment simulator (packet loss + tick delay queue) for CI soak tests.
 #[derive(Clone, Debug)]
@@ -69,10 +72,18 @@ impl NetConditioner {
 }
 
 /// Non-blocking `std::net::UdpSocket` endpoint with integrated [`ReliabilityTracker`].
+///
+/// After [`Self::bind_session`], datagrams are authenticated with the session HMAC key.
+/// Packets from addresses that are not bound peers are ignored, and `InputRedundant.player_id`
+/// is replaced with the id assigned to that peer (the payload id is not authoritative).
 #[derive(Debug)]
 pub struct UdpNetEndpoint {
     socket: UdpSocket,
     pub reliability: ReliabilityTracker,
+    mac_key: Vec<u8>,
+    trusted_peers: BTreeMap<SocketAddr, u8>,
+    player_count: u8,
+    session_bound: bool,
 }
 
 impl UdpNetEndpoint {
@@ -86,7 +97,38 @@ impl UdpNetEndpoint {
         Ok(Self {
             socket,
             reliability: ReliabilityTracker::new(),
+            mac_key: Vec::new(),
+            trusted_peers: BTreeMap::new(),
+            player_count: 1,
+            session_bound: false,
         })
+    }
+
+    /// Installs the shared HMAC key and the peer → `player_id` table.
+    ///
+    /// `player_id` values outside `0..player_count` are not inserted. Until this is called,
+    /// [`Self::poll_packets`] drops every datagram.
+    pub fn bind_session(
+        &mut self,
+        key: &[u8],
+        player_count: u8,
+        peers: impl IntoIterator<Item = (SocketAddr, u8)>,
+    ) {
+        self.mac_key = key.to_vec();
+        self.player_count = player_count.max(1);
+        self.trusted_peers.clear();
+        for (addr, pid) in peers {
+            if pid < self.player_count {
+                self.trusted_peers.insert(addr, pid);
+            }
+        }
+        self.session_bound = true;
+    }
+
+    /// Session player id for `peer`, if that address was bound.
+    #[must_use]
+    pub fn peer_player_id(&self, peer: SocketAddr) -> Option<u8> {
+        self.trusted_peers.get(&peer).copied()
     }
 
     /// Returns the bound local `SocketAddr`.
@@ -109,20 +151,34 @@ impl UdpNetEndpoint {
             ack_bits,
             payload,
         };
-        let bytes = pkt.encode();
+        let bytes = pkt.encode(&self.mac_key);
         let _ = self.socket.send_to(&bytes, peer)?;
         Ok(sequence)
     }
 
-    /// Polls all pending non-blocking UDP datagrams, discarding corrupted packets safely and
-    /// auto-responding to `Ping` with `Pong`.
+    /// Polls all pending non-blocking UDP datagrams.
+    ///
+    /// Corrupted, unauthenticated, and non-peer datagrams are discarded. `Ping` still draws a `Pong`.
+    /// `InputRedundant.player_id` is overwritten with the session id for `sender`.
     pub fn poll_packets(&mut self, now_nanos: u64) -> Vec<(SocketAddr, NetPacket)> {
         let mut received = Vec::new();
         let mut buf = [0u8; 2048];
         while let Ok((len, sender)) = self.socket.recv_from(&mut buf) {
-            let Ok(pkt) = NetPacket::decode(&buf[..len]) else {
+            if !self.session_bound {
+                continue;
+            }
+            let Some(&session_pid) = self.trusted_peers.get(&sender) else {
                 continue;
             };
+            if session_pid >= self.player_count {
+                continue;
+            }
+            let Ok(mut pkt) = NetPacket::decode(&buf[..len], &self.mac_key) else {
+                continue;
+            };
+            if let NetPayload::InputRedundant { player_id, .. } = &mut pkt.payload {
+                *player_id = session_pid;
+            }
             let _ = self
                 .reliability
                 .on_packet_received(pkt.sequence, pkt.ack, pkt.ack_bits);
@@ -185,9 +241,25 @@ pub fn build_spatial_interest_deltas(
 }
 
 /// Applies received [`EntityDeltaOp`]s onto a client `World`.
-pub fn apply_entity_deltas(world: &mut World, ops: &[EntityDeltaOp]) -> usize {
+///
+/// `remote_to_local` remembers the first spawn for each remote id so later deltas update that
+/// entity instead of spawning again. When `state_digest` is `Some`, it is compared to
+/// [`World::state_hash`] first and the whole packet is dropped on mismatch.
+/// At most [`MAX_SPAWNS_PER_PACKET`] new entities are created.
+pub fn apply_entity_deltas(
+    world: &mut World,
+    remote_to_local: &mut BTreeMap<Entity, Entity>,
+    ops: &[EntityDeltaOp],
+    state_digest: Option<u64>,
+) -> usize {
+    if let Some(expected) = state_digest {
+        if world.state_hash() != expected {
+            return 0;
+        }
+    }
     let tick = world.tick;
     let mut applied = 0usize;
+    let mut spawned = 0usize;
     for op in ops {
         match *op {
             EntityDeltaOp::UpsertTransformVelocity {
@@ -196,10 +268,10 @@ pub fn apply_entity_deltas(world: &mut World, ops: &[EntityDeltaOp]) -> usize {
                 rotation,
                 linear_vel,
             } => {
-                let target = if world.is_alive(entity) {
-                    entity
-                } else {
-                    world.spawn()
+                let Some(target) =
+                    resolve_replicated_entity(world, remote_to_local, entity, &mut spawned)
+                else {
+                    continue;
                 };
                 let mut tr = world
                     .transforms
@@ -215,11 +287,36 @@ pub fn apply_entity_deltas(world: &mut World, ops: &[EntityDeltaOp]) -> usize {
                 applied += 1;
             }
             EntityDeltaOp::Despawn { entity } => {
-                if world.despawn(entity) {
+                let local = remote_to_local.remove(&entity).unwrap_or(entity);
+                if world.despawn(local) {
                     applied += 1;
                 }
             }
         }
     }
     applied
+}
+
+fn resolve_replicated_entity(
+    world: &mut World,
+    remote_to_local: &mut BTreeMap<Entity, Entity>,
+    remote: Entity,
+    spawned: &mut usize,
+) -> Option<Entity> {
+    if let Some(&mapped) = remote_to_local.get(&remote) {
+        if world.is_alive(mapped) {
+            return Some(mapped);
+        }
+    }
+    if world.is_alive(remote) {
+        remote_to_local.insert(remote, remote);
+        return Some(remote);
+    }
+    if *spawned >= MAX_SPAWNS_PER_PACKET {
+        return None;
+    }
+    let local = world.spawn();
+    *spawned += 1;
+    remote_to_local.insert(remote, local);
+    Some(local)
 }

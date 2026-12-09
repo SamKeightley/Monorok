@@ -90,7 +90,20 @@ pub enum SceneError {
     CannotUnloadActiveScene(SceneId),
     NodeNotFound(u32),
     CannotModifyRootHierarchy,
-    CyclicHierarchyDetected { node_id: u32, target_parent_id: u32 },
+    CyclicHierarchyDetected {
+        node_id: u32,
+        target_parent_id: u32,
+    },
+    /// Prefab node `node_index` named a parent that is not an earlier node.
+    InvalidPrefabParent {
+        parent_index: usize,
+        node_index: usize,
+    },
+    /// `.mrks` `node {id}` was a duplicate, a hole, or a forward reference.
+    InvalidSceneNodeId {
+        id: u32,
+        expected: u32,
+    },
 }
 
 impl fmt::Display for SceneError {
@@ -118,6 +131,17 @@ impl fmt::Display for SceneError {
             } => write!(
                 f,
                 "cannot reparent node {node_id} under {target_parent_id}: would create a transform cycle"
+            ),
+            Self::InvalidPrefabParent {
+                parent_index,
+                node_index,
+            } => write!(
+                f,
+                "prefab node {node_index} references parent index {parent_index}, which is not an earlier node"
+            ),
+            Self::InvalidSceneNodeId { id, expected } => write!(
+                f,
+                "scene file node id {id} is not the next id {expected}; forward references and duplicates are rejected"
             ),
         }
     }
@@ -169,19 +193,27 @@ impl Prefab {
         }
     }
 
+    /// # Errors
+    /// Returns [`SceneError::InvalidPrefabParent`] when `parent_index` is not an earlier node.
     pub fn add_child(
         &mut self,
         parent_index: usize,
         name: impl Into<String>,
         local_transform: Transform,
-    ) -> usize {
+    ) -> Result<usize, SceneError> {
         let idx = self.nodes.len();
+        if parent_index >= idx {
+            return Err(SceneError::InvalidPrefabParent {
+                parent_index,
+                node_index: idx,
+            });
+        }
         self.nodes.push(PrefabNodeDesc {
             name: name.into(),
             parent_index: Some(parent_index),
             local_transform,
         });
-        idx
+        Ok(idx)
     }
 }
 
@@ -194,6 +226,8 @@ pub struct Scene {
     pub status: SceneStatus,
     nodes: Vec<SceneNode>,
     bfs_scratch: Vec<u32>,
+    /// While non-zero, hierarchy edits skip [`Self::propagate_transforms`] until the bulk edit ends.
+    propagate_defer: u32,
 }
 
 impl Scene {
@@ -221,6 +255,26 @@ impl Scene {
             status: SceneStatus::Unloaded,
             nodes: vec![root],
             bfs_scratch: Vec::with_capacity(32),
+            propagate_defer: 0,
+        }
+    }
+
+    /// Defers world-transform propagation so a load can dirty the hierarchy once.
+    pub fn begin_deferred_propagation(&mut self) {
+        self.propagate_defer = self.propagate_defer.saturating_add(1);
+    }
+
+    /// Ends one deferred batch and propagates when the outermost batch finishes.
+    pub fn end_deferred_propagation(&mut self, world: Option<&mut World>) {
+        self.propagate_defer = self.propagate_defer.saturating_sub(1);
+        if self.propagate_defer == 0 {
+            self.propagate_transforms(world);
+        }
+    }
+
+    fn note_hierarchy_edit(&mut self) {
+        if self.propagate_defer == 0 {
+            self.propagate_transforms(None);
         }
     }
 
@@ -259,7 +313,7 @@ impl Scene {
             active: true,
         });
         self.nodes[parent_id as usize].children.push(child_id);
-        self.propagate_transforms(None);
+        self.note_hierarchy_edit();
         Ok(child_id)
     }
 
@@ -277,11 +331,22 @@ impl Scene {
         if parent_id as usize >= self.nodes.len() {
             return Err(SceneError::NodeNotFound(parent_id));
         }
+        self.begin_deferred_propagation();
         let mut created_ids = Vec::with_capacity(prefab.nodes.len());
+        let mut failed: Option<SceneError> = None;
         for (idx, desc) in prefab.nodes.iter().enumerate() {
             let attach_parent = match desc.parent_index {
                 None => parent_id,
-                Some(p_idx) => created_ids[p_idx],
+                Some(p_idx) => match created_ids.get(p_idx).copied() {
+                    Some(id) if p_idx < idx => id,
+                    _ => {
+                        failed = Some(SceneError::InvalidPrefabParent {
+                            parent_index: p_idx,
+                            node_index: idx,
+                        });
+                        break;
+                    }
+                },
             };
             let local = if idx == 0 {
                 instance_offset.mul_transform(&desc.local_transform)
@@ -289,11 +354,17 @@ impl Scene {
                 desc.local_transform
             };
             let entity = world.as_deref_mut().map(World::spawn);
-            let node_id = self.add_child_node(attach_parent, desc.name.clone(), local, entity)?;
-            created_ids.push(node_id);
+            match self.add_child_node(attach_parent, desc.name.clone(), local, entity) {
+                Ok(node_id) => created_ids.push(node_id),
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
+            }
         }
-        if let Some(ecs) = world {
-            self.propagate_transforms(Some(ecs));
+        self.end_deferred_propagation(world);
+        if let Some(err) = failed {
+            return Err(err);
         }
         Ok(created_ids)
     }
@@ -338,7 +409,7 @@ impl Scene {
         }
         self.nodes[node_id as usize].parent = Some(new_parent_id);
         self.nodes[new_parent_id as usize].children.push(node_id);
-        self.propagate_transforms(None);
+        self.note_hierarchy_edit();
         Ok(())
     }
 
@@ -352,7 +423,7 @@ impl Scene {
             .get_mut(node_id as usize)
             .ok_or(SceneError::NodeNotFound(node_id))?;
         node.active = active;
-        self.propagate_transforms(None);
+        self.note_hierarchy_edit();
         Ok(())
     }
 
@@ -366,7 +437,7 @@ impl Scene {
             .get_mut(node_id as usize)
             .ok_or(SceneError::NodeNotFound(node_id))?;
         node.local_transform.position += delta;
-        self.propagate_transforms(None);
+        self.note_hierarchy_edit();
         Ok(())
     }
 
@@ -385,7 +456,7 @@ impl Scene {
             .get_mut(node_id as usize)
             .ok_or(SceneError::NodeNotFound(node_id))?;
         node.local_transform = local_transform;
-        self.propagate_transforms(None);
+        self.note_hierarchy_edit();
         Ok(())
     }
 
@@ -556,7 +627,9 @@ mod tests {
         let mut scene = Scene::new(SceneId(2), "Citadel", "levels/citadel.mrk");
 
         let mut torch_prefab = Prefab::new("BrazierTorch", Transform::IDENTITY);
-        torch_prefab.add_child(0, "FlameEmitter", Transform::from_xyz(0.0, 1.5, 0.0));
+        torch_prefab
+            .add_child(0, "FlameEmitter", Transform::from_xyz(0.0, 1.5, 0.0))
+            .expect("prefab child");
 
         let ids = scene
             .instantiate_prefab(
@@ -614,6 +687,28 @@ mod tests {
             save.entries.get("stamina_max").map(String::as_str),
             Some("100")
         );
+    }
+
+    #[test]
+    fn instantiate_prefab_rejects_a_forward_parent_index() {
+        let mut scene = Scene::new(SceneId(1), "Yard", "scenes/yard.mrk");
+        let mut prefab = Prefab::new("Broken", Transform::IDENTITY);
+        prefab.nodes.push(crate::PrefabNodeDesc {
+            name: "Orphan".into(),
+            parent_index: Some(5),
+            local_transform: Transform::IDENTITY,
+        });
+        let err = scene
+            .instantiate_prefab(0, &prefab, Transform::IDENTITY, None)
+            .expect_err("forward parent");
+        assert!(matches!(
+            err,
+            SceneError::InvalidPrefabParent {
+                parent_index: 5,
+                node_index: 1
+            }
+        ));
+        assert!(prefab.add_child(9, "Nope", Transform::IDENTITY).is_err());
     }
 
     #[test]

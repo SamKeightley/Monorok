@@ -114,16 +114,16 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package."monorok-rhi"]
-opt-level = "s"
+opt-level = 3
 
 [profile.release.package."monorok-rhi-vk"]
-opt-level = "z"
+opt-level = 3
 
 [profile.release.package."monorok-rhi-dx12"]
-opt-level = "z"
+opt-level = 3
 
 [profile.release.package."monorok-rhi-metal"]
-opt-level = "z"
+opt-level = 3
 
 [profile.release.package."monorok-2d"]
 opt-level = "s"
@@ -138,13 +138,13 @@ opt-level = "s"
 opt-level = "s"
 
 [profile.release.package."monorok-render"]
-opt-level = "s"
+opt-level = 3
 
 [profile.release.package."monorok-scene"]
-opt-level = "z"
+opt-level = 3
 
 [profile.release.package."monorok"]
-opt-level = "z"
+opt-level = 3
 
 [profile.release.package."game-bastion"]
-opt-level = "z"
+opt-level = 3

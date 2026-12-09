@@ -205,17 +205,19 @@ impl ParallelWaveSystem for HierarchyPropagateSystem {
                     }
                 }
                 if let Some(&LocalTransform(local)) = world.local_transforms.get(node) {
-                    let root_tr = world.transforms.get(node).copied().unwrap_or(local);
                     if n_slot < resolved.len() {
-                        resolved[n_slot] = Some(root_tr);
+                        resolved[n_slot] = Some(local);
                     }
-                    if !world.transforms.contains(node) {
-                        delta.transforms.push((node, local));
-                    }
+                    delta.transforms.push((node, local));
                 }
             }
         }
         delta
+    }
+
+    fn execute_in_place(&self, world: &mut World, _dt: f32) -> bool {
+        let _ = world.propagate_hierarchy();
+        true
     }
 }
 
@@ -273,6 +275,18 @@ impl ParallelWaveSystem for RenderCullAndSortSystem {
             }
         }
         delta
+    }
+
+    fn execute_in_place(&self, world: &mut World, _dt: f32) -> bool {
+        let transforms = &world.transforms;
+        let renderables = &mut world.renderables;
+        let max_sq = self.max_draw_distance * self.max_draw_distance;
+        for (entity, rend) in renderables.iter_mut() {
+            if let Some(tr) = transforms.get(entity) {
+                rend.culled = tr.position.length_sq() > max_sq;
+            }
+        }
+        true
     }
 }
 
@@ -333,6 +347,48 @@ impl ParallelWaveSystem for PhysicsIntegrationSystem {
             delta.transforms.push((entity, tr));
         }
         delta
+    }
+
+    fn execute_in_place(&self, world: &mut World, fixed_dt: f32) -> bool {
+        let tick = world.tick;
+        let bodies = &mut world.physics_bodies;
+        let velocities = &mut world.velocities;
+        let transforms = &mut world.transforms;
+        for (entity, body) in bodies.iter_mut() {
+            if body.mode != RigidBodyMode::Dynamic || body.sleeping {
+                continue;
+            }
+            let (Some(vel), Some(tr)) = (
+                velocities.get_mut_tracked(entity, tick),
+                transforms.get_mut_tracked(entity, tick),
+            ) else {
+                continue;
+            };
+            vel.linear.y -= 9.81 * fixed_dt;
+            tr.position += vel.linear * fixed_dt;
+            if vel.angular_y.abs() > 1e-6 {
+                tr.rotation =
+                    (tr.rotation * Quat::from_rotation_y(vel.angular_y * fixed_dt)).normalize();
+            }
+            if tr.position.y <= 0.0 {
+                tr.position.y = 0.0;
+                body.grounded = true;
+                if vel.linear.y.abs() < 0.35 {
+                    vel.linear.y = 0.0;
+                    vel.linear.x *= 0.8;
+                    vel.linear.z *= 0.8;
+                    if vel.linear.length_sq() < 0.0025 {
+                        vel.linear = Vec3::ZERO;
+                        body.sleeping = true;
+                    }
+                } else {
+                    vel.linear.y = -vel.linear.y * body.restitution;
+                }
+            } else {
+                body.grounded = false;
+            }
+        }
+        true
     }
 }
 

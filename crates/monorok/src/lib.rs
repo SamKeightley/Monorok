@@ -1533,6 +1533,28 @@ impl Engine {
         self.run_headless_dyn(frames, &mut ctx, &mut game)
     }
 
+    /// One fixed tick. When `full_physics` is set, `PhysicsWorld` was already stepped and the
+    /// kinematic integrator is skipped, but hierarchy propagation and render cull still run.
+    fn run_fixed_simulation_tick(
+        world: &mut World,
+        pool: &monorok_core::JobPool,
+        schedule: &mut ParallelWaveSchedule,
+        dt: f32,
+        full_physics: bool,
+    ) {
+        if full_physics {
+            let mut prev = CapturePreviousTransformSystem;
+            prev.run(world, dt);
+            let mut hierarchy = HierarchyPropagateSystem::new();
+            hierarchy.run(world, dt);
+            let mut cull = RenderCullAndSortSystem::default();
+            cull.run(world, dt);
+            world.tick += 1;
+        } else {
+            schedule.step_parallel(world, pool, dt);
+        }
+    }
+
     fn run_headless_dyn(
         &self,
         frames: u64,
@@ -1563,7 +1585,17 @@ impl Engine {
             let steps = clock.accumulate(self.fixed_dt_nanos, 4);
             for _ in 0..steps {
                 game.fixed_update(ctx, fixed_dt);
-                core_schedule.step_parallel(&mut ctx.world, &ctx.job_pool, fixed_dt);
+                #[cfg(feature = "physics")]
+                let full_physics = step_bound_physics(ctx, fixed_dt);
+                #[cfg(not(feature = "physics"))]
+                let full_physics = false;
+                Self::run_fixed_simulation_tick(
+                    &mut ctx.world,
+                    &ctx.job_pool,
+                    &mut core_schedule,
+                    fixed_dt,
+                    full_physics,
+                );
                 fixed_ticks_run += 1;
             }
 
@@ -1718,6 +1750,7 @@ impl Engine {
         let mut session = AppHostSession {
             app,
             overlay: LiveInspectorOverlay::default(),
+            clock: FixedClock::new(self.fixed_dt_nanos),
         };
         Ok(self.drive_windowed_session(window, visible, max_frames, backend, &mut session))
     }
@@ -2274,38 +2307,16 @@ impl WindowedHostSession for GameHostSession<'_> {
             for _ in 0..steps {
                 self.game.fixed_update(&mut self.ctx, fixed_dt);
                 #[cfg(feature = "physics")]
-                let stepped_full_physics = if self.ctx.auto_step_physics {
-                    if let Some(mut pw) = self
-                        .ctx
-                        .world
-                        .remove_resource::<monorok_physics::PhysicsWorld>()
-                    {
-                        monorok_physics::sync_physics_world_step_parallel(
-                            &mut pw,
-                            &mut self.ctx.world,
-                            &self.ctx.job_pool,
-                            fixed_dt,
-                        );
-                        self.ctx.world.insert_resource(pw);
-                    }
-                    true
-                } else {
-                    false
-                };
+                let full_physics = step_bound_physics(&mut self.ctx, fixed_dt);
                 #[cfg(not(feature = "physics"))]
-                let stepped_full_physics = false;
-
-                if stepped_full_physics {
-                    let mut render_cull = RenderCullAndSortSystem::default();
-                    render_cull.run(&mut self.ctx.world, fixed_dt);
-                    self.ctx.world.tick += 1;
-                } else {
-                    self.core_schedule.step_parallel(
-                        &mut self.ctx.world,
-                        &self.ctx.job_pool,
-                        fixed_dt,
-                    );
-                }
+                let full_physics = false;
+                Engine::run_fixed_simulation_tick(
+                    &mut self.ctx.world,
+                    &self.ctx.job_pool,
+                    &mut self.core_schedule,
+                    fixed_dt,
+                    full_physics,
+                );
                 *fixed_ticks_run += 1;
             }
 
@@ -2495,6 +2506,7 @@ impl WindowedHostSession for GameHostSession<'_> {
 struct AppHostSession<'a> {
     app: &'a mut AppBuilder,
     overlay: LiveInspectorOverlay,
+    clock: FixedClock,
 }
 
 impl WindowedHostSession for AppHostSession<'_> {
@@ -2559,9 +2571,19 @@ impl WindowedHostSession for AppHostSession<'_> {
             frame_dt,
         );
         if !pie_paused {
-            let step_dt = if visible { frame_dt } else { 1.0 / 60.0 };
-            self.app.step_frame(step_dt);
-            *fixed_ticks_run += 1;
+            // Same fixed-step accumulator as headless and `Game` hosts. Each tick is `fixed_dt`.
+            let accum_nanos = if visible {
+                _frame_nanos.min(100_000_000)
+            } else {
+                _frame_nanos
+            };
+            let steps = self.clock.accumulate(accum_nanos, 4);
+            let fixed_dt = self.clock.dt_seconds();
+            for _ in 0..steps {
+                self.app.step_frame(fixed_dt);
+                *fixed_ticks_run += 1;
+            }
+            let _ = (frame_dt, visible);
         }
         #[cfg(feature = "ui")]
         self.overlay.draw_hud_and_gizmos(
@@ -2844,6 +2866,22 @@ impl HotReloadCoordinator {
     }
 }
 
+/// Steps a `World`-hosted [`PhysicsWorld`](monorok_physics::PhysicsWorld) when the game has bound rigid bodies.
+///
+/// The body is removed for the call because the step also borrows `World`. It is stored again before return.
+#[cfg(feature = "physics")]
+fn step_bound_physics(ctx: &mut EngineContext, dt: f32) -> bool {
+    if !ctx.auto_step_physics {
+        return false;
+    }
+    let Some(mut pw) = ctx.world.remove_resource::<monorok_physics::PhysicsWorld>() else {
+        return false;
+    };
+    monorok_physics::sync_physics_world_step_parallel(&mut pw, &mut ctx.world, &ctx.job_pool, dt);
+    ctx.world.insert_resource(pw);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::prelude::*;
@@ -2863,6 +2901,47 @@ mod tests {
             ctx.play_music_loop(audio_bridge::AudioClipId::WARM_PAD_LOOP, -6.0, 0.2);
             Self
         }
+    }
+
+    #[cfg(feature = "physics")]
+    #[test]
+    fn headless_game_with_rigid_body_steps_physics() {
+        use std::cell::Cell;
+        thread_local! {
+            static LANDED_Y: Cell<f32> = const { Cell::new(5.0) };
+        }
+        struct Falling;
+        impl Game for Falling {
+            fn setup(ctx: &mut EngineContext) -> Self {
+                let entity = ctx.world.spawn();
+                ctx.world
+                    .transforms
+                    .insert(entity, Transform::from_xyz(0.0, 5.0, 0.0));
+                let handle = ctx.physics_mut().add_body(monorok_physics::RigidBodyDesc {
+                    position: Vec3::new(0.0, 5.0, 0.0),
+                    velocity: Vec3::ZERO,
+                    half_extents: Vec3::splat(0.5),
+                    inv_mass: 1.0,
+                    restitution: 0.0,
+                    friction: 0.2,
+                });
+                ctx.bind_physics_body(entity, handle);
+                Self
+            }
+            fn late_update(&mut self, ctx: &mut EngineContext, _dt: f32) {
+                if let Some(pw) = ctx.physics() {
+                    if let Some(body) = pw.iter_bodies().next() {
+                        LANDED_Y.set(body.1.position.y);
+                    }
+                }
+            }
+        }
+        let _ = Engine::default().run_headless::<Falling>(45);
+        let y = LANDED_Y.get();
+        assert!(
+            y < 4.0,
+            "headless rigid body should fall under gravity, y={y}"
+        );
     }
 
     #[test]
@@ -2942,7 +3021,7 @@ mod tests {
             Menu,
             Playing,
         }
-        #[derive(Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq)]
         struct Score(u32);
         struct ScoreSystem;
         impl monorok_ecs::DeterministicSystem for ScoreSystem {
