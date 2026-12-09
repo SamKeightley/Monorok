@@ -7,13 +7,24 @@ use monorok_core::{RawHandle, Vec3};
 use monorok_ecs::{Velocity, World};
 use monorok_input::DeterministicInputFrame;
 
+use crate::host::{ScriptHost, UnavailableScriptHost};
 use crate::{
     CSharpHostBridge, FfiEntity, FfiVec3, ScriptAnimParamEvent, ScriptCaptionEvent, ScriptRuntime,
     ScriptSfxEvent, ScriptVfxBurstEvent,
 };
 
+struct ActiveHostCtx {
+    world: World,
+    input: DeterministicInputFrame,
+    host: Box<dyn ScriptHost>,
+}
+
 thread_local! {
-    static ACTIVE_HOST_CTX: RefCell<Option<(World, DeterministicInputFrame)>> = const { RefCell::new(None) };
+    static ACTIVE_HOST_CTX: RefCell<Option<ActiveHostCtx>> = const { RefCell::new(None) };
+}
+
+fn split_host(ctx: &mut ActiveHostCtx) -> (&mut dyn ScriptHost, &mut World) {
+    (&mut *ctx.host, &mut ctx.world)
 }
 
 struct HostRestoreGuard<'a> {
@@ -23,8 +34,8 @@ struct HostRestoreGuard<'a> {
 impl Drop for HostRestoreGuard<'_> {
     fn drop(&mut self) {
         ACTIVE_HOST_CTX.with(|cell| {
-            if let Some((updated_world, _)) = cell.borrow_mut().take() {
-                *self.world_slot = updated_world;
+            if let Some(ctx) = cell.borrow_mut().take() {
+                *self.world_slot = ctx.world;
             }
         });
     }
@@ -37,9 +48,23 @@ pub fn with_csharp_host_context<R>(
     input: &DeterministicInputFrame,
     f: impl FnOnce() -> R,
 ) -> R {
+    with_csharp_script_host(world, input, Box::new(UnavailableScriptHost), f)
+}
+
+/// Like [`with_csharp_host_context`], but physics and navmesh entrypoints call `host`.
+pub fn with_csharp_script_host<R>(
+    world: &mut World,
+    input: &DeterministicInputFrame,
+    host: Box<dyn ScriptHost>,
+    f: impl FnOnce() -> R,
+) -> R {
     let taken_world = std::mem::take(world);
     ACTIVE_HOST_CTX.with(|cell| {
-        *cell.borrow_mut() = Some((taken_world, input.clone()));
+        *cell.borrow_mut() = Some(ActiveHostCtx {
+            world: taken_world,
+            input: input.clone(),
+            host,
+        });
     });
     let _guard = HostRestoreGuard { world_slot: world };
     f()
@@ -105,10 +130,10 @@ impl CSharpNativeApiTable {
 pub extern "C" fn monorok_audio_play_sfx(bus_id: f32, gain_db: f32) -> bool {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ctx) = borrow.as_mut() else {
             return false;
         };
-        world.send_event(ScriptSfxEvent {
+        ctx.world.send_event(ScriptSfxEvent {
             bus_id: bus_id.clamp(0.0, f32::from(u16::MAX)) as u16,
             gain_db,
         });
@@ -120,10 +145,10 @@ pub extern "C" fn monorok_audio_play_sfx(bus_id: f32, gain_db: f32) -> bool {
 pub extern "C" fn monorok_input_axis(action_id: f32) -> f32 {
     ACTIVE_HOST_CTX.with(|cell| {
         let borrow = cell.borrow();
-        let Some((_, input)) = borrow.as_ref() else {
+        let Some(ctx) = borrow.as_ref() else {
             return 0.0;
         };
-        CSharpHostBridge::input_axis(input, action_id.clamp(0.0, f32::from(u16::MAX)) as u16)
+        CSharpHostBridge::input_axis(&ctx.input, action_id.clamp(0.0, f32::from(u16::MAX)) as u16)
     })
 }
 
@@ -131,11 +156,11 @@ pub extern "C" fn monorok_input_axis(action_id: f32) -> f32 {
 pub extern "C" fn monorok_input_just_pressed(action_id: f32) -> bool {
     ACTIVE_HOST_CTX.with(|cell| {
         let borrow = cell.borrow();
-        let Some((_, input)) = borrow.as_ref() else {
+        let Some(ctx) = borrow.as_ref() else {
             return false;
         };
         CSharpHostBridge::input_just_pressed(
-            input,
+            &ctx.input,
             action_id.clamp(0.0, f32::from(u16::MAX)) as u16,
         )
     })
@@ -148,11 +173,12 @@ pub extern "C" fn monorok_physics_cast_ray(
     max_distance: f32,
 ) -> f32 {
     ACTIVE_HOST_CTX.with(|cell| {
-        let borrow = cell.borrow();
-        let Some((world, _)) = borrow.as_ref() else {
+        let mut borrow = cell.borrow_mut();
+        let Some(ctx) = borrow.as_mut() else {
             return -1.0;
         };
-        CSharpHostBridge::physics_cast_ray(world, origin, direction, max_distance)
+        let (host, world) = split_host(ctx);
+        CSharpHostBridge::physics_cast_ray(host, world, origin, direction, max_distance)
     })
 }
 
@@ -160,7 +186,7 @@ pub extern "C" fn monorok_physics_cast_ray(
 pub extern "C" fn monorok_world_spawn(position: FfiVec3) -> FfiEntity {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ActiveHostCtx { world, .. }) = borrow.as_mut() else {
             return FfiEntity {
                 packed: 0,
                 type_tag: 0,
@@ -174,7 +200,7 @@ pub extern "C" fn monorok_world_spawn(position: FfiVec3) -> FfiEntity {
 pub extern "C" fn monorok_world_despawn(entity: FfiEntity) -> bool {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ActiveHostCtx { world, .. }) = borrow.as_mut() else {
             return false;
         };
         CSharpHostBridge::world_despawn(world, entity).unwrap_or(false)
@@ -185,7 +211,7 @@ pub extern "C" fn monorok_world_despawn(entity: FfiEntity) -> bool {
 pub extern "C" fn monorok_world_position(entity: FfiEntity) -> FfiVec3 {
     ACTIVE_HOST_CTX.with(|cell| {
         let borrow = cell.borrow();
-        let Some((world, _)) = borrow.as_ref() else {
+        let Some(ActiveHostCtx { world, .. }) = borrow.as_ref() else {
             return FfiVec3 {
                 x: 0.0,
                 y: 0.0,
@@ -218,7 +244,7 @@ pub extern "C" fn monorok_world_position(entity: FfiEntity) -> FfiVec3 {
 pub extern "C" fn monorok_world_translate(entity: FfiEntity, delta: FfiVec3) -> bool {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ActiveHostCtx { world, .. }) = borrow.as_mut() else {
             return false;
         };
         CSharpHostBridge::world_translate(world, entity, delta).unwrap_or(false)
@@ -229,7 +255,7 @@ pub extern "C" fn monorok_world_translate(entity: FfiEntity, delta: FfiVec3) -> 
 pub extern "C" fn monorok_world_set_velocity(entity: FfiEntity, velocity: FfiVec3) -> bool {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ActiveHostCtx { world, .. }) = borrow.as_mut() else {
             return false;
         };
         let Ok(validated) = ScriptRuntime::validate_entity_handle(RawHandle {
@@ -255,7 +281,7 @@ pub extern "C" fn monorok_world_set_velocity(entity: FfiEntity, velocity: FfiVec
 pub extern "C" fn monorok_world_integrate_velocities_batch(dt: f32) -> f32 {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ActiveHostCtx { world, .. }) = borrow.as_mut() else {
             return 0.0;
         };
         CSharpHostBridge::world_integrate_velocities_batch(world, dt) as f32
@@ -270,18 +296,21 @@ pub extern "C" fn monorok_physics_cast_sphere(
     max_distance: f32,
 ) -> f32 {
     ACTIVE_HOST_CTX.with(|cell| {
-        let borrow = cell.borrow();
-        let Some((world, _)) = borrow.as_ref() else {
+        let mut borrow = cell.borrow_mut();
+        let Some(ctx) = borrow.as_mut() else {
             return -1.0;
         };
-        crate::vm::cast_world_sphere_distance(
+        let (host, world) = split_host(ctx);
+        match host.cast_sphere(
             world,
             origin.into_vec3(),
             radius,
             direction.into_vec3(),
             max_distance,
-        )
-        .unwrap_or(-1.0)
+        ) {
+            Ok(Some(dist)) => dist,
+            Ok(None) | Err(_) => -1.0,
+        }
     })
 }
 
@@ -289,7 +318,7 @@ pub extern "C" fn monorok_physics_cast_sphere(
 pub extern "C" fn monorok_physics_apply_impulse(entity: FfiEntity, impulse: FfiVec3) -> bool {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ctx) = borrow.as_mut() else {
             return false;
         };
         let Ok(validated) = ScriptRuntime::validate_entity_handle(RawHandle {
@@ -298,7 +327,9 @@ pub extern "C" fn monorok_physics_apply_impulse(entity: FfiEntity, impulse: FfiV
         }) else {
             return false;
         };
-        crate::vm::apply_entity_linear_impulse(world, validated, impulse.into_vec3())
+        let (host, world) = split_host(ctx);
+        host.apply_impulse(world, validated, impulse.into_vec3())
+            .unwrap_or(false)
     })
 }
 
@@ -306,7 +337,7 @@ pub extern "C" fn monorok_physics_apply_impulse(entity: FfiEntity, impulse: FfiV
 pub extern "C" fn monorok_physics_apply_torque_impulse(entity: FfiEntity, torque: FfiVec3) -> bool {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ctx) = borrow.as_mut() else {
             return false;
         };
         let Ok(validated) = ScriptRuntime::validate_entity_handle(RawHandle {
@@ -315,7 +346,9 @@ pub extern "C" fn monorok_physics_apply_torque_impulse(entity: FfiEntity, torque
         }) else {
             return false;
         };
-        crate::vm::apply_entity_torque_impulse(world, validated, torque.into_vec3())
+        let (host, world) = split_host(ctx);
+        host.apply_torque_impulse(world, validated, torque.into_vec3())
+            .unwrap_or(false)
     })
 }
 
@@ -328,7 +361,7 @@ pub extern "C" fn monorok_audio_set_emitter(
 ) -> bool {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ActiveHostCtx { world, .. }) = borrow.as_mut() else {
             return false;
         };
         let Ok(validated) = ScriptRuntime::validate_entity_handle(RawHandle {
@@ -351,7 +384,7 @@ pub extern "C" fn monorok_audio_set_emitter(
 pub extern "C" fn monorok_anim_set_param(entity: FfiEntity, param_id: f32, value: f32) -> bool {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ActiveHostCtx { world, .. }) = borrow.as_mut() else {
             return false;
         };
         let Ok(validated) = ScriptRuntime::validate_entity_handle(RawHandle {
@@ -376,7 +409,7 @@ pub extern "C" fn monorok_anim_set_param(entity: FfiEntity, param_id: f32, value
 pub extern "C" fn monorok_vfx_spawn_burst(position: FfiVec3, count: f32, speed: f32) -> f32 {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ActiveHostCtx { world, .. }) = borrow.as_mut() else {
             return 0.0;
         };
         let c = count.max(0.0) as u32;
@@ -392,15 +425,18 @@ pub extern "C" fn monorok_vfx_spawn_burst(position: FfiVec3, count: f32, speed: 
 #[must_use]
 pub extern "C" fn monorok_ai_find_path_next(start: FfiVec3, goal: FfiVec3) -> FfiVec3 {
     ACTIVE_HOST_CTX.with(|cell| {
-        let borrow = cell.borrow();
-        let Some((world, _)) = borrow.as_ref() else {
+        let mut borrow = cell.borrow_mut();
+        let Some(ctx) = borrow.as_mut() else {
             return goal;
         };
-        let next = crate::vm::query_world_navmesh_next(world, start.into_vec3(), goal.into_vec3());
-        FfiVec3 {
-            x: next.x,
-            y: next.y,
-            z: next.z,
+        let (host, world) = split_host(ctx);
+        match host.find_path_next(world, start.into_vec3(), goal.into_vec3()) {
+            Ok(next) => FfiVec3 {
+                x: next.x,
+                y: next.y,
+                z: next.z,
+            },
+            Err(_) => goal,
         }
     })
 }
@@ -409,7 +445,7 @@ pub extern "C" fn monorok_ai_find_path_next(start: FfiVec3, goal: FfiVec3) -> Ff
 pub extern "C" fn monorok_ui_push_caption(speaker_id: f32, duration: f32) -> bool {
     ACTIVE_HOST_CTX.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some((world, _)) = borrow.as_mut() else {
+        let Some(ActiveHostCtx { world, .. }) = borrow.as_mut() else {
             return false;
         };
         world.send_event(ScriptCaptionEvent {
@@ -427,19 +463,15 @@ mod tests {
 
     #[test]
     fn csharp_extern_c_abi_table_executes_all_10_schema_entrypoints_safely() {
-        use monorok_physics::{PhysicsWorld, RigidBodyDesc};
+        use crate::host::TestScriptHost;
 
         let mut world = World::new();
-        let mut physics = PhysicsWorld::new();
-        let _wall = physics.add_body(RigidBodyDesc {
-            position: Vec3::new(3.0, 4.0, -5.0),
-            velocity: Vec3::ZERO,
-            half_extents: Vec3::splat(0.5),
-            inv_mass: 0.0,
-            restitution: 0.0,
-            friction: 0.5,
+        let host = Box::new(TestScriptHost {
+            ray: Some(4.5),
+            sphere: Some(2.5),
+            waypoint: Vec3::new(1.0, 0.0, 1.0),
+            ..TestScriptHost::default()
         });
-        world.insert_resource(physics);
         let mut map = ActionMap::new();
         map.register_action(ActionId(1), "MoveX", ActionKind::Axis, 0.1);
         map.bind(ActionId(1), InputSource::Key(KeyCode::KeyD), 1.0);
@@ -448,7 +480,7 @@ mod tests {
         let input = map.sample_frame_stateful(&raw, 1);
 
         let api = CSharpNativeApiTable::canonical();
-        with_csharp_host_context(&mut world, &input, || {
+        with_csharp_script_host(&mut world, &input, host, || {
             let e = (api.world_spawn)(FfiVec3 {
                 x: 1.0,
                 y: 2.0,
@@ -490,6 +522,42 @@ mod tests {
                 20.0,
             );
             assert!(hit > 3.5 && hit < 5.5);
+            let sweep = (api.physics_cast_sphere)(
+                FfiVec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                0.5,
+                FfiVec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                8.0,
+            );
+            assert!((sweep - 2.5).abs() < 1e-4);
+            assert!((api.physics_apply_impulse)(
+                e,
+                FfiVec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                }
+            ));
+            let wp = (api.ai_find_path_next)(
+                FfiVec3 {
+                    x: -2.0,
+                    y: 0.0,
+                    z: -2.0,
+                },
+                FfiVec3 {
+                    x: 2.0,
+                    y: 0.0,
+                    z: 2.0,
+                },
+            );
+            assert!((wp.x - 1.0).abs() < 1e-4);
             assert!((api.audio_play_sfx)(2.0, -3.0));
             assert!((api.world_despawn)(e));
         });
