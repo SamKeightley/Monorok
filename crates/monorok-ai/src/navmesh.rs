@@ -51,6 +51,31 @@ impl NavPoly {
     }
 }
 
+/// Cap on doorway apertures returned by [`NavMesh::extract_acoustic_portals`].
+pub const MAX_NAV_ACOUSTIC_APERTURES: usize = 64;
+
+/// Doorway or corridor-corner aperture extracted from a [`NavMesh`].
+///
+/// Plain geometry (id, position, half-width) the caller can copy into its own acoustic graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavAcousticAperture {
+    pub id: u16,
+    pub position: Vec3,
+    /// Half-width (`m`) of the opening.
+    pub half_width: f32,
+}
+
+impl NavAcousticAperture {
+    #[must_use]
+    pub const fn new(id: u16, position: Vec3, half_width: f32) -> Self {
+        Self {
+            id,
+            position,
+            half_width,
+        }
+    }
+}
+
 /// Explicit jump, drop, ladder, or portal traversal link connecting two [`NavPoly`] regions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OffMeshLink {
@@ -314,8 +339,11 @@ impl NavMesh {
         self.polys.iter().filter(|p| !p.carved_disabled).count()
     }
 
-    /// Automatically extracts 3D [`monorok_audio::AcousticPortal`] doorway and corridor corner
-    /// apertures from narrow chokepoints and obstacle boundaries on this [`NavMesh`] (`AUD-010`, `AI-005`).
+    /// Extracts doorway and corridor-corner apertures from narrow chokepoints and obstacle
+    /// boundaries on this [`NavMesh`] (`AI-005`).
+    ///
+    /// Each aperture is plain geometry ([`NavAcousticAperture`]): id, position, and half-width.
+    /// At most [`MAX_NAV_ACOUSTIC_APERTURES`] apertures are returned.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn extract_acoustic_portals(
@@ -323,7 +351,7 @@ impl NavMesh {
         max_aperture_width_m: f32,
         min_separation_m: f32,
         eye_height_offset_m: f32,
-    ) -> Vec<monorok_audio::AcousticPortal> {
+    ) -> Vec<NavAcousticAperture> {
         let mut wall_edges: Vec<(Vec3, Vec3)> = Vec::new();
         for poly in &self.polys {
             if poly.carved_disabled {
@@ -425,13 +453,13 @@ impl NavMesh {
         for (pos, hw, _) in candidates {
             if portals
                 .iter()
-                .any(|p: &monorok_audio::AcousticPortal| (p.position - pos).length_sq() < min_sep2)
+                .any(|p: &NavAcousticAperture| (p.position - pos).length_sq() < min_sep2)
             {
                 continue;
             }
             let id = (portals.len() as u16).saturating_add(200);
-            portals.push(monorok_audio::AcousticPortal::new(id, pos, hw));
-            if portals.len() >= monorok_audio::MAX_ACOUSTIC_PORTALS {
+            portals.push(NavAcousticAperture::new(id, pos, hw));
+            if portals.len() >= MAX_NAV_ACOUSTIC_APERTURES {
                 break;
             }
         }
