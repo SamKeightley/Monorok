@@ -24,15 +24,13 @@ pub use studio_docks::{
 
 use std::path::{Path, PathBuf};
 
-use monorok_core::{
-    ArtStyleMode, Color, MarshallPalmerRainSpectrum, PhysicalSubstance, Rect, Vec2, Vec3,
-    WeatherMode,
-};
+use monorok_core::{ArtStyleMode, Color, PhysicalSubstance, Rect, Vec2, Vec3, WeatherMode};
 use monorok_input::{KeyCode, MouseButton};
 use monorok_scene::{
     CryogenicSurfaceGlazing, PluvialCanopyHydrology, RuntimeMaterialDesc, SubstrateThermalBacking,
     SynopticFrontTarget, SynopticWeatherFrontContinuum,
 };
+use monorok_sim::MarshallPalmerRainSpectrum;
 use monorok_ui::{
     AreaSplitLayout, CommandPaletteEntry, ImmediateUi, PieSlice, StatusHint, UiLayer,
     WorkspaceRects,

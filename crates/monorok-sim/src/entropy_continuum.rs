@@ -16,7 +16,8 @@
 
 use monorok_math::Vec3;
 
-use crate::{Fnv64Hasher, GpuVfxEmitterCmd, PhysicalSubstance};
+use monorok_core::{Fnv64Hasher, PhysicalSubstance};
+use monorok_rhi::GpuVfxEmitterCmd;
 
 pub const ENTROPY_SHARC_CELL_COUNT: usize = 65_536;
 pub const AMBIENT_KELVIN: f32 = 293.15;
@@ -80,11 +81,41 @@ pub struct CoupledSubstanceState {
     pub blackbody_radiance_rgb: [f32; 3],
 }
 
-impl PhysicalSubstance {
+/// Thermo-elastic, cryogenic, and blackbody coupling of a [`PhysicalSubstance`] (`PHY-011`).
+///
+/// `PhysicalSubstance` lives in `monorok-core`, so these methods are a trait rather than an
+/// inherent impl.
+pub trait SubstanceEntropyCoupling {
     /// Derives SI melting/pyrolysis temperature, thermal expansion `alpha`, cryogenic DBTT, and
     /// thermal conductivity directly from [`PhysicalSubstance`] optical/mechanical invariants.
     #[must_use]
-    pub fn thermo_profile(&self) -> SubstanceThermoProfile {
+    fn thermo_profile(&self) -> SubstanceThermoProfile;
+
+    /// Evaluates coupled thermo-elastic softening, cryogenic embrittlement, biaxial thermal-shock
+    /// stress, modal pitch shift, and Draper-point Planck blackbody GI emission at `cell`.
+    #[must_use]
+    fn evaluate_coupled_entropy_state(
+        &self,
+        cell: &GpuEntropySharcCell,
+        rapid_thermal_shock_dt_k: f32,
+    ) -> CoupledSubstanceState;
+
+    /// Computes effective critical impact impulse (`N·s`) under local `EntropySHARC` conditions—
+    /// automatically accounting for cryogenic embrittlement, high-temp softening, and pre-existing
+    /// thermal-shock stress!
+    #[must_use]
+    fn critical_fracture_impulse_under_entropy_ns(
+        &self,
+        cross_section_area_m2: f32,
+        cell: &GpuEntropySharcCell,
+        rapid_thermal_shock_dt_k: f32,
+    ) -> f32;
+}
+
+impl SubstanceEntropyCoupling for PhysicalSubstance {
+    /// Derives SI melting/pyrolysis temperature, thermal expansion `alpha`, cryogenic DBTT, and
+    /// thermal conductivity directly from [`PhysicalSubstance`] optical/mechanical invariants.
+    fn thermo_profile(&self) -> SubstanceThermoProfile {
         let mean_k = (self.extinction_k[0] + self.extinction_k[1] + self.extinction_k[2]) / 3.0;
         let is_conductor = mean_k > 0.8;
         if self.density_kg_m3 < 1_050.0 && self.poisson_ratio > 0.48 {
@@ -138,8 +169,7 @@ impl PhysicalSubstance {
 
     /// Evaluates coupled thermo-elastic softening, cryogenic embrittlement, biaxial thermal-shock
     /// stress, modal pitch shift, and Draper-point Planck blackbody GI emission at `cell`.
-    #[must_use]
-    pub fn evaluate_coupled_entropy_state(
+    fn evaluate_coupled_entropy_state(
         &self,
         cell: &GpuEntropySharcCell,
         rapid_thermal_shock_dt_k: f32,
@@ -192,7 +222,7 @@ impl PhysicalSubstance {
 
         // 5. Draper-point (`798 K`) Stefan-Boltzmann + Planck blackbody radiance for `SHARC` GI!
         let blackbody_radiance_rgb = if t > DRAPER_GLOW_KELVIN {
-            let chroma = Self::blackbody_linear_rgb(t);
+            let chroma = PhysicalSubstance::blackbody_linear_rgb(t);
             let exitance_kw_m2 = prof.thermal_emissivity
                 * STEFAN_BOLTZMANN
                 * (t.powi(4) - AMBIENT_KELVIN.powi(4)).max(0.0)
@@ -224,8 +254,7 @@ impl PhysicalSubstance {
     /// Computes effective critical impact impulse (`N·s`) under local `EntropySHARC` conditions—
     /// automatically accounting for cryogenic embrittlement, high-temp softening, and pre-existing
     /// thermal-shock stress!
-    #[must_use]
-    pub fn critical_fracture_impulse_under_entropy_ns(
+    fn critical_fracture_impulse_under_entropy_ns(
         &self,
         cross_section_area_m2: f32,
         cell: &GpuEntropySharcCell,

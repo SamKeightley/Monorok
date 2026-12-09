@@ -13,7 +13,8 @@
 
 use std::collections::BTreeMap;
 
-use monorok_core::{JobPool, Vec3, WorldPos64, VSM_PAGE_GRID_DIM};
+use monorok_core::{JobPool, Vec3, WorldPos64};
+use monorok_rhi::VSM_PAGE_GRID_DIM;
 
 use crate::streaming::{SectorCoord, SectorStreamEvent, WorldSectorStreamer};
 

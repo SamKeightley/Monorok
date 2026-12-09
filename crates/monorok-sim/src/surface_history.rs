@@ -15,7 +15,9 @@
 //!    polishes rough steps and blade edges smoother while scrubbing away surface rust, whereas
 //!    heavy blunt impacts accumulate micro-pitting roughness!
 
-use crate::{PhysicalSubstance, AMBIENT_KELVIN};
+use monorok_core::PhysicalSubstance;
+
+use crate::AMBIENT_KELVIN;
 
 /// `16`-byte GPU/CPU `#[repr(C, align(16))]` persistent surface metallurgical biography (`REN-H16`).
 #[repr(C, align(16))]

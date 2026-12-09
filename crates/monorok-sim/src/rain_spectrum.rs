@@ -10,7 +10,8 @@
 //!   `V_vis = 3.912 / β_ext`, weather-radar reflectivity `dBZ`, and **material-coupled acoustic
 //!   patter** (tin-roof modal ping vs Minnaert `1–14 kHz` bubble plinks on standing water!).
 
-use crate::{PhysicalSubstance, Vec3};
+use monorok_core::PhysicalSubstance;
+use monorok_math::Vec3;
 
 /// Optical, kinematic, and radar properties derived from a Marshall–Palmer rain spectrum (`PHY-039`).
 #[derive(Clone, Copy, Debug, PartialEq)]
