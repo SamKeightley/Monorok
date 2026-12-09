@@ -10,7 +10,6 @@ description = "Clean-room source asset importers, ProceduralImage generators, an
 [dependencies]
 monorok-math = { workspace = true }
 monorok-core = { workspace = true }
-monorok-assets = { workspace = true }
 
 [lints]
 workspace = true

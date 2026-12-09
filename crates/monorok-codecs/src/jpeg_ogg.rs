@@ -1,12 +1,7 @@
 //! Baseline ITU-T T.81 JPEG (`SOF0` / `DHT` / `DQT` / `SOS` 8x8 FDCT/IDCT) image codec and
 //! Xiph `OggS` CRC-32 page container + 4-bit IMA-ADPCM audio stream codec (`AST-001`, `AUD-004`).
 
-use monorok_core::StableId;
-
-use crate::{
-    compress_rgba8_to_bc7_mode6, generate_rgba8_mip_chain, pack_mrk_container, AssetError,
-    AssetKind, DecodedRgba8Image, DecodedWav,
-};
+use crate::{AssetError, DecodedRgba8Image, DecodedWav};
 
 // ============================================================================
 // Baseline JPEG Encoder & Decoder (`AST-001`)
@@ -838,36 +833,6 @@ pub fn decode_jpeg_to_rgba8(bytes: &[u8]) -> Result<DecodedRgba8Image, AssetErro
     }
 
     Err(AssetError::UnknownAssetKind { raw: 0xFFD8 })
-}
-
-/// Decodes a baseline `.jpg`/`.jpeg` texture, generates its RGBA8 mip chain, compresses every mip
-/// into GPU `BC7` Mode 6 blocks, and packs a `.mrk` container (`AST-001`, `AST-003`).
-///
-/// # Errors
-/// Returns [`AssetError`] if JPEG decoding or mip/BC7 compression fails.
-pub fn cook_jpeg_to_mipmapped_bc7_mrk(
-    stable_id: StableId,
-    jpeg_bytes: &[u8],
-) -> Result<(Vec<u8>, u32), AssetError> {
-    let base = decode_jpeg_to_rgba8(jpeg_bytes)?;
-    let mips = generate_rgba8_mip_chain(base.width, base.height, &base.rgba)?;
-    let mip_count = mips.len() as u32;
-
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&base.width.to_le_bytes());
-    payload.extend_from_slice(&base.height.to_le_bytes());
-    payload.extend_from_slice(&mip_count.to_le_bytes());
-    payload.extend_from_slice(&7u32.to_le_bytes()); // BC7 format tag = 7
-
-    for mip in &mips {
-        let bc7 = compress_rgba8_to_bc7_mode6(mip.width, mip.height, &mip.rgba)?;
-        payload.extend_from_slice(&(bc7.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&bc7);
-    }
-    Ok((
-        pack_mrk_container(AssetKind::CompressedTextureBc, stable_id, &payload),
-        mip_count,
-    ))
 }
 
 // ============================================================================

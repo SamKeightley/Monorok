@@ -1,9 +1,7 @@
 //! Clean-room PNG (RFC 2083 + RFC 1950/1951 zlib/DEFLATE) decoder/encoder, box-filtered mipmap
 //! pyramid generator, and GPU `BC7` Mode 6 128-bit RGBA8 block compressor (`AST-001`, `AST-003`).
 
-use monorok_core::StableId;
-
-use crate::{pack_mrk_container, AssetError, AssetKind};
+use crate::AssetError;
 
 const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 /// Maximum decoded edge length. Rejected before any image-sized allocation.
@@ -780,37 +778,6 @@ pub fn decode_bc7_mode6_block(block: &[u8; 16]) -> [[u8; 4]; 16] {
         }
     }
     out
-}
-
-/// Decodes a `.png` file, builds its full RGBA8 mipmap chain, compresses every mip level into
-/// GPU `BC7` Mode 6 blocks, and packs the result into a `.mrk` `CompressedTextureBc` container (`AST-003`).
-///
-/// # Errors
-/// Returns [`AssetError`] if PNG decoding fails.
-pub fn cook_png_to_mipmapped_bc7_mrk(
-    stable_id: StableId,
-    png_bytes: &[u8],
-) -> Result<(Vec<u8>, u32), AssetError> {
-    let img = decode_png_to_rgba8(png_bytes)?;
-    let mips = generate_rgba8_mip_chain(img.width, img.height, &img.rgba)?;
-    let mip_count = mips.len() as u32;
-
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&img.width.to_le_bytes());
-    payload.extend_from_slice(&img.height.to_le_bytes());
-    payload.extend_from_slice(&mip_count.to_le_bytes());
-    payload.extend_from_slice(&7u32.to_le_bytes()); // Format tag 7 = BC7_UNORM
-
-    for mip in &mips {
-        let bc7 = compress_rgba8_to_bc7_mode6(mip.width, mip.height, &mip.rgba)?;
-        payload.extend_from_slice(&(bc7.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&bc7);
-    }
-
-    Ok((
-        pack_mrk_container(AssetKind::CompressedTextureBc, stable_id, &payload),
-        mip_count,
-    ))
 }
 
 #[cfg(test)]
