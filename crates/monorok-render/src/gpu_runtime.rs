@@ -1,4 +1,4 @@
-//! Zero-copy `VulkanAaaaPipeline` + textured GPU UI/Sprite/Tilemap/MSDF frame orchestration
+//! Zero-copy `VulkanRenderer` + textured GPU UI/Sprite/Tilemap/MSDF frame orchestration
 //! (`WindowedPersistentGpuCache`) shared by `monorok` and `monorok-studio` (`REN-H02`..`REN-H06`).
 
 #[cfg(all(
@@ -242,7 +242,7 @@ pub fn cull_spheres_perspective_simd8(
     culled
 }
 
-/// Output of [`WindowedPersistentGpuCache::render_aaaa_frame`] and [`Dx12PersistentGpuCache::render_aaaa_frame`].
+/// Output of [`WindowedPersistentGpuCache::render_frame`] and [`Dx12PersistentGpuCache::render_frame`].
 #[cfg(all(
     feature = "shaders",
     any(
@@ -254,7 +254,7 @@ pub fn cull_spheres_perspective_simd8(
     )
 ))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AaaaFrameOutcome {
+pub enum FrameOutcome {
     /// Frame executed & presented directly on GPU via zero-copy `vkCmdCopyBufferToImage`.
     PresentedZeroCopy,
     /// Frame executed on GPU and read back to CPU (`RGBA8`) for screenshot saving or off-screen testing.
@@ -273,7 +273,7 @@ fn encode_store_gpu_materials(
     tex_slot_to_tile: &[u32],
     hires_cap: u32,
     bindless_cap: u32,
-) -> Vec<monorok_rhi_vk::GpuAaaaMaterial> {
+) -> Vec<monorok_rhi_vk::GpuMaterial> {
     let resolve_mat_tex = |ts: u32| -> Option<u32> {
         if (ts & monorok_scene::EngineAssetStore::BINDLESS_TEXTURE_ID_FLAG) != 0 {
             let slot = ts & !monorok_scene::EngineAssetStore::BINDLESS_TEXTURE_ID_FLAG;
@@ -323,7 +323,7 @@ fn encode_store_gpu_materials(
                 .splat_mask_texture
                 .and_then(resolve_mat_tex)
                 .map_or(0.0, |t| (t + 1) as f32);
-            monorok_rhi_vk::GpuAaaaMaterial {
+            monorok_rhi_vk::GpuMaterial {
                 base_color: mat.base_color,
                 emissive_metallic: [
                     mat.emissive[0],
@@ -382,7 +382,7 @@ const IDENTITY_3X4: [[f32; 4]; 3] = [
     [0.0, 0.0, 1.0, 0.0],
 ];
 
-/// Persistent hardware ray-traced GPU pipeline cache (`VulkanAaaaPipeline` + compiled SPIR-V + MSDF atlas).
+/// Persistent hardware ray-traced GPU pipeline cache (`VulkanRenderer` + compiled SPIR-V + MSDF atlas).
 #[cfg(all(
     feature = "backend-vulkan",
     feature = "shaders",
@@ -425,7 +425,7 @@ pub struct WindowedPersistentGpuCache {
     msdf_atlas_h: u32,
     msdf_atlas_rgba: Vec<u8>,
     msdf_atlas: monorok_2d::MsdfGlyphAtlas,
-    pipeline: Option<monorok_rhi_vk::VulkanAaaaPipeline>,
+    pipeline: Option<monorok_rhi_vk::VulkanRenderer>,
     modern_pipeline: Option<monorok_rhi_vk::VulkanModernRasterPipeline>,
     mesh_id_to_slot: BTreeMap<u32, u32>,
     mesh_slot_vec: Vec<u32>,
@@ -438,7 +438,7 @@ pub struct WindowedPersistentGpuCache {
     bc7_uploaded_count: usize,
     bc7_array: Option<monorok_rhi_vk::VulkanBc7MaterialArray>,
     instances_scratch: Vec<monorok_rhi_vk::GpuRtMeshInstance>,
-    lights_scratch: Vec<monorok_rhi_vk::GpuAaaaPunctualLight>,
+    lights_scratch: Vec<monorok_rhi_vk::GpuPunctualLight>,
     stamps_scratch: Vec<monorok_rhi_vk::GpuPhysicsSurfaceStamp>,
     ui_quads_scratch: Vec<monorok_2d::GpuUiQuadCmd>,
     ui_glyphs_scratch: Vec<monorok_2d::GpuMsdfGlyphCmd>,
@@ -524,16 +524,16 @@ impl WindowedPersistentGpuCache {
             atrous_spirv,
             post_spirv,
         ) = if has_rt {
-            let aaaa_path = shaders_dir.join("aaaa_pbr_gi_post.slang");
-            if aaaa_path.is_file() {
+            let shader_path = shaders_dir.join("pbr_gi_post.slang");
+            if shader_path.is_file() {
                 (
-                    compile_entry(&mut sc, &aaaa_path, "csEmitCausticPhotons"),
-                    compile_entry(&mut sc, &aaaa_path, "csBuildClusteredLightGrid"),
-                    compile_entry(&mut sc, &aaaa_path, "csAaaaPrimaryReStirGiVolumetrics"),
-                    compile_entry(&mut sc, &aaaa_path, "csBuildLuminanceHistogram"),
-                    compile_entry(&mut sc, &aaaa_path, "csResolveLuminanceHistogram"),
-                    compile_entry(&mut sc, &aaaa_path, "csAaaaSvgfAtrousWavelet"),
-                    compile_entry(&mut sc, &aaaa_path, "csAaaaSvgfTemporalAndCinematicPost"),
+                    compile_entry(&mut sc, &shader_path, "csEmitCausticPhotons"),
+                    compile_entry(&mut sc, &shader_path, "csBuildClusteredLightGrid"),
+                    compile_entry(&mut sc, &shader_path, "csPrimaryReStirGiVolumetrics"),
+                    compile_entry(&mut sc, &shader_path, "csBuildLuminanceHistogram"),
+                    compile_entry(&mut sc, &shader_path, "csResolveLuminanceHistogram"),
+                    compile_entry(&mut sc, &shader_path, "csSvgfAtrousWavelet"),
+                    compile_entry(&mut sc, &shader_path, "csSvgfTemporalAndCinematicPost"),
                 )
             } else {
                 (None, None, None, None, None, None, None)
@@ -797,7 +797,7 @@ impl WindowedPersistentGpuCache {
         } else {
             self.pipeline.as_ref().map_or_else(
                 monorok_core::GpuFrameTimings::default,
-                monorok_rhi_vk::VulkanAaaaPipeline::last_gpu_timings,
+                monorok_rhi_vk::VulkanRenderer::last_gpu_timings,
             )
         };
         t.culled_primitives = self.culled_instances_last_frame;
@@ -806,7 +806,7 @@ impl WindowedPersistentGpuCache {
     }
 
     /// Resolves the live ECS [`monorok_ecs::Entity`] under pixel `(px_x, px_y)` via 1-pixel GPU
-    /// `Visibility64` (`Modern`) or `G-Buffer` (`AAAA`) readback (`0` fullscreen copies, `TOOL-003`).
+    /// `Visibility64` (`Modern`) or `G-Buffer` (`renderer`) readback (`0` fullscreen copies, `TOOL-003`).
     #[must_use]
     pub fn pick_entity_at_px(
         &self,
@@ -895,7 +895,7 @@ impl WindowedPersistentGpuCache {
         true
     }
 
-    /// Renders a hardware ray-traced Vulkan 1.3 AAAA frame (`GPU-001`, `REN-H06`), or automatically
+    /// Renders a hardware ray-traced Vulkan 1.3 renderer frame (`GPU-001`, `REN-H06`), or automatically
     /// dispatches the zero-RT-extension GPU `Visibility64` + `Hi-Z` + GGX PBR `Modern` rasterizer
     /// on non-RT GPUs or when [`monorok_scene::EngineAssetStore::force_modern_raster_tier`] is enabled.
     ///
@@ -903,7 +903,7 @@ impl WindowedPersistentGpuCache {
     /// Returns [`monorok_rhi::RhiError`] if GPU execution fails.
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub fn render_aaaa_frame(
+    pub fn render_frame(
         &mut self,
         vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
         store: &mut monorok_scene::EngineAssetStore,
@@ -918,11 +918,11 @@ impl WindowedPersistentGpuCache {
         time_seconds: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> AaaaFrameOutcome {
+    ) -> FrameOutcome {
         let (Some(ui_bin_spv), Some(ui_spv)) =
             (self.ui_bin_spirv.as_deref(), self.ui_spirv.as_deref())
         else {
-            return AaaaFrameOutcome::Unavailable;
+            return FrameOutcome::Unavailable;
         };
 
         let want_modern = store.force_modern_raster_tier()
@@ -936,7 +936,7 @@ impl WindowedPersistentGpuCache {
                 || self.modern_hiz_spirv.is_none()
                 || self.modern_shade_spirv.is_none())
         {
-            return AaaaFrameOutcome::Unavailable;
+            return FrameOutcome::Unavailable;
         }
 
         let extent_changed = self.built_extent != (width, height);
@@ -1347,19 +1347,19 @@ impl WindowedPersistentGpuCache {
                 self.post_spirv.as_deref(),
             ) {
                 let mut created = vk_gpu
-                    .create_aaaa_pipeline(&monorok_rhi_vk::AaaaPipelineInitDesc {
+                    .create_renderer(&monorok_rhi_vk::RendererInitDesc {
                         photon_spirv: photon_spv,
                         photon_entry: "csEmitCausticPhotons",
                         rt_spirv: rt_spv,
-                        rt_entry: "csAaaaPrimaryReStirGiVolumetrics",
+                        rt_entry: "csPrimaryReStirGiVolumetrics",
                         hist_build_spirv: hb_spv,
                         hist_build_entry: "csBuildLuminanceHistogram",
                         hist_resolve_spirv: hr_spv,
                         hist_resolve_entry: "csResolveLuminanceHistogram",
                         atrous_spirv: self.atrous_spirv.as_deref(),
-                        atrous_entry: "csAaaaSvgfAtrousWavelet",
+                        atrous_entry: "csSvgfAtrousWavelet",
                         post_spirv: post_spv,
-                        post_entry: "csAaaaSvgfTemporalAndCinematicPost",
+                        post_entry: "csSvgfTemporalAndCinematicPost",
                         ui_bin_spirv: ui_bin_spv,
                         ui_bin_entry: "csBinUiTiles",
                         ui_spirv: ui_spv,
@@ -1470,7 +1470,7 @@ impl WindowedPersistentGpuCache {
                 && self
                     .pipeline
                     .as_ref()
-                    .is_some_and(monorok_rhi_vk::VulkanAaaaPipeline::has_xray_gpu_particles),
+                    .is_some_and(monorok_rhi_vk::VulkanRenderer::has_xray_gpu_particles),
         );
         let gpu_vfx_ready = if want_modern {
             self.modern_pipeline
@@ -1479,15 +1479,15 @@ impl WindowedPersistentGpuCache {
         } else {
             self.pipeline
                 .as_ref()
-                .is_some_and(monorok_rhi_vk::VulkanAaaaPipeline::has_gpu_vfx_pool)
+                .is_some_and(monorok_rhi_vk::VulkanRenderer::has_gpu_vfx_pool)
         };
         store.set_gpu_vfx_engaged(gpu_vfx_ready);
 
         if want_modern && self.modern_pipeline.is_none() {
-            return AaaaFrameOutcome::Unavailable;
+            return FrameOutcome::Unavailable;
         }
         if !want_modern && self.pipeline.is_none() {
-            return AaaaFrameOutcome::Unavailable;
+            return FrameOutcome::Unavailable;
         }
 
         // Stream newly registered or updated `1024×1024` UI sprite/font sheets, `512×512` `gHiResPbrArray`
@@ -1635,13 +1635,13 @@ impl WindowedPersistentGpuCache {
         }
 
         // Stream newly registered/updated `512×512` `gHiResPbrArray` layers, `gBindlessTextures`, & weather sky cubemaps/clouds!
-        let hires_cap = self.pipeline.as_ref().map_or(
-            0,
-            monorok_rhi_vk::VulkanAaaaPipeline::hires_3d_layer_capacity,
-        );
+        let hires_cap = self
+            .pipeline
+            .as_ref()
+            .map_or(0, monorok_rhi_vk::VulkanRenderer::hires_3d_layer_capacity);
         let bindless_cap = self.pipeline.as_ref().map_or(
             0,
-            monorok_rhi_vk::VulkanAaaaPipeline::bindless_3d_texture_capacity,
+            monorok_rhi_vk::VulkanRenderer::bindless_3d_texture_capacity,
         );
         if let Some(ref mut pipe) = self.pipeline {
             if store.compressed_texture_count() < self.compressed_tex_uploaded_count {
@@ -2149,7 +2149,7 @@ impl WindowedPersistentGpuCache {
             && store.overlay_rgba8().is_none()
             && !(gpu_vfx_ready && store.vfx_emitter_count() > 0)
         {
-            return AaaaFrameOutcome::Unavailable;
+            return FrameOutcome::Unavailable;
         }
 
         crate::frame_prep::extract_world_punctual_lights_into(world, 1.0, &mut self.lights_scratch);
@@ -2176,23 +2176,23 @@ impl WindowedPersistentGpuCache {
 
         let mut flags = 0u32;
         if !had_prev_vp {
-            flags |= monorok_rhi_vk::GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
+            flags |= monorok_rhi_vk::GpuFrameUniforms::FLAG_CAMERA_CUT_RESET;
         }
         if env.enable_rt_reflections {
-            flags |= monorok_rhi_vk::GpuAaaaFrameUniforms::FLAG_ENABLE_RT_REFLECTIONS;
+            flags |= monorok_rhi_vk::GpuFrameUniforms::FLAG_ENABLE_RT_REFLECTIONS;
         }
         if env.enable_volumetric_god_rays {
-            flags |= monorok_rhi_vk::GpuAaaaFrameUniforms::FLAG_ENABLE_VOLUMETRIC_GOD_RAYS;
+            flags |= monorok_rhi_vk::GpuFrameUniforms::FLAG_ENABLE_VOLUMETRIC_GOD_RAYS;
         }
         if env.auto_exposure {
-            flags |= monorok_rhi_vk::GpuAaaaFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE;
+            flags |= monorok_rhi_vk::GpuFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE;
         }
         if env.enable_taa_jitter {
-            flags |= monorok_rhi_vk::GpuAaaaFrameUniforms::FLAG_ENABLE_TAA_JITTER;
+            flags |= monorok_rhi_vk::GpuFrameUniforms::FLAG_ENABLE_TAA_JITTER;
         }
         flags |= env.weather_mode.pack_flags(env.weather_intensity);
 
-        let uniforms = crate::frame_prep::pack_aaaa_frame_uniforms(
+        let uniforms = crate::frame_prep::pack_frame_uniforms(
             env,
             &basis,
             &curr_vp,
@@ -2225,7 +2225,7 @@ impl WindowedPersistentGpuCache {
 
         let overlay_rgba = store
             .overlay_rgba8()
-            .map(|ov| monorok_rhi_vk::AaaaOverlayDesc {
+            .map(|ov| monorok_rhi_vk::RendererOverlayDesc {
                 width: ov.width,
                 height: ov.height,
                 dst_rect: ov.dst_rect,
@@ -2233,7 +2233,7 @@ impl WindowedPersistentGpuCache {
                 rgba8: &ov.rgba8,
             });
 
-        let frame_desc = monorok_rhi_vk::AaaaFrameDesc {
+        let frame_desc = monorok_rhi_vk::RendererFrameDesc {
             uniforms: &uniforms,
             instances: &self.instances_scratch,
             lights: &self.lights_scratch,
@@ -2249,7 +2249,7 @@ impl WindowedPersistentGpuCache {
 
         if want_modern {
             let Some(mpipe) = self.modern_pipeline.as_mut() else {
-                return AaaaFrameOutcome::Unavailable;
+                return FrameOutcome::Unavailable;
             };
             mpipe.set_render_scale(store.render_scale(), store.fsr_sharpness());
             mpipe.set_projected_decals(store.projected_decals());
@@ -2258,23 +2258,23 @@ impl WindowedPersistentGpuCache {
             match mpipe.render_frame(&frame_desc) {
                 Ok(Some(rgba)) => {
                     self.modern_frames_rendered += 1;
-                    AaaaFrameOutcome::ReadbackRgba(rgba)
+                    FrameOutcome::ReadbackRgba(rgba)
                 }
                 Ok(None) => {
                     self.modern_frames_rendered += 1;
-                    AaaaFrameOutcome::PresentedZeroCopy
+                    FrameOutcome::PresentedZeroCopy
                 }
-                Err(_) => AaaaFrameOutcome::Unavailable,
+                Err(_) => FrameOutcome::Unavailable,
             }
         } else {
             let Some(pipeline) = self.pipeline.as_mut() else {
-                return AaaaFrameOutcome::Unavailable;
+                return FrameOutcome::Unavailable;
             };
             pipeline.set_render_scale(store.render_scale(), store.fsr_sharpness());
             let res = match pipeline.render_frame(&frame_desc) {
-                Ok(Some(rgba)) => AaaaFrameOutcome::ReadbackRgba(rgba),
-                Ok(None) => AaaaFrameOutcome::PresentedZeroCopy,
-                Err(_) => AaaaFrameOutcome::Unavailable,
+                Ok(Some(rgba)) => FrameOutcome::ReadbackRgba(rgba),
+                Ok(None) => FrameOutcome::PresentedZeroCopy,
+                Err(_) => FrameOutcome::Unavailable,
             };
             if let Some((ep, st)) = pipeline.latest_xray_particle_status() {
                 store.set_xray_particle_status(ep, st);
@@ -2300,8 +2300,8 @@ impl Dx12StoreRef<'_> {
     }
 }
 
-/// Persistent DirectX 12 Ultimate + DXR 1.1 AAAA GPU pipeline cache (`Dx12AaaaPipeline` + SM 6.6 `DXIL`)
-/// providing cross-backend AAAA hardware ray-tracing parity with [`WindowedPersistentGpuCache`] (`GPU-002`).
+/// Persistent DirectX 12 Ultimate + DXR 1.1 renderer GPU pipeline cache (`Dx12Renderer` + SM 6.6 `DXIL`)
+/// providing cross-backend renderer hardware ray-tracing parity with [`WindowedPersistentGpuCache`] (`GPU-002`).
 #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
 pub struct Dx12PersistentGpuCache {
     dxil_bytecode: Option<Vec<u8>>,
@@ -2312,14 +2312,14 @@ pub struct Dx12PersistentGpuCache {
     msdf_atlas_h: u32,
     msdf_atlas_rgba: Vec<u8>,
     msdf_atlas: monorok_2d::MsdfGlyphAtlas,
-    pipeline: Option<monorok_rhi_dx12::Dx12AaaaPipeline>,
+    pipeline: Option<monorok_rhi_dx12::Dx12Renderer>,
     mesh_id_to_slot: std::collections::BTreeMap<u32, u32>,
     mesh_id_meta: std::collections::BTreeMap<u32, (usize, usize)>,
     tex_uploaded_count: usize,
     ui_tex_uploaded_count: usize,
     instances_scratch: Vec<monorok_rhi_dx12::GpuRtMeshInstance>,
-    lights_scratch: Vec<monorok_rhi_dx12::GpuAaaaPunctualLight>,
-    materials_scratch: Vec<monorok_rhi_dx12::GpuAaaaMaterial>,
+    lights_scratch: Vec<monorok_rhi_dx12::GpuPunctualLight>,
+    materials_scratch: Vec<monorok_rhi_dx12::GpuMaterial>,
     ui_quads_scratch: Vec<monorok_2d::GpuUiQuadCmd>,
     ui_glyphs_scratch: Vec<monorok_2d::GpuMsdfGlyphCmd>,
     ui_quads_bytes_scratch: Vec<u8>,
@@ -2359,14 +2359,14 @@ impl Dx12PersistentGpuCache {
         let hits_before = sc.cache_hits();
 
         let dxil_bytecode = if has_rt && sc.is_available() {
-            let slang_path = shaders_dir.join("dx12_aaaa_rt.slang");
+            let slang_path = shaders_dir.join("dx12_rt.slang");
             slang_path
                 .is_file()
                 .then(|| {
                     sc.compile_file(
                         &slang_path,
                         Some(&shaders_dir),
-                        "csDx12AaaaPrimaryPbrGiPost",
+                        "csDx12PrimaryPbrGiPost",
                         monorok_shader::ShaderStage::Compute,
                         monorok_shader::ShaderTarget::DxilSm6_6,
                     )
@@ -2487,11 +2487,11 @@ impl Dx12PersistentGpuCache {
     pub fn last_gpu_timings(&self) -> monorok_core::GpuFrameTimings {
         self.pipeline.as_ref().map_or_else(
             monorok_core::GpuFrameTimings::default,
-            monorok_rhi_dx12::Dx12AaaaPipeline::last_gpu_timings,
+            monorok_rhi_dx12::Dx12Renderer::last_gpu_timings,
         )
     }
 
-    /// Recompiles `shaders/dx12_aaaa_rt.slang` and `shaders/dx12_ui_composite.slang` to SM 6.6
+    /// Recompiles `shaders/dx12_rt.slang` and `shaders/dx12_ui_composite.slang` to SM 6.6
     /// `DXIL` and resets the cached DXR pipeline for live `.slang` shader hot-reloading (`SHD-003`).
     pub fn reload_shaders(&mut self, dx12_gpu: &monorok_rhi_dx12::Dx12Device) -> bool {
         let fresh = Self::initialize(dx12_gpu);
@@ -2506,13 +2506,13 @@ impl Dx12PersistentGpuCache {
         true
     }
 
-    /// Renders a hardware ray-traced DirectX 12 Ultimate (`DXR 1.1`) AAAA frame (`GPU-002`).
+    /// Renders a hardware ray-traced DirectX 12 Ultimate (`DXR 1.1`) renderer frame (`GPU-002`).
     ///
     /// # Errors
     /// Returns [`monorok_rhi::RhiError`] if `DXR 1.1` / `DXIL` compilation is unavailable or GPU execution fails.
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub fn render_aaaa_frame(
+    pub fn render_frame(
         &mut self,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
         world: &monorok_ecs::World,
@@ -2526,7 +2526,7 @@ impl Dx12PersistentGpuCache {
         present_to_swapchain: bool,
         readback_rgba: bool,
     ) -> Result<Option<Vec<u8>>, monorok_rhi::RhiError> {
-        self.render_aaaa_frame_internal(
+        self.render_frame_internal(
             dx12_gpu,
             world,
             Dx12StoreRef::Shared(store),
@@ -2543,7 +2543,7 @@ impl Dx12PersistentGpuCache {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn render_aaaa_frame_internal(
+    fn render_frame_internal(
         &mut self,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
         world: &monorok_ecs::World,
@@ -2631,7 +2631,7 @@ impl Dx12PersistentGpuCache {
                     indices: m.indices.clone(),
                 });
             }
-            let mut new_pipe = dx12_gpu.create_aaaa_pipeline_with_ui(
+            let mut new_pipe = dx12_gpu.create_renderer_with_ui(
                 dxil,
                 self.ui_dxil_bytecode.as_deref(),
                 self.msdf_atlas_w,
@@ -2777,7 +2777,7 @@ impl Dx12PersistentGpuCache {
         let pbr_tile_cap = self
             .pipeline
             .as_ref()
-            .map_or(256, monorok_rhi_dx12::Dx12AaaaPipeline::pbr_tile_capacity);
+            .map_or(256, monorok_rhi_dx12::Dx12Renderer::pbr_tile_capacity);
         let resolve_dx12_mat_tex = |id: u32| -> Option<u32> {
             let clean = id
                 & !(monorok_scene::EngineAssetStore::UI_TEXTURE_ID_FLAG
@@ -2803,49 +2803,48 @@ impl Dx12PersistentGpuCache {
                 .splat_mask_texture
                 .and_then(resolve_dx12_mat_tex)
                 .map_or(0.0, |t| (t + 1) as f32);
-            self.materials_scratch
-                .push(monorok_rhi_dx12::GpuAaaaMaterial {
-                    base_color: mat.base_color,
-                    emissive_metallic: [
-                        mat.emissive[0],
-                        mat.emissive[1],
-                        mat.emissive[2],
-                        mat.metallic,
-                    ],
-                    rough_uv_cutoff_coat: [
-                        mat.roughness,
-                        mat.uv_scale,
-                        mat.alpha_cutoff,
-                        mat.clearcoat,
-                    ],
-                    coat_rough_sheen_subsurf: [
-                        mat.clearcoat_roughness,
-                        mat.sheen_roughness,
-                        mat.sheen_intensity,
-                        mat.subsurface,
-                    ],
-                    tiles: [albedo_tile, normal_tile, mr_tile, 0],
-                    splat_detail_tiles: [
-                        mat.splat_detail_textures[0]
-                            .and_then(resolve_dx12_mat_tex)
-                            .unwrap_or(0),
-                        mat.splat_detail_textures[1]
-                            .and_then(resolve_dx12_mat_tex)
-                            .unwrap_or(0),
-                        mat.splat_detail_textures[2]
-                            .and_then(resolve_dx12_mat_tex)
-                            .unwrap_or(0),
-                        mat.splat_detail_textures[3]
-                            .and_then(resolve_dx12_mat_tex)
-                            .unwrap_or(0),
-                    ],
-                    splat_params: [
-                        mask_plus_1,
-                        mat.splat_detail_scale.max(0.05),
-                        mat.splat_uv_per_metre.max(0.0),
-                        0.0,
-                    ],
-                });
+            self.materials_scratch.push(monorok_rhi_dx12::GpuMaterial {
+                base_color: mat.base_color,
+                emissive_metallic: [
+                    mat.emissive[0],
+                    mat.emissive[1],
+                    mat.emissive[2],
+                    mat.metallic,
+                ],
+                rough_uv_cutoff_coat: [
+                    mat.roughness,
+                    mat.uv_scale,
+                    mat.alpha_cutoff,
+                    mat.clearcoat,
+                ],
+                coat_rough_sheen_subsurf: [
+                    mat.clearcoat_roughness,
+                    mat.sheen_roughness,
+                    mat.sheen_intensity,
+                    mat.subsurface,
+                ],
+                tiles: [albedo_tile, normal_tile, mr_tile, 0],
+                splat_detail_tiles: [
+                    mat.splat_detail_textures[0]
+                        .and_then(resolve_dx12_mat_tex)
+                        .unwrap_or(0),
+                    mat.splat_detail_textures[1]
+                        .and_then(resolve_dx12_mat_tex)
+                        .unwrap_or(0),
+                    mat.splat_detail_textures[2]
+                        .and_then(resolve_dx12_mat_tex)
+                        .unwrap_or(0),
+                    mat.splat_detail_textures[3]
+                        .and_then(resolve_dx12_mat_tex)
+                        .unwrap_or(0),
+                ],
+                splat_params: [
+                    mask_plus_1,
+                    mat.splat_detail_scale.max(0.05),
+                    mat.splat_uv_per_metre.max(0.0),
+                    0.0,
+                ],
+            });
         }
 
         let basis = crate::frame_prep::PreparedCameraBasis::from_env(env, width, height);
@@ -2956,7 +2955,7 @@ impl Dx12PersistentGpuCache {
             tan_half_fov_y: (fov_y * 0.5).tan(),
             ..basis
         };
-        let uni = crate::frame_prep::pack_aaaa_frame_uniforms(
+        let uni = crate::frame_prep::pack_frame_uniforms(
             env,
             &dx12_basis,
             &curr_vp,
@@ -2981,11 +2980,11 @@ impl Dx12PersistentGpuCache {
             )
     }
 
-    /// Full windowed DirectX 12 Ultimate AAAA frame entry point with GPU `UiTree`, `SpriteBatcher`,
+    /// Full windowed DirectX 12 Ultimate renderer frame entry point with GPU `UiTree`, `SpriteBatcher`,
     /// `Canvas2D`, 3-channel MSDF vector text, `OverlayLayerDesc`, and zero-copy swapchain present (`GPU-002`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub fn render_windowed_aaaa_frame(
+    pub fn render_windowed_frame(
         &mut self,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
         store: &mut monorok_scene::EngineAssetStore,
@@ -3001,15 +3000,15 @@ impl Dx12PersistentGpuCache {
         time_seconds: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> AaaaFrameOutcome {
+    ) -> FrameOutcome {
         let dx12_ui_cap = self
             .pipeline
             .as_ref()
-            .map_or(16, monorok_rhi_dx12::Dx12AaaaPipeline::ui_tile_capacity);
+            .map_or(16, monorok_rhi_dx12::Dx12Renderer::ui_tile_capacity);
         let dx12_pbr_cap = self
             .pipeline
             .as_ref()
-            .map_or(256, monorok_rhi_dx12::Dx12AaaaPipeline::pbr_tile_capacity);
+            .map_or(256, monorok_rhi_dx12::Dx12Renderer::pbr_tile_capacity);
         let (ui_quad_count, ui_glyph_count) = crate::frame_prep::encode_frame_ui_batches(
             width,
             height,
@@ -3069,7 +3068,7 @@ impl Dx12PersistentGpuCache {
             overlay_rgba8: &ov_bytes,
         };
 
-        let res = self.render_aaaa_frame_internal(
+        let res = self.render_frame_internal(
             dx12_gpu,
             world,
             Dx12StoreRef::Mut(store),
@@ -3087,9 +3086,9 @@ impl Dx12PersistentGpuCache {
         self.ui_glyphs_bytes_scratch = g_bytes;
 
         match res {
-            Ok(Some(pixels)) => AaaaFrameOutcome::ReadbackRgba(pixels),
-            Ok(None) => AaaaFrameOutcome::PresentedZeroCopy,
-            Err(_) => AaaaFrameOutcome::Unavailable,
+            Ok(Some(pixels)) => FrameOutcome::ReadbackRgba(pixels),
+            Ok(None) => FrameOutcome::PresentedZeroCopy,
+            Err(_) => FrameOutcome::Unavailable,
         }
     }
 }

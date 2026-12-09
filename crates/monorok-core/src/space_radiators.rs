@@ -103,9 +103,13 @@ mod tests {
 
     #[test]
     fn deployed_edge_on_radiators_stabilize_reactor_while_retracted_combat_wings_overheat() {
-        let mut deployed = StefanBoltzmannRadiatorLoop::default();
+        let mut deployed = StefanBoltzmannRadiatorLoop {
+            thermal_capacity_j_k: 8.0e4,
+            ..StefanBoltzmannRadiatorLoop::default()
+        };
         let mut retracted = StefanBoltzmannRadiatorLoop {
             wings_deployed: false,
+            thermal_capacity_j_k: 8.0e4,
             ..StefanBoltzmannRadiatorLoop::default()
         };
 

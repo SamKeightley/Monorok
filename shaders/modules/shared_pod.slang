@@ -1,10 +1,10 @@
-// Monorok Engine — Shared AAAA / DX12U / VFX / Wave-Probe GPU Structs & Deterministic Hashes
-// Included via `#include "modules/aaaa_shared_pod.slang"` across SPIR-V 1.5 and DXIL SM 6.6.
+// Monorok Engine — Shared renderer / DX12U / VFX / Wave-Probe GPU Structs & Deterministic Hashes
+// Included via `#include "modules/shared_pod.slang"` across SPIR-V 1.5 and DXIL SM 6.6.
 
-#ifndef MONOROK_AAAA_SHARED_POD_SLANG
-#define MONOROK_AAAA_SHARED_POD_SLANG
+#ifndef MONOROK_RENDERER_SHARED_POD_SLANG
+#define MONOROK_RENDERER_SHARED_POD_SLANG
 
-struct GpuAaaaFrameUniforms
+struct GpuFrameUniforms
 {
     column_major float4x4 viewProj;
     column_major float4x4 prevViewProj;
@@ -44,7 +44,7 @@ struct GpuRtInstanceMeta
     uint pad0;
 };
 
-struct GpuAaaaMaterial
+struct GpuMaterial
 {
     float4 baseColor;               // xyz = albedo / glass tint, w = opacity (< 0.98 & cutoff<=0 => Dielectric Glass)
     float4 emissiveMetallic;        // xyz = emissive, w = metallic
@@ -55,7 +55,7 @@ struct GpuAaaaMaterial
     float4 splatParams;             // x = maskTile + 1 (0 = disabled), y = detailScale, z = uvPerMetre (>0 = triplanar cliff), w = pad
 };
 
-struct GpuAaaaPunctualLight
+struct GpuPunctualLight
 {
     float4 posRange;                // xyz = position, w = rangeM
     float4 colorIntensity;          // xyz = colorRgb, w = luminousPower

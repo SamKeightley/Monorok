@@ -1,7 +1,7 @@
 // Monorok Engine v10.0 — DirectX 12 Ultimate SM 6.6 DXIL Shared-Memory Tiled UI Quad, Line,
 // Overlay & 3-Channel MSDF Vector Text Compositor (`SPEC.md GPU-002, UI-001, TXT-002`).
 //
-// Shares the exact 8-parameter root-descriptor layout (`b0`, `t0..t5`, `u0`) of `Dx12AaaaPipeline`
+// Shares the exact 8-parameter root-descriptor layout (`b0`, `t0..t5`, `u0`) of `Dx12Renderer`
 // and performs cooperative `16x16` LDS bitmask culling (`sHitMask[8]`) with exact Painter's order
 // and zero global tile-binning passes!
 

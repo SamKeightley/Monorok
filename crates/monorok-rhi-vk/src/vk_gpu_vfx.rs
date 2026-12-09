@@ -1,5 +1,5 @@
 //! Shared 65,536-Particle Persistent `DEVICE_LOCAL` GPU Compute VFX Pool (`VulkanGpuVfxPool`)
-//! for `VulkanModernRasterPipeline` (`Hi-Z` / Reverse-Z depth collisions) and `VulkanAaaaPipeline`
+//! for `VulkanModernRasterPipeline` (`Hi-Z` / Reverse-Z depth collisions) and `VulkanRenderer`
 //! (`G-Buffer` surface-normal collisions + `65,536`-slot Cascaded `SHARC` GI bounce lighting)
 //! (`SPEC.md SHD-004`, `DESIGN.md D-033`).
 
@@ -8,10 +8,9 @@ use std::mem::size_of;
 use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 
 use monorok_rhi::{
-    GpuAaaaFrameUniforms, GpuVfxEmitterCmd, RhiError, GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
+    GpuFrameUniforms, GpuVfxEmitterCmd, RhiError, GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
 };
 
-use crate::vk_aaaa::FRAMES_IN_FLIGHT;
 use crate::vk_common::{compile_cached_pso, CachedComputePso};
 use crate::vk_hal::imp::{
     VkBuffer, VkBufferCopy, VkCommandBuffer, VkCommandBufferBeginInfo, VkDescriptorBufferInfo,
@@ -25,6 +24,7 @@ use crate::vk_hal::imp::{
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_PIPELINE_BIND_POINT_COMPUTE,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_SHADER_STAGE_COMPUTE_BIT, VK_SUCCESS,
 };
+use crate::vk_renderer::FRAMES_IN_FLIGHT;
 use crate::vk_rt::VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 
 const VFX_PARTICLE_STRIDE: u64 = 48;
@@ -83,24 +83,24 @@ impl MappedSlotBuf {
 /// External pipeline VRAM buffer attachments bound into [`VulkanGpuVfxPool`].
 #[derive(Clone, Copy)]
 pub(crate) struct VfxPipelineAttachments {
-    pub is_aaaa: bool,
+    pub is_primary_renderer: bool,
     pub out_width: u32,
     pub out_height: u32,
     pub modern_depth_buf: VkBuffer,
     pub modern_depth_size: u64,
     pub modern_hiz_buf: VkBuffer,
     pub modern_hiz_size: u64,
-    pub aaaa_gbuffer_buf: VkBuffer,
-    pub aaaa_gbuffer_size: u64,
-    pub aaaa_sharc_buf: VkBuffer,
-    pub aaaa_sharc_size: u64,
+    pub primary_gbuffer_buf: VkBuffer,
+    pub primary_gbuffer_size: u64,
+    pub primary_sharc_buf: VkBuffer,
+    pub primary_sharc_size: u64,
     pub final_rgba_buf: VkBuffer,
     pub final_rgba_size: u64,
 }
 
-/// Per-frame dispatch parameters passed from `VulkanModernRasterPipeline` or `VulkanAaaaPipeline`.
+/// Per-frame dispatch parameters passed from `VulkanModernRasterPipeline` or `VulkanRenderer`.
 pub(crate) struct VfxFrameDispatchCtx<'a> {
-    pub uniforms: &'a GpuAaaaFrameUniforms,
+    pub uniforms: &'a GpuFrameUniforms,
     pub out_width: u32,
     pub out_height: u32,
     pub depth_width: u32,
@@ -111,9 +111,9 @@ pub(crate) struct VfxFrameDispatchCtx<'a> {
 }
 
 /// Persistent `65,536`-slot `DEVICE_LOCAL` GPU compute VFX simulation, collision, lighting, and
-/// `16x16` screen-tile soft-particle compositor shared across `Modern` and `AAAA` tiers.
+/// `16x16` screen-tile soft-particle compositor shared across `Modern` and `renderer` tiers.
 pub(crate) struct VulkanGpuVfxPool {
-    is_aaaa: bool,
+    is_primary_renderer: bool,
     clear_pso: CachedComputePso,
     step_pso: CachedComputePso,
     composite_pso: CachedComputePso,
@@ -266,7 +266,7 @@ impl VulkanGpuVfxPool {
         }
 
         let created = Self {
-            is_aaaa: att.is_aaaa,
+            is_primary_renderer: att.is_primary_renderer,
             clear_pso,
             step_pso,
             composite_pso,
@@ -305,23 +305,23 @@ impl VulkanGpuVfxPool {
         hw: &VulkanHardwareRuntime,
         att: &VfxPipelineAttachments,
     ) {
-        let mod_depth_bi = if !att.is_aaaa && att.modern_depth_buf != 0 {
+        let mod_depth_bi = if !att.is_primary_renderer && att.modern_depth_buf != 0 {
             (att.modern_depth_buf, att.modern_depth_size.max(16))
         } else {
             (self.dummy_buf, 64)
         };
-        let mod_hiz_bi = if !att.is_aaaa && att.modern_hiz_buf != 0 {
+        let mod_hiz_bi = if !att.is_primary_renderer && att.modern_hiz_buf != 0 {
             (att.modern_hiz_buf, att.modern_hiz_size.max(16))
         } else {
             (self.dummy_buf, 64)
         };
-        let aaaa_gb_bi = if att.is_aaaa && att.aaaa_gbuffer_buf != 0 {
-            (att.aaaa_gbuffer_buf, att.aaaa_gbuffer_size.max(48))
+        let primary_gb_bi = if att.is_primary_renderer && att.primary_gbuffer_buf != 0 {
+            (att.primary_gbuffer_buf, att.primary_gbuffer_size.max(48))
         } else {
             (self.dummy_buf, 64)
         };
-        let aaaa_sh_bi = if att.is_aaaa && att.aaaa_sharc_buf != 0 {
-            (att.aaaa_sharc_buf, att.aaaa_sharc_size.max(16))
+        let primary_sh_bi = if att.is_primary_renderer && att.primary_sharc_buf != 0 {
+            (att.primary_sharc_buf, att.primary_sharc_size.max(16))
         } else {
             (self.dummy_buf, 64)
         };
@@ -370,14 +370,14 @@ impl VulkanGpuVfxPool {
                     range: mod_hiz_bi.1,
                 },
                 VkDescriptorBufferInfo {
-                    buffer: aaaa_gb_bi.0,
+                    buffer: primary_gb_bi.0,
                     offset: 0,
-                    range: aaaa_gb_bi.1,
+                    range: primary_gb_bi.1,
                 },
                 VkDescriptorBufferInfo {
-                    buffer: aaaa_sh_bi.0,
+                    buffer: primary_sh_bi.0,
                     offset: 0,
-                    range: aaaa_sh_bi.1,
+                    range: primary_sh_bi.1,
                 },
                 VkDescriptorBufferInfo {
                     buffer: att.final_rgba_buf,
@@ -512,7 +512,7 @@ impl VulkanGpuVfxPool {
         }
 
         let mut mode_flags = 0u32;
-        if self.is_aaaa {
+        if self.is_primary_renderer {
             mode_flags |= 1;
             mode_flags |= 4; // SHARC GI cache available
         }

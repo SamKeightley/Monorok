@@ -157,7 +157,7 @@ StructuredBuffer<uint> gVfxModernDepthBits;
 StructuredBuffer<float> gVfxModernHiZMip1;
 
 [[vk::binding(11, 0)]]
-StructuredBuffer<float4> gVfxAaaaGbuffer;
+StructuredBuffer<float4> gVfxPrimaryGbuffer;
 
 [[vk::binding(12, 0)]]
 StructuredBuffer<float4> gVfxSharcCache;
@@ -223,13 +223,13 @@ bool sampleSceneDepthAndNormal(
     uint cx = min(depthPxX, dw - 1u);
     uint cy = min(depthPxY, dh - 1u);
     uint pxIdx = cy * dw + cx;
-    bool isAaaa = (u.poolConfig.z & 1u) != 0u;
+    bool isPrimaryRenderer = (u.poolConfig.z & 1u) != 0u;
 
-    if (isAaaa)
+    if (isPrimaryRenderer)
     {
-        float4 radDepth = gVfxAaaaGbuffer[pxIdx * 3u + 0u];
-        float4 normRough = gVfxAaaaGbuffer[pxIdx * 3u + 1u];
-        float4 worldHit = gVfxAaaaGbuffer[pxIdx * 3u + 2u];
+        float4 radDepth = gVfxPrimaryGbuffer[pxIdx * 3u + 0u];
+        float4 normRough = gVfxPrimaryGbuffer[pxIdx * 3u + 1u];
+        float4 worldHit = gVfxPrimaryGbuffer[pxIdx * 3u + 2u];
         if ((asuint(worldHit.w) >> 28u) < 2u || radDepth.w <= 0.001)
         {
             outLinearViewZ = 1.0e9;
@@ -416,7 +416,7 @@ void csStepAndCollideGpuVfxPool(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
-        // Screen-space `Hi-Z` / `Depth` (`Modern`) & `G-Buffer` (`AAAA`) 3D scene depth collision!
+        // Screen-space `Hi-Z` / `Depth` (`Modern`) & `G-Buffer` (`renderer`) 3D scene depth collision!
         bool hasSceneDepth = (u.poolConfig.z & 2u) != 0u;
         bool wantDepthColl = (em.stretchSeedBlend.w & 1u) != 0u;
         if (hasSceneDepth && wantDepthColl)

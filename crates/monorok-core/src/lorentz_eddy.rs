@@ -156,10 +156,16 @@ mod tests {
     fn copper_eddy_brakes_and_heats_steel_yanks_to_magnet_and_ceramic_passes_free() {
         let field = LorentzEddyBrakeField::default();
         let pos = Vec3::new(0.8, 0.0, 0.0);
-        let fall_vel = Vec3::new(0.0, -12.0, 0.0);
+        // Move across the dipole's vertical field lines. A purely vertical fall is parallel to B
+        // here, so it cuts no flux and the eddy force is zero.
+        let sweep_vel = Vec3::new(12.0, 0.0, 0.0);
 
-        let cu =
-            field.evaluate_body_motion(pos, fall_vel, 0.004, &MagneticConductorProps::COPPER_PLATE);
+        let cu = field.evaluate_body_motion(
+            pos,
+            sweep_vel,
+            0.004,
+            &MagneticConductorProps::COPPER_PLATE,
+        );
         let fe = field.evaluate_body_motion(
             pos,
             Vec3::ZERO,
@@ -168,13 +174,13 @@ mod tests {
         );
         let cer = field.evaluate_body_motion(
             pos,
-            fall_vel,
+            sweep_vel,
             0.004,
             &MagneticConductorProps::CERAMIC_INSULATOR,
         );
 
-        // Falling copper experiences upward (+Y) contactless Lenz braking + inductive heating, zero ferro pull:
-        assert!(cu.eddy_braking_force_n.y > 50.0);
+        // Copper sweeping across B feels contactless Lenz braking opposite its velocity, plus heat:
+        assert!(cu.eddy_braking_force_n.x < -50.0);
         assert!(cu.inductive_heating_watts > 500.0);
         assert_eq!(cu.ferro_attraction_force_n.length(), 0.0);
 

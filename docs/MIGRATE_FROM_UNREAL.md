@@ -11,8 +11,8 @@ Monorok brings modern GPU-driven rendering concepts familiar to **Unreal Engine 
 | `UActorComponent` + `UPROPERTY()` reflection | Custom ECS components + `ReflectionRegistry` (`ComponentMeta` / `FieldMeta`) |
 | Blueprints / Gameplay C++ | Hot-reloadable typed **Luau** (`scripts/*.luau`), C# (`api/monorok_bindings.cs`), or `monorok::Game` in Safe Rust |
 | **Nanite** virtualized cluster geometry | `MeshletCluster` (`≤ 64`v / `≤ 124`t) + crack-free `MeshletLodDag` + Two-Phase Reverse-Z `Hi-Z` culling |
-| **Lumen** Hardware Ray Tracing + Surface Cache | `VulkanAaaaPipeline` & `Dx12AaaaPipeline` (`ReSTIR DI/GI` + 5-cascade `SHARC` GI + `ReBLUR` + `13×13` À-Trous SVGF) |
-| **Virtual Shadow Maps (VSM)** | `VirtualShadowMapCache` (4-cascade `16K × 16K` virtual pages + `PrecognitiveStreamer` corner prefetch) |
+| **Lumen** Hardware Ray Tracing + Surface Cache | `VulkanRenderer` & `Dx12Renderer` (`ReSTIR DI/GI` + 5-cascade `SHARC` GI + `ReBLUR` + `13×13` À-Trous SVGF) |
+| **Virtual Shadow Maps (VSM)** | `VirtualShadowMapCache` (4-cascade `16K × 16K` virtual pages + `SpeculativeSectorStreamer` corner prefetch) |
 | **TSR** / Upscaling | GPU `FSR 1.0 EASU+RCAS` (`set_render_scale` `0.50..=1.0`) + temporal motion-vector reprojection |
 | **Substrate** / Material Graph → HLSL | `PhysicalSubstance` SI tensor + `RuntimeMaterialDesc` (Disney BSDF, Cauchy dispersion, thin-film iridescence) + `MaterialGraph` → **Slang** |
 | **Render Dependency Graph (RDG)** | `FrameGraph` (dead-pass culling, automatic Enhanced Barriers + UAV hazards, transient VRAM aliasing) |

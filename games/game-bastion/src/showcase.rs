@@ -1,4 +1,4 @@
-//! Interactive 5-Scene AAAA Ray-Tracing, Photon-Splatted Spectral Caustics, Thin-Film Iridescence,
+//! Interactive 5-Scene renderer Ray-Tracing, Photon-Splatted Spectral Caustics, Thin-Film Iridescence,
 //! Coupled `monorok-physics` Ripples/Snow Tracks & Signature Art-Style Showcase (`Monorok v6.0`).
 //!
 //! Launch live on desktop with:
@@ -218,10 +218,10 @@ struct HudWidgetMap {
     sliders: Vec<(UiNodeId, SliderParam)>,
 }
 
-/// Interactive 6-scene Monorok v6.2 AAAA Renderer, Multi-Path Acoustic Propagation & AI Stealth Lab (`Game`).
+/// Interactive 6-scene Monorok v6.2 renderer Renderer, Multi-Path Acoustic Propagation & AI Stealth Lab (`Game`).
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
-pub struct AaaaInteractiveShowcase {
+pub struct InteractiveShowcase {
     preset: ShowcasePreset,
     meshes: ShowcaseMeshes,
     mats: ShowcaseMaterials,
@@ -638,7 +638,7 @@ fn synthesize_showcase_acoustic_clips(ctx: &mut EngineContext) -> ShowcaseAudioC
     }
 }
 
-impl AaaaInteractiveShowcase {
+impl InteractiveShowcase {
     #[must_use]
     pub const fn active_preset(&self) -> ShowcasePreset {
         self.preset
@@ -2573,7 +2573,7 @@ impl AaaaInteractiveShowcase {
         let _ = ctx.ui_tree.add_child(
             panel,
             AccessRole::Heading,
-            "MONOROK V6.2 AAAA LAB",
+            "MONOROK V6.2 renderer LAB",
             UiStyle {
                 fixed_height: Some(21.0),
                 ..UiStyle::default()
@@ -2951,7 +2951,7 @@ impl AaaaInteractiveShowcase {
     }
 }
 
-impl Game for AaaaInteractiveShowcase {
+impl Game for InteractiveShowcase {
     #[allow(clippy::too_many_lines)]
     fn setup(ctx: &mut EngineContext) -> Self {
         let checker_rgba =
@@ -3664,7 +3664,7 @@ struct GalleryCaptureConfig {
 static INITIAL_SHOWCASE_PRESET: std::sync::Mutex<Option<ShowcasePreset>> =
     std::sync::Mutex::new(None);
 
-/// Overrides the starting [`ShowcasePreset`] when launching `AaaaInteractiveShowcase`.
+/// Overrides the starting [`ShowcasePreset`] when launching `InteractiveShowcase`.
 pub fn set_initial_showcase_preset(preset: Option<ShowcasePreset>) {
     if let Ok(mut slot) = INITIAL_SHOWCASE_PRESET.lock() {
         *slot = preset;
@@ -3675,7 +3675,7 @@ static ACTIVE_GALLERY_CFG: std::sync::Mutex<Option<GalleryCaptureConfig>> =
     std::sync::Mutex::new(None);
 
 struct GalleryCaptureRunner {
-    inner: AaaaInteractiveShowcase,
+    inner: InteractiveShowcase,
     frame_idx: u32,
     warmup_frames: u32,
     out_path: std::path::PathBuf,
@@ -3696,7 +3696,7 @@ impl Game for GalleryCaptureRunner {
                 warmup_frames: 24,
                 out_path: std::path::PathBuf::from("showcase_shot.png"),
             });
-        let mut inner = AaaaInteractiveShowcase::setup(ctx);
+        let mut inner = InteractiveShowcase::setup(ctx);
         inner.orbit_lights_and_sun = false;
         inner.hud_visible = cfg.show_hud;
         inner.load_preset(ctx, cfg.preset);

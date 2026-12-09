@@ -742,10 +742,10 @@ let commit = sandbox.execute_acid_tick(
     sections: [
       {
         id: 'scenes-prefabs-streaming',
-        heading: '.mrks Text Scenes, Zero-Parse .mrk Packs & Precognitive Streaming',
+        heading: '.mrks Text Scenes, Zero-Parse .mrk Packs & Speculative Streaming',
         paragraphs: [
           'During development, scenes and hierarchical Prefabs save as deterministic sorted-key .mrks text files for clean Git diffs and team merges. For shipping builds, monorok-cli cook compiles glTF 2.0, PNG/JPEG/HDR (BC1/BC6H/BC7), WAV/Ogg, Slang blobs, and binary scenes into 64-byte cache-aligned .mrk containers and LZ4 .mrkpak archives usable directly via OS memory mapping.',
-          'In open worlds and dense corridors, AsyncWorldStreamingPipeline pairs with PrecognitiveStreamer—rolling out 6 parallel player-steering branches to prefetch 90° T-junction world sectors and VSM shadow pages 1.6 s before the player turns a corner. Saved games use HomomorphicSaveJournal (.mrksave, < 8 KiB) so map patches never invalidate player saves.',
+          'In open worlds and dense corridors, AsyncWorldStreamingPipeline pairs with SpeculativeSectorStreamer—rolling out 6 parallel player-steering branches to prefetch 90° T-junction world sectors and VSM shadow pages 1.6 s before the player turns a corner. Saved games use LandmarkSaveJournal (.mrksave, < 8 KiB) so map patches never invalidate player saves.',
         ],
       },
       {
@@ -779,7 +779,7 @@ let commit = sandbox.execute_acid_tick(
           snippet: `monorok-cli new <project-name>               # Scaffold a new Monorok game crate
 monorok-cli cook <src-dir> <out-dir>         # Incremental FNV-64 asset & BCn/GLB cooker
 monorok-cli studio [scene.mrks]              # Launch the visual 3D Studio editor & PIE
-monorok-cli showcase                         # Launch the interactive AAAA Renderer Showcase
+monorok-cli showcase                         # Launch the interactive renderer Renderer Showcase
 monorok-cli bench [--gpu]                    # Run CPU & hardware GPU budget benchmarks
 monorok-cli verify-replay <ticks>            # Verify bit-exact FNV-64 deterministic replay
 monorok-cli verify-schemas .                 # Regenerate & check Luau, C#, WIT & API docs
@@ -819,7 +819,7 @@ monorok-cli migrate-bevy <bevy-src> <out>    # Scan a Bevy project & scaffold Mo
             ['States + OnEnter / OnExit', 'app.init_state(S::Menu) + StateMachine::add_on_enter / add_on_exit'],
             ['Query<(&Transform, &Velocity)>', 'query_join_2(&world.transforms, &world.velocities)'],
             ['Avian RigidBody + Collider + SpatialQuery', 'PhysicsWorld (spawn_pbr_rigid_body, ColliderShape, cast_ray_filtered)'],
-            ['Bevy Solari RT + AgX Camera3d', 'VulkanAaaaPipeline / Dx12AaaaPipeline + SceneEnvironment'],
+            ['Bevy Solari RT + AgX Camera3d', 'VulkanRenderer / Dx12Renderer + SceneEnvironment'],
           ],
         },
       },

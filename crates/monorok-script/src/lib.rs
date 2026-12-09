@@ -484,6 +484,29 @@ mod tests {
         assert!(docs.contains("physics.cast_ray"));
         assert!(docs.contains("ai.find_path_next"));
 
+        let mut schema_names = std::collections::BTreeSet::new();
+        for f in &schema.functions {
+            schema_names.insert(format!("{}.{}", f.module, f.name));
+        }
+        for id in HostBuiltinId::ALL {
+            let name = id.qualified_name();
+            assert_eq!(HostBuiltinId::from_name(name), Some(id));
+            if name == "tostring" || name == "vec3" {
+                assert!(!schema_names.contains(name));
+            } else {
+                assert!(
+                    schema_names.contains(name),
+                    "HostBuiltinId {name} is missing from engine.schema.toml"
+                );
+            }
+        }
+        for name in &schema_names {
+            assert!(
+                HostBuiltinId::from_name(name).is_some(),
+                "schema function {name} has no HostBuiltinId"
+            );
+        }
+
         let mut world = World::new();
         let e = CSharpHostBridge::world_spawn(
             &mut world,

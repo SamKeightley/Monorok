@@ -259,7 +259,7 @@ impl WindowHostControl {
 }
 
 /// Composable application builder assembling [`Plugin`]s, resources, states, assets, UI, and systems
-/// with full `Engine::run_app_windowed` AAAA rendering and audio parity (`ENT-009`, `D-014`).
+/// with full `Engine::run_app_windowed` renderer rendering and audio parity (`ENT-009`, `D-014`).
 #[derive(Debug)]
 pub struct AppBuilder {
     pub world: World,

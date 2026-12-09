@@ -21,7 +21,7 @@ pub enum NetError {
     InvalidMagic { found: [u8; 4] },
     UnsupportedVersion { found: u8 },
     UnknownPayloadKind { raw: u8 },
-    ChecksumMismatch { expected: u64, actual: u64 },
+    MacMismatch { expected: u64, actual: u64 },
     MalformedPayload,
     UntrustedPeer,
     PlayerIdOutOfRange { player_id: u8 },
@@ -38,7 +38,7 @@ impl fmt::Display for NetError {
                 write!(f, "unsupported MRKN protocol version {found}")
             }
             Self::UnknownPayloadKind { raw } => write!(f, "unknown MRKN payload tag {raw}"),
-            Self::ChecksumMismatch { expected, actual } => write!(
+            Self::MacMismatch { expected, actual } => write!(
                 f,
                 "MRKN datagram MAC mismatch: expected 0x{expected:016X}, got 0x{actual:016X}"
             ),
@@ -169,7 +169,7 @@ impl NetPacket {
         mac_input.extend_from_slice(body);
         let actual_mac = hmac_sha256(key, &mac_input);
         if !mac_equal(&actual_mac, &expected_mac) {
-            return Err(NetError::ChecksumMismatch {
+            return Err(NetError::MacMismatch {
                 expected: u64::from_le_bytes(expected_mac[..8].try_into().unwrap_or([0; 8])),
                 actual: u64::from_le_bytes(actual_mac[..8].try_into().unwrap_or([0; 8])),
             });

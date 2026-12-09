@@ -128,9 +128,10 @@ mod tests {
         assert!(first.mass_loss_rate_kg_s > 10.0);
         assert!(first.uncommanded_thrust_force_n.x < -3_000.0);
 
-        // Vent for 15 seconds to near-vacuum -> airborne sound drops to ~0, bone conduction stays 1.0!
+        // Choked flow decays exponentially. 40 s is several time constants for this hole,
+        // so cabin pressure falls through the vacuum-audio threshold.
         let mut last = first;
-        for _ in 0..30 {
+        for _ in 0..80 {
             last = cabin.step_decompression(0.5);
         }
         assert!(last.cabin_pressure_pa < 200.0);

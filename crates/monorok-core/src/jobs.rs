@@ -142,6 +142,10 @@ impl PersistentJobPool {
 
     /// Executes `tasks` in parallel across pre-parked persistent worker threads (plus caller stealing)
     /// and returns outputs in exact canonical input order (`DET-004`, `0` OS thread spawns!).
+    ///
+    /// # Errors
+    /// Returns [`IncompleteJobBatch`] when a worker slot cannot be locked. Completed outputs stay
+    /// index-aligned; the failed index is empty.
     pub fn execute_batch_deterministic<T, R, F>(
         &self,
         tasks: Vec<T>,

@@ -208,7 +208,7 @@ pub struct OcclusionFilter {
     unsafeLines: 0,
     deps: ['monorok-core', 'monorok-ecs', 'monorok-rhi'],
     responsibility:
-      'AAAA high-level renderer: frame-graph compiler, meshlet visibility buffer, virtual shadow maps, RTGI scheduler, and AgX filmic post stack.',
+      'renderer high-level renderer: frame-graph compiler, meshlet visibility buffer, virtual shadow maps, RTGI scheduler, and AgX filmic post stack.',
     invariantNote: 'All resource lifetimes, barrier transitions, and bindless slots are validated in Safe Rust before encoding.',
     sampleCode: `#![forbid(unsafe_code)]
 

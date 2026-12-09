@@ -32,11 +32,11 @@ pub struct OracleStarSystemState {
 
 /// Zero-RAM invertible Feistel procedural universe oracle (`DET-014`, `AST-011`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KolmogorovProceduralSeedOracle {
+pub struct FeistelStarField {
     pub universe_seed: u64,
 }
 
-impl Default for KolmogorovProceduralSeedOracle {
+impl Default for FeistelStarField {
     fn default() -> Self {
         Self {
             universe_seed: 0x4D4F_4E4F_524F_4B19,
@@ -44,7 +44,7 @@ impl Default for KolmogorovProceduralSeedOracle {
     }
 }
 
-impl KolmogorovProceduralSeedOracle {
+impl FeistelStarField {
     #[must_use]
     pub const fn new(universe_seed: u64) -> Self {
         Self { universe_seed }
@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn feistel_oracle_is_exact_bijection_and_evaluates_keplerian_epochs_in_o1() {
-        let oracle = KolmogorovProceduralSeedOracle::default();
+        let oracle = FeistelStarField::default();
         for x in [0u64, 1, 42, 0xDEAD_BEEF_CAFE_BABE, u64::MAX] {
             let y = oracle.permute_u64(x);
             assert_ne!(x, y);

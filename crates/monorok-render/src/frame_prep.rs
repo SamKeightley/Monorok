@@ -1,5 +1,5 @@
 //! Backend-agnostic CPU frame preparation (`PreparedCameraBasis`, punctual light gather,
-//! `Canvas2D` / `SpriteBatcher` / `UiTree` GPU batch encoding, and `GpuAaaaFrameUniforms` packing)
+//! `Canvas2D` / `SpriteBatcher` / `UiTree` GPU batch encoding, and `GpuFrameUniforms` packing)
 //! shared across Vulkan 1.3 (`WindowedPersistentGpuCache`), DirectX 12 Ultimate (`Dx12PersistentGpuCache`),
 //! and Apple Metal 3 (`REN-007`, `GEN-008`).
 
@@ -9,7 +9,7 @@ use monorok_2d::{
 };
 use monorok_ecs::World;
 use monorok_math::{Mat4, Vec3};
-use monorok_rhi::{GpuAaaaFrameUniforms, GpuAaaaPunctualLight};
+use monorok_rhi::{GpuFrameUniforms, GpuPunctualLight};
 use monorok_scene::SceneEnvironment;
 use monorok_ui::{append_ui_gpu_batches_into, UiTree};
 
@@ -61,13 +61,13 @@ impl PreparedCameraBasis {
 pub fn extract_world_punctual_lights_into(
     world: &World,
     intensity_divisor: f32,
-    out_lights: &mut Vec<GpuAaaaPunctualLight>,
+    out_lights: &mut Vec<GpuPunctualLight>,
 ) {
     let inv_div = 1.0 / intensity_divisor.max(1e-6);
     out_lights.clear();
     for (e, pl) in world.point_lights.iter() {
         if let Some(tr) = world.transforms.get(e) {
-            out_lights.push(GpuAaaaPunctualLight::point(
+            out_lights.push(GpuPunctualLight::point(
                 tr.position,
                 pl.color,
                 pl.intensity_lumens * inv_div,
@@ -79,7 +79,7 @@ pub fn extract_world_punctual_lights_into(
     }
     for (e, sl) in world.spot_lights.iter() {
         if let Some(tr) = world.transforms.get(e) {
-            out_lights.push(GpuAaaaPunctualLight::spot(
+            out_lights.push(GpuPunctualLight::spot(
                 tr.position,
                 tr.forward(),
                 sl.color,
@@ -151,10 +151,10 @@ where
     (qc, gc)
 }
 
-/// Packs canonical `#[repr(C)]` [`GpuAaaaFrameUniforms`] identically across Vulkan 1.3 and DX12 Ultimate.
+/// Packs canonical `#[repr(C)]` [`GpuFrameUniforms`] identically across Vulkan 1.3 and DX12 Ultimate.
 #[must_use]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub fn pack_aaaa_frame_uniforms(
+pub fn pack_frame_uniforms(
     env: &SceneEnvironment,
     basis: &PreparedCameraBasis,
     curr_vp: &Mat4,
@@ -163,10 +163,10 @@ pub fn pack_aaaa_frame_uniforms(
     sky_flags_f32: f32,
     clouds_zw: [f32; 2],
     counts_and_flags: [u32; 4],
-) -> GpuAaaaFrameUniforms {
+) -> GpuFrameUniforms {
     let to_sun = (-env.sun_direction).normalize_or_zero();
     let sun_scale = (env.sun_illuminance_lux / 32_000.0).clamp(0.0, 12.0);
-    GpuAaaaFrameUniforms {
+    GpuFrameUniforms {
         view_proj: curr_vp.cols,
         prev_view_proj: prev_vp.cols,
         camera_eye_fov: [

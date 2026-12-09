@@ -44,31 +44,60 @@ pub enum HostBuiltinId {
 }
 
 impl HostBuiltinId {
+    /// Every opcode the interpreter dispatches. `tostring` and `vec3` are language helpers
+    /// and are not entries in `api/engine.schema.toml`.
+    pub const ALL: [Self; 20] = [
+        Self::Tostring,
+        Self::Vec3New,
+        Self::WorldSpawn,
+        Self::WorldDespawn,
+        Self::WorldPosition,
+        Self::WorldTranslate,
+        Self::WorldSetVelocity,
+        Self::WorldIntegrateVelocitiesBatch,
+        Self::InputAxis,
+        Self::InputJustPressed,
+        Self::PhysicsCastRay,
+        Self::PhysicsCastSphere,
+        Self::PhysicsApplyImpulse,
+        Self::PhysicsApplyTorqueImpulse,
+        Self::AudioPlaySfx,
+        Self::AudioSetEmitter,
+        Self::AnimSetParam,
+        Self::VfxSpawnBurst,
+        Self::AiFindPathNext,
+        Self::UiPushCaption,
+    ];
+
+    #[must_use]
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::Tostring => "tostring",
+            Self::Vec3New => "vec3",
+            Self::WorldSpawn => "world.spawn",
+            Self::WorldDespawn => "world.despawn",
+            Self::WorldPosition => "world.position",
+            Self::WorldTranslate => "world.translate",
+            Self::WorldSetVelocity => "world.set_velocity",
+            Self::WorldIntegrateVelocitiesBatch => "world.integrate_velocities_batch",
+            Self::InputAxis => "input.axis",
+            Self::InputJustPressed => "input.just_pressed",
+            Self::PhysicsCastRay => "physics.cast_ray",
+            Self::PhysicsCastSphere => "physics.cast_sphere",
+            Self::PhysicsApplyImpulse => "physics.apply_impulse",
+            Self::PhysicsApplyTorqueImpulse => "physics.apply_torque_impulse",
+            Self::AudioPlaySfx => "audio.play_sfx",
+            Self::AudioSetEmitter => "audio.set_emitter",
+            Self::AnimSetParam => "anim.set_param",
+            Self::VfxSpawnBurst => "vfx.spawn_burst",
+            Self::AiFindPathNext => "ai.find_path_next",
+            Self::UiPushCaption => "ui.push_caption",
+        }
+    }
+
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "tostring" => Self::Tostring,
-            "vec3" => Self::Vec3New,
-            "world.spawn" => Self::WorldSpawn,
-            "world.despawn" => Self::WorldDespawn,
-            "world.position" => Self::WorldPosition,
-            "world.translate" => Self::WorldTranslate,
-            "world.set_velocity" => Self::WorldSetVelocity,
-            "world.integrate_velocities_batch" => Self::WorldIntegrateVelocitiesBatch,
-            "input.axis" => Self::InputAxis,
-            "input.just_pressed" => Self::InputJustPressed,
-            "physics.cast_ray" => Self::PhysicsCastRay,
-            "physics.cast_sphere" => Self::PhysicsCastSphere,
-            "physics.apply_impulse" => Self::PhysicsApplyImpulse,
-            "physics.apply_torque_impulse" => Self::PhysicsApplyTorqueImpulse,
-            "audio.play_sfx" => Self::AudioPlaySfx,
-            "audio.set_emitter" => Self::AudioSetEmitter,
-            "anim.set_param" => Self::AnimSetParam,
-            "vfx.spawn_burst" => Self::VfxSpawnBurst,
-            "ai.find_path_next" => Self::AiFindPathNext,
-            "ui.push_caption" => Self::UiPushCaption,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|id| id.qualified_name() == name)
     }
 }
 

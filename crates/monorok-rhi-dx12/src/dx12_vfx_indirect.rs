@@ -7,7 +7,7 @@ use std::mem::size_of;
 use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null, null_mut};
 
 use monorok_rhi::{
-    GpuAaaaFrameUniforms, GpuVfxEmitterCmd, RhiError, GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
+    GpuFrameUniforms, GpuVfxEmitterCmd, RhiError, GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
 };
 
 use crate::dx12_hal::imp::{
@@ -699,7 +699,7 @@ struct Dx12VfxUniforms {
 }
 
 /// Persistent `65,536`-particle `D3D12_HEAP_TYPE_DEFAULT` GPU compute VFX simulation & `16×16`
-/// screen-tile compositor attached to `Dx12AaaaPipeline` (`SHD-004`).
+/// screen-tile compositor attached to `Dx12Renderer` (`SHD-004`).
 #[derive(Debug)]
 pub struct Dx12GpuVfxPool {
     root_sig: usize,
@@ -862,7 +862,7 @@ impl Dx12GpuVfxPool {
         &mut self,
         list: *mut ComObj,
         slot_idx: usize,
-        uniforms: &GpuAaaaFrameUniforms,
+        uniforms: &GpuFrameUniforms,
         out_uav_res: *mut ComObj,
         out_uav_va: u64,
     ) {

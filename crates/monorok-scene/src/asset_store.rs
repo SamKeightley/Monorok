@@ -12,7 +12,7 @@ use monorok_core::{
 };
 use monorok_math::Vec3;
 
-/// Complete AAAA camera, sunlight, physical volumetric atmosphere, live GPU weather, and cinematic
+/// Complete renderer camera, sunlight, physical volumetric atmosphere, live GPU weather, and cinematic
 /// post-processing environment (`API-004`, `REN-M07`, `REN-M08`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -2253,7 +2253,7 @@ impl EngineAssetStore {
     }
 
     /// Streams current and previous-frame column-major `4×4` bone palettes for `mesh_asset_id`
-    /// without running CPU vertex loops; `VulkanAaaaPipeline` skins `gBatchBindVerts` directly on GPU!
+    /// without running CPU vertex loops; `VulkanRenderer` skins `gBatchBindVerts` directly on GPU!
     pub fn update_gpu_skin_bones(
         &mut self,
         mesh_asset_id: u32,

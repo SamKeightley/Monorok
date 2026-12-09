@@ -145,20 +145,20 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         if gpu.hardware_available {
             if gpu.hardware_ray_tracing {
                 println!(
-                    "  AAAA Primary RT + Clustered + GI : {:8.3} ms",
-                    gpu.aaaa_primary_rt_gi_ms
+                    "  renderer Primary RT + Clustered + GI : {:8.3} ms",
+                    gpu.primary_rt_gi_ms
                 );
                 println!(
-                    "  AAAA SVGF Wavelet + Post         : {:8.3} ms",
-                    gpu.aaaa_svgf_post_ms
+                    "  renderer SVGF Wavelet + Post         : {:8.3} ms",
+                    gpu.svgf_post_ms
                 );
                 println!(
-                    "  AAAA Tiled UI Composite          : {:8.3} ms",
-                    gpu.aaaa_ui_composite_ms
+                    "  renderer Tiled UI Composite          : {:8.3} ms",
+                    gpu.ui_composite_ms
                 );
                 println!(
-                    "  AAAA Total GPU / CPU Submit      : {:8.3} ms / {:7.2} us",
-                    gpu.aaaa_total_gpu_ms, gpu.aaaa_cpu_submit_us
+                    "  renderer Total GPU / CPU Submit      : {:8.3} ms / {:7.2} us",
+                    gpu.total_gpu_ms, gpu.cpu_submit_us
                 );
             }
             println!(

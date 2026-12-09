@@ -7,8 +7,8 @@ use std::mem::size_of;
 use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null};
 
 use monorok_rhi::{
-    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuAaaaFrameUniforms,
-    GpuAaaaPunctualLight, GpuDecalCmd, GpuFogVolume, GpuVsmCascadeDesc, RhiError, MAX_GPU_DECALS,
+    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuDecalCmd,
+    GpuFogVolume, GpuFrameUniforms, GpuPunctualLight, GpuVsmCascadeDesc, RhiError, MAX_GPU_DECALS,
     MAX_GPU_FOG_VOLUMES, VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES, VSM_PHYSICAL_PAGE_PX,
 };
 
@@ -1023,7 +1023,7 @@ impl VulkanModernDecalFogVsm {
         hw: &VulkanHardwareRuntime,
         cmd_buf: VkCommandBuffer,
         slot_idx: usize,
-        frame_uni: &GpuAaaaFrameUniforms,
+        frame_uni: &GpuFrameUniforms,
         light_count: u32,
         atlas_tile_px: u32,
         swap_bgra: bool,
@@ -1335,10 +1335,7 @@ impl VulkanModernDecalFogVsm {
                 self.froxel_parity ^= 1;
             }
         }
-        let _ = (
-            VK_ACCESS_TRANSFER_WRITE_BIT,
-            size_of::<GpuAaaaPunctualLight>(),
-        );
+        let _ = (VK_ACCESS_TRANSFER_WRITE_BIT, size_of::<GpuPunctualLight>());
     }
 
     pub(crate) unsafe fn destroy(&mut self, hw: &VulkanHardwareRuntime) {

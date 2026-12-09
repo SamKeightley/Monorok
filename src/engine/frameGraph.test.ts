@@ -9,7 +9,7 @@ import {
 
 test('computeFrameGraph schedules all passes across DX12, Vulkan, and Metal', () => {
   for (const backend of ['dx12', 'vulkan', 'metal'] as const) {
-    for (const preset of ['1440p_ref', '4k_aaaa', '120hz_perf'] as const) {
+    for (const preset of ['1440p_ref', '4k', '120hz_perf'] as const) {
       const summary = computeFrameGraph(backend, preset);
       assert.equal(summary.backend.id, GRAPHICS_BACKENDS[backend].id);
       assert.equal(summary.preset.id, QUALITY_PRESETS[preset].id);
@@ -22,8 +22,8 @@ test('computeFrameGraph schedules all passes across DX12, Vulkan, and Metal', ()
   }
 });
 
-test('4K AAAA Path takes longer per frame than 120Hz Competitive preset', () => {
-  const fourK = computeFrameGraph('vulkan', '4k_aaaa');
+test('4K renderer Path takes longer per frame than 120Hz Competitive preset', () => {
+  const fourK = computeFrameGraph('vulkan', '4k');
   const perf = computeFrameGraph('vulkan', '120hz_perf');
   assert.ok(fourK.totalGpuMs > perf.totalGpuMs);
   assert.equal(perf.withinBudget, true);

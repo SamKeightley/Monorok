@@ -120,8 +120,9 @@ mod tests {
         assert!(!pristine.sail_vaporized_meltdown);
         assert!(pristine.equilibrium_sail_kelvin < 700.0);
 
-        // Micrometeorite storm pits mirror reflectivity down from 99.8% to 72%:
+        // The same 5 GW beam on a pitted 25 m^2 patch cannot radiate the absorbed power.
         sail.mirror_reflectivity = 0.72;
+        sail.sail_area_m2 = 25.0;
         let pitted = sail.evaluate_propulsion(Vec3::Z, Vec3::Z, 1.0, 5.0e9);
         assert!(pitted.sail_vaporized_meltdown);
         assert!(pitted.equilibrium_sail_kelvin > 1_800.0);

@@ -37,6 +37,8 @@ pub mod transactional_tick;
 
 /// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
 pub mod runtime_store {
+    #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+    pub use monorok_render::Dx12PersistentGpuCache;
     #[cfg(all(
         feature = "shaders",
         any(
@@ -47,9 +49,7 @@ pub mod runtime_store {
             all(feature = "backend-dx12", target_os = "windows")
         )
     ))]
-    pub use monorok_render::AaaaFrameOutcome;
-    #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-    pub use monorok_render::Dx12PersistentGpuCache;
+    pub use monorok_render::FrameOutcome;
     #[cfg(all(
         feature = "backend-vulkan",
         feature = "shaders",
@@ -120,19 +120,18 @@ pub use monorok_core::{
     ChronoSurfaceHistory, ConfocalNlosScanner, CoronaSignifier, CoupledSubstanceState,
     DcSourceBranch, DetonationBlastWaveField, DiegeticSpectrumField, DilatantFootstepState,
     DisplayTonemap, ElectrodeMetal, ElectrodynamicTetherGravityGrad, ElectrostaticNode,
-    EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, ExposedTerminalPair, FriedlanderSample,
-    GalvanicCorrosionCell, GalvanicStepReport, GpuChemosensoryCellQ16, GpuEntropySharcCell,
-    GpuFrameTimings, GpuIsomorphicQ16Cell, GranularJammingVault, HohmannTransferPlan,
-    HullBlowdownReport, HypervelocityImpactOutcome, InteriorPseudoforceReport,
+    EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, ExposedTerminalPair, FeistelStarField,
+    FriedlanderSample, GalvanicCorrosionCell, GalvanicStepReport, GpuChemosensoryCellQ16,
+    GpuEntropySharcCell, GpuFrameTimings, GpuIsomorphicQ16Cell, GranularJammingVault,
+    HohmannTransferPlan, HullBlowdownReport, HypervelocityImpactOutcome, InteriorPseudoforceReport,
     IsomorphicComputeField, IsomorphicFieldParamsQ16, KirchhoffGridSolver, KirchhoffStepReport,
-    KolmogorovProceduralSeedOracle, LorentzEddyBrakeField, LorentzInteractionReport,
-    MagneticConductorProps, MagnetosphericRadiationBelt, MarshallPalmerRainSpectrum,
-    MirageRefractiveGradient, NestedInertialFrameBridge, OracleStarSystemState, OrbitalBody64,
-    PaschenArcEvent, PhaseCell, PhaseChangeContinuum, PhaseSignifiers, PhaseState,
-    PhotoelasticEvaluation, PhotoelasticStressOptics, PhotonSailEvaluation,
-    PhotonSailRadiationPressure, PhysicalSubstance, PiezoCrystalProfile, PiezoHarvestPulse,
-    PiezoMechanoElectricCoupler, QuenchInteractionResult, RadiationExposureReport,
-    RadiationShieldLayer, RadiatorThermalReport, RainSpectrumEvaluation,
+    LorentzEddyBrakeField, LorentzInteractionReport, MagneticConductorProps,
+    MagnetosphericRadiationBelt, MarshallPalmerRainSpectrum, MirageRefractiveGradient,
+    NestedInertialFrameBridge, OracleStarSystemState, OrbitalBody64, PaschenArcEvent, PhaseCell,
+    PhaseChangeContinuum, PhaseSignifiers, PhaseState, PhotoelasticEvaluation,
+    PhotoelasticStressOptics, PhotonSailEvaluation, PhotonSailRadiationPressure, PhysicalSubstance,
+    PiezoCrystalProfile, PiezoHarvestPulse, PiezoMechanoElectricCoupler, QuenchInteractionResult,
+    RadiationExposureReport, RadiationShieldLayer, RadiatorThermalReport, RainSpectrumEvaluation,
     RainSurfaceAcousticProfile, RcsAllocationSolution, RcsControlAllocationMatrix,
     RcsThrusterNozzle, RefractedRayResult, ResistiveBranch, RespiratoryExposure,
     RetardedObservation, SpectrumPartitionSlab, StefanBoltzmannRadiatorLoop, StellarClass,
@@ -150,6 +149,8 @@ pub use monorok_input as input;
 pub use monorok_math as math;
 pub use monorok_platform as platform;
 pub use monorok_platform::{FileChangeEvent, WindowBackendPreference};
+#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+pub use monorok_render::Dx12PersistentGpuCache;
 #[cfg(all(
     feature = "shaders",
     any(
@@ -160,9 +161,7 @@ pub use monorok_platform::{FileChangeEvent, WindowBackendPreference};
         all(feature = "backend-dx12", target_os = "windows")
     )
 ))]
-pub use monorok_render::AaaaFrameOutcome;
-#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-pub use monorok_render::Dx12PersistentGpuCache;
+pub use monorok_render::FrameOutcome;
 #[cfg(all(
     feature = "backend-vulkan",
     feature = "shaders",
@@ -180,9 +179,9 @@ pub use monorok_scene::{
     GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, MeshLodStep,
     MetricPortalManifold, OverlayLayerDesc, PhototropicBiomeField, PlayerIntentBranch,
     PluvialCanopyHydrology, PortalAperture, PortalRaySegment, PortalTraversalState,
-    PrecipitationPhase, PrecognitivePrefetchPlan, PrecognitiveStreamer, PredictedSectorPrefetch,
-    PredictedVsmPagePrefetch, RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
-    RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
+    PrecipitationPhase, PredictedSectorPrefetch, PredictedVsmPagePrefetch, RuntimeFoliageLayerDesc,
+    RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc, RuntimeTextureAsset,
+    RuntimeVfxEmitterDesc, SceneEnvironment, SpeculativePrefetchPlan, SpeculativeSectorStreamer,
     SubstrateThermalBacking, SurfaceInteractionStamp, SynopticFrontTarget,
     SynopticWeatherFrontContinuum, TuringMorphogenesisShader, TuringPatternPreset,
     WeatherContinuumReport, WetSurfaceAppearance,
@@ -1624,13 +1623,13 @@ impl Engine {
     }
 
     /// Opens a real OS desktop window (`Win32Window`), attaches a live Vulkan 1.3 swapchain and
-    /// WASAPI shared-mode audio stream (`AUD-005`), and drives the zero-copy AAAA GPU pipeline
-    /// (`VulkanAaaaPipeline` + `UiTree` + textured `SpriteBatcher`/`TilemapLayer` + automatic
+    /// WASAPI shared-mode audio stream (`AUD-005`), and drives the zero-copy renderer GPU pipeline
+    /// (`VulkanRenderer` + `UiTree` + textured `SpriteBatcher`/`TilemapLayer` + automatic
     /// skeletal `BLAS` refitting) interactively at native resolution up to `4K` (`PLAT-001`, `GPU-001`).
     ///
     /// Pass `visible = false` with `Some(n)` frames for off-screen automated integration tests.
     /// Runs a [`Game`] inside a live OS desktop window (`visible = true`) or off-screen test window
-    /// (`visible = false`), delegating to the unified Win32 + WASAPI + Vulkan 1.3 AAAA host loop.
+    /// (`visible = false`), delegating to the unified Win32 + WASAPI + Vulkan 1.3 renderer host loop.
     ///
     /// # Errors
     /// Returns an actionable error string if OS window creation fails.
@@ -2025,7 +2024,7 @@ impl Engine {
                     (320, 180)
                 };
                 let want_shot = pending_shot.is_some();
-                let dx12_out = session.render_dx12_aaaa(
+                let dx12_out = session.render_dx12(
                     d12_cache,
                     d12,
                     rw,
@@ -2037,8 +2036,8 @@ impl Engine {
                 );
                 session.set_gpu_timings(d12_cache.last_gpu_timings());
                 match dx12_out {
-                    runtime_store::AaaaFrameOutcome::PresentedZeroCopy => true,
-                    runtime_store::AaaaFrameOutcome::ReadbackRgba(rgba) => {
+                    runtime_store::FrameOutcome::PresentedZeroCopy => true,
+                    runtime_store::FrameOutcome::ReadbackRgba(rgba) => {
                         #[cfg(feature = "assets")]
                         if let Some(ref shot_path) = pending_shot {
                             let _ = save_screenshot_png(shot_path, rw, rh, &rgba);
@@ -2048,7 +2047,7 @@ impl Engine {
                         }
                         true
                     }
-                    runtime_store::AaaaFrameOutcome::Unavailable => false,
+                    runtime_store::FrameOutcome::Unavailable => false,
                 }
             } else {
                 false
@@ -2074,7 +2073,7 @@ impl Engine {
 
                 #[cfg(all(feature = "shaders", any(target_os = "windows", target_os = "linux")))]
                 let outcome = {
-                    let out = session.render_aaaa(
+                    let out = session.render_frame(
                         &mut gpu_cache,
                         &mut vk_gpu,
                         rw,
@@ -2094,8 +2093,8 @@ impl Engine {
 
                 #[cfg(all(feature = "shaders", any(target_os = "windows", target_os = "linux")))]
                 match outcome {
-                    runtime_store::AaaaFrameOutcome::PresentedZeroCopy => {}
-                    runtime_store::AaaaFrameOutcome::ReadbackRgba(rgba) => {
+                    runtime_store::FrameOutcome::PresentedZeroCopy => {}
+                    runtime_store::FrameOutcome::ReadbackRgba(rgba) => {
                         #[cfg(feature = "assets")]
                         if let Some(shot_path) = pending_shot {
                             let _ = save_screenshot_png(&shot_path, rw, rh, &rgba);
@@ -2104,7 +2103,7 @@ impl Engine {
                             let _ = vk_gpu.present_rgba8_frame(rw, rh, &rgba);
                         }
                     }
-                    runtime_store::AaaaFrameOutcome::Unavailable => {
+                    runtime_store::FrameOutcome::Unavailable => {
                         let fb = session.render_software_fallback(rw, rh);
                         #[cfg(feature = "assets")]
                         if let Some(shot_path) = pending_shot {
@@ -2203,7 +2202,7 @@ trait WindowedHostSession {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[allow(clippy::too_many_arguments)]
-    fn render_aaaa(
+    fn render_frame(
         &mut self,
         gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
         vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
@@ -2212,10 +2211,10 @@ trait WindowedHostSession {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome;
+    ) -> runtime_store::FrameOutcome;
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
     #[allow(clippy::too_many_arguments)]
-    fn render_dx12_aaaa(
+    fn render_dx12(
         &mut self,
         gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
@@ -2225,7 +2224,7 @@ trait WindowedHostSession {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome;
+    ) -> runtime_store::FrameOutcome;
     #[cfg(feature = "backend-vulkan")]
     fn render_software_fallback(&self, width: u32, height: u32) -> Vec<u8>;
     fn summary(&self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary;
@@ -2383,7 +2382,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         feature = "shaders",
         any(target_os = "windows", target_os = "linux")
     ))]
-    fn render_aaaa(
+    fn render_frame(
         &mut self,
         gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
         vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
@@ -2392,7 +2391,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome {
+    ) -> runtime_store::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.ctx.ui_tree),
@@ -2402,7 +2401,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         #[cfg(not(feature = "ui"))]
         let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
 
-        let out = gpu_cache.render_aaaa_frame(
+        let out = gpu_cache.render_frame(
             vk_gpu,
             &mut self.ctx.assets,
             &self.ctx.world,
@@ -2428,7 +2427,7 @@ impl WindowedHostSession for GameHostSession<'_> {
     }
 
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-    fn render_dx12_aaaa(
+    fn render_dx12(
         &mut self,
         gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
@@ -2438,7 +2437,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome {
+    ) -> runtime_store::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.ctx.ui_tree),
@@ -2448,7 +2447,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         #[cfg(not(feature = "ui"))]
         let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
 
-        gpu_cache.render_windowed_aaaa_frame(
+        gpu_cache.render_windowed_frame(
             dx12_gpu,
             &mut self.ctx.assets,
             &self.ctx.world,
@@ -2645,7 +2644,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         feature = "shaders",
         any(target_os = "windows", target_os = "linux")
     ))]
-    fn render_aaaa(
+    fn render_frame(
         &mut self,
         gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
         vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
@@ -2654,7 +2653,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome {
+    ) -> runtime_store::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.app.ui_tree),
@@ -2664,7 +2663,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         #[cfg(not(feature = "ui"))]
         let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
 
-        let out = gpu_cache.render_aaaa_frame(
+        let out = gpu_cache.render_frame(
             vk_gpu,
             &mut self.app.assets,
             &self.app.world,
@@ -2697,7 +2696,7 @@ impl WindowedHostSession for AppHostSession<'_> {
     }
 
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-    fn render_dx12_aaaa(
+    fn render_dx12(
         &mut self,
         gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
@@ -2707,7 +2706,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome {
+    ) -> runtime_store::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.app.ui_tree),
@@ -2717,7 +2716,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         #[cfg(not(feature = "ui"))]
         let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
 
-        gpu_cache.render_windowed_aaaa_frame(
+        gpu_cache.render_windowed_frame(
             dx12_gpu,
             &mut self.app.assets,
             &self.app.world,
@@ -2947,7 +2946,7 @@ mod tests {
     #[test]
     fn engine_runs_offscreen_windowed_frames_and_hot_reloads_luau_script() {
         let summary = Engine::default()
-            .with_title("Monorok AAAA Windowed Integration")
+            .with_title("Monorok renderer Windowed Integration")
             .run_windowed::<TestHotGame>(false, Some(2))
             .unwrap();
         assert_eq!(summary.frames_rendered, 2);
@@ -3015,7 +3014,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn bevy_plugin_state_machine_skinned_glb_and_aaaa_app_windowed_work() {
+    fn bevy_plugin_state_machine_skinned_glb_and_app_windowed_work() {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         enum FlowState {
             Menu,
@@ -3204,7 +3203,7 @@ mod tests {
                 .unwrap();
             assert_eq!(dx12_summary.frames_rendered, 2);
             // Verify direct GPU heightfield terrain + 1,000+ wind-sheared foliage instances (`0` ECS foliage entities!)
-            // across both Hardware RT (`VulkanAaaaPipeline`) and Non-RT `Modern` GPU rasterizer (`force_modern_raster_tier`)!
+            // across both Hardware RT (`VulkanRenderer`) and Non-RT `Modern` GPU rasterizer (`force_modern_raster_tier`)!
             let ent_before_terrain = app.world.entity_count();
             let terrain_id = app
                 .assets
@@ -3245,8 +3244,6 @@ mod tests {
         assert_eq!(style.next().prev(), style);
         let weather: monorok_core::WeatherMode = WeatherMode::SnowBlizzard;
         assert_eq!(weather.next().prev(), weather);
-        assert!(engine_shaders_dir()
-            .join("aaaa_pbr_gi_post.slang")
-            .is_file());
+        assert!(engine_shaders_dir().join("pbr_gi_post.slang").is_file());
     }
 }

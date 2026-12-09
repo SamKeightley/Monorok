@@ -598,7 +598,7 @@ assert_eq!(field.state_hash(), server_expected_hash);`,
     id: 'precognitive-streamer',
     number: 28,
     title: 'Pre-Cognitive Speculative Intent Asset & VSM Streamer',
-    rustSymbol: 'monorok_scene::PrecognitiveStreamer',
+    rustSymbol: 'monorok_scene::SpeculativeSectorStreamer',
     crateName: 'monorok-scene',
     specIds: 'AST-010 · REN-M11',
     releaseWave: 'v17.0',
@@ -610,13 +610,13 @@ assert_eq!(field.state_hash(), server_expected_hash);`,
     mechanism:
       'Obstacle-sliding parallel kinematic intent rollouts redistributing dead-end probability mass onto open lateral corridors.',
     exampleCode: `let plan = precog.predict_prefetch_plan(eye_pos, forward, speed_mps, 256.0, &pool);
-let events = PrecognitiveStreamer::prefetch_into_world_streamer(&plan, &mut streamer, 0.15);`,
+let events = SpeculativeSectorStreamer::prefetch_into_world_streamer(&plan, &mut streamer, 0.15);`,
   },
   {
     id: 'homomorphic-save-journal',
     number: 29,
     title: 'Topology-Invariant Semantic Causal Save Algebra',
-    rustSymbol: 'monorok_scene::HomomorphicSaveJournal',
+    rustSymbol: 'monorok_scene::LandmarkSaveJournal',
     crateName: 'monorok-scene',
     specIds: 'SER-004',
     releaseWave: 'v16.0',
@@ -628,7 +628,7 @@ let events = PrecognitiveStreamer::prefetch_into_world_streamer(&plan, &mut stre
     mechanism:
       'Landmark local-frame SE(3) re-projection + automatic upward AABB surface depenetration.',
     exampleCode: `let bytes = journal.encode_mrksave();
-let restored = HomomorphicSaveJournal::decode_mrksave(&bytes)?
+let restored = LandmarkSaveJournal::decode_mrksave(&bytes)?
     .apply_to_patched_scene(&patched_scene, &surface_aabbs);`,
   },
 
@@ -1042,7 +1042,7 @@ turing.step_reaction_diffusion(180);`,
     id: 'kolmogorov-procedural-seed-oracle',
     number: 52,
     title: 'O(1) Invertible 64-Bit Feistel Space-Time Cosmos Oracle',
-    rustSymbol: 'monorok_core::KolmogorovProceduralSeedOracle',
+    rustSymbol: 'monorok_core::FeistelStarField',
     crateName: 'monorok-core',
     specIds: 'DET-014 · AST-011',
     releaseWave: 'v19.0',

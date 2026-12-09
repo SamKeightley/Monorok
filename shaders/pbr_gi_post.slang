@@ -6,7 +6,7 @@
 // Entry points:
 //   0. `csEmitCausticPhotons`               : `4,096`-ray Light-Space Snell Refractive & Specular
 //                                             Caustic Photon Splatting (`InterlockedAdd` hash grid).
-//   1. `csAaaaPrimaryReStirGiVolumetrics`   : `[numthreads(8, 8, 1)]` 2D-tiled Primary RT + Ray-Cone
+//   1. `csPrimaryReStirGiVolumetrics`   : `[numthreads(8, 8, 1)]` 2D-tiled Primary RT + Ray-Cone
 //                                             Mip-LOD + Belcour-Barla Airy Thin-Film Iridescence +
 //                                             Hero-Wavelength Cauchy Spectral Dispersion + ReSTIR DI +
 //                                             Spatiotemporal ReSTIR GI Reservoirs + `65,536`-slot
@@ -15,16 +15,16 @@
 //                                             HDR log-luminance histogram builder.
 //   3. `csResolveLuminanceHistogram`        : `[numthreads(256, 1, 1)]` outlier-trimmed (10% shadow /
 //                                             4% specular glint rejection) temporal eye-adaptation.
-//   4. `csAaaaSvgfAtrousWavelet`            : `[numthreads(8, 8, 1)]` `16×16` `groupshared` LDS
+//   4. `csSvgfAtrousWavelet`            : `[numthreads(8, 8, 1)]` `16×16` `groupshared` LDS
 //                                             Temporal-First YCoCg accumulation (`gHistoryOut`) +
 //                                             Stride-2 (`9×9`) variance-guided B3-spline À-Trous wavelet.
-//   5. `csAaaaSvgfTemporalAndCinematicPost` : `[numthreads(8, 8, 1)]` `12×12` `groupshared` LDS
+//   5. `csSvgfTemporalAndCinematicPost` : `[numthreads(8, 8, 1)]` `12×12` `groupshared` LDS
 //                                             Stride-1 (`5×5`, total `13×13`) À-Trous refinement +
 //                                             Multi-Ring Karis Bloom + 5-Tap Velocity Motion Blur +
 //                                             Signature Monorok Art Modes (`Physical`, `Painterly`,
 //                                             `Physical Cel + Ink`, `16-Bit Retro Dither`).
 
-#include "modules/aaaa_shared_pod.slang"
+#include "modules/shared_pod.slang"
 
 struct GpuRtPackedVertex
 {
@@ -36,7 +36,7 @@ struct GpuRtPackedVertex
     uint packedColor;
 };
 
-struct GpuAaaaGbufferSample
+struct GpuGbufferSample
 {
     float4 radianceAndDepth;        // xyz = demodulatedHdrIrradiance (or fullHdr), w = linearDepth
     float4 normalAndRoughness;      // xyz = worldNormal, w = roughness
@@ -112,7 +112,7 @@ uint hashCausticCell(int3 qPos)
     return pcgHash(h) & (CAUSTIC_GRID_CELLS - 1u);
 }
 
-float2 aaaaAtlasTileUv(uint tileIndex, float2 rawUv, uint texW, uint tilePx, float mipLod)
+float2 atlasTileUv(uint tileIndex, float2 rawUv, uint texW, uint tilePx, float mipLod)
 {
     uint safeTilePx = max(16u, tilePx);
     uint gridDim = max(2u, texW / safeTilePx);
@@ -311,10 +311,10 @@ float3 evalDisneyMultiLobeBsdf(
 RaytracingAccelerationStructure gSceneTlas;
 
 [[vk::binding(1, 0)]]
-StructuredBuffer<GpuAaaaFrameUniforms> gUniforms;
+StructuredBuffer<GpuFrameUniforms> gUniforms;
 
 [[vk::binding(2, 0)]]
-RWStructuredBuffer<GpuAaaaGbufferSample> gGbufferOut;
+RWStructuredBuffer<GpuGbufferSample> gGbufferOut;
 
 [[vk::binding(3, 0)]]
 StructuredBuffer<GpuRtPackedVertex> gVertices;
@@ -326,10 +326,10 @@ StructuredBuffer<uint4> gTriangles;
 StructuredBuffer<GpuRtInstanceMeta> gInstances;
 
 [[vk::binding(6, 0)]]
-StructuredBuffer<GpuAaaaMaterial> gMaterials;
+StructuredBuffer<GpuMaterial> gMaterials;
 
 [[vk::binding(7, 0)]]
-StructuredBuffer<GpuAaaaPunctualLight> gLights;
+StructuredBuffer<GpuPunctualLight> gLights;
 
 [[vk::binding(8, 0)]]
 RWStructuredBuffer<float4> gRadianceCache;
@@ -419,7 +419,7 @@ float4 sampleMaterialTex(uint tileIndex, float2 rawUv, uint texW, uint tilePx, f
         float layerIdx = float(tileIndex - HIRES_3D_TILE_OFFSET);
         return gHiResPbrArray.SampleLevel(gLinearSampler, float3(rawUv, layerIdx), clamp(mipLod, 0.0, 6.0));
     }
-    return gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(tileIndex, rawUv, texW, tilePx, mipLod), mipLod);
+    return gPbrAtlas.SampleLevel(gLinearSampler, atlasTileUv(tileIndex, rawUv, texW, tilePx, mipLod), mipLod);
 }
 
 float4 sampleMaterialTexGrad(
@@ -448,7 +448,7 @@ float4 sampleMaterialTexGrad(
     }
     float maxFoot2 = max(dot(ddxUv, ddxUv), dot(ddyUv, ddyUv)) * float(tilePx * tilePx);
     float isoMip = clamp(0.5 * log2(max(1.0, maxFoot2)), 0.0, 3.0);
-    return gPbrAtlas.SampleLevel(gLinearSampler, aaaaAtlasTileUv(tileIndex, rawUv, texW, tilePx, isoMip), isoMip);
+    return gPbrAtlas.SampleLevel(gLinearSampler, atlasTileUv(tileIndex, rawUv, texW, tilePx, isoMip), isoMip);
 }
 
 float3 rotateAroundY(float3 v, float angleRad)
@@ -533,7 +533,7 @@ float3 evalPhysicalSky(
     float timeSec
 )
 {
-    GpuAaaaFrameUniforms su = gUniforms[0];
+    GpuFrameUniforms su = gUniforms[0];
     uint skyFlags = uint(round(max(0.0, su.skyParams0.w)));
     if ((skyFlags & 1u) == 0u)
     {
@@ -582,19 +582,19 @@ float3 evalPhysicalSky(
     return max(sky * skyIntensity, float3(0.0, 0.0, 0.0));
 }
 
-bool isDielectricGlass(GpuAaaaMaterial mat)
+bool isDielectricGlass(GpuMaterial mat)
 {
     return (mat.baseColor.w < 0.98) && (mat.roughUvCutoffCoat.z <= 0.0);
 }
 
-float resolveMaterialIor(GpuAaaaMaterial mat)
+float resolveMaterialIor(GpuMaterial mat)
 {
     float raw = mat.coatRoughSheenSubsurf.w;
     return (raw > 1.001) ? clamp(raw, 1.01, 2.65) : (1.0 + max(0.05, raw) * 1.4);
 }
 
 void unpackMaterialOptics(
-    GpuAaaaMaterial mat,
+    GpuMaterial mat,
     out float outIridescence,
     out float outFilmThicknessNm,
     out float outDispersion
@@ -619,7 +619,7 @@ float3 wavelengthBandTint(int band)
     return float3(0.10, 0.40, 2.45);
 }
 
-bool isFoliageMaterial(GpuAaaaMaterial mat)
+bool isFoliageMaterial(GpuMaterial mat)
 {
     return !isDielectricGlass(mat) && (mat.roughUvCutoffCoat.z > 0.0) && (mat.coatRoughSheenSubsurf.w > 0.05);
 }
@@ -627,7 +627,7 @@ bool isFoliageMaterial(GpuAaaaMaterial mat)
 // Phase-varied leaf UV wind flutter for `Foliage` (`alphaCutoff > 0 && subsurface > 0.05`)
 // driven by `gUniforms[0].cloudsOffsetPad.zw` (`windVelocityXZ`), attenuated smoothly near
 // integer UV borders so non-repeating branch cards never wrap across `[0, 1]` tile edges!
-float2 evalFoliageWindUvOffset(GpuAaaaMaterial mat, float3 worldPos, float2 baseUv, float timeSec)
+float2 evalFoliageWindUvOffset(GpuMaterial mat, float3 worldPos, float2 baseUv, float timeSec)
 {
     if (!isFoliageMaterial(mat))
     {
@@ -686,7 +686,7 @@ float2 evalWaterWaveSlope(float2 p, float timeSec, float away, float2 windVel)
 bool evalAlphaCutoutPasses(uint instIdx, uint primIdx, float2 bary, uint texW, uint tilePx)
 {
     GpuRtInstanceMeta meta = gInstances[instIdx];
-    GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
+    GpuMaterial mat = gMaterials[meta.materialIndex];
     float cutoff = mat.roughUvCutoffCoat.z;
     if (cutoff <= 0.0)
     {
@@ -734,7 +734,7 @@ float3 linearToGammaApprox(float3 c)
 // 4-channel `R/G/B/A`-masked terrain detail splatting with steep-cliff triplanar projection
 // and gamma-space `2 * base * detail` modulation (`Blender_BmmD` parity).
 float3 evalTerrainSplatAlbedo(
-    GpuAaaaMaterial mat,
+    GpuMaterial mat,
     float3 baseLinearAlbedo,
     float2 uvBase,
     float3 hitPos,
@@ -820,7 +820,7 @@ float3 evalTerrainSplatAlbedo(
 }
 
 float3 evalTerrainSplatAlbedoGrad(
-    GpuAaaaMaterial mat,
+    GpuMaterial mat,
     float3 baseLinearAlbedo,
     float2 uvBase,
     float2 ddxBase,
@@ -1015,7 +1015,7 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
-    GpuAaaaFrameUniforms u = gUniforms[0];
+    GpuFrameUniforms u = gUniforms[0];
     uint frameIdx = (u.countsAndFlags.z >> 16u) & 0xFFFFu;
     uint lightCount = u.countsAndFlags.z & 0x03FFu;
     uint stampCount = min((u.countsAndFlags.z >> 10u) & 0x3Fu, 32u);
@@ -1037,7 +1037,7 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     if (lightCount > 0u && (photonIdx & 3u) == 3u)
     {
-        GpuAaaaPunctualLight lt = gLights[0];
+        GpuPunctualLight lt = gLights[0];
         rayOrigin = lt.posRange.xyz;
         float2 disk = float2(rand01(seed) * 2.0 - 1.0, rand01(seed) * 2.0 - 1.0);
         float3 targetPt = largeWorld
@@ -1082,7 +1082,7 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint prim0 = rq0.CommittedPrimitiveIndex();
     float2 bary0 = rq0.CommittedTriangleBarycentrics();
     float3 hit0 = rayOrigin + rayDir * rq0.CommittedRayT();
-    GpuAaaaMaterial mat0 = gMaterials[gInstances[inst0].materialIndex];
+    GpuMaterial mat0 = gMaterials[gInstances[inst0].materialIndex];
     float3 n0 = interpolateWorldNormal(inst0, prim0, bary0);
     if (dot(n0, -rayDir) < 0.0)
     {
@@ -1120,7 +1120,7 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (rqIn.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
             uint exInst = rqIn.CommittedInstanceID();
-            GpuAaaaMaterial exMat = gMaterials[gInstances[exInst].materialIndex];
+            GpuMaterial exMat = gMaterials[gInstances[exInst].materialIndex];
             if (!isDielectricGlass(exMat) && ior >= 1.38)
             {
                 // Single-sheet architectural window panes transmit un-focused light without discrete photon dots.
@@ -1173,7 +1173,7 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     uint rInst = rqRecv.CommittedInstanceID();
-    GpuAaaaMaterial rMat = gMaterials[gInstances[rInst].materialIndex];
+    GpuMaterial rMat = gMaterials[gInstances[rInst].materialIndex];
     if (isDielectricGlass(rMat))
     {
         return;
@@ -1262,7 +1262,7 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
                         tilePx
                     ))
                 {
-                    GpuAaaaMaterial candMat = gMaterials[gInstances[candInst].materialIndex];
+                    GpuMaterial candMat = gMaterials[gInstances[candInst].materialIndex];
                     if (isFoliageMaterial(candMat))
                     {
                         foliageTrans *= float3(0.14, 0.18, 0.09);
@@ -1305,7 +1305,7 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
                     tilePx
                 ))
             {
-                GpuAaaaMaterial candMat = gMaterials[gInstances[candInst].materialIndex];
+                GpuMaterial candMat = gMaterials[gInstances[candInst].materialIndex];
                 if (isFoliageMaterial(candMat))
                 {
                     foliageTrans *= float3(0.14, 0.18, 0.09);
@@ -1329,7 +1329,7 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
 
     uint hitInst = rq.CommittedInstanceID();
     GpuRtInstanceMeta cMeta = gInstances[hitInst];
-    GpuAaaaMaterial cMat = gMaterials[cMeta.materialIndex];
+    GpuMaterial cMat = gMaterials[cMeta.materialIndex];
     if (!isDielectricGlass(cMat))
     {
         return float3(0.0, 0.0, 0.0);
@@ -1348,7 +1348,7 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
     return glassTint * (causticGain * foliageTrans);
 }
 
-float3 evaluateLightAttenuation(GpuAaaaPunctualLight light, float3 worldPos, out float3 outLDir, out float outDist)
+float3 evaluateLightAttenuation(GpuPunctualLight light, float3 worldPos, out float3 outLDir, out float outDist)
 {
     float3 toLight = light.posRange.xyz - worldPos;
     float distSq = max(1e-4, dot(toLight, toLight));
@@ -1391,7 +1391,7 @@ float3 shadeSecondaryHit(
 )
 {
     GpuRtInstanceMeta meta = gInstances[instIdx];
-    GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
+    GpuMaterial mat = gMaterials[meta.materialIndex];
     uint4 tri = gTriangles[meta.firstTriangle + primIdx];
     float b0 = 1.0 - bary.x - bary.y;
     GpuRtPackedVertex v0 = gVertices[tri.x];
@@ -1460,7 +1460,7 @@ float3 shadeSecondaryHit(
     uint secLights = min(lightCount, 3u);
     for (uint li = 0u; li < secLights; ++li)
     {
-        GpuAaaaPunctualLight lt = gLights[li];
+        GpuPunctualLight lt = gLights[li];
         float3 lDir;
         float lDist;
         float3 liRad = evaluateLightAttenuation(lt, hitPos, lDir, lDist);
@@ -1514,7 +1514,7 @@ float3 shadeSecondaryOrGlassHit(
 )
 {
     GpuRtInstanceMeta meta = gInstances[instIdx];
-    GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
+    GpuMaterial mat = gMaterials[meta.materialIndex];
     if (!isDielectricGlass(mat))
     {
         return shadeSecondaryHit(
@@ -1575,7 +1575,7 @@ float3 shadeSecondaryOrGlassHit(
     {
         float tIn = rqIn.CommittedRayT();
         uint exInst = rqIn.CommittedInstanceID();
-        GpuAaaaMaterial exMat = gMaterials[gInstances[exInst].materialIndex];
+        GpuMaterial exMat = gMaterials[gInstances[exInst].materialIndex];
         if (isDielectricGlass(exMat))
         {
             closedGlass = true;
@@ -1619,7 +1619,7 @@ float3 shadeSecondaryOrGlassHit(
             break;
         }
         uint tInst = rqT.CommittedInstanceID();
-        GpuAaaaMaterial tMat = gMaterials[gInstances[tInst].materialIndex];
+        GpuMaterial tMat = gMaterials[gInstances[tInst].materialIndex];
         float3 tPos = curOrig + curDir * rqT.CommittedRayT();
         if (gp == 0 && isDielectricGlass(tMat))
         {
@@ -1875,7 +1875,7 @@ float3 evalWeatherParticles(
     uint rainLights = min(lightCount, 4u);
     for (uint li = 0u; li < rainLights; ++li)
     {
-        GpuAaaaPunctualLight lt = gLights[li];
+        GpuPunctualLight lt = gLights[li];
         float3 toLt = lt.posRange.xyz - dropWorldPos;
         float range = max(0.1, lt.posRange.w);
         if (dot(toLt, toLt) < range * range)
@@ -1905,7 +1905,7 @@ void csBuildClusteredLightGrid(uint3 tid : SV_DispatchThreadID)
         return;
     }
 
-    GpuAaaaFrameUniforms u = gUniforms[0];
+    GpuFrameUniforms u = gUniforms[0];
     uint width = max(u.countsAndFlags.x, 1u);
     uint height = max(u.countsAndFlags.y, 1u);
     uint lightCount = u.countsAndFlags.z & 0x03FFu;
@@ -1946,7 +1946,7 @@ void csBuildClusteredLightGrid(uint3 tid : SV_DispatchThreadID)
     uint count = 0u;
     for (uint li = 0u; li < lightCount; ++li)
     {
-        GpuAaaaPunctualLight lt = gLights[li];
+        GpuPunctualLight lt = gLights[li];
         float3 rel = lt.posRange.xyz - camEye;
         float lvx = dot(rel, camRight);
         float lvy = dot(rel, camUp);
@@ -1979,7 +1979,7 @@ groupshared uint gsTileBranchFlags;
 // ============================================================================
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void csAaaaPrimaryReStirGiVolumetrics(
+void csPrimaryReStirGiVolumetrics(
     uint3 dispatchThreadId : SV_DispatchThreadID,
     uint groupIndex : SV_GroupIndex
 )
@@ -1990,7 +1990,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
     }
     GroupMemoryBarrierWithGroupSync();
 
-    GpuAaaaFrameUniforms u = gUniforms[0];
+    GpuFrameUniforms u = gUniforms[0];
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
     uint px = dispatchThreadId.x;
@@ -2072,7 +2072,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
         if (hitPrimaryTri)
         {
             uint cInst = rqPrimary.CommittedInstanceID();
-            GpuAaaaMaterial cMat = gMaterials[gInstances[cInst].materialIndex];
+            GpuMaterial cMat = gMaterials[gInstances[cInst].materialIndex];
             uint dummyBits = 0u;
             InterlockedOr(gsTileBranchFlags, isDielectricGlass(cMat) ? 3u : 5u, dummyBits);
         }
@@ -2130,7 +2130,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
             dot(meta.normalRow1.xyz, objFaceN),
             dot(meta.normalRow2.xyz, objFaceN)
         );
-        GpuAaaaMaterial mat = gMaterials[meta.materialIndex];
+        GpuMaterial mat = gMaterials[meta.materialIndex];
         bool isFoliage = isFoliageMaterial(mat);
         float3 nGeom = interpolateWorldNormal(instIdx, primIdx, bary);
         nFace = (dot(nFace, nFace) > 1e-12) ? normalize(nFace) : nGeom;
@@ -2421,7 +2421,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                 float tInside = rqInside.CommittedRayT();
                 float3 exitPos = insideRay.Origin + refrDir1 * tInside;
                 uint exitInst = rqInside.CommittedInstanceID();
-                GpuAaaaMaterial exitMat = gMaterials[gInstances[exitInst].materialIndex];
+                GpuMaterial exitMat = gMaterials[gInstances[exitInst].materialIndex];
                 if (isDielectricGlass(exitMat))
                 {
                     hitClosedGlassExit = true;
@@ -2583,7 +2583,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                     for (uint ci = 0u; ci < clusterCount; ++ci)
                     {
                         uint li = gClusteredLightGrid[clusterBase + 1u + ci];
-                        GpuAaaaPunctualLight lt = gLights[li];
+                        GpuPunctualLight lt = gLights[li];
                         float3 toLt = lt.posRange.xyz - hitPos;
                         float range = max(0.05, lt.posRange.w);
                         if (dot(toLt, toLt) >= range * range)
@@ -2637,7 +2637,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                     // (zero stochastic RIS light-selection fireflies or per-pixel shadow speckle!).
                     for (uint li = 0u; li < lightCount; ++li)
                     {
-                        GpuAaaaPunctualLight lt = gLights[li];
+                        GpuPunctualLight lt = gLights[li];
                         float3 toLt = lt.posRange.xyz - hitPos;
                         float range = max(0.05, lt.posRange.w);
                         if (dot(toLt, toLt) >= range * range)
@@ -2697,7 +2697,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                     for (uint ci = 0u; ci < candCount; ++ci)
                     {
                         uint li = uint(min(float(lightCount - 1u), floor(rand01(rngSeed) * float(lightCount))));
-                        GpuAaaaPunctualLight lt = gLights[li];
+                        GpuPunctualLight lt = gLights[li];
                         float3 lDir;
                         float lDist;
                         float3 liRad = evaluateLightAttenuation(lt, hitPos, lDir, lDist);
@@ -2718,7 +2718,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
 
                     if (chosenPdf > 1e-5)
                     {
-                        GpuAaaaPunctualLight winLt = gLights[chosenIdx];
+                        GpuPunctualLight winLt = gLights[chosenIdx];
                         float3 toWin = winLt.posRange.xyz - hitPos;
                         float winDist = length(toWin);
                         float3 visTr = float3(1.0, 1.0, 1.0);
@@ -2763,7 +2763,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                 uint bPrim = rqGi.CommittedPrimitiveIndex();
                 float2 bBary = rqGi.CommittedTriangleBarycentrics();
                 GpuRtInstanceMeta bMeta = gInstances[bInst];
-                GpuAaaaMaterial bMat = gMaterials[bMeta.materialIndex];
+                GpuMaterial bMat = gMaterials[bMeta.materialIndex];
                 bool bIsFoliage = isFoliageMaterial(bMat);
                 giAo = bIsFoliage
                     ? clamp(0.74 + 0.26 * smoothstep(0.0, 1.8, giHitT), 0.74, 1.0)
@@ -2815,7 +2815,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                     {
                         for (uint bli = 0u; bli < lightCount; ++bli)
                         {
-                            GpuAaaaPunctualLight blt = gLights[bli];
+                            GpuPunctualLight blt = gLights[bli];
                             float3 bToLt = blt.posRange.xyz - bouncePos;
                             float bRange = max(0.05, blt.posRange.w);
                             if (dot(bToLt, bToLt) >= bRange * bRange)
@@ -2869,7 +2869,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                         for (uint bci = 0u; bci < GI_RIS_CANDIDATES; ++bci)
                         {
                             uint bli = (bOffset + bci * bStride) % lightCount;
-                            GpuAaaaPunctualLight blt = gLights[bli];
+                            GpuPunctualLight blt = gLights[bli];
                             float3 bToLt = blt.posRange.xyz - bouncePos;
                             float bRange = max(0.05, blt.posRange.w);
                             if (dot(bToLt, bToLt) < bRange * bRange)
@@ -2895,7 +2895,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
 
                         if (bChosenPdf > 1e-5)
                         {
-                            GpuAaaaPunctualLight winBlt = gLights[bChosenIdx];
+                            GpuPunctualLight winBlt = gLights[bChosenIdx];
                             float bVis = 1.0;
                             float bClear = max(0.03, winBlt.outerRadiusShadowVol.y);
                             if (winBlt.outerRadiusShadowVol.z > 0.5 && bChosenDist > bClear + 0.06)
@@ -3032,7 +3032,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                         uint rPrim = rqRefl.CommittedPrimitiveIndex();
                         float2 rBary = rqRefl.CommittedTriangleBarycentrics();
                         float3 rPos = rayOriginBias + reflDir * specHitDist;
-                        GpuAaaaMaterial rMat = gMaterials[gInstances[rInst].materialIndex];
+                        GpuMaterial rMat = gMaterials[gInstances[rInst].materialIndex];
 
                         if (rMat.emissiveMetallic.w > 0.82 && rMat.roughUvCutoffCoat.x < 0.14)
                         {
@@ -3070,7 +3070,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                                 uint nextPrim = rqM.CommittedPrimitiveIndex();
                                 float2 nextBary = rqM.CommittedTriangleBarycentrics();
                                 float3 nextPos = mRay.Origin + nextDir * rqM.CommittedRayT();
-                                GpuAaaaMaterial nextMat = gMaterials[gInstances[nextInst].materialIndex];
+                                GpuMaterial nextMat = gMaterials[gInstances[nextInst].materialIndex];
                                 if (mb < 2 && nextMat.emissiveMetallic.w > 0.82 && nextMat.roughUvCutoffCoat.x < 0.14)
                                 {
                                     mirrorAccum += mirrorThroughput * nextMat.emissiveMetallic.xyz;
@@ -3197,7 +3197,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                 uint volLights = min(lightCount, 3u);
                 for (uint vli = 0u; vli < volLights; ++vli)
                 {
-                    GpuAaaaPunctualLight vlt = gLights[vli];
+                    GpuPunctualLight vlt = gLights[vli];
                     if (vlt.outerRadiusShadowVol.w > 0.01)
                     {
                         float3 vlDir;
@@ -3286,7 +3286,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                 float pb0 = 1.0 - pBary.x - pBary.y;
 
                 GpuRtInstanceMeta pMeta = gInstances[pInst];
-                GpuAaaaMaterial pMat = gMaterials[pMeta.materialIndex];
+                GpuMaterial pMat = gMaterials[pMeta.materialIndex];
                 uint pMode = uint(round(max(0.0, pMat.splatParams.w)));
                 if (pMode == 0u)
                 {
@@ -3383,7 +3383,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                                 uint dLightCap = min(lightCount, 12u);
                                 for (uint dli = 0u; dli < dLightCap; ++dli)
                                 {
-                                    GpuAaaaPunctualLight dlt = gLights[dli];
+                                    GpuPunctualLight dlt = gLights[dli];
                                     float3 dTo = dlt.posRange.xyz - pWorld;
                                     float dRange = max(0.05, dlt.posRange.w);
                                     if (dot(dTo, dTo) < dRange * dRange)
@@ -3425,7 +3425,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
                         uint smokeLightCap = min(lightCount, 12u);
                         for (uint sli = 0u; sli < smokeLightCap; ++sli)
                         {
-                            GpuAaaaPunctualLight slt = gLights[sli];
+                            GpuPunctualLight slt = gLights[sli];
                             float3 sTo = slt.posRange.xyz - pWorld;
                             float sRange = max(0.05, slt.posRange.w);
                             if (dot(sTo, sTo) < sRange * sRange)
@@ -3527,7 +3527,7 @@ void csAaaaPrimaryReStirGiVolumetrics(
     }
 
     gReservoirOut[idx] = nextReservoir;
-    GpuAaaaGbufferSample outSample;
+    GpuGbufferSample outSample;
     outSample.radianceAndDepth = float4(min(storedRadiance, float3(64.0, 64.0, 64.0)), hitDist);
     outSample.normalAndRoughness = float4(outNormal, outRough);
     outSample.worldPosAndHit = float4(reprojectionWorldPos, packedHitDemod);
@@ -3539,10 +3539,10 @@ void csAaaaPrimaryReStirGiVolumetrics(
 // ============================================================================
 
 [[vk::binding(0, 0)]]
-StructuredBuffer<GpuAaaaFrameUniforms> gPostUniforms;
+StructuredBuffer<GpuFrameUniforms> gPostUniforms;
 
 [[vk::binding(1, 0)]]
-StructuredBuffer<GpuAaaaGbufferSample> gGbufferIn;
+StructuredBuffer<GpuGbufferSample> gGbufferIn;
 
 [[vk::binding(2, 0)]]
 StructuredBuffer<float4> gHistoryIn;
@@ -3577,12 +3577,12 @@ void csBuildLuminanceHistogram(
     sLocalHist[groupIndex] = 0u;
     GroupMemoryBarrierWithGroupSync();
 
-    GpuAaaaFrameUniforms u = gPostUniforms[0];
+    GpuFrameUniforms u = gPostUniforms[0];
     uint sx = dispatchThreadId.x * 2u;
     uint sy = dispatchThreadId.y * 2u;
     if (sx < u.countsAndFlags.x && sy < u.countsAndFlags.y)
     {
-        GpuAaaaGbufferSample gs = gGbufferIn[sy * u.countsAndFlags.x + sx];
+        GpuGbufferSample gs = gGbufferIn[sy * u.countsAndFlags.x + sx];
         float3 rad = gs.radianceAndDepth.xyz * unpackGbufferDemodFactor(gs.worldPosAndHit.w);
         float luma = dot(rad, float3(0.2126, 0.7152, 0.0722));
         uint bin = 0u;
@@ -3619,7 +3619,7 @@ void csResolveLuminanceHistogram(uint groupIndex : SV_GroupIndex)
 
     if (groupIndex == 0u)
     {
-        GpuAaaaFrameUniforms u = gPostUniforms[0];
+        GpuFrameUniforms u = gPostUniforms[0];
         uint frameIdx = (u.countsAndFlags.z >> 16u) & 0xFFFFu;
         uint flags = u.countsAndFlags.w & 0xFFFFu;
 
@@ -3773,14 +3773,14 @@ groupshared float4 sTempRadStd[256];
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void csAaaaSvgfAtrousWavelet(
+void csSvgfAtrousWavelet(
     uint3 groupId : SV_GroupID,
     uint3 groupThreadId : SV_GroupThreadID,
     uint3 dispatchThreadId : SV_DispatchThreadID,
     uint groupIndex : SV_GroupIndex
 )
 {
-    GpuAaaaFrameUniforms u = gPostUniforms[0];
+    GpuFrameUniforms u = gPostUniforms[0];
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
     uint flags = u.countsAndFlags.w & 0xFFFFu;
@@ -3794,7 +3794,7 @@ void csAaaaSvgfAtrousWavelet(
         int ly = int(loadIdx >> 4u);
         int gx = clamp(baseX + lx, 0, int(width) - 1);
         int gy = clamp(baseY + ly, 0, int(height) - 1);
-        GpuAaaaGbufferSample s = gGbufferIn[uint(gy) * width + uint(gx)];
+        GpuGbufferSample s = gGbufferIn[uint(gy) * width + uint(gx)];
         sAtrousRadDepth[loadIdx] = s.radianceAndDepth;
         sAtrousNormRough[loadIdx] = s.normalAndRoughness;
         sAtrousWorldHit[loadIdx] = s.worldPosAndHit;
@@ -3944,21 +3944,21 @@ groupshared float3 sTileDemod[144];
 
 float3 fetchModulatedPostRad(uint pIdx, bool atrousActive)
 {
-    GpuAaaaGbufferSample gs = gGbufferIn[pIdx];
+    GpuGbufferSample gs = gGbufferIn[pIdx];
     float3 irr = atrousActive ? gAtrousBuffer[pIdx].xyz : gs.radianceAndDepth.xyz;
     return irr * unpackGbufferDemodFactor(gs.worldPosAndHit.w);
 }
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void csAaaaSvgfTemporalAndCinematicPost(
+void csSvgfTemporalAndCinematicPost(
     uint3 groupId : SV_GroupID,
     uint3 groupThreadId : SV_GroupThreadID,
     uint3 dispatchThreadId : SV_DispatchThreadID,
     uint groupIndex : SV_GroupIndex
 )
 {
-    GpuAaaaFrameUniforms u = gPostUniforms[0];
+    GpuFrameUniforms u = gPostUniforms[0];
     uint width = u.countsAndFlags.x;
     uint height = u.countsAndFlags.y;
     bool atrousActive = (u.countsAndFlags.w & 0x80000000u) != 0u;
@@ -3973,7 +3973,7 @@ void csAaaaSvgfTemporalAndCinematicPost(
         int gx = clamp(baseX + lx, 0, int(width) - 1);
         int gy = clamp(baseY + ly, 0, int(height) - 1);
         uint gIdx = uint(gy) * width + uint(gx);
-        GpuAaaaGbufferSample s = gGbufferIn[gIdx];
+        GpuGbufferSample s = gGbufferIn[gIdx];
         float3 srcRad = atrousActive ? gAtrousBuffer[gIdx].xyz : s.radianceAndDepth.xyz;
         sTileRadDepth[loadIdx] = float4(srcRad, s.radianceAndDepth.w);
         sTileNormRough[loadIdx] = s.normalAndRoughness;
@@ -3998,7 +3998,7 @@ void csAaaaSvgfTemporalAndCinematicPost(
     float4 centerRD = sTileRadDepth[cLds];
     float4 centerNR = sTileNormRough[cLds];
     float3 centerDemod = sTileDemod[cLds];
-    GpuAaaaGbufferSample centerFull = gGbufferIn[idx];
+    GpuGbufferSample centerFull = gGbufferIn[idx];
     bool centerHit = isGbufferHit(centerFull.worldPosAndHit.w);
 
     float3 centerRad = centerRD.xyz;

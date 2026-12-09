@@ -214,7 +214,7 @@ export function Footer({ onNavigate }: FooterProps) {
             licensed under MIT OR Apache-2.0.
           </p>
           <p className="font-mono tabular-nums">
-            BUD-001: 1,884.5 KiB · Empty Frame: 3.92 µs · Modern GPU: 0.869 ms · AAAA RT+GI: 6.692 ms
+            BUD-001: 1,884.5 KiB · Empty Frame: 3.92 µs · Modern GPU: 0.869 ms · renderer RT+GI: 6.692 ms
           </p>
         </div>
       </div>

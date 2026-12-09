@@ -39,7 +39,7 @@ cargo run --release -p monorok-cli -- migrate-bevy path/to/bevy_game/src path/to
 
 ## 3. Bevy Solari → `monorok-render` + Dual Vulkan 1.3 & DX12U RT (`REN-H02`..`REN-H06`)
 
-| Bevy Solari | Monorok (`VulkanAaaaPipeline` & `Dx12AaaaPipeline`) |
+| Bevy Solari | Monorok (`VulkanRenderer` & `Dx12Renderer`) |
 | :--- | :--- |
 | `SolariPlugin` + `RaytracingMesh3d` | `Engine::run_windowed` / `run_app_windowed` (`0` steady-state per-frame CPU or GPU allocations) |
 | ReSTIR DI + ReSTIR GI | Clustered `ReSTIR DI` + Spatiotemporal `ReSTIR GI` + 5-cascade `65,536`-cell `SHARC` GI + Caustic Photons |
