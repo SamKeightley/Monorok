@@ -113,33 +113,7 @@ pub use monorok_audio::{
 };
 pub use monorok_core as core;
 pub use monorok_core::{
-    evaluate_tof_gated_radiance, paschen_breakdown_volts, q16_mul_exact32, AerocaptureStepReport,
-    ArtStyleMode, BernoulliCavitationWake, BlastEvaluationReport, CapacitorBank,
-    CausalLightconeRelativity, CausalWaveBus, CausalWaveKind, CavitationEvaluation,
-    CavitationFluidProps, ChemosensoryParamsQ16, ChemosensoryPlumeField, ChokedBlowdownHullBreach,
-    ChronoSurfaceHistory, ConfocalNlosScanner, CoronaSignifier, CoupledSubstanceState,
-    DcSourceBranch, DetonationBlastWaveField, DiegeticSpectrumField, DilatantFootstepState,
-    DisplayTonemap, ElectrodeMetal, ElectrodynamicTetherGravityGrad, ElectrostaticNode,
-    EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, ExposedTerminalPair, FeistelStarField,
-    FriedlanderSample, GalvanicCorrosionCell, GalvanicStepReport, GpuChemosensoryCellQ16,
-    GpuEntropySharcCell, GpuFrameTimings, GpuIsomorphicQ16Cell, GranularJammingVault,
-    HohmannTransferPlan, HullBlowdownReport, HypervelocityImpactOutcome, InteriorPseudoforceReport,
-    IsomorphicComputeField, IsomorphicFieldParamsQ16, KirchhoffGridSolver, KirchhoffStepReport,
-    LorentzEddyBrakeField, LorentzInteractionReport, MagneticConductorProps,
-    MagnetosphericRadiationBelt, MarshallPalmerRainSpectrum, MirageRefractiveGradient,
-    NestedInertialFrameBridge, OracleStarSystemState, OrbitalBody64, PaschenArcEvent, PhaseCell,
-    PhaseChangeContinuum, PhaseSignifiers, PhaseState, PhotoelasticEvaluation,
-    PhotoelasticStressOptics, PhotonSailEvaluation, PhotonSailRadiationPressure, PhysicalSubstance,
-    PiezoCrystalProfile, PiezoHarvestPulse, PiezoMechanoElectricCoupler, QuenchInteractionResult,
-    RadiationExposureReport, RadiationShieldLayer, RadiatorThermalReport, RainSpectrumEvaluation,
-    RainSurfaceAcousticProfile, RcsAllocationSolution, RcsControlAllocationMatrix,
-    RcsThrusterNozzle, RefractedRayResult, ResistiveBranch, RespiratoryExposure,
-    RetardedObservation, SpectrumPartitionSlab, StefanBoltzmannRadiatorLoop, StellarClass,
-    StressOpticProfile, SubstancePhaseProfile, SuttonGravesAerocaptureSheath,
-    SymplecticOrbitalPropagator, TetherTidalReport, ThermalMagneticBreaker, TmrVoteOutcome,
-    TofPulseGateConfig, TriboAffinity, TriboelectricChargeField, UltrasonicResonanceState,
-    WaveArrivalEvent, WaveMedium, WaveReceiverSample, WeatherMode, WhippleHypervelocitySpall,
-    WorldlineEvent, GRAVITATIONAL_CONSTANT_SI,
+    ArtStyleMode, DisplayTonemap, GpuFrameTimings, PhysicalSubstance, WeatherMode,
 };
 pub use monorok_ecs as ecs;
 pub use monorok_ecs::{
@@ -185,6 +159,37 @@ pub use monorok_scene::{
     SubstrateThermalBacking, SurfaceInteractionStamp, SynopticFrontTarget,
     SynopticWeatherFrontContinuum, TuringMorphogenesisShader, TuringPatternPreset,
     WeatherContinuumReport, WetSurfaceAppearance,
+};
+pub use monorok_sim as sim;
+pub use monorok_sim::{
+    evaluate_tof_gated_radiance, paschen_breakdown_volts, q16_mul_exact32, AerocaptureStepReport,
+    BernoulliCavitationWake, BlastEvaluationReport, CapacitorBank, CausalLightconeRelativity,
+    CausalWaveBus, CausalWaveKind, CavitationEvaluation, CavitationFluidProps,
+    ChemosensoryParamsQ16, ChemosensoryPlumeField, ChokedBlowdownHullBreach, ChronoSurfaceHistory,
+    ConfocalNlosScanner, CoronaSignifier, CoupledSubstanceState, DcSourceBranch,
+    DetonationBlastWaveField, DiegeticSpectrumField, DilatantFootstepState, ElectrodeMetal,
+    ElectrodynamicTetherGravityGrad, ElectrostaticNode, EmLinkEvaluation, EmSpectrumBand,
+    EntropySharcGrid, ExposedTerminalPair, FeistelStarField, FriedlanderSample,
+    GalvanicCorrosionCell, GalvanicStepReport, GpuChemosensoryCellQ16, GpuEntropySharcCell,
+    GpuIsomorphicQ16Cell, GranularJammingVault, HohmannTransferPlan, HullBlowdownReport,
+    HypervelocityImpactOutcome, InteriorPseudoforceReport, IsomorphicComputeField,
+    IsomorphicFieldParamsQ16, KirchhoffGridSolver, KirchhoffStepReport, LorentzEddyBrakeField,
+    LorentzInteractionReport, MagneticConductorProps, MagnetosphericRadiationBelt,
+    MarshallPalmerRainSpectrum, MirageRefractiveGradient, NestedInertialFrameBridge,
+    OracleStarSystemState, OrbitalBody64, PaschenArcEvent, PhaseCell, PhaseChangeContinuum,
+    PhaseSignifiers, PhaseState, PhotoelasticEvaluation, PhotoelasticStressOptics,
+    PhotonSailEvaluation, PhotonSailRadiationPressure, PiezoCrystalProfile, PiezoHarvestPulse,
+    PiezoMechanoElectricCoupler, QuenchInteractionResult, RadiationExposureReport,
+    RadiationShieldLayer, RadiatorThermalReport, RainSpectrumEvaluation,
+    RainSurfaceAcousticProfile, RcsAllocationSolution, RcsControlAllocationMatrix,
+    RcsThrusterNozzle, RefractedRayResult, ResistiveBranch, RespiratoryExposure,
+    RetardedObservation, SpectrumPartitionSlab, StefanBoltzmannRadiatorLoop, StellarClass,
+    StressOpticProfile, SubstanceElectricalConductivity, SubstanceEntropyCoupling,
+    SubstanceImpactSparks, SubstancePhaseProfile, SuttonGravesAerocaptureSheath,
+    SymplecticOrbitalPropagator, TetherTidalReport, ThermalMagneticBreaker, TmrVoteOutcome,
+    TofPulseGateConfig, TriboAffinity, TriboelectricChargeField, UltrasonicResonanceState,
+    WaveArrivalEvent, WaveMedium, WaveReceiverSample, WhippleHypervelocitySpall, WorldlineEvent,
+    GRAVITATIONAL_CONSTANT_SI,
 };
 #[cfg(feature = "physics")]
 pub use multiverse::{
@@ -337,10 +342,7 @@ pub mod prelude {
     };
     #[cfg(feature = "codecs")]
     pub use monorok_codecs::{encode_mrkvid, MrkVideoHeader, ProceduralImage, VideoStreamDecoder};
-    pub use monorok_core::{
-        evaluate_wave_probe_cpu, FixedClock, GpuDecalCmd, GpuFogVolume, GpuWaveProbeQuery,
-        GpuWaveProbeResult, Handle, PhysicalSubstance, StableId,
-    };
+    pub use monorok_core::{FixedClock, Handle, PhysicalSubstance, StableId};
     pub use monorok_ecs::{
         ArchetypeFilter, ArchetypeMask, Children, Entity, Event, Events, HierarchyPropagateSystem,
         LocalTransform, Parent, PerceptualAttentionSignal, PerceptualLodConfig,
@@ -360,7 +362,8 @@ pub mod prelude {
         PhysicsSyncBridge, PhysicsWorld, RigidBodyDesc, RopeChain, Sensor, SoftBodyObstacle,
         SpatialQueryFilter, VoronoiFractureShard,
     };
-    pub use monorok_scene::{Prefab, Scene, SceneId, SceneManager};
+    pub use monorok_scene::{GpuDecalCmd, GpuFogVolume, Prefab, Scene, SceneId, SceneManager};
+    pub use monorok_sim::{evaluate_wave_probe_cpu, GpuWaveProbeQuery, GpuWaveProbeResult};
     #[cfg(feature = "ui")]
     pub use monorok_ui::{
         eval_math_expr, AreaSplitLayout, CommandPaletteEntry, DragResponse, ImmediateUi, PieSlice,

@@ -2,7 +2,7 @@
 //!
 //! Replaces fake `"is_powered: bool"` triggers with a real sparse Nodal Conductance (`G * v = i`)
 //! electrical network coupled two-way to [`PhysicalSubstance`] and [`EntropySharcGrid`]:
-//! - **Material-Derived Electrical Conductivity (`sigma_e`):** [`PhysicalSubstance::electrical_conductivity_s_m`]
+//! - **Material-Derived Electrical Conductivity (`sigma_e`):** [`SubstanceElectricalConductivity::electrical_conductivity_s_m`]
 //!   derives SI conductivity from optical extinction `k` (Drude/Wiedemann-Franz). Dropping a
 //!   [`PhysicalSubstance::SEASONED_OAK`] plank across `240 V` busbars does nothing (`R > 10^11 Ohm`),
 //!   whereas dropping a [`PhysicalSubstance::STRUCTURAL_STEEL`] crowbar bridges the rails (`R ~ 0.15 Ohm`)!
@@ -16,9 +16,15 @@
 
 use monorok_math::Vec3;
 
-use crate::{EntropySharcGrid, GpuVfxEmitterCmd, PhysicalSubstance, AMBIENT_KELVIN};
+use monorok_core::PhysicalSubstance;
+use monorok_rhi::GpuVfxEmitterCmd;
 
-impl PhysicalSubstance {
+use crate::{EntropySharcGrid, AMBIENT_KELVIN};
+
+/// SI electrical conductivity derived from a [`PhysicalSubstance`] (`PHY-015`).
+///
+/// `PhysicalSubstance` lives in `monorok-core`, so this is a trait rather than an inherent impl.
+pub trait SubstanceElectricalConductivity {
     /// Derives SI electrical conductivity `sigma_e` (`Siemens / metre`) from optical extinction `k`
     /// and material class (`PHY-015`):
     /// - Conductors (`mean_k > 0.8`, e.g. `STRUCTURAL_STEEL`): `~6.2e6 S/m`
@@ -26,7 +32,11 @@ impl PhysicalSubstance {
     /// - Damp snow / ice: `1.0e-3 S/m`
     /// - Dry dielectrics (`SEASONED_OAK`, `TEMPERED_GLASS`, `REINFORCED_CONCRETE`): `1.0e-12 S/m`
     #[must_use]
-    pub fn electrical_conductivity_s_m(&self) -> f32 {
+    fn electrical_conductivity_s_m(&self) -> f32;
+}
+
+impl SubstanceElectricalConductivity for PhysicalSubstance {
+    fn electrical_conductivity_s_m(&self) -> f32 {
         let mean_k = (self.extinction_k[0] + self.extinction_k[1] + self.extinction_k[2]) / 3.0;
         if mean_k > 0.8 {
             // Drude-scaled metallic conductivity (`~6.2 MS/m` for carbon steel, higher for pure Cu/Ag):

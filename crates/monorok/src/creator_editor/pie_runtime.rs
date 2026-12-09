@@ -5,7 +5,7 @@
 //! - **`LMB` Live `ExternalBallisticsSolver6Dof` (`#66`) + `SupersonicCrackBoomWavefront` (`#67`)** Tracer Rifle,
 //! - **`G` / `Q` Live `DetonationBlastWaveField` (`#69`)** Friedlander Positive-Crush & Negative-Suction Charge!
 
-use monorok_core::{Color, DetonationBlastWaveField, Quat, Vec3};
+use monorok_core::{Color, Quat, Vec3};
 use monorok_ecs::Entity;
 use monorok_input::{KeyCode, MouseButton};
 use monorok_physics::{
@@ -14,6 +14,7 @@ use monorok_physics::{
     SupersonicCrackBoomWavefront,
 };
 use monorok_scene::SurfaceInteractionStamp;
+use monorok_sim::DetonationBlastWaveField;
 
 use super::gizmo_modal::EditorOrbitCamera;
 use super::model::{
