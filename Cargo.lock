@@ -69,7 +69,6 @@ dependencies = [
 name = "monorok-ai"
 version = "0.20.0"
 dependencies = [
- "monorok-audio",
  "monorok-core",
  "monorok-ecs",
  "monorok-physics",
