@@ -529,8 +529,8 @@ impl Vulkan13Device {
         wave_spirv: &[u8],
         meshes: &[GpuRtMeshAsset],
         instances: &[GpuRtMeshInstance],
-        queries: &[monorok_core::GpuWaveProbeQuery],
-    ) -> Result<Vec<monorok_core::GpuWaveProbeResult>, RhiError> {
+        queries: &[monorok_sim::GpuWaveProbeQuery],
+    ) -> Result<Vec<monorok_sim::GpuWaveProbeResult>, RhiError> {
         let Some(hw) = &self.hardware else {
             return Err(RhiError::BackendInitFailed);
         };
@@ -2984,7 +2984,7 @@ mod tests {
                     let to_sun = monorok_core::Vec3::new(0.2, 0.9, 0.2);
                     let queries = [
                         // Probe 0: Inside the sealed stone vault (`sun occluded`, `sky occluded`, long `RT60`, radar wall at `4.0 m`!)
-                        monorok_core::GpuWaveProbeQuery::unified(
+                        monorok_sim::GpuWaveProbeQuery::unified(
                             monorok_core::Vec3::ZERO,
                             monorok_core::Vec3::new(0.0, 0.0, -1.0),
                             10.0,
@@ -2996,7 +2996,7 @@ mod tests {
                             40.0,
                         ),
                         // Probe 1: High above vault in open sunlit sky (`sun visible`, `sky open`, anechoic `RT60`!)
-                        monorok_core::GpuWaveProbeQuery::unified(
+                        monorok_sim::GpuWaveProbeQuery::unified(
                             monorok_core::Vec3::new(0.0, 20.0, 0.0),
                             monorok_core::Vec3::new(0.0, 0.0, -1.0),
                             10.0,

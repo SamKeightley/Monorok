@@ -14,7 +14,8 @@
 
 use std::collections::VecDeque;
 
-use monorok_core::{GpuEntropySharcCell, PhysicalSubstance, Vec3};
+use monorok_core::{PhysicalSubstance, Vec3};
+use monorok_sim::{GpuEntropySharcCell, SubstanceEntropyCoupling, AMBIENT_KELVIN};
 
 use crate::{BodyHandle, PhysicsWorld};
 
@@ -89,8 +90,8 @@ impl StructuralMember {
             .substance
             .evaluate_coupled_entropy_state(&self.entropy_cell, 0.0);
         let prof = self.substance.thermo_profile();
-        let t_hom = ((self.entropy_cell.temperature_k - monorok_core::AMBIENT_KELVIN)
-            / (prof.melting_or_pyrolysis_k - monorok_core::AMBIENT_KELVIN).max(40.0))
+        let t_hom = ((self.entropy_cell.temperature_k - AMBIENT_KELVIN)
+            / (prof.melting_or_pyrolysis_k - AMBIENT_KELVIN).max(40.0))
         .clamp(0.0, 0.985);
         // Eurocode 3 fire imperfection & proportional-limit reduction `chi_fi(T)`:
         let fire_imperfection = (1.0 - 0.55 * t_hom).clamp(0.25, 1.0);

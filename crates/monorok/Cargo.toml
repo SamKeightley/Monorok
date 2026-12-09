@@ -46,6 +46,7 @@ backend-metal = ["render", "dep:monorok-rhi-metal"]
 [dependencies]
 monorok-math = { workspace = true }
 monorok-core = { workspace = true }
+monorok-sim = { workspace = true }
 monorok-2d = { workspace = true }
 monorok-ecs = { workspace = true }
 monorok-scene = { workspace = true }
