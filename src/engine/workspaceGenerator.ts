@@ -69,6 +69,22 @@ pub struct FixedClock {
 }`,
   },
   {
+    name: 'monorok-sim',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 4200,
+    unsafeLines: 0,
+    deps: ['monorok-math', 'monorok-core', 'monorok-rhi'],
+    responsibility:
+      'Domain simulators split out of monorok-core: aerocapture, cavitation, hull blowdown, photon sails, radiators, and the other deterministic physical subsystems.',
+    invariantNote: '100% Safe Rust. Handles, jobs, and the profiler stay in monorok-core.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct PhotonSail {
+    pub sail_area_m2: f32,
+}`,
+  },
+  {
     name: 'monorok-2d',
     layer: 'safe_core',
     safetyPolicy: '#![forbid(unsafe_code)]',
@@ -464,6 +480,22 @@ pub struct StudioEditor {
     sampleCode: `#![forbid(unsafe_code)]
 
 // monorok-cli new | run | cook | package | verify-replay | verify-schemas | bench`,
+  },
+  {
+    name: 'monorok-city',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 1800,
+    unsafeLines: 0,
+    deps: ['monorok-core', 'monorok-ai', 'monorok-ecs'],
+    responsibility:
+      'Open-world city: lane graph, ambient/bubble/promoted population, kinematic traffic that becomes dynamic on impact, district heat, and quickhack devices.',
+    invariantNote: 'Ambient citizens are lane slots. Only the player bubble runs crowd avoidance.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct OpenCity {
+    pub heat: HeatDirector,
+}`,
   },
   {
     name: 'monorok-ai',

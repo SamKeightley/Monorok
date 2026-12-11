@@ -99,7 +99,7 @@ Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI m
 
 ```text
 Monorok/
-├── Cargo.toml                  # 28-crate workspace manifest, LTO profile & pedantic lints
+├── Cargo.toml                  # 30-crate workspace manifest, LTO profile & pedantic lints
 ├── SPEC.md                     # Numbered testable specification & measured budgets (v17.0)
 ├── DESIGN.md                   # Architecture rationale, principles & decision log (v17.0)
 ├── api/                        # engine.schema.toml + generated .d.luau, .cs & .wit bindings
@@ -113,6 +113,7 @@ Monorok/
 │   ├── monorok-cli/            # Scaffolder, cooker, studio, bench, replay & verification CLI
 │   ├── monorok-math/           # Vec/Quat/Mat4, SIMD4/SIMD8, Fix32, WorldPos64 & Camera2D/3D
 │   ├── monorok-core/           # Handles, JobPool, Profiler, PhysicalSubstance, EntropySHARC, Kirchhoff
+│   ├── monorok-sim/            # Domain simulators: aerocapture, sails, radiators, blowdown, cavitation
 │   ├── monorok-2d/             # Canvas2D, CameraCanvas2D, SpriteBatcher, TilemapLayer & MSDF
 │   ├── monorok-codecs/         # Clean-room PNG/JPEG/HDR/WAV/Ogg/GLB, BC1/BC6H/BC7 & ProceduralImage
 │   ├── monorok-ecs/            # Bitmask SparseSet ECS, Hierarchy, Resources/Events & EpistemicBeliefWorld
@@ -120,6 +121,7 @@ Monorok/
 │   ├── monorok-input/          # KeyCode/Mouse/XInput, ActionMap contexts, InputBuffer & CoyoteTimer
 │   ├── monorok-physics/        # 6-DOF PhysicsWorld, BVH, Vehicles, Ragdoll, MotorCortex & CollapseGraph
 │   ├── monorok-ai/             # NavMesh + SSFA, ORCA crowd, BT/Utility AI & PerceptualSalienceCortex
+│   ├── monorok-city/           # Lane graph, population bands, traffic, district heat & quickhacks
 │   ├── monorok-audio/          # Pinna HRTF, AcousticPortalGraph, Hadamard FDN, AeroAcoustic & LithicWave
 │   ├── monorok-assets/         # Zero-parse .mrk/.mrkpak containers, meshlets & streaming queues
 │   ├── monorok-shader/         # Slang SPIR-V/DXIL/MSL compiler, .mrkpso cache & MaterialGraph
@@ -143,7 +145,7 @@ Monorok/
 ## Quick Start & Verification Commands
 
 ```bash
-# Verify formatting, pedantic Clippy lints, rustdoc, and all 28-crate unit/doc tests
+# Verify formatting, pedantic Clippy lints, rustdoc, and all 30-crate unit/doc tests
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets

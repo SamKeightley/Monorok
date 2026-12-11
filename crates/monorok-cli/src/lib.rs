@@ -1637,7 +1637,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_enforces_28_crates_safety_boundaries_zero_external_deps_and_ts_sync() {
+    fn workspace_enforces_30_crates_safety_boundaries_zero_external_deps_and_ts_sync() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -1647,6 +1647,7 @@ mod tests {
         let safe_crates = [
             "crates/monorok-math",
             "crates/monorok-core",
+            "crates/monorok-sim",
             "crates/monorok-2d",
             "crates/monorok-codecs",
             "crates/monorok-ecs",
@@ -1654,6 +1655,7 @@ mod tests {
             "crates/monorok-input",
             "crates/monorok-physics",
             "crates/monorok-ai",
+            "crates/monorok-city",
             "crates/monorok-audio",
             "crates/monorok-assets",
             "crates/monorok-shader",
@@ -1676,7 +1678,7 @@ mod tests {
             "crates/monorok-rhi-metal",
             "crates/monorok-platform",
         ];
-        assert_eq!(safe_crates.len() + hal_crates.len(), 28);
+        assert_eq!(safe_crates.len() + hal_crates.len(), 30);
 
         for member in safe_crates.iter().chain(hal_crates.iter()) {
             assert!(
@@ -1717,7 +1719,7 @@ mod tests {
 
         let ts_repo_test =
             fs::read_to_string(repo_root.join("src/engine/rustRepo.test.ts")).unwrap();
-        assert!(ts_repo_test.contains("assert.equal(allMembers.length, 28);"));
+        assert!(ts_repo_test.contains("assert.equal(allMembers.length, 30);"));
         for member in safe_crates.iter().chain(hal_crates.iter()) {
             assert!(
                 ts_repo_test.contains(&format!("'{member}'")),

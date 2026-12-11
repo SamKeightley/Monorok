@@ -222,6 +222,14 @@ pub use monorok_ai as ai;
 pub use monorok_ai::{
     ObserverRetinaState, PerceptualSalienceCortex, SalienceEvaluation, VisualTargetSample,
 };
+#[cfg(feature = "city")]
+pub use monorok_city as city;
+#[cfg(feature = "city")]
+pub use monorok_city::{
+    Appearance, CityAudioFrame, CityInput, CityStepReport, DayPhase, DeviceKind, HackEffect,
+    HeatDirector, LaneGraph, OpenCity, PlayerVehicle, ResponseTier, SimBand, Stimulus,
+    StimulusKind,
+};
 #[cfg(feature = "animation")]
 pub use monorok_anim as anim;
 #[cfg(feature = "audio")]
@@ -337,6 +345,8 @@ pub mod prelude {
         AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState,
         ForesightTacticalPlanner, NavMesh, NavMeshBuildConfig,
     };
+    #[cfg(feature = "city")]
+    pub use monorok_city::{CityInput, OpenCity, Stimulus, StimulusKind};
     #[cfg(feature = "audio")]
     pub use monorok_audio::{
         extract_portals_from_wall_aabbs, synthesize_substance_impact_pcm, AcousticMaterial,

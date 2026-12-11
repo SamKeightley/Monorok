@@ -10,6 +10,7 @@ repository.workspace = true
 default = [
   "physics",
   "ai",
+  "city",
   "audio",
   "render",
   "shaders",
@@ -28,6 +29,7 @@ default = [
 dev-overlay = ["ui"]
 physics = ["dep:monorok-physics"]
 ai = ["physics", "dep:monorok-ai"]
+city = ["ai", "dep:monorok-city"]
 audio = ["dep:monorok-audio"]
 render = ["dep:monorok-rhi", "dep:monorok-render"]
 shaders = ["dep:monorok-shader", "monorok-render?/shaders"]
@@ -54,6 +56,7 @@ monorok-input = { workspace = true }
 monorok-platform = { workspace = true }
 monorok-physics = { workspace = true, optional = true }
 monorok-ai = { workspace = true, optional = true }
+monorok-city = { workspace = true, optional = true }
 monorok-audio = { workspace = true, optional = true }
 monorok-assets = { workspace = true, optional = true }
 monorok-codecs = { workspace = true, optional = true }

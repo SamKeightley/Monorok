@@ -37,6 +37,7 @@ dependencies = [
  "monorok-anim",
  "monorok-assets",
  "monorok-audio",
+ "monorok-city",
  "monorok-codecs",
  "monorok-core",
  "monorok-ecs",
@@ -97,6 +98,15 @@ version = "0.20.0"
 dependencies = [
  "monorok-core",
  "monorok-sim",
+]
+
+[[package]]
+name = "monorok-city"
+version = "0.20.0"
+dependencies = [
+ "monorok-ai",
+ "monorok-core",
+ "monorok-ecs",
 ]
 
 [[package]]
