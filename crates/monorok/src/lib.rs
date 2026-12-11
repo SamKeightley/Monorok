@@ -32,10 +32,10 @@ pub mod live_overlay;
 pub mod multiverse;
 pub mod plugins;
 pub mod scene_prover;
-pub mod temporal_hot_reload;
-pub mod transactional_tick;
 #[cfg(feature = "scripting")]
 mod script_host;
+pub mod temporal_hot_reload;
+pub mod transactional_tick;
 
 /// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
 pub mod runtime_store {
@@ -222,6 +222,12 @@ pub use monorok_ai as ai;
 pub use monorok_ai::{
     ObserverRetinaState, PerceptualSalienceCortex, SalienceEvaluation, VisualTargetSample,
 };
+#[cfg(feature = "animation")]
+pub use monorok_anim as anim;
+#[cfg(feature = "audio")]
+pub use monorok_audio as audio;
+#[cfg(feature = "audio")]
+pub use monorok_audio::{LithicWaveNetwork, SeismicArrival, SolidWaveNode};
 #[cfg(feature = "city")]
 pub use monorok_city as city;
 #[cfg(feature = "city")]
@@ -230,12 +236,6 @@ pub use monorok_city::{
     HeatDirector, LaneGraph, OpenCity, PlayerVehicle, ResponseTier, SimBand, Stimulus,
     StimulusKind,
 };
-#[cfg(feature = "animation")]
-pub use monorok_anim as anim;
-#[cfg(feature = "audio")]
-pub use monorok_audio as audio;
-#[cfg(feature = "audio")]
-pub use monorok_audio::{LithicWaveNetwork, SeismicArrival, SolidWaveNode};
 #[cfg(feature = "codecs")]
 pub use monorok_codecs as codecs;
 #[cfg(feature = "net")]
@@ -345,13 +345,13 @@ pub mod prelude {
         AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState,
         ForesightTacticalPlanner, NavMesh, NavMeshBuildConfig,
     };
-    #[cfg(feature = "city")]
-    pub use monorok_city::{CityInput, OpenCity, Stimulus, StimulusKind};
     #[cfg(feature = "audio")]
     pub use monorok_audio::{
         extract_portals_from_wall_aabbs, synthesize_substance_impact_pcm, AcousticMaterial,
         AcousticPortal, AcousticPortalGraph, ReverbZone3D,
     };
+    #[cfg(feature = "city")]
+    pub use monorok_city::{CityInput, OpenCity, Stimulus, StimulusKind};
     #[cfg(feature = "codecs")]
     pub use monorok_codecs::{encode_mrkvid, MrkVideoHeader, ProceduralImage, VideoStreamDecoder};
     pub use monorok_core::{FixedClock, Handle, PhysicalSubstance, StableId};
