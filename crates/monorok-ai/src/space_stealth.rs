@@ -6,7 +6,8 @@
 //!   shield drops nose-on bolometric flux by `> 10,000×` while beaming hot waste heat aft away from
 //!   the enemy sensor bore-sight!
 
-use monorok_core::{Vec3, COSMIC_BACKGROUND_KELVIN, STEFAN_BOLTZMANN_W_M2_K4};
+use monorok_core::Vec3;
+use monorok_sim::{COSMIC_BACKGROUND_KELVIN, STEFAN_BOLTZMANN_W_M2_K4};
 
 /// Passive IR sensor evaluation of a spacecraft target (`ASTRO-006`, `AI-019`).
 #[derive(Clone, Copy, Debug, PartialEq)]

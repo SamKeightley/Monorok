@@ -10,14 +10,15 @@
 //!    low-impulse 3D Voronoï shatter without any scripted "breakable" booleans!
 //! 3. **Draper-Point Planck Blackbody `SHARC` GI Injection:** Cells heated above `798 K` emit
 //!    Stefan-Boltzmann/Planck HDR radiance directly into `SHARC` GI and material emissive channels.
-//! 4. **Latent-Heat Quench & Steam `GpuVfxEmitterCmd` Synthesis:** Water contacting hot surfaces
+//! 4. **Latent-Heat Quench & Steam Burst Synthesis:** Water contacting hot surfaces
 //!    absorbs `2.26 MJ/kg` latent vaporization heat, delivers thermal shock, and spawns buoyant
 //!    steam particle plumes.
 
 use monorok_math::Vec3;
 
 use monorok_core::{Fnv64Hasher, PhysicalSubstance};
-use monorok_rhi::GpuVfxEmitterCmd;
+
+use crate::ParticleBurst;
 
 pub const ENTROPY_SHARC_CELL_COUNT: usize = 65_536;
 pub const AMBIENT_KELVIN: f32 = 293.15;
@@ -278,7 +279,7 @@ pub struct QuenchInteractionResult {
     pub pre_quench_kelvin: f32,
     pub post_quench_kelvin: f32,
     pub thermal_shock_dt_k: f32,
-    pub steam_vfx: Option<GpuVfxEmitterCmd>,
+    pub steam_burst: Option<ParticleBurst>,
 }
 
 /// Sparse-active `65,536`-cell World-Space Thermodynamic & Stress Continuum Grid (`PHY-011`, `REN-H11`).
@@ -384,7 +385,7 @@ impl EntropySharcGrid {
 
     /// Applies liquid water or cryogenic fluid quench at `world_pos`: computes latent vaporization
     /// (`2.26 MJ/kg`) rapid temperature drop `thermal_shock_dt_k`, updates moisture, and emits a
-    /// buoyant steam [`GpuVfxEmitterCmd`] when `pre_quench_kelvin > 380 K`!
+    /// buoyant steam [`ParticleBurst`] when `pre_quench_kelvin > 380 K`.
     pub fn apply_fluid_quench(
         &mut self,
         world_pos: Vec3,
@@ -405,22 +406,36 @@ impl EntropySharcGrid {
         // `0.5 kg/m^2` water film mass at `moisture = 1.0`, latent heat of vaporization `2.26e6 J/kg`.
         let water_mass_kg = m_add * self.cell_size_m * self.cell_size_m * 0.5;
 
-        let mut steam_vfx = None;
+        let mut steam_burst = None;
         let post_t = if pre_t > 380.0 && water_mass_kg > 1.0e-5 {
             let latent_sink_j = water_mass_kg * 2.26e6 * 0.35;
             let sensible_sink_j = water_mass_kg * 4_184.0 * (373.15 - fluid_temp_k.min(373.15));
             let drop_k = (latent_sink_j + sensible_sink_j) / solid_cap_j_k;
             let cooled = (pre_t - drop_k).max(fluid_temp_k);
             let boil_intensity = ((pre_t - 373.15) / 400.0).clamp(0.25, 3.0);
-            steam_vfx = Some(GpuVfxEmitterCmd {
-                origin_spread: [world_pos.x, world_pos.y + 0.05, world_pos.z, 0.65],
-                dir_speed_min: [0.0, 1.0, 0.0, 0.8 * boil_intensity],
-                gravity_speed_max: [0.0, 2.4, 0.0, 2.8 * boil_intensity],
-                physics_params: [1.4, 1.2, 0.9, 0.1],
-                life_size_floor: [1.35, 0.14, 0.48, -1.0e9],
+            steam_burst = Some(ParticleBurst {
+                origin: Vec3::new(world_pos.x, world_pos.y + 0.05, world_pos.z),
+                spread_rad: 0.65,
+                direction: Vec3::Y,
+                speed_min: 0.8 * boil_intensity,
+                gravity: Vec3::new(0.0, 2.4, 0.0),
+                speed_max: 2.8 * boil_intensity,
+                drag: 1.4,
+                curl_strength: 1.2,
+                curl_frequency: 0.9,
+                restitution: 0.1,
+                lifetime_sec: 1.35,
+                start_size: 0.14,
+                end_size: 0.48,
+                floor_y: -1.0e9,
                 tint_rgba: [0.88, 0.91, 0.95, 0.55],
-                pool_range: [vfx_pool_first, 256, 0, (18.0 * boil_intensity) as u32],
-                stretch_seed_blend: [1.0_f32.to_bits(), seed, 0, 1],
+                pool_first: vfx_pool_first,
+                pool_capacity: 256,
+                spawn_count: (18.0 * boil_intensity) as u32,
+                velocity_stretch: 1.0,
+                seed,
+                blend_mode: 0,
+                flags: 1,
             });
             self.cells[idx as usize].moisture_fraction =
                 (self.cells[idx as usize].moisture_fraction + m_add * 0.2).clamp(0.0, 1.0);
@@ -451,7 +466,7 @@ impl EntropySharcGrid {
             pre_quench_kelvin: pre_t,
             post_quench_kelvin: post_t,
             thermal_shock_dt_k: skin_shock_dt_k,
-            steam_vfx,
+            steam_burst,
         }
     }
 
@@ -622,7 +637,7 @@ mod tests {
         assert!(hot_glass.temperature_k > 850.0);
         let quench = grid.apply_fluid_quench(pane_pos, 285.0, 0.85, &glass, 0, 42);
         assert!(
-            quench.steam_vfx.is_some(),
+            quench.steam_burst.is_some(),
             "expected boiling steam plume on hot quench!"
         );
         assert!(quench.thermal_shock_dt_k < -300.0);

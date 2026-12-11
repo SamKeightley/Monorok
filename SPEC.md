@@ -27,7 +27,7 @@ This document turns the design into numbered, testable requirements. Each requir
 
 ### 0.3 Document status
 
-This living specification (`v17.0`) governs all 28 crates of the **Monorok** (`monorok-*`) workspace (`D-013`..`D-037`): deterministic simulation invariants (`DET`), render extraction, GPU-driven visibility buffers, and ray-traced global illumination (`REN`), 6-DOF physics and structural continuum (`PHY`), skeletal animation and neuromuscular IK (`ANIM`), versioned scenes, prefabs, and homomorphic saves (`SER`), spatial audio DSP and solid seismology (`AUD`), input contexts (`INP`), self-healing ACID resilience (`RES`), accessibility/localization (`A11Y`), and 29 first-principles engine primitives.
+This living specification (`v17.0`) governs the **29-crate** **Monorok** workspace (`D-013`..`D-037`): deterministic simulation invariants (`DET`), render extraction, GPU-driven visibility buffers, and ray-traced global illumination (`REN`), 6-DOF physics and structural continuum (`PHY`), skeletal animation and neuromuscular IK (`ANIM`), versioned scenes, prefabs, and homomorphic saves (`SER`), spatial audio DSP and solid seismology (`AUD`), input contexts (`INP`), self-healing ACID resilience (`RES`), accessibility/localization (`A11Y`), and 29 first-principles engine primitives.
 
 ---
 

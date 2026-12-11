@@ -1201,7 +1201,7 @@ fn main() {
         );
         let engine = Engine {
             window: WindowConfig {
-                title: "Monorok v6.5 — Interactive renderer Renderer Showcase".to_string(),
+                title: "Monorok v6.5 — Interactive Renderer Showcase".to_string(),
                 width: 1600,
                 height: 900,
                 borderless_fullscreen: false,

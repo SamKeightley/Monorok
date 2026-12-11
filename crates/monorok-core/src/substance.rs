@@ -13,7 +13,7 @@
 //!   impulse threshold from plane-strain fracture toughness `K_Ic` (`MPa·sqrt(m)`).
 //! - **Thermodynamic Impact Heating & Planck Blackbody Sparks (`c_p`, `T_ignite`)**:
 //!   Computes localized shear-band flash temperature from impact kinetic energy. Wien/Planck
-//!   GPU spark bursts are built in `monorok-sim` (`SubstanceImpactSparks`).
+//!   Spark bursts are built in `monorok-sim` (`SubstanceImpactSparks`).
 
 /// Derived optical BSDF parameters mapped onto `RuntimeMaterialDesc` / `GpuMaterial`.
 #[derive(Clone, Copy, Debug, PartialEq)]

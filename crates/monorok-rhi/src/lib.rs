@@ -8,6 +8,7 @@
 pub mod gpu_commands;
 pub mod heap;
 pub mod renderer_types;
+pub mod wave_probes;
 
 pub use gpu_commands::{
     GpuDecalCmd, GpuFogVolume, GpuVfxEmitterCmd, GpuVsmCascadeDesc, GpuXrayParticleCollisionTables,
@@ -21,6 +22,10 @@ pub use renderer_types::{
     pack_material_optical_flags, ArtStyleMode, DisplayTonemap, GpuBindSkinVertex, GpuFrameUniforms,
     GpuMaterial, GpuPhysicsSurfaceStamp, GpuPunctualLight, GpuRtMeshAsset, GpuRtMeshInstance,
     Visibility64Sample, WeatherMode,
+};
+pub use wave_probes::{
+    evaluate_wave_probe_cpu, GpuWaveProbeQuery, GpuWaveProbeResult, WAVE_PROBE_MODE_ACOUSTIC_IR,
+    WAVE_PROBE_MODE_ALL, WAVE_PROBE_MODE_PHOTOMETRIC, WAVE_PROBE_MODE_RADAR_CONE,
 };
 
 use std::error::Error;

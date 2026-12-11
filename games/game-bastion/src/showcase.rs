@@ -217,7 +217,7 @@ struct HudWidgetMap {
     sliders: Vec<(UiNodeId, SliderParam)>,
 }
 
-/// Interactive 6-scene Monorok v6.2 renderer Renderer, Multi-Path Acoustic Propagation & AI Stealth Lab (`Game`).
+/// Interactive 6-scene renderer, multi-path acoustic propagation, and AI stealth lab (`Game`).
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct InteractiveShowcase {

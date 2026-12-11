@@ -10,7 +10,7 @@ Monorok embraces the qualities developers value most in **Godot 4**—instant st
 | `PackedScene` (`instantiate()`) | `Prefab` (`instantiate_prefab_with_overrides` keyed by 128-bit `StableId`) |
 | `Node3D` hierarchy | `SceneNode` & ECS `LocalTransform` + `Parent` (`HierarchyPropagateSystem`, `0` steady-state allocs) |
 | `GDScript` (`.gd`) | Gradual-typed **Luau** (`scripts/*.luau` + strict IDE types in [api/monorok.d.luau](../api/monorok.d.luau) + `< 1 ms` hot reload) |
-| `GDExtension` (C++ / Rust) | First-class `monorok::Game` & `Plugin` traits in Safe Rust with direct zero-FFI access to all 28 crates |
+| `GDExtension` (C++ / Rust) | First-class `monorok::Game` & `Plugin` traits in Safe Rust with direct zero-FFI access to every engine crate |
 | `CharacterBody3D::move_and_slide` | `monorok_physics::CharacterVirtual::extended_update` / `CharacterController::move_and_slide` + `CoyoteTimer` |
 | `RigidBody3D` + `Area3D` + `RayCast3D` | `PhysicsWorld` (`ctx.spawn_pbr_rigid_body`) + `Sensor` (`CollisionEvent`) + `physics.cast_ray_filtered` |
 | `Node2D::_draw` + `Camera2D` + `TileMapLayer` | `ctx.canvas_2d` (`Canvas2D::with_camera(&Camera2D, ...)` + `tilemap_layer`, Pure-2D GPU fast-path) |

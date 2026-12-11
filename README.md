@@ -12,8 +12,8 @@ Every subsystem is designed in **layers with escape hatches**: high-level gamepl
 
 | Dimension | Monorok Baseline |
 | :--- | :--- |
-| **Workspace Footprint** | **28 Rust crates** · **0 external crates** (`100%` standard library) |
-| **Memory Safety (`GEN-002`)** | **24 crates** enforce `#![forbid(unsafe_code)]`; **4 thin OS/GPU HAL crates** isolate audited FFI |
+| **Workspace Footprint** | **29 crates** · **0 external crates** (`100%` standard library) |
+| **Memory Safety (`GEN-002`)** | **25 crates** enforce `#![forbid(unsafe_code)]`; **4 thin OS/GPU HAL crates** isolate audited FFI |
 | **Release Binary (`BUD-001`)** | **`1,884.5 KiB` (`1,929,728` B)** for the full reference game + 10-scene showcase (`target ≤ 2.00 MiB`) |
 | **CPU Frame Overhead (`BUD-005`)** | **`3.92 µs`** empty-scene frame · **`35.6 µs`** 100-pass `FrameGraph` compile · `0` steady-state heap allocs |
 | **Hardware GPU Timing (RTX 5070 Ti)** | **`0.869 ms`** (`RenderTier::Modern` `Vis64 + Hi-Z`) · **`6.692 ms`** (`RenderTier::HighEnd` RT+GI+SVGF, 32 lights) |
@@ -95,11 +95,11 @@ Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI m
 
 ---
 
-## Workspace Layout (28 Crates)
+## Workspace Layout (29 Crates)
 
 ```text
 Monorok/
-├── Cargo.toml                  # 28-crate workspace manifest, LTO profile & pedantic lints
+├── Cargo.toml                  # 29-crate workspace manifest, LTO profile & pedantic lints
 ├── SPEC.md                     # Numbered testable specification & measured budgets (v17.0)
 ├── DESIGN.md                   # Architecture rationale, principles & decision log (v17.0)
 ├── api/                        # engine.schema.toml + generated .d.luau, .cs & .wit bindings
@@ -112,7 +112,8 @@ Monorok/
 │   ├── monorok-studio/         # Visual 3D scene editor, gizmos, marquee, Inspector & PIE
 │   ├── monorok-cli/            # Scaffolder, cooker, studio, bench, replay & verification CLI
 │   ├── monorok-math/           # Vec/Quat/Mat4, SIMD4/SIMD8, Fix32, WorldPos64 & Camera2D/3D
-│   ├── monorok-core/           # Handles, JobPool, Profiler, PhysicalSubstance, EntropySHARC, Kirchhoff
+│   ├── monorok-core/           # Handles, JobPool, Profiler, PhysicalSubstance
+│   ├── monorok-sim/            # Domain simulators: EntropySharcGrid, Kirchhoff, radiators, sails, FeistelStarField
 │   ├── monorok-2d/             # Canvas2D, CameraCanvas2D, SpriteBatcher, TilemapLayer & MSDF
 │   ├── monorok-codecs/         # Clean-room PNG/JPEG/HDR/WAV/Ogg/GLB, BC1/BC6H/BC7 & ProceduralImage
 │   ├── monorok-ecs/            # Bitmask SparseSet ECS, Hierarchy, Resources/Events & EpistemicBeliefWorld
@@ -135,7 +136,7 @@ Monorok/
 │   ├── monorok-replay/         # Deterministic ReplayLog, .mrkflight recorder & CounterfactualMinimizer
 │   └── monorok-net/            # GGPO RollbackSession, CausalIslandRollbackSession & MRKN UDP codec
 └── games/
-    └── game-bastion/           # Reference vertical slice & interactive renderer Renderer Showcase
+    └── game-bastion/           # Reference vertical slice and interactive renderer showcase
 ```
 
 ---
@@ -143,7 +144,7 @@ Monorok/
 ## Quick Start & Verification Commands
 
 ```bash
-# Verify formatting, pedantic Clippy lints, rustdoc, and all 28-crate unit/doc tests
+# Verify formatting, pedantic Clippy lints, rustdoc, and workspace unit/doc tests
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
@@ -160,7 +161,7 @@ cargo run --release -p monorok-cli -- editor
 cargo run --release -p monorok-examples --example monorok_ui_game_editor
 cargo run --release -p monorok-cli -- studio games/game-bastion/scenes/citadel.mrks
 
-# Launch the interactive renderer Renderer Showcase or reference vertical slice
+# Launch the interactive renderer showcase or reference vertical slice
 cargo run --release -p game-bastion -- --showcase
 cargo run --release -p game-bastion
 ```

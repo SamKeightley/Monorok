@@ -9,7 +9,8 @@
 
 use std::collections::VecDeque;
 
-use monorok_core::{Vec3, VACUUM_LIGHT_SPEED_MPS};
+use monorok_core::Vec3;
+use monorok_sim::VACUUM_LIGHT_SPEED_MPS;
 
 /// Autonomous fallback posture executed by a remote vessel during light-lag windows (`ASTRO-012`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

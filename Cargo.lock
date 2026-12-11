@@ -73,6 +73,7 @@ dependencies = [
  "monorok-core",
  "monorok-ecs",
  "monorok-physics",
+ "monorok-sim",
 ]
 
 [[package]]
@@ -96,7 +97,7 @@ name = "monorok-audio"
 version = "0.20.0"
 dependencies = [
  "monorok-core",
- "monorok-sim",
+ "monorok-rhi",
 ]
 
 [[package]]
@@ -250,7 +251,6 @@ dependencies = [
  "monorok-platform",
  "monorok-rhi",
  "monorok-shader",
- "monorok-sim",
 ]
 
 [[package]]
@@ -288,7 +288,6 @@ version = "0.20.0"
 dependencies = [
  "monorok-core",
  "monorok-math",
- "monorok-rhi",
 ]
 
 [[package]]
