@@ -10,7 +10,7 @@
 //! - **Gurney Casing Shrapnel Equation** (`V_frag = sqrt(2E) / sqrt(M/C + 1/2)` for cylindrical shells),
 //! - **Enclosed-Room Quasi-Static Gas Pressure (`QSP`)** amplification inside confined bunker/room volumes.
 
-use crate::Vec3;
+use monorok_math::Vec3;
 
 /// Instantaneous blast pressure & vector impulse sample at `(world_pos, elapsed_s)` (`PHY-038`).
 #[derive(Clone, Copy, Debug, PartialEq)]

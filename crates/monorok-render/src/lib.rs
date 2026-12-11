@@ -11,7 +11,6 @@
 //! - Interpolated ECS render extraction (`API-006`, `PHY-003`).
 //! - Mermaid graph visualization export (`RG-008`).
 
-pub mod aaaa;
 pub mod billboards;
 pub mod frame_prep;
 pub mod gpu_runtime;
@@ -20,20 +19,18 @@ pub mod large_world;
 pub mod lighting;
 pub mod modern;
 pub mod procedural_csg;
+pub mod renderer;
 pub mod software_presenter;
 pub mod svgf;
 pub mod terrain;
 pub mod upscaler_post;
 pub mod vfx;
 
-pub use aaaa::{
-    build_camera_view_proj_matrix, pack_material_optical_flags, AaaaArtStyleMode,
-    AaaaPostProcessConfig, AaaaTonemapMode, GpuAaaaFrameUniforms, GpuAaaaMaterial,
-    GpuAaaaPunctualLight, GpuPhysicsSurfaceStamp, VolumetricAtmosphereConfig, WeatherMode,
-};
 pub use billboards::{
     build_3d_billboard_quad, select_8way_sprite_angle, Billboard3dVertex, BillboardLockMode,
 };
+#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+pub use gpu_runtime::Dx12PersistentGpuCache;
 #[cfg(all(
     feature = "shaders",
     any(
@@ -44,9 +41,7 @@ pub use billboards::{
         all(feature = "backend-dx12", target_os = "windows")
     )
 ))]
-pub use gpu_runtime::AaaaFrameOutcome;
-#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-pub use gpu_runtime::Dx12PersistentGpuCache;
+pub use gpu_runtime::FrameOutcome;
 #[cfg(all(
     feature = "backend-vulkan",
     feature = "shaders",
@@ -60,6 +55,11 @@ pub use monorok_core::GpuFrameTimings;
 pub use monorok_scene::{
     EngineAssetStore, OverlayLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTextureAsset,
     SceneEnvironment, SurfaceInteractionStamp,
+};
+pub use renderer::{
+    build_camera_view_proj_matrix, pack_material_optical_flags, ArtStyleMode, GpuFrameUniforms,
+    GpuMaterial, GpuPhysicsSurfaceStamp, GpuPunctualLight, PostProcessConfig, TonemapMode,
+    VolumetricAtmosphereConfig, WeatherMode,
 };
 pub use terrain::{
     evaluate_terrain_splat_weights, ClipmapRingVertex, ClipmapTerrain, FoliageScatterField,
@@ -792,7 +792,7 @@ impl FrameGraph {
     ///
     /// # Errors
     /// Returns [`RhiError`] if device resource allocation fails.
-    pub fn build_aaaa_pipeline<D: GraphicsDevice>(
+    pub fn build_renderer<D: GraphicsDevice>(
         device: &mut D,
         width: u32,
         height: u32,
@@ -1321,8 +1321,6 @@ mod tests {
         assert!((inst.world_from_local.cols[3][0] - 5.0).abs() < 1e-4);
         assert!((inst.world_from_local.cols[3][1] - 3.0).abs() < 1e-4);
         assert!((inst.prev_world_from_local.cols[3][0] - 0.0).abs() < 1e-4);
-        assert!(engine_shaders_dir()
-            .join("aaaa_pbr_gi_post.slang")
-            .is_file());
+        assert!(engine_shaders_dir().join("pbr_gi_post.slang").is_file());
     }
 }

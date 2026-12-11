@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/monorok-math",
   "crates/monorok-core",
+  "crates/monorok-sim",
   "crates/monorok-2d",
   "crates/monorok-ecs",
   "crates/monorok-scene",
@@ -62,6 +63,7 @@ cast_sign_loss = "allow"
 [workspace.dependencies]
 monorok-math = { path = "crates/monorok-math" }
 monorok-core = { path = "crates/monorok-core" }
+monorok-sim = { path = "crates/monorok-sim" }
 monorok-2d = { path = "crates/monorok-2d" }
 monorok-ecs = { path = "crates/monorok-ecs" }
 monorok-scene = { path = "crates/monorok-scene" }
@@ -89,12 +91,13 @@ monorok-studio = { path = "crates/monorok-studio" }
 [profile.release]
 lto = true
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = "symbols"
 
-# Keep all hot CPU simulation, math, SIMD8, ECS, physics, AI, audio, animation, and scripting VM
-# crates at `opt-level = 3`, while optimizing cold OS/GPU-setup, UI/glyphs, shader-driver, packager,
-# editor, codec, and showcase crates for binary density (`BUD-001 <= 2.00 MiB`).
+# Hot frame-loop crates stay at `opt-level = 3`. Codecs, studio, assets, shaders, replay,
+# and the platform crate stay size-optimized. `monorok-net` stays at `"s"`.
+# Release panics unwind. Cargo rejects `panic` on a package profile, so the game
+# binary uses the same policy as the libraries and embedders can catch a panic.
 [profile.release.package."monorok-studio"]
 opt-level = "z"
 
@@ -114,16 +117,16 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package."monorok-rhi"]
-opt-level = "s"
+opt-level = 3
 
 [profile.release.package."monorok-rhi-vk"]
-opt-level = "z"
+opt-level = 3
 
 [profile.release.package."monorok-rhi-dx12"]
-opt-level = "z"
+opt-level = 3
 
 [profile.release.package."monorok-rhi-metal"]
-opt-level = "z"
+opt-level = 3
 
 [profile.release.package."monorok-2d"]
 opt-level = "s"
@@ -138,13 +141,13 @@ opt-level = "s"
 opt-level = "s"
 
 [profile.release.package."monorok-render"]
-opt-level = "s"
+opt-level = 3
 
 [profile.release.package."monorok-scene"]
-opt-level = "z"
+opt-level = 3
 
 [profile.release.package."monorok"]
-opt-level = "z"
+opt-level = 3
 
 [profile.release.package."game-bastion"]
-opt-level = "z"
+opt-level = 3

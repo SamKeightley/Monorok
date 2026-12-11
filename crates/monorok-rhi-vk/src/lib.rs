@@ -3,8 +3,6 @@
 //! `VK_KHR_synchronization2`, `VK_EXT_descriptor_buffer`, `VK_EXT_mesh_shader`, `RES-001`).
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-mod vk_aaaa;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_common;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_gpu_skin_bc7;
@@ -14,26 +12,21 @@ mod vk_hal;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_modern_raster;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
+mod vk_renderer;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_rt;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_vsm_decal_fog_bcn;
 
 pub use monorok_rhi::{
-    pack_material_optical_flags, AaaaArtStyleMode, ArtStyleMode, CompressedTextureAsset,
-    CompressedTextureFormat, CompressedTextureMip, DisplayTonemap, GpuAaaaFrameUniforms,
-    GpuAaaaMaterial, GpuAaaaPunctualLight, GpuBindSkinVertex, GpuDecalCmd, GpuFogVolume,
-    GpuFrameTimings, GpuPhysicsSurfaceStamp, GpuRtMeshAsset, GpuRtMeshInstance, GpuVfxEmitterCmd,
-    GpuVsmCascadeDesc, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
-    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables,
-    Visibility64Sample, WeatherMode, GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES,
-    MAX_GPU_VFX_EMITTERS, VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES, VSM_PAGE_GRID_DIM,
-    VSM_PHYSICAL_PAGE_PX,
-};
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-pub use vk_aaaa::{
-    AaaaFrameDesc, AaaaOverlayDesc, AaaaPipelineInitDesc, VulkanAaaaPipeline,
-    BINDLESS_3D_TILE_OFFSET, FRAMES_IN_FLIGHT, HIRES_3D_INTERACTIVE_LAYERS, HIRES_3D_TILE_OFFSET,
-    MAX_BINDLESS_3D_TEXTURES,
+    pack_material_optical_flags, ArtStyleMode, CompressedTextureAsset, CompressedTextureFormat,
+    CompressedTextureMip, DisplayTonemap, GpuBindSkinVertex, GpuDecalCmd, GpuFogVolume,
+    GpuFrameTimings, GpuFrameUniforms, GpuMaterial, GpuPhysicsSurfaceStamp, GpuPunctualLight,
+    GpuRtMeshAsset, GpuRtMeshInstance, GpuVfxEmitterCmd, GpuVsmCascadeDesc,
+    GpuXrayParticleCollisionTables, GpuXrayParticleDispatch, GpuXrayParticlePoolClear,
+    GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, Visibility64Sample, WeatherMode,
+    GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES, MAX_GPU_VFX_EMITTERS,
+    VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES, VSM_PAGE_GRID_DIM, VSM_PHYSICAL_PAGE_PX,
 };
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use vk_common::{build_default_pbr_atlas_rgba8, PbrAtlasPacker};
@@ -41,6 +34,12 @@ pub use vk_common::{build_default_pbr_atlas_rgba8, PbrAtlasPacker};
 pub use vk_gpu_skin_bc7::VulkanBc7MaterialArray;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use vk_modern_raster::{ModernRasterInitDesc, VulkanModernRasterPipeline};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub use vk_renderer::{
+    RendererFrameDesc, RendererInitDesc, RendererOverlayDesc, VulkanRenderer,
+    BINDLESS_3D_TILE_OFFSET, FRAMES_IN_FLIGHT, HIRES_3D_INTERACTIVE_LAYERS, HIRES_3D_TILE_OFFSET,
+    MAX_BINDLESS_3D_TEXTURES,
+};
 
 use std::sync::{Arc, Mutex};
 
@@ -530,8 +529,8 @@ impl Vulkan13Device {
         wave_spirv: &[u8],
         meshes: &[GpuRtMeshAsset],
         instances: &[GpuRtMeshInstance],
-        queries: &[monorok_core::GpuWaveProbeQuery],
-    ) -> Result<Vec<monorok_core::GpuWaveProbeResult>, RhiError> {
+        queries: &[monorok_rhi::GpuWaveProbeQuery],
+    ) -> Result<Vec<monorok_rhi::GpuWaveProbeResult>, RhiError> {
         let Some(hw) = &self.hardware else {
             return Err(RhiError::BackendInitFailed);
         };
@@ -568,7 +567,7 @@ impl Vulkan13Device {
         }
     }
 
-    /// Creates a complete GPU-resident [`VulkanAaaaPipeline`] (`shaders/aaaa_pbr_gi_post.slang` +
+    /// Creates a complete GPU-resident [`VulkanRenderer`] (`shaders/pbr_gi_post.slang` +
     /// `shaders/ui_msdf_composite.slang`) with persistent `BLAS`es, high-res `256×256` PBR/sprite
     /// atlas, persistent MSDF atlas, 64 KiB World-Space GI Radiance Cache, double-buffered motion
     /// history, and zero-copy `VkSwapchainKHR` presentation (`REN-H02`..`REN-H06`).
@@ -576,20 +575,20 @@ impl Vulkan13Device {
     /// # Errors
     /// Returns [`RhiError`] if hardware ray tracing is unavailable or pipeline creation fails.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
-    pub fn create_aaaa_pipeline(
+    pub fn create_renderer(
         &mut self,
-        desc: &AaaaPipelineInitDesc<'_>,
-    ) -> Result<VulkanAaaaPipeline, RhiError> {
+        desc: &RendererInitDesc<'_>,
+    ) -> Result<VulkanRenderer, RhiError> {
         let Some(hw) = &self.hardware else {
             return Err(RhiError::BackendInitFailed);
         };
         self.timeline_semaphore += 1;
         self.breadcrumbs.record(
             self.timeline_semaphore,
-            "CreateVulkanAaaaPipeline",
+            "CreateVulkanRenderer",
             HardwareQueue::Graphics,
         );
-        VulkanAaaaPipeline::create(Arc::clone(hw), desc)
+        VulkanRenderer::create(Arc::clone(hw), desc)
     }
 
     /// Creates a pure Vulkan 1.3 GPU Compute `Visibility64` + Reverse-Z `Hi-Z` + Clustered GGX PBR
@@ -1596,7 +1595,7 @@ mod tests {
                 assert!(fence >= 1);
             }
 
-            // 3. Complete v6.0 Zero-Alloc AAAA GPU Pipeline + Zero-Copy Swapchain Presentation (`VulkanAaaaPipeline`)!
+            // 3. Complete v6.0 Zero-Alloc renderer GPU Pipeline + Zero-Copy Swapchain Presentation (`VulkanRenderer`)!
             if gpu.capabilities().hardware_ray_tracing && compiler.is_available() {
                 let shaders_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .parent()
@@ -1604,61 +1603,61 @@ mod tests {
                     .parent()
                     .unwrap()
                     .join("shaders");
-                let aaaa_photon = compiler
+                let photon_shader = compiler
                     .compile_file(
-                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        &shaders_dir.join("pbr_gi_post.slang"),
                         Some(&shaders_dir),
                         "csEmitCausticPhotons",
                         ShaderStage::Compute,
                         ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
-                let aaaa_rt = compiler
+                let rt_shader = compiler
                     .compile_file(
-                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        &shaders_dir.join("pbr_gi_post.slang"),
                         Some(&shaders_dir),
-                        "csAaaaPrimaryReStirGiVolumetrics",
+                        "csPrimaryReStirGiVolumetrics",
                         ShaderStage::Compute,
                         ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
-                let aaaa_hist_build = compiler
+                let hist_build = compiler
                     .compile_file(
-                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        &shaders_dir.join("pbr_gi_post.slang"),
                         Some(&shaders_dir),
                         "csBuildLuminanceHistogram",
                         ShaderStage::Compute,
                         ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
-                let aaaa_hist_resolve = compiler
+                let hist_resolve = compiler
                     .compile_file(
-                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        &shaders_dir.join("pbr_gi_post.slang"),
                         Some(&shaders_dir),
                         "csResolveLuminanceHistogram",
                         ShaderStage::Compute,
                         ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
-                let aaaa_atrous = compiler
+                let atrous_shader = compiler
                     .compile_file(
-                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        &shaders_dir.join("pbr_gi_post.slang"),
                         Some(&shaders_dir),
-                        "csAaaaSvgfAtrousWavelet",
+                        "csSvgfAtrousWavelet",
                         ShaderStage::Compute,
                         ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
-                let aaaa_post = compiler
+                let post_shader = compiler
                     .compile_file(
-                        &shaders_dir.join("aaaa_pbr_gi_post.slang"),
+                        &shaders_dir.join("pbr_gi_post.slang"),
                         Some(&shaders_dir),
-                        "csAaaaSvgfTemporalAndCinematicPost",
+                        "csSvgfTemporalAndCinematicPost",
                         ShaderStage::Compute,
                         ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
-                let aaaa_ui_bin = compiler
+                let ui_bin = compiler
                     .compile_file(
                         &shaders_dir.join("ui_msdf_composite.slang"),
                         Some(&shaders_dir),
@@ -1667,7 +1666,7 @@ mod tests {
                         ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
-                let aaaa_ui = compiler
+                let ui_shader = compiler
                     .compile_file(
                         &shaders_dir.join("ui_msdf_composite.slang"),
                         Some(&shaders_dir),
@@ -1703,7 +1702,7 @@ mod tests {
                     uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
                     indices: vec![0, 1, 2],
                 };
-                let clearcoat_gold = GpuAaaaMaterial {
+                let clearcoat_gold = GpuMaterial {
                     base_color: [0.95, 0.78, 0.32, 1.0],
                     emissive_metallic: [0.02, 0.01, 0.0, 0.85],
                     rough_uv_cutoff_coat: [0.22, 2.0, 0.0, 0.80],
@@ -1718,23 +1717,23 @@ mod tests {
                     splat_params: [0.0; 4],
                 };
                 let msdf_dummy = vec![220u8; 16 * 16 * 4];
-                let mut aaaa_pipe = gpu
-                    .create_aaaa_pipeline(&AaaaPipelineInitDesc {
-                        photon_spirv: &aaaa_photon.bytecode,
+                let mut renderer_pipe = gpu
+                    .create_renderer(&RendererInitDesc {
+                        photon_spirv: &photon_shader.bytecode,
                         photon_entry: "csEmitCausticPhotons",
-                        rt_spirv: &aaaa_rt.bytecode,
-                        rt_entry: "csAaaaPrimaryReStirGiVolumetrics",
-                        hist_build_spirv: &aaaa_hist_build.bytecode,
+                        rt_spirv: &rt_shader.bytecode,
+                        rt_entry: "csPrimaryReStirGiVolumetrics",
+                        hist_build_spirv: &hist_build.bytecode,
                         hist_build_entry: "csBuildLuminanceHistogram",
-                        hist_resolve_spirv: &aaaa_hist_resolve.bytecode,
+                        hist_resolve_spirv: &hist_resolve.bytecode,
                         hist_resolve_entry: "csResolveLuminanceHistogram",
-                        atrous_spirv: Some(&aaaa_atrous.bytecode),
-                        atrous_entry: "csAaaaSvgfAtrousWavelet",
-                        post_spirv: &aaaa_post.bytecode,
-                        post_entry: "csAaaaSvgfTemporalAndCinematicPost",
-                        ui_bin_spirv: &aaaa_ui_bin.bytecode,
+                        atrous_spirv: Some(&atrous_shader.bytecode),
+                        atrous_entry: "csSvgfAtrousWavelet",
+                        post_spirv: &post_shader.bytecode,
+                        post_entry: "csSvgfTemporalAndCinematicPost",
+                        ui_bin_spirv: &ui_bin.bytecode,
                         ui_bin_entry: "csBinUiTiles",
-                        ui_spirv: &aaaa_ui.bytecode,
+                        ui_spirv: &ui_shader.bytecode,
                         ui_entry: "csCompositeUiSpritesAndMsdf",
                         width: sc_w,
                         height: sc_h,
@@ -1751,16 +1750,16 @@ mod tests {
                         msdf_atlas_rgba8: &msdf_dummy,
                     })
                     .unwrap();
-                assert_eq!(aaaa_pipe.in_flight_ring_size(), FRAMES_IN_FLIGHT);
-                assert_eq!(aaaa_pipe.per_frame_vk_allocations(), 0);
-                assert!(aaaa_pipe.atlas_mip_levels() >= 4);
+                assert_eq!(renderer_pipe.in_flight_ring_size(), FRAMES_IN_FLIGHT);
+                assert_eq!(renderer_pipe.per_frame_vk_allocations(), 0);
+                assert!(renderer_pipe.atlas_mip_levels() >= 4);
 
                 let vp = Mat4::perspective_infinite_reverse_z_rh(
                     60.0_f32.to_radians(),
                     (sc_w as f32) / (sc_h as f32),
                     0.05,
                 );
-                let aaaa_uni = GpuAaaaFrameUniforms {
+                let frame_uniforms = GpuFrameUniforms {
                     view_proj: vp.cols,
                     prev_view_proj: vp.cols,
                     camera_eye_fov: [0.0, 2.2, 5.0, (60.0_f32.to_radians() * 0.5).tan()],
@@ -1778,15 +1777,15 @@ mod tests {
                         sc_w,
                         sc_h,
                         0,
-                        GpuAaaaFrameUniforms::FLAG_ENABLE_RT_REFLECTIONS
-                            | GpuAaaaFrameUniforms::FLAG_ENABLE_VOLUMETRIC_GOD_RAYS
-                            | GpuAaaaFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE
-                            | GpuAaaaFrameUniforms::FLAG_ENABLE_TAA_JITTER,
+                        GpuFrameUniforms::FLAG_ENABLE_RT_REFLECTIONS
+                            | GpuFrameUniforms::FLAG_ENABLE_VOLUMETRIC_GOD_RAYS
+                            | GpuFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE
+                            | GpuFrameUniforms::FLAG_ENABLE_TAA_JITTER,
                     ],
-                    ..GpuAaaaFrameUniforms::default()
+                    ..GpuFrameUniforms::default()
                 };
-                let aaaa_lights = [
-                    GpuAaaaPunctualLight::point(
+                let frame_lights = [
+                    GpuPunctualLight::point(
                         Vec3::new(-1.5, 2.0, 0.0),
                         Vec3::new(1.0, 0.6, 0.2),
                         18.0,
@@ -1794,7 +1793,7 @@ mod tests {
                         0.08,
                         true,
                     ),
-                    GpuAaaaPunctualLight::spot(
+                    GpuPunctualLight::spot(
                         Vec3::new(1.5, 3.0, 1.0),
                         Vec3::new(-0.3, -0.9, -0.2),
                         Vec3::new(0.3, 0.7, 1.0),
@@ -1806,7 +1805,7 @@ mod tests {
                         true,
                     ),
                 ];
-                let aaaa_stamps = [GpuPhysicsSurfaceStamp {
+                let surface_stamps = [GpuPhysicsSurfaceStamp {
                     pos_radius: [0.0, 0.0, 0.0, 2.5],
                     age_strength_kind: [0.35, 0.9, 0.0, 0.0],
                 }];
@@ -1828,7 +1827,7 @@ mod tests {
                     1.0,
                     sprite_tile as f32, // mode = 1.0 (textured sprite), tile = sprite_tile
                 ];
-                let aaaa_inst = [
+                let frame_instances = [
                     GpuRtMeshInstance::stationary(
                         0,
                         0,
@@ -1859,12 +1858,12 @@ mod tests {
                 ];
 
                 // Frame 0: Zero-copy present (`readback_rgba: false` -> `Ok(None)`, zero CPU pixel copy!).
-                let zero_copy_res = aaaa_pipe
-                    .render_frame(&AaaaFrameDesc {
-                        uniforms: &aaaa_uni,
-                        instances: &aaaa_inst,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                let zero_copy_res = renderer_pipe
+                    .render_frame(&RendererFrameDesc {
+                        uniforms: &frame_uniforms,
+                        instances: &frame_instances,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 1,
                         ui_quads_bytes: as_byte_slice(&sprite_quad),
                         ui_glyph_count: 0,
@@ -1875,10 +1874,10 @@ mod tests {
                     })
                     .unwrap();
                 assert!(zero_copy_res.is_none());
-                assert_eq!(aaaa_pipe.zero_copy_presents(), 1);
+                assert_eq!(renderer_pipe.zero_copy_presents(), 1);
 
                 // Dual-skinned deformable BLAS refit with previous-frame vertex positions!
-                let refits = aaaa_pipe
+                let refits = renderer_pipe
                     .refit_deformable_blas_with_prev(
                         1,
                         &[[-1.0, 0.1, 0.8], [1.0, 0.1, 0.8], [0.15, 2.0, 0.0]],
@@ -1889,12 +1888,12 @@ mod tests {
                 assert_eq!(refits, 1);
 
                 // Frame 1: Temporal-First + Multi-Pass À-Trous SVGF + ReSTIR GI + 16×16 Tiled UI + readback!
-                let readback_rgba = aaaa_pipe
-                    .render_frame(&AaaaFrameDesc {
-                        uniforms: &aaaa_uni,
-                        instances: &aaaa_inst,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                let readback_rgba = renderer_pipe
+                    .render_frame(&RendererFrameDesc {
+                        uniforms: &frame_uniforms,
+                        instances: &frame_instances,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 1,
                         ui_quads_bytes: as_byte_slice(&sprite_quad),
                         ui_glyph_count: 0,
@@ -1910,12 +1909,12 @@ mod tests {
                 let sp_off = ((12 * sc_w + 12) as usize) * 4;
                 assert!(readback_rgba[sp_off + 2] > 200 && readback_rgba[sp_off + 1] > 180);
                 assert!(readback_rgba[sp_off] < 40);
-                assert_eq!(aaaa_pipe.frames_rendered(), 2);
-                assert_eq!(aaaa_pipe.zero_copy_presents(), 2);
+                assert_eq!(renderer_pipe.frames_rendered(), 2);
+                assert_eq!(renderer_pipe.zero_copy_presents(), 2);
 
                 // Frame 2: Live in-place Cauchy dispersive glass update (`memcpy` without BLAS rebuild!)
                 // + procedural GPU weather (`SnowBlizzard`) + stylized Painterly Kuwahara resolve!
-                let crystal_glass = GpuAaaaMaterial {
+                let crystal_glass = GpuMaterial {
                     base_color: [0.95, 0.98, 1.0, 0.06],
                     emissive_metallic: [0.0, 0.0, 0.0, 0.0],
                     rough_uv_cutoff_coat: [0.03, 1.0, 0.0, 1.0],
@@ -1929,29 +1928,29 @@ mod tests {
                     splat_detail_tiles: [0; 4],
                     splat_params: [0.0; 4],
                 };
-                aaaa_pipe.update_materials(&[crystal_glass]).unwrap();
-                let mut weather_uni = aaaa_uni;
+                renderer_pipe.update_materials(&[crystal_glass]).unwrap();
+                let mut weather_uni = frame_uniforms;
                 weather_uni.counts_and_flags[3] |= WeatherMode::SnowBlizzard.pack_flags(0.85);
                 weather_uni.post_params1[3] =
-                    (1u32 + (AaaaArtStyleMode::PainterlyKuwahara as u32) * 4) as f32;
+                    (1u32 + (ArtStyleMode::PainterlyKuwahara as u32) * 4) as f32;
                 let mut ov_pixels = vec![0u8; 8 * 8 * 4];
                 for px in ov_pixels.chunks_exact_mut(4) {
                     px.copy_from_slice(&[240, 32, 220, 255]);
                 }
-                aaaa_pipe
+                renderer_pipe
                     .queue_pbr_atlas_tile_update(sprite_tile, 8, 8, &ov_pixels)
                     .unwrap();
-                let weather_rgba = aaaa_pipe
-                    .render_frame(&AaaaFrameDesc {
+                let weather_rgba = renderer_pipe
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &weather_uni,
-                        instances: &aaaa_inst,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        instances: &frame_instances,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
                         ui_glyphs_bytes: &[],
-                        overlay_rgba: Some(AaaaOverlayDesc {
+                        overlay_rgba: Some(RendererOverlayDesc {
                             width: 8,
                             height: 8,
                             dst_rect: [0, 0, 16, 16],
@@ -1967,22 +1966,22 @@ mod tests {
                 let ov_off = ((4 * sc_w + 4) as usize) * 4;
                 assert!(weather_rgba[ov_off] > 200 && weather_rgba[ov_off + 2] > 180);
                 assert!(weather_rgba[ov_off + 1] < 60);
-                assert_eq!(aaaa_pipe.frames_rendered(), 3);
+                assert_eq!(renderer_pipe.frames_rendered(), 3);
 
                 // Frame 3: Fast in-place `resize_attachments(96, 54)` without rebuilding BLASes, atlases, or PSOs!
-                aaaa_pipe.resize_attachments(96, 54).unwrap();
-                assert_eq!(aaaa_pipe.extent(), (96, 54));
-                assert_eq!(aaaa_pipe.resizes_executed(), 1);
-                let mut resized_uni = aaaa_uni;
+                renderer_pipe.resize_attachments(96, 54).unwrap();
+                assert_eq!(renderer_pipe.extent(), (96, 54));
+                assert_eq!(renderer_pipe.resizes_executed(), 1);
+                let mut resized_uni = frame_uniforms;
                 resized_uni.counts_and_flags[0] = 96;
                 resized_uni.counts_and_flags[1] = 54;
-                resized_uni.counts_and_flags[3] |= GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
-                let resized_rgba = aaaa_pipe
-                    .render_frame(&AaaaFrameDesc {
+                resized_uni.counts_and_flags[3] |= GpuFrameUniforms::FLAG_CAMERA_CUT_RESET;
+                let resized_rgba = renderer_pipe
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &resized_uni,
-                        instances: &aaaa_inst,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        instances: &frame_instances,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -1994,7 +1993,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(resized_rgba.len(), 96 * 54 * 4);
-                assert_eq!(aaaa_pipe.frames_rendered(), 4);
+                assert_eq!(renderer_pipe.frames_rendered(), 4);
 
                 // Frame 4: Validate hardware `BC7_UNORM_BLOCK` `2D_ARRAY` bindless upload + GPU compute skinning & Reverse-Z Hi-Z!
                 let bc7_layers = vec![
@@ -2011,22 +2010,22 @@ mod tests {
                 assert_eq!(bc7_ring.uploaded_layers(), 2);
                 assert!(bc7_ring.vram_bytes() > 0);
 
-                // Validate zero-stall inline mesh + BLAS streaming on `VulkanAaaaPipeline` (`0` `vkQueueWaitIdle`!)
-                let streamed_aaaa_tri = GpuRtMeshAsset {
+                // Validate zero-stall inline mesh + BLAS streaming on `VulkanRenderer` (`0` `vkQueueWaitIdle`!)
+                let streamed_tri = GpuRtMeshAsset {
                     positions: vec![[-0.2, 0.2, -2.2], [0.2, 0.2, -2.2], [0.0, 0.5, -2.2]],
                     normals: vec![[0.0, 0.0, 1.0]; 3],
                     uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
                     indices: vec![0, 1, 2],
                 };
-                aaaa_pipe
-                    .append_meshes(&[streamed_aaaa_tri], &[false], &[true])
+                renderer_pipe
+                    .append_meshes(&[streamed_tri], &[false], &[true])
                     .unwrap();
-                let _ = aaaa_pipe
-                    .render_frame(&AaaaFrameDesc {
+                let _ = renderer_pipe
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &resized_uni,
-                        instances: &aaaa_inst,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        instances: &frame_instances,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2036,7 +2035,7 @@ mod tests {
                         readback_rgba: false,
                     })
                     .unwrap();
-                assert_eq!(aaaa_pipe.mesh_streams_executed(), 1);
+                assert_eq!(renderer_pipe.mesh_streams_executed(), 1);
 
                 let skin_slang = shaders_dir.join("gpu_skinning.slang");
                 let skin_spv = compiler
@@ -2205,9 +2204,9 @@ mod tests {
                         hiz_entry: "csBuildModernHiZMip",
                         shade_spirv: &ms.bytecode,
                         shade_entry: "csShadeModernVis64PbrAndPost",
-                        ui_bin_spirv: &aaaa_ui_bin.bytecode,
+                        ui_bin_spirv: &ui_bin.bytecode,
                         ui_bin_entry: "csBinUiTiles",
-                        ui_spirv: &aaaa_ui.bytecode,
+                        ui_spirv: &ui_shader.bytecode,
                         ui_entry: "csCompositeUiSpritesAndMsdf",
                         width: 96,
                         height: 54,
@@ -2234,11 +2233,11 @@ mod tests {
                     .unwrap();
                 assert!(modern_pipe.has_two_phase_indirect_culling());
                 let mod_rgba = modern_pipe
-                    .render_frame(&AaaaFrameDesc {
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &resized_uni,
-                        instances: &aaaa_inst,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        instances: &frame_instances,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2318,7 +2317,7 @@ mod tests {
                 assert_eq!(modern_pipe.mesh_count(), 4);
                 assert!(modern_pipe.meshlet_count() >= 4);
 
-                let mut mod_inst_hiz = aaaa_inst.to_vec();
+                let mut mod_inst_hiz = frame_instances.to_vec();
                 let id_3x4 = [
                     [1.0, 0.0, 0.0, 0.0],
                     [0.0, 1.0, 0.0, 0.0],
@@ -2351,14 +2350,14 @@ mod tests {
                     prev_transform_3x4: behind_cam_3x4,
                 });
                 let mut coherent_uni = resized_uni;
-                coherent_uni.counts_and_flags[3] &= !GpuAaaaFrameUniforms::FLAG_CAMERA_CUT_RESET;
+                coherent_uni.counts_and_flags[3] &= !GpuFrameUniforms::FLAG_CAMERA_CUT_RESET;
                 // Warmup pass executes GPU batch skinning and builds coherent `gHiZMip1`:
                 let _ = modern_pipe
-                    .render_frame(&AaaaFrameDesc {
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &coherent_uni,
                         instances: &mod_inst_hiz,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2372,11 +2371,11 @@ mod tests {
                 assert_eq!(modern_pipe.mesh_streams_executed(), 1);
                 // Coherent frame 2 culls off-frustum & occluded meshlets via GPU cluster culling + `gHiZMip1`:
                 let _ = modern_pipe
-                    .render_frame(&AaaaFrameDesc {
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &coherent_uni,
                         instances: &mod_inst_hiz,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2407,11 +2406,11 @@ mod tests {
                 mod_inst_hiz[0].transform_3x4[0][3] = 50.0;
                 mod_inst_hiz[1].transform_3x4[0][3] = 50.0;
                 let _ = modern_pipe
-                    .render_frame(&AaaaFrameDesc {
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &coherent_uni,
                         instances: &mod_inst_hiz,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2429,10 +2428,10 @@ mod tests {
                 mod_inst_hiz[0].transform_3x4 = saved_floor_tf;
                 mod_inst_hiz[1].transform_3x4 = saved_prism_tf;
                 let _ = compiler.save_disk_cache(&shader_cache_dir, vid, did, drv);
-                let aaaa_timings = aaaa_pipe.last_gpu_timings();
+                let gpu_timings = renderer_pipe.last_gpu_timings();
                 assert!(
-                    aaaa_timings.total_gpu_ms > 0.0 && !aaaa_timings.modern_tier_active,
-                    "expected positive Vulkan AAAA hardware GPU pass timestamp telemetry: {aaaa_timings:?}"
+                    gpu_timings.total_gpu_ms > 0.0 && !gpu_timings.modern_tier_active,
+                    "expected positive Vulkan renderer hardware GPU pass timestamp telemetry: {gpu_timings:?}"
                 );
                 let mod_timings = modern_pipe.last_gpu_timings();
                 assert!(
@@ -2450,14 +2449,16 @@ mod tests {
                         monorok_shader::ShaderTarget::Spirv1_5,
                     )
                     .unwrap();
-                aaaa_pipe.enable_fsr_upscaler(&fsr_up_spv.bytecode).unwrap();
-                aaaa_pipe.set_render_scale(0.67, 0.25);
-                let aaaa_fsr_rgba = aaaa_pipe
-                    .render_frame(&AaaaFrameDesc {
+                renderer_pipe
+                    .enable_fsr_upscaler(&fsr_up_spv.bytecode)
+                    .unwrap();
+                renderer_pipe.set_render_scale(0.67, 0.25);
+                let fsr_rgba = renderer_pipe
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &resized_uni,
-                        instances: &aaaa_inst,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        instances: &frame_instances,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2468,8 +2469,8 @@ mod tests {
                     })
                     .unwrap()
                     .unwrap();
-                assert_eq!(aaaa_fsr_rgba.len(), 96 * 54 * 4);
-                assert!(aaaa_fsr_rgba
+                assert_eq!(fsr_rgba.len(), 96 * 54 * 4);
+                assert!(fsr_rgba
                     .chunks_exact(4)
                     .any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20));
 
@@ -2478,11 +2479,11 @@ mod tests {
                     .unwrap();
                 modern_pipe.set_render_scale(0.67, 0.25);
                 let mod_fsr_rgba = modern_pipe
-                    .render_frame(&AaaaFrameDesc {
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &coherent_uni,
                         instances: &mod_inst_hiz,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2523,7 +2524,7 @@ mod tests {
                         },
                     ],
                 };
-                aaaa_pipe
+                renderer_pipe
                     .upload_bindless_textures_batch(0, &[&bindless_tex])
                     .unwrap();
 
@@ -2561,8 +2562,8 @@ mod tests {
                     xp_compiled[5].as_slice(),
                     xp_compiled[6].as_slice(),
                 ];
-                aaaa_pipe.enable_xray_gpu_particles(&xp_refs).unwrap();
-                assert!(aaaa_pipe.has_xray_gpu_particles());
+                renderer_pipe.enable_xray_gpu_particles(&xp_refs).unwrap();
+                assert!(renderer_pipe.has_xray_gpu_particles());
 
                 // Validate 65K persistent `DEVICE_LOCAL` GPU compute VFX pool (`Hi-Z` / `G-Buffer`
                 // scene depth collisions + `SHARC` GI bounce lighting + `16x16` tiled compositor)!
@@ -2596,16 +2597,16 @@ mod tests {
                     .unwrap();
                 let _ = compiler.save_disk_cache(&shader_cache_dir, vid, did, drv);
 
-                aaaa_pipe.update_materials(&[clearcoat_gold]).unwrap();
-                aaaa_pipe
+                renderer_pipe.update_materials(&[clearcoat_gold]).unwrap();
+                renderer_pipe
                     .enable_gpu_vfx_pool(
                         &vfx_clear.bytecode,
                         &vfx_step.bytecode,
                         &vfx_comp.bytecode,
                     )
                     .unwrap();
-                assert!(aaaa_pipe.has_gpu_vfx_pool());
-                aaaa_pipe.set_render_scale(1.0, 0.25);
+                assert!(renderer_pipe.has_gpu_vfx_pool());
+                renderer_pipe.set_render_scale(1.0, 0.25);
 
                 // Downward-firing emitter directly above `floor_mesh` (`y = 0.0`, `floorY` disabled
                 // so collisions occur strictly via GPU `G-Buffer` / `Hi-Z` scene depth!)
@@ -2619,13 +2620,13 @@ mod tests {
                     pool_range: [0, 4_096, 0, 256],
                     stretch_seed_blend: [0.04_f32.to_bits(), 0xCAFE_1234, 1, 3],
                 };
-                aaaa_pipe.queue_gpu_vfx_emitters(&[test_em], 0.03, 4_096, true);
-                let _ = aaaa_pipe
-                    .render_frame(&AaaaFrameDesc {
+                renderer_pipe.queue_gpu_vfx_emitters(&[test_em], 0.03, 4_096, true);
+                let _ = renderer_pipe
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &resized_uni,
-                        instances: &aaaa_inst,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        instances: &frame_instances,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2636,13 +2637,13 @@ mod tests {
                     })
                     .unwrap();
                 test_em.pool_range[3] = 0; // 0 new spawns: step existing persistent VRAM particles into `floor_mesh`!
-                aaaa_pipe.queue_gpu_vfx_emitters(&[test_em], 0.065, 4_096, false);
-                let aaaa_vfx_rgba = aaaa_pipe
-                    .render_frame(&AaaaFrameDesc {
+                renderer_pipe.queue_gpu_vfx_emitters(&[test_em], 0.065, 4_096, false);
+                let vfx_rgba = renderer_pipe
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &resized_uni,
-                        instances: &aaaa_inst,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        instances: &frame_instances,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2653,12 +2654,12 @@ mod tests {
                     })
                     .unwrap()
                     .unwrap();
-                assert_eq!(aaaa_vfx_rgba.len(), 96 * 54 * 4);
-                assert_eq!(aaaa_pipe.gpu_vfx_dispatches_executed(), 2);
-                let aaaa_vfx_cnt = aaaa_pipe.readback_gpu_vfx_counters().unwrap();
+                assert_eq!(vfx_rgba.len(), 96 * 54 * 4);
+                assert_eq!(renderer_pipe.gpu_vfx_dispatches_executed(), 2);
+                let vfx_cnt = renderer_pipe.readback_gpu_vfx_counters().unwrap();
                 assert!(
-                    aaaa_vfx_cnt[0] >= 200 && aaaa_vfx_cnt[1] >= 1 && aaaa_vfx_cnt[2] >= 1,
-                    "expected AAAA persistent GPU VFX alive/G-buffer-collided/visible sprites: {aaaa_vfx_cnt:?}"
+                    vfx_cnt[0] >= 200 && vfx_cnt[1] >= 1 && vfx_cnt[2] >= 1,
+                    "expected renderer persistent GPU VFX alive/G-buffer-collided/visible sprites: {vfx_cnt:?}"
                 );
 
                 modern_pipe
@@ -2675,11 +2676,11 @@ mod tests {
                 test_em.pool_range[3] = 256;
                 modern_pipe.queue_gpu_vfx_emitters(&[test_em], 0.03, 4_096, true);
                 let _ = modern_pipe
-                    .render_frame(&AaaaFrameDesc {
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &mod_vfx_uni,
                         instances: &mod_inst_hiz,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2692,11 +2693,11 @@ mod tests {
                 test_em.pool_range[3] = 0;
                 modern_pipe.queue_gpu_vfx_emitters(&[test_em], 0.065, 4_096, false);
                 let mod_vfx_rgba = modern_pipe
-                    .render_frame(&AaaaFrameDesc {
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &mod_vfx_uni,
                         instances: &mod_inst_hiz,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2794,7 +2795,7 @@ mod tests {
                 assert_eq!(bc6h_asset.total_bytes(), 64);
                 assert_eq!(bc6h_asset.mips[0].bytes[0] & 0x1F, 0x03); // BC6H Mode 0x03!
                 if gpu.supports_bc_texture_compression() {
-                    aaaa_pipe
+                    renderer_pipe
                         .upload_bindless_textures_batch(1, &[&bc6h_asset])
                         .unwrap();
                 }
@@ -2917,11 +2918,11 @@ mod tests {
                     0.4,
                 )]);
                 let dfv_rgba = modern_pipe
-                    .render_frame(&AaaaFrameDesc {
+                    .render_frame(&RendererFrameDesc {
                         uniforms: &mod_vfx_uni,
                         instances: &mod_inst_hiz,
-                        lights: &aaaa_lights,
-                        surface_stamps: &aaaa_stamps,
+                        lights: &frame_lights,
+                        surface_stamps: &surface_stamps,
                         ui_quad_count: 0,
                         ui_quads_bytes: &[],
                         ui_glyph_count: 0,
@@ -2983,7 +2984,7 @@ mod tests {
                     let to_sun = monorok_core::Vec3::new(0.2, 0.9, 0.2);
                     let queries = [
                         // Probe 0: Inside the sealed stone vault (`sun occluded`, `sky occluded`, long `RT60`, radar wall at `4.0 m`!)
-                        monorok_core::GpuWaveProbeQuery::unified(
+                        monorok_rhi::GpuWaveProbeQuery::unified(
                             monorok_core::Vec3::ZERO,
                             monorok_core::Vec3::new(0.0, 0.0, -1.0),
                             10.0,
@@ -2995,7 +2996,7 @@ mod tests {
                             40.0,
                         ),
                         // Probe 1: High above vault in open sunlit sky (`sun visible`, `sky open`, anechoic `RT60`!)
-                        monorok_core::GpuWaveProbeQuery::unified(
+                        monorok_rhi::GpuWaveProbeQuery::unified(
                             monorok_core::Vec3::new(0.0, 20.0, 0.0),
                             monorok_core::Vec3::new(0.0, 0.0, -1.0),
                             10.0,

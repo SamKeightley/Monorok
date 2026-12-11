@@ -4,15 +4,15 @@
 //! tracking (`AST-006`), and deterministic GPU meshlet clusterizer (`AST-007`).
 
 pub mod pack_archive;
+pub mod texture_cook;
 
+pub use monorok_codecs::{AssetError, MeshletCluster};
 pub use pack_archive::{
     lz4_compress, lz4_decompress, AsyncStreamingQueue, MrkPackArchive, MrkPackBuilder,
     PackTocEntry, StreamRequest, MRKPAK_MAGIC,
 };
 
 use std::collections::BTreeMap;
-use std::error::Error;
-use std::fmt;
 
 use monorok_core::{Fnv64Hasher, StableId, Vec3};
 
@@ -49,87 +49,6 @@ impl AssetKind {
         }
     }
 }
-
-/// Actionable asset loading or cooking error (`GEN-010`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AssetError {
-    TruncatedHeader {
-        actual_bytes: usize,
-    },
-    InvalidMagic {
-        found: [u8; 4],
-    },
-    UnsupportedVersion {
-        found: u32,
-    },
-    UnknownAssetKind {
-        raw: u32,
-    },
-    PayloadOutOfBounds {
-        offset: u64,
-        len: u64,
-        file_len: usize,
-    },
-    ChecksumMismatch {
-        expected: u64,
-        actual: u64,
-    },
-    InvalidTriangleCount {
-        index_count: usize,
-    },
-    VertexIndexOutOfBounds {
-        index: u32,
-        vertex_count: usize,
-    },
-}
-
-impl fmt::Display for AssetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TruncatedHeader { actual_bytes } => write!(
-                f,
-                "corrupt .mrk asset: expected at least 48 header bytes, got {actual_bytes}; re-run cooker"
-            ),
-            Self::InvalidMagic { found } => write!(
-                f,
-                "invalid .mrk magic {found:?}: file is not a cooked Monorok runtime asset"
-            ),
-            Self::UnsupportedVersion { found } => write!(
-                f,
-                "unsupported .mrk format version {found} (expected {MRK_FORMAT_VERSION}); re-cook assets"
-            ),
-            Self::UnknownAssetKind { raw } => {
-                write!(f, "unrecognized .mrk asset kind tag {raw}")
-            }
-            Self::PayloadOutOfBounds {
-                offset,
-                len,
-                file_len,
-            } => write!(
-                f,
-                ".mrk payload slice [{offset}..{}) exceeds container size {file_len}",
-                offset.saturating_add(*len)
-            ),
-            Self::ChecksumMismatch { expected, actual } => write!(
-                f,
-                ".mrk payload FNV-64 checksum mismatch: expected 0x{expected:016X}, got 0x{actual:016X}"
-            ),
-            Self::InvalidTriangleCount { index_count } => write!(
-                f,
-                "triangle index buffer length ({index_count}) must be a multiple of 3"
-            ),
-            Self::VertexIndexOutOfBounds {
-                index,
-                vertex_count,
-            } => write!(
-                f,
-                "triangle index {index} exceeds vertex count {vertex_count}"
-            ),
-        }
-    }
-}
-
-impl Error for AssetError {}
 
 // ============================================================================
 // Zero-Parse Memory-Mappable `.mrk` Container (`AST-002`)
@@ -286,23 +205,6 @@ pub fn map_mrk_slice(bytes: &[u8], verify_checksum: bool) -> Result<MappedMrkVie
 // ============================================================================
 // Deterministic GPU Meshlet Clusterizer (`AST-007`, `REN-H01`)
 // ============================================================================
-
-/// GPU-ready cluster of up to 64 vertices and 124 triangles with bounding sphere & normal cone (`AST-007`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct MeshletCluster {
-    /// Global vertex indices referenced by this meshlet (`len <= 64`).
-    pub unique_vertices: Vec<u32>,
-    /// Local micro-indices (`0..unique_vertices.len() as u8`) in triples (`len <= 124 * 3`).
-    pub local_triangles: Vec<u8>,
-    /// World/object-space bounding sphere center for frustum & Hi-Z occlusion culling.
-    pub bound_center: Vec3,
-    /// Bounding sphere radius.
-    pub bound_radius: f32,
-    /// Average triangle normal axis for GPU cluster backface cone culling.
-    pub cone_axis: Vec3,
-    /// Minimum dot product between `cone_axis` and all triangle normals in the cluster.
-    pub cone_cutoff_cos: f32,
-}
 
 fn finalize_meshlet_cluster(
     positions: &[Vec3],
@@ -569,6 +471,9 @@ mod tests {
             assert!((c.cone_axis.y - 1.0).abs() < 1e-4);
             assert!(c.cone_cutoff_cos > 0.99);
         }
+        let packed = monorok_codecs::pack_meshlet_set_binary(&clusters);
+        let unpacked = monorok_codecs::unpack_meshlet_set_binary(&packed).unwrap();
+        assert_eq!(unpacked, clusters);
     }
 
     #[test]

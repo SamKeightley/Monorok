@@ -186,7 +186,7 @@ const RENDER_TIERS = [
   {
     id: 'highend',
     badge: 'RenderTier::HighEnd',
-    title: 'Hardware Ray-Traced AAAA Pipeline',
+    title: 'Hardware Ray-Traced renderer Pipeline',
     target: 'Vulkan 1.3 RayQuery & DirectX 12 Ultimate (DXR 1.1) GPUs',
     image: cathedralRenderUrl,
     metrics: '6.692 ms GPU · 0 per-frame CPU or GPU allocations',

@@ -51,6 +51,31 @@ impl NavPoly {
     }
 }
 
+/// Cap on doorway apertures returned by [`NavMesh::extract_acoustic_portals`].
+pub const MAX_NAV_ACOUSTIC_APERTURES: usize = 64;
+
+/// Doorway or corridor-corner aperture extracted from a [`NavMesh`].
+///
+/// Plain geometry (id, position, half-width) the caller can copy into its own acoustic graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavAcousticAperture {
+    pub id: u16,
+    pub position: Vec3,
+    /// Half-width (`m`) of the opening.
+    pub half_width: f32,
+}
+
+impl NavAcousticAperture {
+    #[must_use]
+    pub const fn new(id: u16, position: Vec3, half_width: f32) -> Self {
+        Self {
+            id,
+            position,
+            half_width,
+        }
+    }
+}
+
 /// Explicit jump, drop, ladder, or portal traversal link connecting two [`NavPoly`] regions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OffMeshLink {
@@ -92,6 +117,13 @@ pub struct NavPathScratch {
     seg_portals: Vec<(Vec3, Vec3)>,
     funnel_portals: Vec<(Vec3, Vec3)>,
     funnel_pts: Vec<Vec3>,
+    /// Prefix-sum heads of off-mesh links keyed by source polygon. Rebuilt per query.
+    link_heads: Vec<u32>,
+    /// Exclusive end offsets paired with [`Self::link_heads`].
+    link_ends: Vec<u32>,
+    link_ids: Vec<u32>,
+    /// `1` when the link is traversed from `from_poly` toward `to_poly`.
+    link_forward: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -128,6 +160,37 @@ impl PartialOrd for AStarNode {
 enum StepEdge {
     Portal { edge_idx: usize },
     OffMesh { link_idx: usize, forward: bool },
+}
+
+fn triangle_aabb_min_dist_sq(query: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    let min_x = a.x.min(b.x).min(c.x);
+    let max_x = a.x.max(b.x).max(c.x);
+    let min_y = a.y.min(b.y).min(c.y);
+    let max_y = a.y.max(b.y).max(c.y);
+    let min_z = a.z.min(b.z).min(c.z);
+    let max_z = a.z.max(b.z).max(c.z);
+    let dx = if query.x < min_x {
+        min_x - query.x
+    } else if query.x > max_x {
+        query.x - max_x
+    } else {
+        0.0
+    };
+    let dy = if query.y < min_y {
+        min_y - query.y
+    } else if query.y > max_y {
+        query.y - max_y
+    } else {
+        0.0
+    };
+    let dz = if query.z < min_z {
+        min_z - query.z
+    } else if query.z > max_z {
+        query.z - max_z
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy + dz * dz
 }
 
 /// Deterministic 3D navigation mesh supporting `TriMesh`/`HeightField` generation, dynamic
@@ -276,8 +339,11 @@ impl NavMesh {
         self.polys.iter().filter(|p| !p.carved_disabled).count()
     }
 
-    /// Automatically extracts 3D [`monorok_audio::AcousticPortal`] doorway and corridor corner
-    /// apertures from narrow chokepoints and obstacle boundaries on this [`NavMesh`] (`AUD-010`, `AI-005`).
+    /// Extracts doorway and corridor-corner apertures from narrow chokepoints and obstacle
+    /// boundaries on this [`NavMesh`] (`AI-005`).
+    ///
+    /// Each aperture is plain geometry ([`NavAcousticAperture`]): id, position, and half-width.
+    /// At most [`MAX_NAV_ACOUSTIC_APERTURES`] apertures are returned.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn extract_acoustic_portals(
@@ -285,7 +351,7 @@ impl NavMesh {
         max_aperture_width_m: f32,
         min_separation_m: f32,
         eye_height_offset_m: f32,
-    ) -> Vec<monorok_audio::AcousticPortal> {
+    ) -> Vec<NavAcousticAperture> {
         let mut wall_edges: Vec<(Vec3, Vec3)> = Vec::new();
         for poly in &self.polys {
             if poly.carved_disabled {
@@ -387,13 +453,13 @@ impl NavMesh {
         for (pos, hw, _) in candidates {
             if portals
                 .iter()
-                .any(|p: &monorok_audio::AcousticPortal| (p.position - pos).length_sq() < min_sep2)
+                .any(|p: &NavAcousticAperture| (p.position - pos).length_sq() < min_sep2)
             {
                 continue;
             }
             let id = (portals.len() as u16).saturating_add(200);
-            portals.push(monorok_audio::AcousticPortal::new(id, pos, hw));
-            if portals.len() >= monorok_audio::MAX_ACOUSTIC_PORTALS {
+            portals.push(NavAcousticAperture::new(id, pos, hw));
+            if portals.len() >= MAX_NAV_ACOUSTIC_APERTURES {
                 break;
             }
         }
@@ -409,6 +475,13 @@ impl NavMesh {
                 continue;
             }
             let [a, b, c] = poly.vertices;
+            // Index order is preserved. Skip a triangle only when its AABB is strictly farther
+            // than the best point so equal distances still pick the earliest polygon.
+            if let Some((_, _, best_d2)) = best {
+                if triangle_aabb_min_dist_sq(query, a, b, c) > best_d2 {
+                    continue;
+                }
+            }
             let cp = closest_point_on_triangle(query, a, b, c);
             let d2 = (query - cp).length_sq();
             if best.is_none_or(|(_, _, prev_d2)| d2 < prev_d2) {
@@ -416,6 +489,49 @@ impl NavMesh {
             }
         }
         best.map(|(id, pt, _)| (id, pt))
+    }
+
+    /// Groups off-mesh links by source polygon in ascending link index so A* does not scan every link.
+    fn index_off_mesh_links(&self, scratch: &mut NavPathScratch) {
+        let n = self.polys.len();
+        scratch.link_heads.clear();
+        scratch.link_heads.resize(n, 0);
+        scratch.link_ends.clear();
+        scratch.link_ends.resize(n, 0);
+        for link in &self.off_mesh_links {
+            if (link.from_poly as usize) < n {
+                scratch.link_ends[link.from_poly as usize] += 1;
+            }
+            if link.bidirectional && (link.to_poly as usize) < n && link.to_poly != link.from_poly {
+                scratch.link_ends[link.to_poly as usize] += 1;
+            }
+        }
+        let mut sum = 0u32;
+        for i in 0..n {
+            let count = scratch.link_ends[i];
+            scratch.link_heads[i] = sum;
+            sum += count;
+            scratch.link_ends[i] = sum;
+        }
+        scratch.link_ids.clear();
+        scratch.link_ids.resize(sum as usize, 0);
+        scratch.link_forward.clear();
+        scratch.link_forward.resize(sum as usize, 0);
+        let mut cursor = scratch.link_heads.clone();
+        for (link_idx, link) in self.off_mesh_links.iter().enumerate() {
+            if (link.from_poly as usize) < n {
+                let slot = cursor[link.from_poly as usize] as usize;
+                cursor[link.from_poly as usize] += 1;
+                scratch.link_ids[slot] = link_idx as u32;
+                scratch.link_forward[slot] = 1;
+            }
+            if link.bidirectional && (link.to_poly as usize) < n && link.to_poly != link.from_poly {
+                let slot = cursor[link.to_poly as usize] as usize;
+                cursor[link.to_poly as usize] += 1;
+                scratch.link_ids[slot] = link_idx as u32;
+                scratch.link_forward[slot] = 0;
+            }
+        }
     }
 
     /// Computes a deterministic shortest path from `start` to `goal` using A* over polygons/links
@@ -466,6 +582,7 @@ impl NavMesh {
         }
 
         let n = self.polys.len();
+        self.index_off_mesh_links(scratch);
         if scratch.g_scores.len() < n {
             scratch.g_scores.resize(n, f32::INFINITY);
             scratch.came_from.resize(n, None);
@@ -534,16 +651,16 @@ impl NavMesh {
                 }
             }
 
-            for (link_idx, link) in self.off_mesh_links.iter().enumerate() {
-                let (target_opt, forward) = if link.from_poly == curr.poly_id {
-                    (Some(link.to_poly), true)
-                } else if link.bidirectional && link.to_poly == curr.poly_id {
-                    (Some(link.from_poly), false)
+            let link_lo = scratch.link_heads[u] as usize;
+            let link_hi = scratch.link_ends[u] as usize;
+            for slot in link_lo..link_hi {
+                let link_idx = scratch.link_ids[slot] as usize;
+                let forward = scratch.link_forward[slot] != 0;
+                let link = &self.off_mesh_links[link_idx];
+                let nb_id = if forward {
+                    link.to_poly
                 } else {
-                    (None, false)
-                };
-                let Some(nb_id) = target_opt else {
-                    continue;
+                    link.from_poly
                 };
                 let v = nb_id as usize;
                 if scratch.closed_gen[v] == qgen || self.polys[v].carved_disabled {
@@ -819,5 +936,57 @@ fn string_pull_funnel_into(
         pts.push(goal);
     } else if let Some(last) = pts.last_mut() {
         *last = goal;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_poly_keeps_the_earliest_polygon_when_distances_tie() {
+        let tri = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let mesh = NavMesh::build_from_triangles(&[tri, tri], &NavMeshBuildConfig::default());
+        let (id, _) = mesh
+            .find_nearest_poly(Vec3::new(0.2, 3.0, 0.2))
+            .expect("walkable triangle");
+        assert_eq!(id, 0);
+    }
+
+    #[test]
+    fn off_mesh_index_matches_a_direct_link_walk() {
+        let tris = [
+            [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 2.0),
+            ],
+            [
+                Vec3::new(6.0, 0.0, 0.0),
+                Vec3::new(8.0, 0.0, 0.0),
+                Vec3::new(6.0, 0.0, 2.0),
+            ],
+        ];
+        let mut mesh = NavMesh::build_from_triangles(&tris, &NavMeshBuildConfig::default());
+        let link = mesh
+            .add_off_mesh_link(
+                Vec3::new(0.5, 0.0, 0.5),
+                Vec3::new(6.5, 0.0, 0.5),
+                false,
+                1.0,
+            )
+            .expect("link");
+        let path = mesh
+            .find_path(Vec3::new(0.4, 0.0, 0.4), Vec3::new(7.0, 0.0, 0.4))
+            .expect("path");
+        assert!(path
+            .waypoints
+            .iter()
+            .any(|w| w.off_mesh_link_id == Some(link)));
+        assert!(path.total_cost > 0.0);
     }
 }

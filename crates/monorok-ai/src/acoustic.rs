@@ -1,14 +1,10 @@
-//! Portal-Diffracted Acoustic AI Perception (`Thief` / `Alien: Isolation` stealth sensor, `AI-005`).
+//! Acoustic AI perception (`Thief` / `Alien: Isolation` stealth sensor, `AI-005`).
 //!
-//! Evaluates gameplay sound stimuli (player footsteps, sonar claps, physics orb collisions,
-//! bulkhead doors) through the exact same [`monorok_audio::AcousticPortalGraph`] heard by the
-//! player:
-//! - Computes perceived loudness in `dB SPL` around corridor corners, attenuated by UTD bend angles
-//!   and sealed doors/walls.
-//! - Directs `Suspicious` agents to investigate the **open tunnel mouth** (`apparent_portal_pos`)
-//!   first before hunting upstream along the `NavMesh` toward `true_source_pos`.
+//! Propagation (portal graphs, wall materials, occlusion) stays with the caller. This sensor
+//! consumes a plain [`HeardEvent`]: apparent position, stimulus kind, and perceived loudness.
+//! `Suspicious` agents investigate that apparent position first; once suspicion crosses the hunt
+//! threshold they move on the true source.
 
-use monorok_audio::{AcousticMaterial, AcousticPortalGraph};
 use monorok_core::Vec3;
 
 use crate::{Blackboard, BlackboardValue};
@@ -23,14 +19,17 @@ pub enum AcousticStimulusKind {
     AlertCall,
 }
 
-/// World-space sound event emitted into AI perception (`AI-005`).
+/// World-space sound emission described with plain data (`AI-005`).
+///
+/// This is not a propagated percept. Build a [`HeardEvent`] (or call [`Self::to_heard_event`])
+/// after the caller has decided how loud the agent actually is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AcousticStimulus {
     pub source_pos: Vec3,
-    /// Source sound pressure level at `1 m` (`dB SPL`, e.g. `46 dB` crouch step, `68 dB` sprint step, `86 dB` sonar clap).
+    /// Sound pressure level associated with the emission (`dB SPL`).
+    /// [`Self::to_heard_event`] copies this straight into perceived loudness, with no distance loss.
     pub source_power_db: f32,
     pub kind: AcousticStimulusKind,
-    pub barrier_material: AcousticMaterial,
 }
 
 impl AcousticStimulus {
@@ -40,7 +39,47 @@ impl AcousticStimulus {
             source_pos,
             source_power_db,
             kind,
-            barrier_material: AcousticMaterial::Stone,
+        }
+    }
+
+    /// Direct percept at [`Self::source_pos`]. `source_power_db` is used as perceived loudness.
+    #[must_use]
+    pub const fn to_heard_event(self) -> HeardEvent {
+        HeardEvent::new(self.source_pos, self.kind, self.source_power_db)
+    }
+}
+
+/// Plain percept the caller fills in after acoustic propagation.
+///
+/// `position` is where the sound appears to emerge (a portal mouth, or the emitter when the path
+/// is direct). `loudness_db` is perceived level at the agent's ears, not source power.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeardEvent {
+    pub position: Vec3,
+    /// Emitter position. [`HeardEvent::new`] sets this equal to [`Self::position`].
+    pub true_source: Vec3,
+    pub kind: AcousticStimulusKind,
+    /// Perceived loudness at the agent (`dB SPL`).
+    pub loudness_db: f32,
+    /// Intermediate apertures the caller says the sound crossed. `0` means a direct path.
+    pub portal_hops: u8,
+    /// Caller flag: no open path remains (sealed door or solid wall).
+    pub sealed: bool,
+    /// Propagation delay the caller measured, in milliseconds.
+    pub arrival_delay_ms: f32,
+}
+
+impl HeardEvent {
+    #[must_use]
+    pub const fn new(position: Vec3, kind: AcousticStimulusKind, loudness_db: f32) -> Self {
+        Self {
+            position,
+            true_source: position,
+            kind,
+            loudness_db,
+            portal_hops: 0,
+            sealed: false,
+            arrival_delay_ms: 0.0,
         }
     }
 }
@@ -72,12 +111,13 @@ pub struct HeardSoundReport {
     /// Tunnel mouth or direct point where the AI hears the sound emerging.
     pub investigate_portal_pos: Vec3,
     pub true_source_pos: Vec3,
+    pub kind: AcousticStimulusKind,
     pub portal_hops: u8,
     pub sealed: bool,
     pub arrival_delay_ms: f32,
 }
 
-/// Stateful portal-diffracted hearing sensor for stealth/tactical AI agents (`AI-005`).
+/// Stateful hearing sensor for stealth/tactical AI agents (`AI-005`).
 #[derive(Clone, Debug)]
 pub struct AcousticAiSensor {
     /// Minimum `dB SPL` required at the agent's ears to register above ambient floor (`default: 30.0 dB`).
@@ -120,63 +160,43 @@ impl AcousticAiSensor {
         }
     }
 
-    /// Evaluates `stimulus` from `stimulus.source_pos` to `agent_pos` through `graph` and updates
-    /// suspicion, alert state, and investigation target if audible!
-    pub fn ingest_stimulus<F>(
-        &mut self,
-        agent_pos: Vec3,
-        agent_right: Vec3,
-        stimulus: &AcousticStimulus,
-        graph: &mut AcousticPortalGraph,
-        ray_blocked: F,
-    ) -> Option<HeardSoundReport>
-    where
-        F: Fn(Vec3, Vec3) -> bool,
-    {
-        let prop = graph.solve_propagation_with_material(
-            agent_pos,
-            agent_right,
-            stimulus.source_pos,
-            stimulus.barrier_material,
-            ray_blocked,
-        );
-
-        let dist_loss_db = 20.0 * (1.0 + prop.path_distance_m * 0.42).log10();
-        let diff_loss_db = -20.0 * prop.dry_transmission_gain.max(0.02).log10();
-        let sealed_penalty_db = if prop.sealed { 22.0 } else { 0.0 };
-        let perceived_db =
-            stimulus.source_power_db - dist_loss_db - diff_loss_db - sealed_penalty_db;
-
-        if perceived_db < self.hearing_threshold_db {
+    /// Updates suspicion, alert state, and the investigation target from a caller-filled `event`.
+    ///
+    /// Events quieter than [`Self::hearing_threshold_db`] are ignored and leave state unchanged.
+    /// When `portal_hops > 0`, a `Suspicious` agent investigates `event.position`; a `Hunting`
+    /// agent investigates `event.true_source`.
+    #[must_use]
+    pub fn ingest_stimulus(&mut self, event: &HeardEvent) -> Option<HeardSoundReport> {
+        if event.loudness_db < self.hearing_threshold_db {
             return None;
         }
 
-        // Identify the open portal mouth closest to the AI (`waypoints[len - 2]`) when diffracted!
-        let portal_mouth = if prop.portal_hops > 0 && prop.waypoints.len() >= 3 {
-            prop.waypoints[prop.waypoints.len() - 2]
+        let apparent = if event.portal_hops > 0 {
+            event.position
         } else {
-            stimulus.source_pos
+            event.true_source
         };
 
-        let delta_db = (perceived_db - self.hearing_threshold_db).max(0.0);
+        let delta_db = (event.loudness_db - self.hearing_threshold_db).max(0.0);
         let impulse = (0.18 + delta_db / 34.0).clamp(0.18, 1.0);
         self.suspicion = (self.suspicion + impulse).clamp(0.0, 1.0);
-        if perceived_db >= self.hunt_threshold_db {
+        if event.loudness_db >= self.hunt_threshold_db {
             self.suspicion = self.suspicion.max(0.82);
         }
 
-        self.last_perceived_db = perceived_db;
-        self.last_portal_hops = prop.portal_hops;
-        self.last_true_source = Some(stimulus.source_pos);
-        self.refresh_state_from_suspicion(portal_mouth, stimulus.source_pos);
+        self.last_perceived_db = event.loudness_db;
+        self.last_portal_hops = event.portal_hops;
+        self.last_true_source = Some(event.true_source);
+        self.refresh_state_from_suspicion(apparent, event.true_source);
 
         Some(HeardSoundReport {
-            perceived_db,
-            investigate_portal_pos: portal_mouth,
-            true_source_pos: stimulus.source_pos,
-            portal_hops: prop.portal_hops,
-            sealed: prop.sealed,
-            arrival_delay_ms: prop.arrival_delay_ms,
+            perceived_db: event.loudness_db,
+            investigate_portal_pos: apparent,
+            true_source_pos: event.true_source,
+            kind: event.kind,
+            portal_hops: event.portal_hops,
+            sealed: event.sealed,
+            arrival_delay_ms: event.arrival_delay_ms,
         })
     }
 
@@ -186,7 +206,7 @@ impl AcousticAiSensor {
             self.investigate_target = Some(true_source);
         } else if self.suspicion >= 0.22 {
             self.alert_state = AiAlertState::Suspicious;
-            // In `Suspicious`, investigate the tunnel mouth where the diffracted wave emerged!
+            // In `Suspicious`, investigate the point where the sound emerged.
             self.investigate_target = Some(portal_mouth);
         } else {
             self.alert_state = AiAlertState::Patrol;

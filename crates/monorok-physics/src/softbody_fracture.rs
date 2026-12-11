@@ -12,6 +12,7 @@
 //!   with strict tetrahedral volume & mass conservation.
 
 use monorok_core::{DeterministicRng, Quat, Vec2, Vec3};
+use monorok_sim::SubstanceEntropyCoupling;
 
 use crate::narrowphase::ConvexHullCollider;
 use crate::{Aabb, BodyHandle, PhysicsWorld, RigidBodyDesc};
@@ -937,7 +938,7 @@ impl PhysicsWorld {
     }
 
     /// Evaluates coupled thermo-elastic & Griffith fracture on `target_body` using local
-    /// [`GpuEntropySharcCell`](monorok_core::GpuEntropySharcCell) state (`PHY-011`):
+    /// [`GpuEntropySharcCell`](monorok_sim::GpuEntropySharcCell) state (`PHY-011`):
     /// - Shatters spontaneously (even at `0 N·s` mechanical impulse!) when biaxial thermal-shock
     ///   stress from quenching exceeds `critical_fracture_stress_mpa`,
     /// - Shatters at drastically reduced impact impulse under sub-DBTT cryogenic embrittlement or
@@ -947,7 +948,7 @@ impl PhysicsWorld {
         &mut self,
         target_body: BodyHandle,
         substance: &monorok_core::PhysicalSubstance,
-        entropy_cell: &monorok_core::GpuEntropySharcCell,
+        entropy_cell: &monorok_sim::GpuEntropySharcCell,
         rapid_thermal_shock_dt_k: f32,
         impact_world_point: Vec3,
         impact_world_impulse: Vec3,

@@ -80,7 +80,7 @@ export function RendererSection() {
         <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
           <div className="max-w-2xl">
             <h2 className="font-display text-3xl font-bold tracking-tight text-[#F4F4F6] sm:text-4xl">
-              01. AAAA Renderer &amp; Thin RHI
+              01. renderer Renderer &amp; Thin RHI
             </h2>
             <p className="mt-3 text-base leading-relaxed text-[#9CA3AF]">
               A single declarative Safe Rust frame-graph compiles barriers, transient aliasing, and
@@ -194,7 +194,7 @@ export function RendererSection() {
               <div className="mt-2 h-2 w-full overflow-hidden rounded-sm bg-white/[0.08]">
                 <div
                   className="h-full bg-[#E85D2A] transition-all duration-150"
-                  style={{ width: `${summary.budgetUtilizationPct}%` }}
+                  style={{ width: `${Math.min(100, summary.budgetUtilizationPct)}%` }}
                 />
               </div>
             </div>
@@ -386,12 +386,12 @@ export function RendererSection() {
           </div>
         </div>
 
-        {/* Visual Output Showcase Strip (3 Bespoke AAAA Render Stills) */}
+        {/* Visual Output Showcase Strip (3 Bespoke renderer Render Stills) */}
         <div className="mt-12 grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-stretch">
           <div className="lg:col-span-4 flex flex-col justify-between">
             <div>
               <h3 className="font-display text-xl font-bold text-[#F4F4F6]">
-                AAAA Output Pipeline Breakdown
+                renderer Output Pipeline Breakdown
               </h3>
               <p className="mt-2 text-sm leading-relaxed text-[#9CA3AF]">
                 Inspect the visual lighting, micro-polygon density, and material shading targets

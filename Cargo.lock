@@ -54,6 +54,7 @@ dependencies = [
  "monorok-scene",
  "monorok-script",
  "monorok-shader",
+ "monorok-sim",
  "monorok-studio",
  "monorok-ui",
 ]
@@ -69,10 +70,10 @@ dependencies = [
 name = "monorok-ai"
 version = "0.20.0"
 dependencies = [
- "monorok-audio",
  "monorok-core",
  "monorok-ecs",
  "monorok-physics",
+ "monorok-sim",
 ]
 
 [[package]]
@@ -87,6 +88,7 @@ dependencies = [
 name = "monorok-assets"
 version = "0.20.0"
 dependencies = [
+ "monorok-codecs",
  "monorok-core",
 ]
 
@@ -95,6 +97,7 @@ name = "monorok-audio"
 version = "0.20.0"
 dependencies = [
  "monorok-core",
+ "monorok-rhi",
 ]
 
 [[package]]
@@ -122,7 +125,6 @@ dependencies = [
 name = "monorok-codecs"
 version = "0.20.0"
 dependencies = [
- "monorok-assets",
  "monorok-core",
  "monorok-math",
 ]
@@ -176,6 +178,7 @@ version = "0.20.0"
 dependencies = [
  "monorok-core",
  "monorok-ecs",
+ "monorok-sim",
 ]
 
 [[package]]
@@ -259,17 +262,17 @@ dependencies = [
  "monorok-core",
  "monorok-ecs",
  "monorok-math",
+ "monorok-rhi",
+ "monorok-sim",
 ]
 
 [[package]]
 name = "monorok-script"
 version = "0.20.0"
 dependencies = [
- "monorok-ai",
  "monorok-core",
  "monorok-ecs",
  "monorok-input",
- "monorok-physics",
 ]
 
 [[package]]
@@ -277,6 +280,14 @@ name = "monorok-shader"
 version = "0.20.0"
 dependencies = [
  "monorok-core",
+]
+
+[[package]]
+name = "monorok-sim"
+version = "0.20.0"
+dependencies = [
+ "monorok-core",
+ "monorok-math",
 ]
 
 [[package]]

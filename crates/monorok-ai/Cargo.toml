@@ -10,7 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-monorok-audio = { workspace = true }
 monorok-core = { workspace = true }
+monorok-sim = { workspace = true }
 monorok-ecs = { workspace = true }
 monorok-physics = { workspace = true }

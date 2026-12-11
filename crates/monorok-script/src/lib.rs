@@ -8,6 +8,7 @@
 pub mod bytecode;
 pub mod csharp_abi;
 pub mod dap;
+pub mod host;
 pub mod lexer;
 pub mod polyglot;
 pub mod schema_toml;
@@ -23,9 +24,10 @@ pub use csharp_abi::{
     monorok_physics_cast_sphere, monorok_ui_push_caption, monorok_vfx_spawn_burst,
     monorok_world_despawn, monorok_world_integrate_velocities_batch, monorok_world_position,
     monorok_world_set_velocity, monorok_world_spawn, monorok_world_translate,
-    with_csharp_host_context, CSharpNativeApiTable,
+    with_csharp_host_context, with_csharp_script_host, CSharpNativeApiTable,
 };
 pub use dap::{DapDebugSession, DapPauseSnapshot, DapStackFrame, DapStepMode, DapTcpServer};
+pub use host::{ScriptHost, UnavailableScriptHost};
 pub use polyglot::{CSharpHostBridge, FfiEntity, FfiVec3};
 pub use schema_toml::parse_engine_schema_toml;
 pub use timers::{ScheduledScriptTimer, ScriptTimerScheduler};
@@ -176,12 +178,36 @@ impl EngineApiSchema {
 // ============================================================================
 
 /// Capability sandbox policy enforced on script modules (`SCR-007`).
+///
+/// `allow_filesystem`, `allow_network`, and `allow_os_env` default to deny. The VM has no
+/// filesystem, network, or environment builtins today. Host calls must go through
+/// [`SandboxPolicy::host_capability_allowed`] so a future builtin cannot skip the check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SandboxPolicy {
     pub allow_filesystem: bool,
     pub allow_network: bool,
     pub allow_os_env: bool,
     pub max_ops_per_tick: u32,
+}
+
+impl SandboxPolicy {
+    /// Returns whether a host builtin named `capability` may run.
+    ///
+    /// Unknown capabilities are denied. Names containing `fs`/`file`, `net`/`http`/`socket`, or
+    /// `env` map onto the three flags. Call this before any host side effect.
+    #[must_use]
+    pub fn host_capability_allowed(&self, capability: &str) -> bool {
+        let cap = capability.to_ascii_lowercase();
+        if cap.contains("fs") || cap.contains("file") {
+            self.allow_filesystem
+        } else if cap.contains("net") || cap.contains("http") || cap.contains("socket") {
+            self.allow_network
+        } else if cap.contains("env") {
+            self.allow_os_env
+        } else {
+            false
+        }
+    }
 }
 
 impl Default for SandboxPolicy {
@@ -413,13 +439,17 @@ impl ScriptRuntime {
                     completed += 1;
                 }
                 ScriptBatchOp::DenySandboxCapability { capability } => {
-                    self.record_error(
-                        source_file,
-                        (idx + 1) as u32,
-                        format!(
-                            "sandbox blocked unauthorized access to '{capability}'; grant permission in SandboxPolicy if intended"
-                        ),
-                    );
+                    if self.sandbox.host_capability_allowed(capability) {
+                        completed += 1;
+                    } else {
+                        self.record_error(
+                            source_file,
+                            (idx + 1) as u32,
+                            format!(
+                                "sandbox blocked unauthorized access to '{capability}'; grant permission in SandboxPolicy if intended"
+                            ),
+                        );
+                    }
                 }
             }
             if self.paused_by_error {
@@ -455,6 +485,29 @@ mod tests {
         assert!(wit.contains("world gameplay-mod"));
         assert!(docs.contains("physics.cast_ray"));
         assert!(docs.contains("ai.find_path_next"));
+
+        let mut schema_names = std::collections::BTreeSet::new();
+        for f in &schema.functions {
+            schema_names.insert(format!("{}.{}", f.module, f.name));
+        }
+        for id in HostBuiltinId::ALL {
+            let name = id.qualified_name();
+            assert_eq!(HostBuiltinId::from_name(name), Some(id));
+            if name == "tostring" || name == "vec3" {
+                assert!(!schema_names.contains(name));
+            } else {
+                assert!(
+                    schema_names.contains(name),
+                    "HostBuiltinId {name} is missing from engine.schema.toml"
+                );
+            }
+        }
+        for name in &schema_names {
+            assert!(
+                HostBuiltinId::from_name(name).is_some(),
+                "schema function {name} has no HostBuiltinId"
+            );
+        }
 
         let mut world = World::new();
         let e = CSharpHostBridge::world_spawn(
@@ -514,6 +567,16 @@ mod tests {
             },
             ScriptBatchOp::IntegrateAllVelocities { dt: 0.5 },
         ];
+
+        assert!(!runtime.sandbox.host_capability_allowed("std.fs.open"));
+        assert!(!runtime.sandbox.host_capability_allowed("net.http"));
+        assert!(!runtime.sandbox.host_capability_allowed("os.env"));
+        let granted = SandboxPolicy {
+            allow_filesystem: true,
+            ..SandboxPolicy::default()
+        };
+        assert!(granted.host_capability_allowed("std.fs.open"));
+        assert!(!granted.host_capability_allowed("net.http"));
 
         let ok_ops = runtime.execute_batch("scripts/player.luau", &ops, &mut world);
         assert_eq!(ok_ops, 2);
@@ -650,22 +713,17 @@ end";
     #[test]
     fn luau_tables_strings_for_in_raycast_and_audio_sfx_work_deterministically() {
         use monorok_input::{ActionMap, RawInputState};
-        use monorok_physics::{PhysicsWorld, RigidBodyDesc};
 
         let mut world = World::new();
-        let mut physics = PhysicsWorld::new();
-        let _wall = physics.add_body(RigidBodyDesc {
-            position: Vec3::new(0.0, 1.0, -6.0),
-            velocity: Vec3::ZERO,
-            half_extents: Vec3::splat(1.0),
-            inv_mass: 0.0,
-            restitution: 0.0,
-            friction: 0.5,
-        });
-        world.insert_resource(physics);
-
         let input = ActionMap::new().sample_frame(&RawInputState::new(), 0);
-        let mut vm = LuauVm::new(SandboxPolicy::default());
+        // The fake host stands in for the old wall at z=-6 (front face distance 5.0).
+        let mut vm = LuauVm::with_host(
+            SandboxPolicy::default(),
+            crate::host::TestScriptHost {
+                ray: Some(5.0),
+                ..crate::host::TestScriptHost::default()
+            },
+        );
         let src = r"
             function eval_combat()
                 local squad = { 10, 20, 30, leader = 'Warden' }
@@ -697,34 +755,40 @@ end";
 
     #[test]
     fn script_v2_pillars_timers_and_live_tcp_dap_server_work_cleanly() {
-        use monorok_ai::{NavMesh, NavMeshBuildConfig};
         use monorok_input::{ActionMap, RawInputState};
-        use monorok_physics::HeightFieldCollider;
         use std::io::{Read, Write};
 
         let mut world = World::new();
-        let hf = HeightFieldCollider::new(4, 4, 2.0, &[0.0; 16]);
-        let nav = NavMesh::build_from_heightfield(&hf, &NavMeshBuildConfig::default());
-        world.insert_resource(nav);
-
         let input = ActionMap::new().sample_frame(&RawInputState::new(), 0);
-        let mut vm = LuauVm::new(SandboxPolicy::default());
+        let mut vm = LuauVm::with_host(
+            SandboxPolicy::default(),
+            crate::host::TestScriptHost {
+                sphere: Some(1.5),
+                waypoint: Vec3::new(1.0, 0.0, 2.0),
+                ..crate::host::TestScriptHost::default()
+            },
+        );
         let src = r"
             function tick_pillars()
                 local hero = world.spawn(vec3(-2.0, 0.0, -2.0))
                 physics.apply_impulse(hero, vec3(3.0, 0.0, 0.0))
+                physics.apply_torque_impulse(hero, vec3(0.0, 1.0, 0.0))
+                local sweep = physics.cast_sphere(vec3(0.0, 1.0, 0.0), 0.5, vec3(0.0, 0.0, -1.0), 10.0)
                 audio.set_emitter(hero, 2, -4.0, 25.0)
                 anim.set_param(hero, 1, 0.85)
                 local burst = vfx.spawn_burst(vec3(0.0, 1.0, 0.0), 16, 5.0)
                 ui.push_caption(7, 2.5)
                 local wp = ai.find_path_next(vec3(-2.0, 0.0, -2.0), vec3(2.0, 0.0, 2.0))
+                if sweep == nil then
+                    return -1
+                end
                 return burst + wp.x
             end
         ";
         vm.load_or_reload("pillars.luau", src, &mut world, &input)
             .unwrap();
         let out = vm.call("tick_pillars", &[], &mut world, &input).unwrap();
-        assert_eq!(out, LuauValue::Number(17.0)); // 16 particles + next NavMesh waypoint x=1.0!
+        assert_eq!(out, LuauValue::Number(17.0)); // 16 particles + fake waypoint x=1.0
         assert_eq!(world.read_events::<ScriptAnimParamEvent>().len(), 1);
         assert_eq!(world.read_events::<ScriptVfxBurstEvent>().len(), 1);
         assert_eq!(world.read_events::<ScriptCaptionEvent>().len(), 1);
@@ -802,5 +866,50 @@ end";
         assert_eq!(out, LuauValue::Number(79.0));
         assert_eq!(vm.state_var("arr_len"), LuauValue::Number(8.0));
         assert!(vm.bytecode_function_op_count("run_bytecode_bench").unwrap() > 0);
+    }
+
+    #[test]
+    fn host_builtin_ids_stay_in_sync_with_engine_schema() {
+        let schema = EngineApiSchema::canonical();
+        let mut expected: Vec<String> = schema
+            .functions
+            .iter()
+            .map(|f| format!("{}.{}", f.module, f.name))
+            .collect();
+        expected.push("tostring".to_string());
+        expected.push("vec3".to_string());
+        expected.sort();
+        let mut actual: Vec<&str> = HostBuiltinId::ALL
+            .iter()
+            .map(|id| id.qualified_name())
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(
+            actual,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        for id in HostBuiltinId::ALL {
+            assert_eq!(HostBuiltinId::from_name(id.qualified_name()), Some(id));
+        }
+    }
+
+    #[test]
+    fn physics_builtin_without_host_returns_a_script_error() {
+        use monorok_input::{ActionMap, RawInputState};
+
+        let mut world = World::new();
+        let input = ActionMap::new().sample_frame(&RawInputState::new(), 0);
+        let mut vm = LuauVm::new(SandboxPolicy::default());
+        vm.load_or_reload(
+            "probe.luau",
+            "function probe() return physics.cast_ray(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), 10.0) end",
+            &mut world,
+            &input,
+        )
+        .unwrap();
+        let err = vm.call("probe", &[], &mut world, &input).unwrap_err();
+        assert!(err.message.contains("physics.cast_ray"));
+        assert!(err.message.contains("UnavailableScriptHost"));
+        assert!(err.line > 0);
     }
 }

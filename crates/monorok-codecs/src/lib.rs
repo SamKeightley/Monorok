@@ -4,6 +4,10 @@
 //! procedural `RGBA8` image synthesis (`ProceduralImage`), and GPU `BC1`/`BC6H`/`BC7` block
 //! compressors (`AST-001`, `AST-003`).
 
+mod error;
+mod meshlet;
+mod texture_cook;
+
 pub mod gltf_mesh;
 pub mod gltf_scene_anim;
 pub mod hdr_bc6h;
@@ -13,10 +17,8 @@ pub mod png_bc7;
 pub mod video;
 pub mod wav_bc1;
 
-pub use gltf_mesh::{
-    encode_glb_mesh, extract_glb_mesh, pack_meshlet_set_binary, unpack_meshlet_set_binary,
-    ExtractedGlbMesh,
-};
+pub use error::AssetError;
+pub use gltf_mesh::{encode_glb_mesh, extract_glb_mesh, ExtractedGlbMesh};
 pub use gltf_scene_anim::{
     encode_glb_skinned_scene, extract_glb_scene, ExtractedGlbScene, GlbAnimChannel, GlbAnimPath,
     GlbAnimation, GlbNode, GlbPbrMaterial, GlbSkin,
@@ -27,13 +29,16 @@ pub use hdr_bc6h::{
 };
 pub use image_gen::ProceduralImage;
 pub use jpeg_ogg::{
-    cook_jpeg_to_mipmapped_bc7_mrk, decode_jpeg_to_rgba8, decode_ogg_audio, encode_ogg_adpcm,
-    encode_rgba8_to_jpeg, ogg_crc32,
+    decode_jpeg_to_rgba8, decode_ogg_audio, encode_ogg_adpcm, encode_rgba8_to_jpeg, ogg_crc32,
 };
-pub use monorok_assets::{pack_mrk_container, AssetError, AssetKind, MeshletCluster};
+pub use meshlet::{pack_meshlet_set_binary, unpack_meshlet_set_binary, MeshletCluster};
 pub use png_bc7::{
-    compress_rgba8_to_bc7_mode6, cook_png_to_mipmapped_bc7_mrk, decode_bc7_mode6_block,
-    decode_png_to_rgba8, encode_rgba8_to_png, generate_rgba8_mip_chain, DecodedRgba8Image,
+    compress_rgba8_to_bc7_mode6, decode_bc7_mode6_block, decode_png_to_rgba8, encode_rgba8_to_png,
+    generate_rgba8_mip_chain, DecodedRgba8Image,
+};
+pub use texture_cook::{
+    cook_jpeg_to_mipmapped_bc7_mrk, cook_png_to_mipmapped_bc7_mrk, encode_jpeg_to_bc7_mip_payload,
+    encode_png_to_bc7_mip_payload,
 };
 pub use video::{encode_mrkvid, MrkVideoHeader, VideoStreamDecoder, MRKVID_MAGIC, MRKVID_VERSION};
 pub use wav_bc1::{
@@ -44,9 +49,29 @@ pub use wav_bc1::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use monorok_assets::{build_meshlets, map_mrk_slice};
-    use monorok_core::StableId;
+    use monorok_core::{Fnv64Hasher, StableId};
     use monorok_math::{Vec2, Vec3, Vec4};
+
+    fn assert_cooked_bc7_mrk(mrk: &[u8], stable_id: StableId) {
+        assert!(mrk.len() >= 64);
+        assert_eq!(&mrk[..4], b"MRK1");
+        assert_eq!(u32::from_le_bytes([mrk[4], mrk[5], mrk[6], mrk[7]]), 1);
+        // `AssetKind::CompressedTextureBc`.
+        assert_eq!(u32::from_le_bytes([mrk[8], mrk[9], mrk[10], mrk[11]]), 2);
+        assert_eq!(u32::from_le_bytes([mrk[12], mrk[13], mrk[14], mrk[15]]), 64);
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&mrk[16..32]);
+        assert_eq!(u128::from_le_bytes(id), stable_id.0);
+        let mut len_bytes = [0u8; 8];
+        len_bytes.copy_from_slice(&mrk[32..40]);
+        let payload_len = u64::from_le_bytes(len_bytes) as usize;
+        assert_eq!(payload_len, mrk.len() - 64);
+        let mut hash_bytes = [0u8; 8];
+        hash_bytes.copy_from_slice(&mrk[40..48]);
+        let mut hasher = Fnv64Hasher::new();
+        hasher.write_bytes(&mrk[64..]);
+        assert_eq!(hasher.finish(), u64::from_le_bytes(hash_bytes));
+    }
 
     #[test]
     fn wav_pcm16_glb_and_bc1_codecs_roundtrip_cleanly() {
@@ -100,7 +125,14 @@ mod tests {
         assert_eq!(decoded_mesh.uvs, src_mesh.uvs);
         assert_eq!(decoded_mesh.indices, src_mesh.indices);
 
-        let clusters = build_meshlets(&decoded_mesh.positions, &decoded_mesh.indices).unwrap();
+        let clusters = vec![MeshletCluster {
+            unique_vertices: (0..decoded_mesh.positions.len() as u32).collect(),
+            local_triangles: decoded_mesh.indices.iter().map(|i| *i as u8).collect(),
+            bound_center: Vec3::new(0.0, 1.0, 0.0),
+            bound_radius: 2.0,
+            cone_axis: Vec3::Z,
+            cone_cutoff_cos: 1.0,
+        }];
         let packed_clusters = pack_meshlet_set_binary(&clusters);
         let unpacked_clusters = unpack_meshlet_set_binary(&packed_clusters).unwrap();
         assert_eq!(clusters, unpacked_clusters);
@@ -137,11 +169,10 @@ mod tests {
             assert!(texel[3] >= 250);
         }
 
-        let (mrk_tex, mip_count) =
-            cook_png_to_mipmapped_bc7_mrk(StableId::from_path("tex/stone.png"), &png).unwrap();
+        let tex_id = StableId::from_path("tex/stone.png");
+        let (mrk_tex, mip_count) = cook_png_to_mipmapped_bc7_mrk(tex_id, &png).unwrap();
         assert_eq!(mip_count, 4);
-        let mapped = map_mrk_slice(&mrk_tex, true).unwrap();
-        assert_eq!(mapped.header.kind, AssetKind::CompressedTextureBc);
+        assert_cooked_bc7_mrk(&mrk_tex, tex_id);
 
         let hdr_px = vec![Vec3::new(12.5, 4.0, 0.75); 16];
         let rgbe = encode_radiance_hdr(4, 4, &hdr_px);
@@ -194,13 +225,10 @@ mod tests {
         assert!((i32::from(dec_jpg.rgba[0]) - 200).abs() <= 4);
         assert!((i32::from(dec_jpg.rgba[1]) - 120).abs() <= 4);
         assert!((i32::from(dec_jpg.rgba[2]) - 60).abs() <= 4);
-        let (mrk_jpg, mips) =
-            cook_jpeg_to_mipmapped_bc7_mrk(StableId::from_path("tex/brick.jpg"), &jpg).unwrap();
+        let jpg_id = StableId::from_path("tex/brick.jpg");
+        let (mrk_jpg, mips) = cook_jpeg_to_mipmapped_bc7_mrk(jpg_id, &jpg).unwrap();
         assert_eq!(mips, 4);
-        assert_eq!(
-            map_mrk_slice(&mrk_jpg, true).unwrap().header.kind,
-            AssetKind::CompressedTextureBc
-        );
+        assert_cooked_bc7_mrk(&mrk_jpg, jpg_id);
 
         let sine: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.08).sin() * 0.65).collect();
         let mut ogg = encode_ogg_adpcm(48_000, 1, &sine, 0xCAFE_1234);

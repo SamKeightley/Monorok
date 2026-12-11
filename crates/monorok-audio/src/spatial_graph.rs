@@ -170,10 +170,10 @@ pub struct DynamicRoomAcoustics {
 }
 
 impl DynamicRoomAcoustics {
-    /// Converts a GPU RT-Core or CPU [`monorok_core::GpuWaveProbeResult`] multi-bounce wave-physics
+    /// Converts a GPU RT-Core or CPU [`monorok_rhi::GpuWaveProbeResult`] multi-bounce wave-physics
     /// probe directly into [`DynamicRoomAcoustics`] reverb & slapback parameters (`AUD-011`).
     #[must_use]
-    pub fn from_wave_probe_result(res: &monorok_core::GpuWaveProbeResult) -> Self {
+    pub fn from_wave_probe_result(res: &monorok_rhi::GpuWaveProbeResult) -> Self {
         let rt60 = res.acoustics[1].clamp(0.08, 6.5);
         let early_ratio = res.acoustics[2].clamp(0.0, 1.0);
         let mfp = res.acoustics[3].clamp(0.35, 50.0);
@@ -1205,7 +1205,7 @@ mod tests {
         // Low-loss steel (`tan_delta = 0.0012`) rings far longer than high-loss snow (`tan_delta = 0.62`)!
         assert!(steel_pcm.len() > snow_pcm.len() * 3);
 
-        let vault_q = monorok_core::GpuWaveProbeQuery::unified(
+        let vault_q = monorok_rhi::GpuWaveProbeQuery::unified(
             Vec3::ZERO,
             Vec3::NEG_Z,
             8.0,
@@ -1217,7 +1217,7 @@ mod tests {
             30.0,
         );
         // Enclosed 4 m radius spherical stone chamber CPU fallback wave probe:
-        let vault_wave = monorok_core::evaluate_wave_probe_cpu(&vault_q, |o, d, max_d| {
+        let vault_wave = monorok_rhi::evaluate_wave_probe_cpu(&vault_q, |o, d, max_d| {
             let b = o.dot(d);
             let c = o.length_sq() - 16.0;
             let disc = b * b - c;

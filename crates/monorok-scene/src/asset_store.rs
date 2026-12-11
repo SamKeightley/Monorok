@@ -6,13 +6,16 @@ use std::collections::BTreeMap;
 
 use monorok_core::{
     ArtStyleMode, CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip,
-    DisplayTonemap, GpuVfxEmitterCmd, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
-    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, WeatherMode,
-    GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
+    DisplayTonemap, WeatherMode,
 };
 use monorok_math::Vec3;
+use monorok_rhi::{
+    GpuVfxEmitterCmd, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
+    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables,
+    GPU_VFX_POOL_CAPACITY, MAX_GPU_VFX_EMITTERS,
+};
 
-/// Complete AAAA camera, sunlight, physical volumetric atmosphere, live GPU weather, and cinematic
+/// Complete renderer camera, sunlight, physical volumetric atmosphere, live GPU weather, and cinematic
 /// post-processing environment (`API-004`, `REN-M07`, `REN-M08`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -828,11 +831,11 @@ impl RuntimeMaterialDesc {
     }
 
     /// Derives an aged multi-lobe Disney + Belcour-Barla thin-film iridescent PBR material by
-    /// evolving `base` through its persistent [`monorok_core::ChronoSurfaceHistory`] biography (`REN-H16`).
+    /// evolving `base` through its persistent [`monorok_sim::ChronoSurfaceHistory`] biography (`REN-H16`).
     #[must_use]
     pub fn from_aged_substance(
         base: &monorok_core::PhysicalSubstance,
-        history: &monorok_core::ChronoSurfaceHistory,
+        history: &monorok_sim::ChronoSurfaceHistory,
     ) -> Self {
         let aged = history.evolve_substance(base);
         Self::from_physical_substance(&aged)
@@ -1379,9 +1382,9 @@ pub struct EngineAssetStore {
     xray_particle_status_epoch: u64,
     xray_particles_gpu_supported: bool,
     custom_compute_passes: Vec<CustomGpuComputePassDesc>,
-    projected_decals: Vec<monorok_core::GpuDecalCmd>,
+    projected_decals: Vec<monorok_rhi::GpuDecalCmd>,
     decal_ring_cursor: usize,
-    fog_volumes: Vec<monorok_core::GpuFogVolume>,
+    fog_volumes: Vec<monorok_rhi::GpuFogVolume>,
     vsm_shadows_enabled: bool,
     active_terrain: Option<RuntimeTerrainDesc>,
     foliage_layers: Vec<(RuntimeFoliageLayerDesc, Vec<FoliageBladeSeed>)>,
@@ -1498,16 +1501,16 @@ impl Default for EngineAssetStore {
 
 impl EngineAssetStore {
     /// Spawns a GPU projected `DBuffer` OBB decal (`scorch`, `bullet_hole`, `wet_puddle`, `crack`),
-    /// recycling the oldest decal slot once [`monorok_core::MAX_GPU_DECALS`] (`512`) is reached.
-    pub fn spawn_projected_decal(&mut self, decal: monorok_core::GpuDecalCmd) -> usize {
-        if self.projected_decals.len() < monorok_core::MAX_GPU_DECALS {
+    /// recycling the oldest decal slot once [`monorok_rhi::MAX_GPU_DECALS`] (`512`) is reached.
+    pub fn spawn_projected_decal(&mut self, decal: monorok_rhi::GpuDecalCmd) -> usize {
+        if self.projected_decals.len() < monorok_rhi::MAX_GPU_DECALS {
             let slot = self.projected_decals.len();
             self.projected_decals.push(decal);
             slot
         } else {
-            let slot = self.decal_ring_cursor % monorok_core::MAX_GPU_DECALS;
+            let slot = self.decal_ring_cursor % monorok_rhi::MAX_GPU_DECALS;
             self.projected_decals[slot] = decal;
-            self.decal_ring_cursor = (slot + 1) % monorok_core::MAX_GPU_DECALS;
+            self.decal_ring_cursor = (slot + 1) % monorok_rhi::MAX_GPU_DECALS;
             slot
         }
     }
@@ -1520,26 +1523,26 @@ impl EngineAssetStore {
 
     /// Returns the active slice of GPU projected `DBuffer` decals (`<= 512`).
     #[must_use]
-    pub fn projected_decals(&self) -> &[monorok_core::GpuDecalCmd] {
+    pub fn projected_decals(&self) -> &[monorok_rhi::GpuDecalCmd] {
         &self.projected_decals
     }
 
     /// Replaces the active local 3D froxel volumetric fog / anomaly volumes (`<= 64`).
-    pub fn set_fog_volumes(&mut self, mut volumes: Vec<monorok_core::GpuFogVolume>) {
-        volumes.truncate(monorok_core::MAX_GPU_FOG_VOLUMES);
+    pub fn set_fog_volumes(&mut self, mut volumes: Vec<monorok_rhi::GpuFogVolume>) {
+        volumes.truncate(monorok_rhi::MAX_GPU_FOG_VOLUMES);
         self.fog_volumes = volumes;
     }
 
-    /// Appends a local 3D froxel volumetric fog / anomaly volume if under [`monorok_core::MAX_GPU_FOG_VOLUMES`].
-    pub fn push_fog_volume(&mut self, volume: monorok_core::GpuFogVolume) {
-        if self.fog_volumes.len() < monorok_core::MAX_GPU_FOG_VOLUMES {
+    /// Appends a local 3D froxel volumetric fog / anomaly volume if under [`monorok_rhi::MAX_GPU_FOG_VOLUMES`].
+    pub fn push_fog_volume(&mut self, volume: monorok_rhi::GpuFogVolume) {
+        if self.fog_volumes.len() < monorok_rhi::MAX_GPU_FOG_VOLUMES {
             self.fog_volumes.push(volume);
         }
     }
 
     /// Returns the active slice of local 3D froxel volumetric fog / anomaly volumes.
     #[must_use]
-    pub fn fog_volumes(&self) -> &[monorok_core::GpuFogVolume] {
+    pub fn fog_volumes(&self) -> &[monorok_rhi::GpuFogVolume] {
         &self.fog_volumes
     }
 
@@ -2253,7 +2256,7 @@ impl EngineAssetStore {
     }
 
     /// Streams current and previous-frame column-major `4×4` bone palettes for `mesh_asset_id`
-    /// without running CPU vertex loops; `VulkanAaaaPipeline` skins `gBatchBindVerts` directly on GPU!
+    /// without running CPU vertex loops; `VulkanRenderer` skins `gBatchBindVerts` directly on GPU!
     pub fn update_gpu_skin_bones(
         &mut self,
         mesh_asset_id: u32,

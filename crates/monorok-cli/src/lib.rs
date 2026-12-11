@@ -920,17 +920,17 @@ pub struct GpuBenchmarkReport {
     pub hardware_ray_tracing: bool,
     pub dedicated_async_compute_queue: bool,
     pub dedicated_transfer_queue: bool,
-    pub aaaa_primary_rt_gi_ms: f32,
-    pub aaaa_svgf_post_ms: f32,
-    pub aaaa_ui_composite_ms: f32,
-    pub aaaa_total_gpu_ms: f32,
-    pub aaaa_cpu_submit_us: f64,
+    pub primary_rt_gi_ms: f32,
+    pub svgf_post_ms: f32,
+    pub ui_composite_ms: f32,
+    pub total_gpu_ms: f32,
+    pub cpu_submit_us: f64,
     pub modern_raster_gpu_ms: f32,
     pub modern_cpu_submit_us: f64,
 }
 
 /// Executes deterministic multi-light (`32` clustered punctual lights + opaque/metallic/glass
-/// geometry) hardware GPU benchmarks across both `AAAA` (Hardware RT + Clustered Lights + `ReSTIR` GI
+/// geometry) hardware GPU benchmarks across both `renderer` (Hardware RT + Clustered Lights + `ReSTIR` GI
 /// + SVGF) and `Modern` (`Visibility64` + `Hi-Z` + GGX PBR) tiers (`PROF-002`).
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -1050,12 +1050,12 @@ pub fn run_gpu_benchmarks() -> GpuBenchmarkReport {
         let env = monorok_scene::SceneEnvironment::default();
         let mut cache = monorok_render::WindowedPersistentGpuCache::initialize(&vk_gpu);
 
-        let mut aaaa_timings = monorok_core::GpuFrameTimings::default();
-        let mut aaaa_cpu_submit_us = 0.0;
+        let mut gpu_timings = monorok_core::GpuFrameTimings::default();
+        let mut cpu_submit_us = 0.0;
         if caps.hardware_ray_tracing {
             store.set_force_modern_raster_tier(false);
             for f in 0..4u32 {
-                let _ = cache.render_aaaa_frame(
+                let _ = cache.render_frame(
                     &mut vk_gpu,
                     &mut store,
                     &world,
@@ -1071,10 +1071,10 @@ pub fn run_gpu_benchmarks() -> GpuBenchmarkReport {
                     false,
                 );
             }
-            let t_aaaa = clock.elapsed_nanos();
+            let submit_started = clock.elapsed_nanos();
             let iters = 8u32;
             for f in 0..iters {
-                let _ = cache.render_aaaa_frame(
+                let _ = cache.render_frame(
                     &mut vk_gpu,
                     &mut store,
                     &world,
@@ -1090,14 +1090,14 @@ pub fn run_gpu_benchmarks() -> GpuBenchmarkReport {
                     false,
                 );
             }
-            aaaa_cpu_submit_us =
-                ((clock.elapsed_nanos() - t_aaaa) as f64 / f64::from(iters)) / 1_000.0;
-            aaaa_timings = cache.last_gpu_timings();
+            cpu_submit_us =
+                ((clock.elapsed_nanos() - submit_started) as f64 / f64::from(iters)) / 1_000.0;
+            gpu_timings = cache.last_gpu_timings();
         }
 
         store.set_force_modern_raster_tier(true);
         for f in 0..4u32 {
-            let _ = cache.render_aaaa_frame(
+            let _ = cache.render_frame(
                 &mut vk_gpu,
                 &mut store,
                 &world,
@@ -1116,7 +1116,7 @@ pub fn run_gpu_benchmarks() -> GpuBenchmarkReport {
         let t_mod = clock.elapsed_nanos();
         let mod_iters = 8u32;
         for f in 0..mod_iters {
-            let _ = cache.render_aaaa_frame(
+            let _ = cache.render_frame(
                 &mut vk_gpu,
                 &mut store,
                 &world,
@@ -1142,11 +1142,11 @@ pub fn run_gpu_benchmarks() -> GpuBenchmarkReport {
             hardware_ray_tracing: caps.hardware_ray_tracing,
             dedicated_async_compute_queue,
             dedicated_transfer_queue,
-            aaaa_primary_rt_gi_ms: aaaa_timings.primary_or_vis_ms,
-            aaaa_svgf_post_ms: aaaa_timings.denoise_or_hiz_ms + aaaa_timings.post_or_shade_ms,
-            aaaa_ui_composite_ms: aaaa_timings.ui_composite_ms,
-            aaaa_total_gpu_ms: aaaa_timings.total_gpu_ms,
-            aaaa_cpu_submit_us,
+            primary_rt_gi_ms: gpu_timings.primary_or_vis_ms,
+            svgf_post_ms: gpu_timings.denoise_or_hiz_ms + gpu_timings.post_or_shade_ms,
+            ui_composite_ms: gpu_timings.ui_composite_ms,
+            total_gpu_ms: gpu_timings.total_gpu_ms,
+            cpu_submit_us,
             modern_raster_gpu_ms: mod_timings.total_gpu_ms,
             modern_cpu_submit_us,
         }

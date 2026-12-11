@@ -1,4 +1,4 @@
-//! Interactive 5-Scene AAAA Ray-Tracing, Photon-Splatted Spectral Caustics, Thin-Film Iridescence,
+//! Interactive 5-Scene renderer Ray-Tracing, Photon-Splatted Spectral Caustics, Thin-Film Iridescence,
 //! Coupled `monorok-physics` Ripples/Snow Tracks & Signature Art-Style Showcase (`Monorok v6.0`).
 //!
 //! Launch live on desktop with:
@@ -7,8 +7,7 @@
 use std::f32::consts::{PI, TAU};
 
 use monorok::ai::{
-    AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, NavMesh,
-    NavMeshBuildConfig,
+    AcousticAiSensor, AcousticStimulusKind, AiAlertState, HeardEvent, NavMesh, NavMeshBuildConfig,
 };
 use monorok::{
     prelude::*, ArtStyleMode, AudioClipBinding, AudioClipId, EngineContext, RuntimeMaterialDesc,
@@ -218,10 +217,10 @@ struct HudWidgetMap {
     sliders: Vec<(UiNodeId, SliderParam)>,
 }
 
-/// Interactive 6-scene Monorok v6.2 AAAA Renderer, Multi-Path Acoustic Propagation & AI Stealth Lab (`Game`).
+/// Interactive 6-scene renderer, multi-path acoustic propagation, and AI stealth lab (`Game`).
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
-pub struct AaaaInteractiveShowcase {
+pub struct InteractiveShowcase {
     preset: ShowcasePreset,
     meshes: ShowcaseMeshes,
     mats: ShowcaseMaterials,
@@ -638,7 +637,7 @@ fn synthesize_showcase_acoustic_clips(ctx: &mut EngineContext) -> ShowcaseAudioC
     }
 }
 
-impl AaaaInteractiveShowcase {
+impl InteractiveShowcase {
     #[must_use]
     pub const fn active_preset(&self) -> ShowcasePreset {
         self.preset
@@ -929,14 +928,14 @@ impl AaaaInteractiveShowcase {
         if self.preset != ShowcasePreset::AcousticTunnels || self.sentinel_body_entity.is_none() {
             return;
         }
-        let s_right = Vec3::new(self.sentinel_yaw.cos(), 0.0, self.sentinel_yaw.sin());
-        let stim = AcousticStimulus::new(source_pos, power_db, kind);
+        let agent_pos = self.sentinel_pos + Vec3::Y * 1.5;
+        let agent_right = Vec3::new(self.sentinel_yaw.cos(), 0.0, self.sentinel_yaw.sin());
         let pw_opt = ctx.world.resource::<PhysicsWorld>();
-        let _ = self.sentinel_sensor.ingest_stimulus(
-            self.sentinel_pos + Vec3::Y * 1.5,
-            s_right,
-            &stim,
-            &mut self.local_portal_graph,
+        let prop = self.local_portal_graph.solve_propagation_with_material(
+            agent_pos,
+            agent_right,
+            source_pos,
+            AcousticMaterial::Stone,
             |o, d| {
                 let delta = d - o;
                 let dist = delta.length();
@@ -944,6 +943,26 @@ impl AaaaInteractiveShowcase {
                     && pw_opt.is_some_and(|pw| pw.cast_ray(o, delta / dist, dist - 0.03).is_some())
             },
         );
+        let dist_loss_db = 20.0 * (1.0 + prop.path_distance_m * 0.42).log10();
+        let diff_loss_db = -20.0 * prop.dry_transmission_gain.max(0.02).log10();
+        let sealed_penalty_db = if prop.sealed { 22.0 } else { 0.0 };
+        let perceived_db = power_db - dist_loss_db - diff_loss_db - sealed_penalty_db;
+        // Portal mouth nearest the sentinel (`waypoints[len - 2]`) when the path diffracts.
+        let apparent = if prop.portal_hops > 0 && prop.waypoints.len() >= 3 {
+            prop.waypoints[prop.waypoints.len() - 2]
+        } else {
+            source_pos
+        };
+        let heard = HeardEvent {
+            position: apparent,
+            true_source: source_pos,
+            kind,
+            loudness_db: perceived_db,
+            portal_hops: prop.portal_hops,
+            sealed: prop.sealed,
+            arrival_delay_ms: prop.arrival_delay_ms,
+        };
+        let _ = self.sentinel_sensor.ingest_stimulus(&heard);
         if self.sentinel_sensor.alert_state != self.sentinel_prev_alert {
             let new_state = self.sentinel_sensor.alert_state;
             self.sentinel_prev_alert = new_state;
@@ -1250,7 +1269,7 @@ impl AaaaInteractiveShowcase {
                     .iter()
                     .any(|p| (p.position - np.position).length_sq() < 2.2 * 2.2)
             {
-                portals.push(np);
+                portals.push(AcousticPortal::new(np.id, np.position, np.half_width));
             }
         }
         // Remove any auto-portal overlapping the dynamic Bulkhead Door (`id = 10` at `(0, 1.5, -2.5)`),
@@ -2573,7 +2592,7 @@ impl AaaaInteractiveShowcase {
         let _ = ctx.ui_tree.add_child(
             panel,
             AccessRole::Heading,
-            "MONOROK V6.2 AAAA LAB",
+            "MONOROK V6.2 renderer LAB",
             UiStyle {
                 fixed_height: Some(21.0),
                 ..UiStyle::default()
@@ -2951,7 +2970,7 @@ impl AaaaInteractiveShowcase {
     }
 }
 
-impl Game for AaaaInteractiveShowcase {
+impl Game for InteractiveShowcase {
     #[allow(clippy::too_many_lines)]
     fn setup(ctx: &mut EngineContext) -> Self {
         let checker_rgba =
@@ -3664,7 +3683,7 @@ struct GalleryCaptureConfig {
 static INITIAL_SHOWCASE_PRESET: std::sync::Mutex<Option<ShowcasePreset>> =
     std::sync::Mutex::new(None);
 
-/// Overrides the starting [`ShowcasePreset`] when launching `AaaaInteractiveShowcase`.
+/// Overrides the starting [`ShowcasePreset`] when launching `InteractiveShowcase`.
 pub fn set_initial_showcase_preset(preset: Option<ShowcasePreset>) {
     if let Ok(mut slot) = INITIAL_SHOWCASE_PRESET.lock() {
         *slot = preset;
@@ -3675,7 +3694,7 @@ static ACTIVE_GALLERY_CFG: std::sync::Mutex<Option<GalleryCaptureConfig>> =
     std::sync::Mutex::new(None);
 
 struct GalleryCaptureRunner {
-    inner: AaaaInteractiveShowcase,
+    inner: InteractiveShowcase,
     frame_idx: u32,
     warmup_frames: u32,
     out_path: std::path::PathBuf,
@@ -3696,7 +3715,7 @@ impl Game for GalleryCaptureRunner {
                 warmup_frames: 24,
                 out_path: std::path::PathBuf::from("showcase_shot.png"),
             });
-        let mut inner = AaaaInteractiveShowcase::setup(ctx);
+        let mut inner = InteractiveShowcase::setup(ctx);
         inner.orbit_lights_and_sun = false;
         inner.hud_visible = cfg.show_hud;
         inner.load_preset(ctx, cfg.preset);

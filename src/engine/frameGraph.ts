@@ -1,5 +1,5 @@
 export type GraphicsBackendId = 'dx12' | 'vulkan' | 'metal';
-export type QualityPresetId = '1440p_ref' | '4k_aaaa' | '120hz_perf';
+export type QualityPresetId = '1440p_ref' | '4k' | '120hz_perf';
 export type QueueKind = 'graphics' | 'async_compute';
 
 export interface BackendMeta {
@@ -176,9 +176,9 @@ export const QUALITY_PRESETS: Record<QualityPresetId, QualityPreset> = {
     scaleFactor: 1.0,
     rtBounces: '2-Bounce Hardware RTGI',
   },
-  '4k_aaaa': {
-    id: '4k_aaaa',
-    label: '4K AAAA Path',
+  '4k': {
+    id: '4k',
+    label: '4K renderer Path',
     resolution: '3840 × 2160',
     targetFps: 60,
     frameBudgetMs: 16.67,
@@ -301,6 +301,12 @@ export const FRAME_GRAPH_PASSES: FrameGraphPass[] = [
   },
 ];
 
+/** Reported budget ratio. Values above 100 stay above 100; only the bar width is clamped. */
+export function uncappedBudgetUtilizationPct(totalGpuMs: number, frameBudgetMs: number): number {
+  if (frameBudgetMs <= 0) return 0;
+  return Number(((totalGpuMs / frameBudgetMs) * 100).toFixed(1));
+}
+
 export function computeFrameGraph(
   backendId: GraphicsBackendId,
   presetId: QualityPresetId,
@@ -351,9 +357,7 @@ export function computeFrameGraph(
   const totalGpuMs = Number(Math.max(graphicsCursor, computeCursor).toFixed(2));
   const serialSumMs = Number(serialSum.toFixed(2));
   const asyncOverlapSavedMs = Number(Math.max(0, serialSumMs - totalGpuMs).toFixed(2));
-  const budgetUtilizationPct = Number(
-    Math.min(100, (totalGpuMs / preset.frameBudgetMs) * 100).toFixed(1),
-  );
+  const budgetUtilizationPct = uncappedBudgetUtilizationPct(totalGpuMs, preset.frameBudgetMs);
   const estimatedFps = Math.round(1000 / Math.max(0.1, totalGpuMs));
 
   return {

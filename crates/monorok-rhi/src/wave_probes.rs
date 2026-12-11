@@ -1,13 +1,11 @@
-//! Single-`TLAS` Unified Wave-Physics Field Contracts & Deterministic CPU Fallback (`SPEC.md REN-H10`, `AUD-011`).
+//! 64-byte wave-probe upload and readback packets, plus the CPU fallback (`REN-H10`, `AUD-011`).
 //!
-//! Because visible light, multi-bounce room acoustics, and active radar/lidar are all 3D wave
-//! transport phenomena governed by the **exact same scene geometry (`TLAS`)**, Monorok evaluates
-//! gameplay photometric luminance probes, multi-bounce acoustic impulse responses (`RT60`, direct
-//! line-of-sight, early reflection vectors), and radar range-returns in a **single GPU `RayQuery` pass**
-//! (`shaders/wave_field_probes.slang`, `64` bytes/probe = `< 4 KiB` async readback for `64` probes),
-//! with a bit-exact deterministic Fibonacci-sphere CPU raycast fallback when running headless!
+//! Visible light, multi-bounce room acoustics, and radar share one `TLAS`. The GPU evaluates
+//! them in a single `RayQuery` pass (`shaders/wave_field_probes.slang`). These packets are the
+//! upload and readback layout. [`evaluate_wave_probe_cpu`] is the headless fallback and must
+//! stay bit-compatible with that shader.
 
-use monorok_math::Vec3;
+use monorok_core::Vec3;
 
 pub const WAVE_PROBE_MODE_PHOTOMETRIC: u32 = 1 << 0;
 pub const WAVE_PROBE_MODE_ACOUSTIC_IR: u32 = 1 << 1;

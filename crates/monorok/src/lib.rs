@@ -32,11 +32,15 @@ pub mod live_overlay;
 pub mod multiverse;
 pub mod plugins;
 pub mod scene_prover;
+#[cfg(feature = "scripting")]
+mod script_host;
 pub mod temporal_hot_reload;
 pub mod transactional_tick;
 
 /// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
 pub mod runtime_store {
+    #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+    pub use monorok_render::Dx12PersistentGpuCache;
     #[cfg(all(
         feature = "shaders",
         any(
@@ -47,9 +51,7 @@ pub mod runtime_store {
             all(feature = "backend-dx12", target_os = "windows")
         )
     ))]
-    pub use monorok_render::AaaaFrameOutcome;
-    #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-    pub use monorok_render::Dx12PersistentGpuCache;
+    pub use monorok_render::FrameOutcome;
     #[cfg(all(
         feature = "backend-vulkan",
         feature = "shaders",
@@ -113,34 +115,7 @@ pub use monorok_audio::{
 };
 pub use monorok_core as core;
 pub use monorok_core::{
-    evaluate_tof_gated_radiance, paschen_breakdown_volts, q16_mul_exact32, AerocaptureStepReport,
-    ArtStyleMode, BernoulliCavitationWake, BlastEvaluationReport, CapacitorBank,
-    CausalLightconeRelativity, CausalWaveBus, CausalWaveKind, CavitationEvaluation,
-    CavitationFluidProps, ChemosensoryParamsQ16, ChemosensoryPlumeField, ChokedBlowdownHullBreach,
-    ChronoSurfaceHistory, ConfocalNlosScanner, CoronaSignifier, CoupledSubstanceState,
-    DcSourceBranch, DetonationBlastWaveField, DiegeticSpectrumField, DilatantFootstepState,
-    DisplayTonemap, ElectrodeMetal, ElectrodynamicTetherGravityGrad, ElectrostaticNode,
-    EmLinkEvaluation, EmSpectrumBand, EntropySharcGrid, ExposedTerminalPair, FriedlanderSample,
-    GalvanicCorrosionCell, GalvanicStepReport, GpuChemosensoryCellQ16, GpuEntropySharcCell,
-    GpuFrameTimings, GpuIsomorphicQ16Cell, GranularJammingVault, HohmannTransferPlan,
-    HullBlowdownReport, HypervelocityImpactOutcome, InteriorPseudoforceReport,
-    IsomorphicComputeField, IsomorphicFieldParamsQ16, KirchhoffGridSolver, KirchhoffStepReport,
-    KolmogorovProceduralSeedOracle, LorentzEddyBrakeField, LorentzInteractionReport,
-    MagneticConductorProps, MagnetosphericRadiationBelt, MarshallPalmerRainSpectrum,
-    MirageRefractiveGradient, NestedInertialFrameBridge, OracleStarSystemState, OrbitalBody64,
-    PaschenArcEvent, PhaseCell, PhaseChangeContinuum, PhaseSignifiers, PhaseState,
-    PhotoelasticEvaluation, PhotoelasticStressOptics, PhotonSailEvaluation,
-    PhotonSailRadiationPressure, PhysicalSubstance, PiezoCrystalProfile, PiezoHarvestPulse,
-    PiezoMechanoElectricCoupler, QuenchInteractionResult, RadiationExposureReport,
-    RadiationShieldLayer, RadiatorThermalReport, RainSpectrumEvaluation,
-    RainSurfaceAcousticProfile, RcsAllocationSolution, RcsControlAllocationMatrix,
-    RcsThrusterNozzle, RefractedRayResult, ResistiveBranch, RespiratoryExposure,
-    RetardedObservation, SpectrumPartitionSlab, StefanBoltzmannRadiatorLoop, StellarClass,
-    StressOpticProfile, SubstancePhaseProfile, SuttonGravesAerocaptureSheath,
-    SymplecticOrbitalPropagator, TetherTidalReport, ThermalMagneticBreaker, TmrVoteOutcome,
-    TofPulseGateConfig, TriboAffinity, TriboelectricChargeField, UltrasonicResonanceState,
-    WaveArrivalEvent, WaveMedium, WaveReceiverSample, WeatherMode, WhippleHypervelocitySpall,
-    WorldlineEvent, GRAVITATIONAL_CONSTANT_SI,
+    ArtStyleMode, DisplayTonemap, GpuFrameTimings, PhysicalSubstance, WeatherMode,
 };
 pub use monorok_ecs as ecs;
 pub use monorok_ecs::{
@@ -150,6 +125,8 @@ pub use monorok_input as input;
 pub use monorok_math as math;
 pub use monorok_platform as platform;
 pub use monorok_platform::{FileChangeEvent, WindowBackendPreference};
+#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+pub use monorok_render::Dx12PersistentGpuCache;
 #[cfg(all(
     feature = "shaders",
     any(
@@ -160,9 +137,7 @@ pub use monorok_platform::{FileChangeEvent, WindowBackendPreference};
         all(feature = "backend-dx12", target_os = "windows")
     )
 ))]
-pub use monorok_render::AaaaFrameOutcome;
-#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-pub use monorok_render::Dx12PersistentGpuCache;
+pub use monorok_render::FrameOutcome;
 #[cfg(all(
     feature = "backend-vulkan",
     feature = "shaders",
@@ -173,19 +148,50 @@ pub use monorok_scene as scene;
 #[cfg(feature = "animation")]
 pub use monorok_scene::RuntimeSkinnedRig;
 pub use monorok_scene::{
-    BiomePatch, BiomeStepReport, CanopyOccluderAabb, CompressedTextureAsset,
+    particle_burst_to_gpu, BiomePatch, BiomeStepReport, CanopyOccluderAabb, CompressedTextureAsset,
     CompressedTextureFormat, CompressedTextureMip, ConformalPortalLink, CryogenicSurfaceGlazing,
     CryogenicSurfaceState, DirectGpuInstanceDesc, EngineAssetStore, ErosionStepReport,
     GeomorphicErosionField, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
     GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables, MeshLodStep,
     MetricPortalManifold, OverlayLayerDesc, PhototropicBiomeField, PlayerIntentBranch,
     PluvialCanopyHydrology, PortalAperture, PortalRaySegment, PortalTraversalState,
-    PrecipitationPhase, PrecognitivePrefetchPlan, PrecognitiveStreamer, PredictedSectorPrefetch,
-    PredictedVsmPagePrefetch, RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
-    RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
+    PrecipitationPhase, PredictedSectorPrefetch, PredictedVsmPagePrefetch, RuntimeFoliageLayerDesc,
+    RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc, RuntimeTextureAsset,
+    RuntimeVfxEmitterDesc, SceneEnvironment, SpeculativePrefetchPlan, SpeculativeSectorStreamer,
     SubstrateThermalBacking, SurfaceInteractionStamp, SynopticFrontTarget,
     SynopticWeatherFrontContinuum, TuringMorphogenesisShader, TuringPatternPreset,
     WeatherContinuumReport, WetSurfaceAppearance,
+};
+pub use monorok_sim as sim;
+pub use monorok_sim::{
+    evaluate_tof_gated_radiance, paschen_breakdown_volts, q16_mul_exact32, AerocaptureStepReport,
+    BernoulliCavitationWake, BlastEvaluationReport, CapacitorBank, CausalLightconeRelativity,
+    CausalWaveBus, CausalWaveKind, CavitationEvaluation, CavitationFluidProps,
+    ChemosensoryParamsQ16, ChemosensoryPlumeField, ChokedBlowdownHullBreach, ChronoSurfaceHistory,
+    ConfocalNlosScanner, CoronaSignifier, CoupledSubstanceState, DcSourceBranch,
+    DetonationBlastWaveField, DiegeticSpectrumField, DilatantFootstepState, ElectrodeMetal,
+    ElectrodynamicTetherGravityGrad, ElectrostaticNode, EmLinkEvaluation, EmSpectrumBand,
+    EntropySharcGrid, ExposedTerminalPair, FeistelStarField, FriedlanderSample,
+    GalvanicCorrosionCell, GalvanicStepReport, GpuChemosensoryCellQ16, GpuEntropySharcCell,
+    GpuIsomorphicQ16Cell, GranularJammingVault, HohmannTransferPlan, HullBlowdownReport,
+    HypervelocityImpactOutcome, InteriorPseudoforceReport, IsomorphicComputeField,
+    IsomorphicFieldParamsQ16, KirchhoffGridSolver, KirchhoffStepReport, LorentzEddyBrakeField,
+    LorentzInteractionReport, MagneticConductorProps, MagnetosphericRadiationBelt,
+    MarshallPalmerRainSpectrum, MirageRefractiveGradient, NestedInertialFrameBridge,
+    OracleStarSystemState, OrbitalBody64, ParticleBurst, PaschenArcEvent, PhaseCell,
+    PhaseChangeContinuum, PhaseSignifiers, PhaseState, PhotoelasticEvaluation,
+    PhotoelasticStressOptics, PhotonSailEvaluation, PhotonSailRadiationPressure,
+    PiezoCrystalProfile, PiezoHarvestPulse, PiezoMechanoElectricCoupler, QuenchInteractionResult,
+    RadiationExposureReport, RadiationShieldLayer, RadiatorThermalReport, RainSpectrumEvaluation,
+    RainSurfaceAcousticProfile, RcsAllocationSolution, RcsControlAllocationMatrix,
+    RcsThrusterNozzle, RefractedRayResult, ResistiveBranch, RespiratoryExposure,
+    RetardedObservation, SpectrumPartitionSlab, StefanBoltzmannRadiatorLoop, StellarClass,
+    StressOpticProfile, SubstanceElectricalConductivity, SubstanceEntropyCoupling,
+    SubstanceImpactSparks, SubstancePhaseProfile, SuttonGravesAerocaptureSheath,
+    SymplecticOrbitalPropagator, TetherTidalReport, ThermalMagneticBreaker, TmrVoteOutcome,
+    TofPulseGateConfig, TriboAffinity, TriboelectricChargeField, UltrasonicResonanceState,
+    WaveArrivalEvent, WaveMedium, WaveReceiverSample, WhippleHypervelocitySpall, WorldlineEvent,
+    GRAVITATIONAL_CONSTANT_SI,
 };
 #[cfg(feature = "physics")]
 pub use multiverse::{
@@ -338,10 +344,7 @@ pub mod prelude {
     };
     #[cfg(feature = "codecs")]
     pub use monorok_codecs::{encode_mrkvid, MrkVideoHeader, ProceduralImage, VideoStreamDecoder};
-    pub use monorok_core::{
-        evaluate_wave_probe_cpu, FixedClock, GpuDecalCmd, GpuFogVolume, GpuWaveProbeQuery,
-        GpuWaveProbeResult, Handle, PhysicalSubstance, StableId,
-    };
+    pub use monorok_core::{FixedClock, Handle, PhysicalSubstance, StableId};
     pub use monorok_ecs::{
         ArchetypeFilter, ArchetypeMask, Children, Entity, Event, Events, HierarchyPropagateSystem,
         LocalTransform, Parent, PerceptualAttentionSignal, PerceptualLodConfig,
@@ -361,7 +364,10 @@ pub mod prelude {
         PhysicsSyncBridge, PhysicsWorld, RigidBodyDesc, RopeChain, Sensor, SoftBodyObstacle,
         SpatialQueryFilter, VoronoiFractureShard,
     };
-    pub use monorok_scene::{Prefab, Scene, SceneId, SceneManager};
+    pub use monorok_scene::{
+        evaluate_wave_probe_cpu, particle_burst_to_gpu, GpuDecalCmd, GpuFogVolume,
+        GpuWaveProbeQuery, GpuWaveProbeResult, Prefab, Scene, SceneId, SceneManager,
+    };
     #[cfg(feature = "ui")]
     pub use monorok_ui::{
         eval_math_expr, AreaSplitLayout, CommandPaletteEntry, DragResponse, ImmediateUi, PieSlice,
@@ -1533,6 +1539,28 @@ impl Engine {
         self.run_headless_dyn(frames, &mut ctx, &mut game)
     }
 
+    /// One fixed tick. When `full_physics` is set, `PhysicsWorld` was already stepped and the
+    /// kinematic integrator is skipped, but hierarchy propagation and render cull still run.
+    fn run_fixed_simulation_tick(
+        world: &mut World,
+        pool: &monorok_core::JobPool,
+        schedule: &mut ParallelWaveSchedule,
+        dt: f32,
+        full_physics: bool,
+    ) {
+        if full_physics {
+            let mut prev = CapturePreviousTransformSystem;
+            prev.run(world, dt);
+            let mut hierarchy = HierarchyPropagateSystem::new();
+            hierarchy.run(world, dt);
+            let mut cull = RenderCullAndSortSystem::default();
+            cull.run(world, dt);
+            world.tick += 1;
+        } else {
+            schedule.step_parallel(world, pool, dt);
+        }
+    }
+
     fn run_headless_dyn(
         &self,
         frames: u64,
@@ -1563,7 +1591,17 @@ impl Engine {
             let steps = clock.accumulate(self.fixed_dt_nanos, 4);
             for _ in 0..steps {
                 game.fixed_update(ctx, fixed_dt);
-                core_schedule.step_parallel(&mut ctx.world, &ctx.job_pool, fixed_dt);
+                #[cfg(feature = "physics")]
+                let full_physics = step_bound_physics(ctx, fixed_dt);
+                #[cfg(not(feature = "physics"))]
+                let full_physics = false;
+                Self::run_fixed_simulation_tick(
+                    &mut ctx.world,
+                    &ctx.job_pool,
+                    &mut core_schedule,
+                    fixed_dt,
+                    full_physics,
+                );
                 fixed_ticks_run += 1;
             }
 
@@ -1592,13 +1630,13 @@ impl Engine {
     }
 
     /// Opens a real OS desktop window (`Win32Window`), attaches a live Vulkan 1.3 swapchain and
-    /// WASAPI shared-mode audio stream (`AUD-005`), and drives the zero-copy AAAA GPU pipeline
-    /// (`VulkanAaaaPipeline` + `UiTree` + textured `SpriteBatcher`/`TilemapLayer` + automatic
+    /// WASAPI shared-mode audio stream (`AUD-005`), and drives the zero-copy renderer GPU pipeline
+    /// (`VulkanRenderer` + `UiTree` + textured `SpriteBatcher`/`TilemapLayer` + automatic
     /// skeletal `BLAS` refitting) interactively at native resolution up to `4K` (`PLAT-001`, `GPU-001`).
     ///
     /// Pass `visible = false` with `Some(n)` frames for off-screen automated integration tests.
     /// Runs a [`Game`] inside a live OS desktop window (`visible = true`) or off-screen test window
-    /// (`visible = false`), delegating to the unified Win32 + WASAPI + Vulkan 1.3 AAAA host loop.
+    /// (`visible = false`), delegating to the unified Win32 + WASAPI + Vulkan 1.3 renderer host loop.
     ///
     /// # Errors
     /// Returns an actionable error string if OS window creation fails.
@@ -1718,6 +1756,7 @@ impl Engine {
         let mut session = AppHostSession {
             app,
             overlay: LiveInspectorOverlay::default(),
+            clock: FixedClock::new(self.fixed_dt_nanos),
         };
         Ok(self.drive_windowed_session(window, visible, max_frames, backend, &mut session))
     }
@@ -1992,7 +2031,7 @@ impl Engine {
                     (320, 180)
                 };
                 let want_shot = pending_shot.is_some();
-                let dx12_out = session.render_dx12_aaaa(
+                let dx12_out = session.render_dx12(
                     d12_cache,
                     d12,
                     rw,
@@ -2004,8 +2043,8 @@ impl Engine {
                 );
                 session.set_gpu_timings(d12_cache.last_gpu_timings());
                 match dx12_out {
-                    runtime_store::AaaaFrameOutcome::PresentedZeroCopy => true,
-                    runtime_store::AaaaFrameOutcome::ReadbackRgba(rgba) => {
+                    runtime_store::FrameOutcome::PresentedZeroCopy => true,
+                    runtime_store::FrameOutcome::ReadbackRgba(rgba) => {
                         #[cfg(feature = "assets")]
                         if let Some(ref shot_path) = pending_shot {
                             let _ = save_screenshot_png(shot_path, rw, rh, &rgba);
@@ -2015,7 +2054,7 @@ impl Engine {
                         }
                         true
                     }
-                    runtime_store::AaaaFrameOutcome::Unavailable => false,
+                    runtime_store::FrameOutcome::Unavailable => false,
                 }
             } else {
                 false
@@ -2041,7 +2080,7 @@ impl Engine {
 
                 #[cfg(all(feature = "shaders", any(target_os = "windows", target_os = "linux")))]
                 let outcome = {
-                    let out = session.render_aaaa(
+                    let out = session.render_frame(
                         &mut gpu_cache,
                         &mut vk_gpu,
                         rw,
@@ -2061,8 +2100,8 @@ impl Engine {
 
                 #[cfg(all(feature = "shaders", any(target_os = "windows", target_os = "linux")))]
                 match outcome {
-                    runtime_store::AaaaFrameOutcome::PresentedZeroCopy => {}
-                    runtime_store::AaaaFrameOutcome::ReadbackRgba(rgba) => {
+                    runtime_store::FrameOutcome::PresentedZeroCopy => {}
+                    runtime_store::FrameOutcome::ReadbackRgba(rgba) => {
                         #[cfg(feature = "assets")]
                         if let Some(shot_path) = pending_shot {
                             let _ = save_screenshot_png(&shot_path, rw, rh, &rgba);
@@ -2071,7 +2110,7 @@ impl Engine {
                             let _ = vk_gpu.present_rgba8_frame(rw, rh, &rgba);
                         }
                     }
-                    runtime_store::AaaaFrameOutcome::Unavailable => {
+                    runtime_store::FrameOutcome::Unavailable => {
                         let fb = session.render_software_fallback(rw, rh);
                         #[cfg(feature = "assets")]
                         if let Some(shot_path) = pending_shot {
@@ -2170,7 +2209,7 @@ trait WindowedHostSession {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[allow(clippy::too_many_arguments)]
-    fn render_aaaa(
+    fn render_frame(
         &mut self,
         gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
         vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
@@ -2179,10 +2218,10 @@ trait WindowedHostSession {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome;
+    ) -> runtime_store::FrameOutcome;
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
     #[allow(clippy::too_many_arguments)]
-    fn render_dx12_aaaa(
+    fn render_dx12(
         &mut self,
         gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
@@ -2192,7 +2231,7 @@ trait WindowedHostSession {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome;
+    ) -> runtime_store::FrameOutcome;
     #[cfg(feature = "backend-vulkan")]
     fn render_software_fallback(&self, width: u32, height: u32) -> Vec<u8>;
     fn summary(&self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary;
@@ -2274,38 +2313,16 @@ impl WindowedHostSession for GameHostSession<'_> {
             for _ in 0..steps {
                 self.game.fixed_update(&mut self.ctx, fixed_dt);
                 #[cfg(feature = "physics")]
-                let stepped_full_physics = if self.ctx.auto_step_physics {
-                    if let Some(mut pw) = self
-                        .ctx
-                        .world
-                        .remove_resource::<monorok_physics::PhysicsWorld>()
-                    {
-                        monorok_physics::sync_physics_world_step_parallel(
-                            &mut pw,
-                            &mut self.ctx.world,
-                            &self.ctx.job_pool,
-                            fixed_dt,
-                        );
-                        self.ctx.world.insert_resource(pw);
-                    }
-                    true
-                } else {
-                    false
-                };
+                let full_physics = step_bound_physics(&mut self.ctx, fixed_dt);
                 #[cfg(not(feature = "physics"))]
-                let stepped_full_physics = false;
-
-                if stepped_full_physics {
-                    let mut render_cull = RenderCullAndSortSystem::default();
-                    render_cull.run(&mut self.ctx.world, fixed_dt);
-                    self.ctx.world.tick += 1;
-                } else {
-                    self.core_schedule.step_parallel(
-                        &mut self.ctx.world,
-                        &self.ctx.job_pool,
-                        fixed_dt,
-                    );
-                }
+                let full_physics = false;
+                Engine::run_fixed_simulation_tick(
+                    &mut self.ctx.world,
+                    &self.ctx.job_pool,
+                    &mut self.core_schedule,
+                    fixed_dt,
+                    full_physics,
+                );
                 *fixed_ticks_run += 1;
             }
 
@@ -2372,7 +2389,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         feature = "shaders",
         any(target_os = "windows", target_os = "linux")
     ))]
-    fn render_aaaa(
+    fn render_frame(
         &mut self,
         gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
         vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
@@ -2381,7 +2398,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome {
+    ) -> runtime_store::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.ctx.ui_tree),
@@ -2391,7 +2408,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         #[cfg(not(feature = "ui"))]
         let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
 
-        let out = gpu_cache.render_aaaa_frame(
+        let out = gpu_cache.render_frame(
             vk_gpu,
             &mut self.ctx.assets,
             &self.ctx.world,
@@ -2417,7 +2434,7 @@ impl WindowedHostSession for GameHostSession<'_> {
     }
 
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-    fn render_dx12_aaaa(
+    fn render_dx12(
         &mut self,
         gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
@@ -2427,7 +2444,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome {
+    ) -> runtime_store::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.ctx.ui_tree),
@@ -2437,7 +2454,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         #[cfg(not(feature = "ui"))]
         let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
 
-        gpu_cache.render_windowed_aaaa_frame(
+        gpu_cache.render_windowed_frame(
             dx12_gpu,
             &mut self.ctx.assets,
             &self.ctx.world,
@@ -2495,6 +2512,7 @@ impl WindowedHostSession for GameHostSession<'_> {
 struct AppHostSession<'a> {
     app: &'a mut AppBuilder,
     overlay: LiveInspectorOverlay,
+    clock: FixedClock,
 }
 
 impl WindowedHostSession for AppHostSession<'_> {
@@ -2559,9 +2577,19 @@ impl WindowedHostSession for AppHostSession<'_> {
             frame_dt,
         );
         if !pie_paused {
-            let step_dt = if visible { frame_dt } else { 1.0 / 60.0 };
-            self.app.step_frame(step_dt);
-            *fixed_ticks_run += 1;
+            // Same fixed-step accumulator as headless and `Game` hosts. Each tick is `fixed_dt`.
+            let accum_nanos = if visible {
+                _frame_nanos.min(100_000_000)
+            } else {
+                _frame_nanos
+            };
+            let steps = self.clock.accumulate(accum_nanos, 4);
+            let fixed_dt = self.clock.dt_seconds();
+            for _ in 0..steps {
+                self.app.step_frame(fixed_dt);
+                *fixed_ticks_run += 1;
+            }
+            let _ = (frame_dt, visible);
         }
         #[cfg(feature = "ui")]
         self.overlay.draw_hud_and_gizmos(
@@ -2623,7 +2651,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         feature = "shaders",
         any(target_os = "windows", target_os = "linux")
     ))]
-    fn render_aaaa(
+    fn render_frame(
         &mut self,
         gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
         vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
@@ -2632,7 +2660,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome {
+    ) -> runtime_store::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.app.ui_tree),
@@ -2642,7 +2670,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         #[cfg(not(feature = "ui"))]
         let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
 
-        let out = gpu_cache.render_aaaa_frame(
+        let out = gpu_cache.render_frame(
             vk_gpu,
             &mut self.app.assets,
             &self.app.world,
@@ -2675,7 +2703,7 @@ impl WindowedHostSession for AppHostSession<'_> {
     }
 
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-    fn render_dx12_aaaa(
+    fn render_dx12(
         &mut self,
         gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
@@ -2685,7 +2713,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::AaaaFrameOutcome {
+    ) -> runtime_store::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.app.ui_tree),
@@ -2695,7 +2723,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         #[cfg(not(feature = "ui"))]
         let (ui_opt, sb_opt, c2d_opt) = (None, None, None);
 
-        gpu_cache.render_windowed_aaaa_frame(
+        gpu_cache.render_windowed_frame(
             dx12_gpu,
             &mut self.app.assets,
             &self.app.world,
@@ -2795,6 +2823,7 @@ impl HotReloadCoordinator {
                 {
                     #[cfg(feature = "scripting")]
                     if let Some(vm) = luau_vm.as_deref_mut() {
+                        vm.set_host(script_host::MonorokScriptHost::new());
                         if let Ok(src) = std::fs::read_to_string(&ev.full_path) {
                             if vm
                                 .load_or_reload(&ev.relative_path, &src, world, input)
@@ -2844,6 +2873,22 @@ impl HotReloadCoordinator {
     }
 }
 
+/// Steps a `World`-hosted [`PhysicsWorld`](monorok_physics::PhysicsWorld) when the game has bound rigid bodies.
+///
+/// The body is removed for the call because the step also borrows `World`. It is stored again before return.
+#[cfg(feature = "physics")]
+fn step_bound_physics(ctx: &mut EngineContext, dt: f32) -> bool {
+    if !ctx.auto_step_physics {
+        return false;
+    }
+    let Some(mut pw) = ctx.world.remove_resource::<monorok_physics::PhysicsWorld>() else {
+        return false;
+    };
+    monorok_physics::sync_physics_world_step_parallel(&mut pw, &mut ctx.world, &ctx.job_pool, dt);
+    ctx.world.insert_resource(pw);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::prelude::*;
@@ -2865,10 +2910,51 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "physics")]
+    #[test]
+    fn headless_game_with_rigid_body_steps_physics() {
+        use std::cell::Cell;
+        thread_local! {
+            static LANDED_Y: Cell<f32> = const { Cell::new(5.0) };
+        }
+        struct Falling;
+        impl Game for Falling {
+            fn setup(ctx: &mut EngineContext) -> Self {
+                let entity = ctx.world.spawn();
+                ctx.world
+                    .transforms
+                    .insert(entity, Transform::from_xyz(0.0, 5.0, 0.0));
+                let handle = ctx.physics_mut().add_body(monorok_physics::RigidBodyDesc {
+                    position: Vec3::new(0.0, 5.0, 0.0),
+                    velocity: Vec3::ZERO,
+                    half_extents: Vec3::splat(0.5),
+                    inv_mass: 1.0,
+                    restitution: 0.0,
+                    friction: 0.2,
+                });
+                ctx.bind_physics_body(entity, handle);
+                Self
+            }
+            fn late_update(&mut self, ctx: &mut EngineContext, _dt: f32) {
+                if let Some(pw) = ctx.physics() {
+                    if let Some(body) = pw.iter_bodies().next() {
+                        LANDED_Y.set(body.1.position.y);
+                    }
+                }
+            }
+        }
+        let _ = Engine::default().run_headless::<Falling>(45);
+        let y = LANDED_Y.get();
+        assert!(
+            y < 4.0,
+            "headless rigid body should fall under gravity, y={y}"
+        );
+    }
+
     #[test]
     fn engine_runs_offscreen_windowed_frames_and_hot_reloads_luau_script() {
         let summary = Engine::default()
-            .with_title("Monorok AAAA Windowed Integration")
+            .with_title("Monorok renderer Windowed Integration")
             .run_windowed::<TestHotGame>(false, Some(2))
             .unwrap();
         assert_eq!(summary.frames_rendered, 2);
@@ -2890,7 +2976,10 @@ mod tests {
             .unwrap();
 
             let mut ctx = EngineContext::default();
-            let mut vm = monorok_script::LuauVm::new(monorok_script::SandboxPolicy::default());
+            let mut vm = monorok_script::LuauVm::with_host(
+                monorok_script::SandboxPolicy::default(),
+                script_host::MonorokScriptHost::new(),
+            );
             let initial_src = std::fs::read_to_string(&script_path).unwrap();
             vm.load_or_reload(
                 "live.luau",
@@ -2936,13 +3025,13 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn bevy_plugin_state_machine_skinned_glb_and_aaaa_app_windowed_work() {
+    fn bevy_plugin_state_machine_skinned_glb_and_app_windowed_work() {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         enum FlowState {
             Menu,
             Playing,
         }
-        #[derive(Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq)]
         struct Score(u32);
         struct ScoreSystem;
         impl monorok_ecs::DeterministicSystem for ScoreSystem {
@@ -3125,7 +3214,7 @@ mod tests {
                 .unwrap();
             assert_eq!(dx12_summary.frames_rendered, 2);
             // Verify direct GPU heightfield terrain + 1,000+ wind-sheared foliage instances (`0` ECS foliage entities!)
-            // across both Hardware RT (`VulkanAaaaPipeline`) and Non-RT `Modern` GPU rasterizer (`force_modern_raster_tier`)!
+            // across both Hardware RT (`VulkanRenderer`) and Non-RT `Modern` GPU rasterizer (`force_modern_raster_tier`)!
             let ent_before_terrain = app.world.entity_count();
             let terrain_id = app
                 .assets
@@ -3166,8 +3255,6 @@ mod tests {
         assert_eq!(style.next().prev(), style);
         let weather: monorok_core::WeatherMode = WeatherMode::SnowBlizzard;
         assert_eq!(weather.next().prev(), weather);
-        assert!(engine_shaders_dir()
-            .join("aaaa_pbr_gi_post.slang")
-            .is_file());
+        assert!(engine_shaders_dir().join("pbr_gi_post.slang").is_file());
     }
 }

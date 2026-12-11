@@ -7,9 +7,36 @@ use std::fmt;
 
 use crate::ArchetypeMask;
 
-/// Blanket trait implemented automatically for thread-safe debuggable singleton resources (`ENT-008`).
-pub trait Resource: Any + Send + Sync + fmt::Debug {}
-impl<T: Any + Send + Sync + fmt::Debug> Resource for T {}
+/// Blanket trait implemented automatically for thread-safe cloneable debuggable singleton resources (`ENT-008`).
+///
+/// `Clone` is required so [`crate::WorldSnapshot`] can restore score, ammo, and cooldown resources on rewind.
+pub trait Resource: Any + Send + Sync + fmt::Debug + Clone {}
+impl<T: Any + Send + Sync + fmt::Debug + Clone> Resource for T {}
+
+trait ErasedResource: Send + Sync + fmt::Debug {
+    fn as_any(&self) -> &(dyn Any + 'static);
+    fn as_any_mut(&mut self) -> &mut (dyn Any + 'static);
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send + Sync>;
+    fn clone_box(&self) -> Box<dyn ErasedResource + 'static>;
+}
+
+impl<T: Resource> ErasedResource for T {
+    fn as_any(&self) -> &(dyn Any + 'static) {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut (dyn Any + 'static) {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send + Sync> {
+        self
+    }
+
+    fn clone_box(&self) -> Box<dyn ErasedResource + 'static> {
+        Box::new(self.clone())
+    }
+}
 
 /// Blanket trait implemented automatically for typed frame events/messages (`ENT-008`).
 pub trait Event: Any + Send + Sync + fmt::Debug {}
@@ -18,7 +45,22 @@ impl<T: Any + Send + Sync + fmt::Debug> Event for T {}
 /// Type-indexed singleton resource map owned by [`crate::World`] (`ENT-008`).
 #[derive(Default)]
 pub struct ResourceStore {
-    map: BTreeMap<TypeId, Box<dyn Any + Send + Sync>>,
+    map: BTreeMap<TypeId, Box<dyn ErasedResource>>,
+}
+
+impl Clone for ResourceStore {
+    fn clone(&self) -> Self {
+        Self {
+            map: self
+                .map
+                .iter()
+                .map(|(k, v)| {
+                    let erased: &dyn ErasedResource = v.as_ref();
+                    (*k, erased.clone_box())
+                })
+                .collect(),
+        }
+    }
 }
 
 impl fmt::Debug for ResourceStore {
@@ -43,17 +85,19 @@ impl ResourceStore {
 
     #[must_use]
     pub fn get<R: Resource>(&self) -> Option<&R> {
-        self.map.get(&TypeId::of::<R>())?.downcast_ref::<R>()
+        let erased: &dyn ErasedResource = self.map.get(&TypeId::of::<R>())?.as_ref();
+        erased.as_any().downcast_ref::<R>()
     }
 
     #[must_use]
     pub fn get_mut<R: Resource>(&mut self) -> Option<&mut R> {
-        self.map.get_mut(&TypeId::of::<R>())?.downcast_mut::<R>()
+        let erased: &mut dyn ErasedResource = self.map.get_mut(&TypeId::of::<R>())?.as_mut();
+        erased.as_any_mut().downcast_mut::<R>()
     }
 
     pub fn remove<R: Resource>(&mut self) -> Option<R> {
         let boxed = self.map.remove(&TypeId::of::<R>())?;
-        boxed.downcast::<R>().ok().map(|b| *b)
+        boxed.into_any().downcast::<R>().ok().map(|b| *b)
     }
 
     #[must_use]

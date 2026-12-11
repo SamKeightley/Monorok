@@ -28,7 +28,7 @@ jobs:
           node-version: "22"
 
       - name: Install Web Dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Typecheck Portal & Engine Labs
         run: npm run lint

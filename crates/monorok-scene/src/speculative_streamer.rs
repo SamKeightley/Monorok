@@ -1,10 +1,10 @@
-//! Pre-Cognitive Speculative Intent Asset & `VSM` Shadow-Page Streamer (`PrecognitiveStreamer`, `SPEC.md AST-010`, `REN-M11`).
+//! Pre-Cognitive Speculative Intent Asset & `VSM` Shadow-Page Streamer (`SpeculativeSectorStreamer`, `SPEC.md AST-010`, `REN-M11`).
 //!
 //! Traditional world & shadow streamers linearly extrapolate `pos + vel * 1.5s`, which completely
 //! fails at `90°` T-junctions, blind corridor corners, and doorway breaches—causing mip pop-in and
 //! `VSM` shadow-page faults the instant the player snaps their mouse around a corner!
 //!
-//! [`PrecognitiveStreamer`] rolls out `6` parallel **Speculative Player-Intent Branches** across
+//! [`SpeculativeSectorStreamer`] rolls out `6` parallel **Speculative Player-Intent Branches** across
 //! [`JobPool`] against registered obstacle wall AABBs over `horizon_s` (`1.5–2.0 s`):
 //! - `ContinueForward`, `SnapLeft90`, `SnapRight90`, `BreachLeft45`, `BreachRight45`, `AboutFace180`.
 //! - When forward motion hits a T-junction bulkhead, probability mass automatically redistributes
@@ -13,7 +13,8 @@
 
 use std::collections::BTreeMap;
 
-use monorok_core::{JobPool, Vec3, WorldPos64, VSM_PAGE_GRID_DIM};
+use monorok_core::{JobPool, Vec3, WorldPos64};
+use monorok_rhi::VSM_PAGE_GRID_DIM;
 
 use crate::streaming::{SectorCoord, SectorStreamEvent, WorldSectorStreamer};
 
@@ -78,16 +79,16 @@ pub struct PredictedVsmPagePrefetch {
     pub probability: f32,
 }
 
-/// Complete speculative prefetch schedule produced by [`PrecognitiveStreamer::predict_prefetch_plan`].
+/// Complete speculative prefetch schedule produced by [`SpeculativeSectorStreamer::predict_prefetch_plan`].
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct PrecognitivePrefetchPlan {
+pub struct SpeculativePrefetchPlan {
     pub sectors: Vec<PredictedSectorPrefetch>,
     pub vsm_pages: Vec<PredictedVsmPagePrefetch>,
 }
 
 /// Speculative multi-branch world sector & `VSM` page prefetcher (`AST-010`, `REN-M11`).
 #[derive(Clone, Debug)]
-pub struct PrecognitiveStreamer {
+pub struct SpeculativeSectorStreamer {
     pub horizon_s: f32,
     pub step_dt_s: f32,
     pub agent_radius_m: f32,
@@ -95,13 +96,13 @@ pub struct PrecognitiveStreamer {
     solid_wall_aabbs: Vec<(Vec3, Vec3)>,
 }
 
-impl Default for PrecognitiveStreamer {
+impl Default for SpeculativeSectorStreamer {
     fn default() -> Self {
         Self::new(1.6, 0.10)
     }
 }
 
-impl PrecognitiveStreamer {
+impl SpeculativeSectorStreamer {
     #[must_use]
     pub fn new(horizon_s: f32, step_dt_s: f32) -> Self {
         Self {
@@ -148,7 +149,7 @@ impl PrecognitiveStreamer {
         current_speed_mps: f32,
         sector_size_m: f64,
         pool: &JobPool,
-    ) -> PrecognitivePrefetchPlan {
+    ) -> SpeculativePrefetchPlan {
         let speed = current_speed_mps.max(4.5);
         let fwd_flat = Vec3::new(observer_forward.x, 0.0, observer_forward.z).normalize_or_zero();
         let base_fwd = if fwd_flat == Vec3::ZERO {
@@ -287,13 +288,13 @@ impl PrecognitiveStreamer {
                 .then_with(|| a.page_y.cmp(&b.page_y))
         });
 
-        PrecognitivePrefetchPlan { sectors, vsm_pages }
+        SpeculativePrefetchPlan { sectors, vsm_pages }
     }
 
     /// Injects predicted high-probability sectors (`probability >= min_probability`) into
     /// [`WorldSectorStreamer`] *before* the player physically crosses the corner boundary!
     pub fn prefetch_into_world_streamer(
-        plan: &PrecognitivePrefetchPlan,
+        plan: &SpeculativePrefetchPlan,
         streamer: &mut WorldSectorStreamer,
         min_probability: f32,
     ) -> Vec<SectorStreamEvent> {
@@ -347,13 +348,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn precognitive_streamer_prefetches_east_and_west_t_junction_wings_missed_by_linear_lookahead()
-    {
+    fn speculative_streamer_prefetches_east_and_west_t_junction_wings_missed_by_linear_lookahead() {
         // `16 m` sectors: current corridor is in `SectorCoord { sx: 0, sz: 0 }` (`x in [0..16], z in [0..16]`).
         // A solid bulkhead blocks `z >= 15.0` across the entire map, while open T-junction wings at
         // `z in [11.5 .. 14.9]` lead West into `SectorCoord { sx: -1, sz: 0 }` (`x < 0`) and East
         // into `SectorCoord { sx: 1, sz: 0 }` (`x >= 16`)!
-        let mut precog = PrecognitiveStreamer::new(1.6, 0.10);
+        let mut precog = SpeculativeSectorStreamer::new(1.6, 0.10);
         // Solid end-wall blocking `+Z` straight ahead (`z >= 15.0`):
         precog.add_wall_aabb(Vec3::new(-64.0, 0.0, 15.0), Vec3::new(64.0, 4.0, 40.0));
         // Corridor side walls up to `z = 11.2` (`x in [6.0 .. 10.0]` stem of the `T`):
@@ -365,10 +365,11 @@ mod tests {
         let speed = 10.0; // `16 m` reach in `1.6 s`!
 
         // 1. Naive linear `pos + vel * 1.6s` predicts `(0, 1)` inside solid rock and misses `(-1, 0)` & `(+1, 0)`!
-        let naive = PrecognitiveStreamer::linear_extrapolated_sector(pos, fwd * speed, 1.6, 16.0);
+        let naive =
+            SpeculativeSectorStreamer::linear_extrapolated_sector(pos, fwd * speed, 1.6, 16.0);
         assert_eq!(naive, SectorCoord { sx: 0, sz: 1 });
 
-        // 2. `PrecognitiveStreamer` senses the bulkhead at `z = 15.0`, branches left & right down
+        // 2. `SpeculativeSectorStreamer` senses the bulkhead at `z = 15.0`, branches left & right down
         //    the T-junction arms, and prefetches BOTH `(-1, 0)` and `(+1, 0)` + VSM shadow pages!
         let pool = JobPool::new(2);
         let plan = precog.predict_prefetch_plan(pos, fwd, speed, 16.0, &pool);
@@ -383,7 +384,7 @@ mod tests {
             .find(|s| s.coord == SectorCoord { sx: 1, sz: 0 });
         assert!(
             west.is_some() && east.is_some(),
-            "PrecognitiveStreamer must prefetch both West (-1,0) and East (+1,0) T-junction wings! Got {:?}",
+            "SpeculativeSectorStreamer must prefetch both West (-1,0) and East (+1,0) T-junction wings! Got {:?}",
             plan.sectors
         );
         assert!(
@@ -392,7 +393,7 @@ mod tests {
         );
         assert!(
             !plan.vsm_pages.is_empty(),
-            "PrecognitiveStreamer must also prefetch speculative VSM shadow pages"
+            "SpeculativeSectorStreamer must also prefetch speculative VSM shadow pages"
         );
     }
 }

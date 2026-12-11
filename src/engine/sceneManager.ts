@@ -29,6 +29,8 @@ export interface GameScene {
   status: SceneLifecycleStatus;
   memoryMb: number;
   nodes: SceneNode[];
+  /** Monotonic id counter. Deletes do not recycle it. */
+  nextNodeSerial: number;
 }
 
 export interface SceneManagerState {
@@ -46,6 +48,7 @@ export function createInitialSceneManagerState(): SceneManagerState {
         assetPack: 'levels/fjord_monolith.mrk',
         status: 'active',
         memoryMb: 284,
+        nextNodeSerial: 8,
         nodes: [
           {
             id: 'fm-root',
@@ -111,6 +114,7 @@ export function createInitialSceneManagerState(): SceneManagerState {
         assetPack: 'levels/basalt_cathedral.mrk',
         status: 'loaded',
         memoryMb: 218,
+        nextNodeSerial: 5,
         nodes: [
           {
             id: 'bc-root',
@@ -152,6 +156,7 @@ export function createInitialSceneManagerState(): SceneManagerState {
         assetPack: 'levels/foundry_core.mrk',
         status: 'unloaded',
         memoryMb: 196,
+        nextNodeSerial: 4,
         nodes: [
           {
             id: 'fc-root',
@@ -301,7 +306,8 @@ export function addSceneNode(
     return { state, error: 'Selected parent node does not exist in this scene.' };
   }
 
-  const nextId = `${sceneId.slice(0, 2)}-node-${scene.nodes.length + 1}`;
+  const serial = scene.nextNodeSerial;
+  const nextId = `${sceneId.slice(0, 2)}-node-${serial}`;
   const newNode: SceneNode = {
     id: nextId,
     parentId,
@@ -315,7 +321,9 @@ export function addSceneNode(
     state: {
       ...state,
       scenes: state.scenes.map((s) =>
-        s.id === sceneId ? { ...s, nodes: [...s.nodes, newNode] } : s,
+        s.id === sceneId
+          ? { ...s, nodes: [...s.nodes, newNode], nextNodeSerial: serial + 1 }
+          : s,
       ),
     },
     error: null,
@@ -333,6 +341,9 @@ export function reparentSceneNode(
   const node = scene.nodes.find((n) => n.id === nodeId);
   if (!node || node.parentId === null) {
     return { state, error: 'Cannot reparent the scene root node.' };
+  }
+  if (!scene.nodes.some((n) => n.id === newParentId)) {
+    return { state, error: 'Selected parent node does not exist in this scene.' };
   }
   if (nodeId === newParentId || isDescendantOf(scene.nodes, newParentId, nodeId)) {
     return { state, error: 'Circular hierarchy blocked: cannot parent a node to its own descendant.' };

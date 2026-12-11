@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `monorok-net`: Zero-external-crate deterministic GGPO-style rollback netcode, FNV-64 binary
+//! `monorok-net`: Zero-external-crate deterministic GGPO-style rollback netcode, HMAC-SHA256 binary
 //! `MRKN` wire protocol, 32-bit sliding sequence/ack reliability, non-blocking `std::net::UdpSocket`
 //! transport, impairment conditioning, and spatial-interest state delta replication.
 
@@ -141,13 +141,13 @@ mod tests {
                     frames: bundle_b,
                 },
             };
-            cond_a_to_b.enqueue(t, dummy_addr, pkt_a.encode());
-            cond_b_to_a.enqueue(t, dummy_addr, pkt_b.encode());
+            cond_a_to_b.enqueue(t, dummy_addr, pkt_a.encode(TEST_MAC_KEY));
+            cond_b_to_a.enqueue(t, dummy_addr, pkt_b.encode(TEST_MAC_KEY));
 
             for (_, raw) in cond_a_to_b.drain_ready(t) {
                 if let NetPayload::InputRedundant {
                     player_id, frames, ..
-                } = NetPacket::decode(&raw).unwrap().payload
+                } = NetPacket::decode(&raw, TEST_MAC_KEY).unwrap().payload
                 {
                     sess_b.receive_remote_inputs(player_id, &frames);
                 }
@@ -155,7 +155,7 @@ mod tests {
             for (_, raw) in cond_b_to_a.drain_ready(t) {
                 if let NetPayload::InputRedundant {
                     player_id, frames, ..
-                } = NetPacket::decode(&raw).unwrap().payload
+                } = NetPacket::decode(&raw, TEST_MAC_KEY).unwrap().payload
                 {
                     sess_a.receive_remote_inputs(player_id, &frames);
                 }
@@ -188,6 +188,9 @@ mod tests {
         let mut server = UdpNetEndpoint::bind("127.0.0.1:0").unwrap();
         let mut client = UdpNetEndpoint::bind("127.0.0.1:0").unwrap();
         let server_addr = server.local_addr().unwrap();
+        let client_addr = client.local_addr().unwrap();
+        server.bind_session(TEST_MAC_KEY, 2, [(client_addr, 1)]);
+        client.bind_session(TEST_MAC_KEY, 2, [(server_addr, 0)]);
 
         let mut world_srv = World::new();
         let near_ent = world_srv.spawn();
@@ -211,7 +214,6 @@ mod tests {
                 },
             )
             .unwrap();
-        let client_addr = client.local_addr().unwrap();
         server
             .send_payload(
                 client_addr,
@@ -225,12 +227,16 @@ mod tests {
             .unwrap();
 
         let mut world_cli = World::new();
+        let mut remote_to_local = BTreeMap::new();
         let mut got_delta = false;
         for _ in 0..25 {
             let _ = server.poll_packets(2_500_000);
             for (_, pkt) in client.poll_packets(3_000_000) {
                 if let NetPayload::StateDelta { ops, .. } = pkt.payload {
-                    assert_eq!(apply_entity_deltas(&mut world_cli, &ops), 1);
+                    assert_eq!(
+                        apply_entity_deltas(&mut world_cli, &mut remote_to_local, &ops, None),
+                        1
+                    );
                     got_delta = true;
                 }
             }
@@ -242,19 +248,75 @@ mod tests {
         assert!(got_delta);
         assert!(client.reliability.srtt_ms > 0.0);
 
-        // Tampered datagram fails FNV-64 checksum cleanly (`NetError::ChecksumMismatch`).
+        // Tampered datagram fails HMAC-SHA256 cleanly (`NetError::MacMismatch`).
         let mut raw = NetPacket {
             sequence: 1,
             ack: 0,
             ack_bits: 0,
             payload: NetPayload::Ping { sent_nanos: 42 },
         }
-        .encode();
+        .encode(TEST_MAC_KEY);
         let last = raw.len() - 1;
         raw[last] ^= 0xFF;
         assert!(matches!(
-            NetPacket::decode(&raw),
-            Err(NetError::ChecksumMismatch { .. })
+            NetPacket::decode(&raw, TEST_MAC_KEY),
+            Err(NetError::MacMismatch { .. })
         ));
+        assert!(NetPacket::decode(&raw, b"other-key").is_err());
+    }
+
+    const TEST_MAC_KEY: &[u8] = b"monorok-test-session-key";
+
+    #[test]
+    fn session_player_id_digest_spawn_cap_and_remote_map() {
+        let mut world = World::new();
+        let remote = world.spawn();
+        world.despawn(remote);
+        let remote = monorok_ecs::Entity {
+            index: 7,
+            generation: 1,
+        };
+        let op = EntityDeltaOp::UpsertTransformVelocity {
+            entity: remote,
+            position: Vec3::new(1.0, 2.0, 3.0),
+            rotation: monorok_core::Quat::IDENTITY,
+            linear_vel: Vec3::ZERO,
+        };
+        let mut map = BTreeMap::new();
+        let mut client = World::new();
+        assert_eq!(
+            apply_entity_deltas(&mut client, &mut map, &[op, op], None),
+            2
+        );
+        assert_eq!(client.entity_count(), 1);
+        assert_eq!(map.len(), 1);
+
+        let digest = client.state_hash();
+        assert_eq!(
+            apply_entity_deltas(&mut client, &mut map, &[op], Some(digest ^ 1)),
+            0
+        );
+        assert_eq!(
+            apply_entity_deltas(&mut client, &mut map, &[op], Some(digest)),
+            1
+        );
+        assert_eq!(client.entity_count(), 1);
+
+        let mut sess = RollbackSession::new(RollbackConfig {
+            player_count: 2,
+            ..RollbackConfig::default()
+        });
+        sess.receive_remote_inputs(9, &[make_axis_frame(0, 100)]);
+        let mut w = World::new();
+        let mut p = PhysicsWorld::new();
+        let _ = sess.advance_frame(&mut w, &mut p, |_, _, _, _| {});
+        assert_eq!(sess.current_tick, 1);
+
+        let mut tracker = ReliabilityTracker::new();
+        let _ = tracker.on_packet_received(10, 0, 0);
+        let acked = tracker.on_packet_received(10u32.wrapping_add(1000), 0, 0);
+        assert!(acked.is_empty());
+        let _ = tracker.on_packet_received(12, 0, 0);
+        assert_eq!(tracker.on_packet_received(11, 0, 0).len(), 0);
     }
 }

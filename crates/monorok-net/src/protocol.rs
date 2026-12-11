@@ -1,17 +1,18 @@
-//! Binary wire packet codec (`MRKN`), FNV-64 datagram integrity checks, and 32-bit sliding-window
+//! Binary wire packet codec (`MRKN`), HMAC-SHA256 datagram authentication, and 32-bit sliding-window
 //! sequence/ack reliability tracking.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
-use monorok_core::{Fnv64Hasher, GenerationId, Quat, Vec3};
+use monorok_core::{GenerationId, Quat, Vec3};
 use monorok_ecs::Entity;
 use monorok_input::{ActionId, DeterministicInputFrame};
 
 pub const NET_MAGIC: [u8; 4] = *b"MRKN";
-pub const NET_PROTOCOL_VERSION: u8 = 1;
-const HEADER_LEN: usize = 28;
+pub const NET_PROTOCOL_VERSION: u8 = 2;
+const HEADER_LEN: usize = 52;
+const PREFIX_LEN: usize = 20;
 
 /// Actionable network wire decoding error (`GEN-010`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,8 +21,10 @@ pub enum NetError {
     InvalidMagic { found: [u8; 4] },
     UnsupportedVersion { found: u8 },
     UnknownPayloadKind { raw: u8 },
-    ChecksumMismatch { expected: u64, actual: u64 },
+    MacMismatch { expected: u64, actual: u64 },
     MalformedPayload,
+    UntrustedPeer,
+    PlayerIdOutOfRange { player_id: u8 },
 }
 
 impl fmt::Display for NetError {
@@ -35,11 +38,15 @@ impl fmt::Display for NetError {
                 write!(f, "unsupported MRKN protocol version {found}")
             }
             Self::UnknownPayloadKind { raw } => write!(f, "unknown MRKN payload tag {raw}"),
-            Self::ChecksumMismatch { expected, actual } => write!(
+            Self::MacMismatch { expected, actual } => write!(
                 f,
-                "MRKN datagram checksum mismatch: expected 0x{expected:016X}, got 0x{actual:016X}"
+                "MRKN datagram MAC mismatch: expected 0x{expected:016X}, got 0x{actual:016X}"
             ),
             Self::MalformedPayload => write!(f, "malformed MRKN payload body"),
+            Self::UntrustedPeer => write!(f, "MRKN datagram from a non-peer was ignored"),
+            Self::PlayerIdOutOfRange { player_id } => {
+                write!(f, "MRKN player_id {player_id} is outside the session")
+            }
         }
     }
 }
@@ -93,7 +100,7 @@ impl NetPayload {
     }
 }
 
-/// Complete sequenced, ack-bitfield-tagged, FNV-64-authenticated UDP packet.
+/// Complete sequenced, ack-bitfield-tagged, HMAC-SHA256-authenticated UDP packet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetPacket {
     pub sequence: u32,
@@ -103,13 +110,15 @@ pub struct NetPacket {
 }
 
 impl NetPacket {
-    /// Serializes this packet into a compact binary UDP datagram with FNV-64 checksum.
+    /// Serializes this packet into a compact binary UDP datagram authenticated with HMAC-SHA256.
+    ///
+    /// `key` is the session MAC key. An empty key is still a key, but peers must share it.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self, key: &[u8]) -> Vec<u8> {
         let mut body = Vec::with_capacity(64);
         encode_payload(&self.payload, &mut body);
 
-        let mut header_prefix = [0u8; 20];
+        let mut header_prefix = [0u8; PREFIX_LEN];
         header_prefix[0..4].copy_from_slice(&NET_MAGIC);
         header_prefix[4] = NET_PROTOCOL_VERSION;
         header_prefix[5] = self.payload.kind_tag();
@@ -117,23 +126,23 @@ impl NetPacket {
         header_prefix[12..16].copy_from_slice(&self.ack.to_le_bytes());
         header_prefix[16..20].copy_from_slice(&self.ack_bits.to_le_bytes());
 
-        let mut hasher = Fnv64Hasher::new();
-        hasher.write_bytes(&header_prefix);
-        hasher.write_bytes(&body);
-        let checksum = hasher.finish();
+        let mut mac_input = Vec::with_capacity(PREFIX_LEN + body.len());
+        mac_input.extend_from_slice(&header_prefix);
+        mac_input.extend_from_slice(&body);
+        let mac = hmac_sha256(key, &mac_input);
 
         let mut out = Vec::with_capacity(HEADER_LEN + body.len());
         out.extend_from_slice(&header_prefix);
-        out.extend_from_slice(&checksum.to_le_bytes());
+        out.extend_from_slice(&mac);
         out.extend_from_slice(&body);
         out
     }
 
-    /// Validates magic, version, and FNV-64 integrity checksum before decoding the payload.
+    /// Validates magic, version, and HMAC-SHA256 before decoding the payload.
     ///
     /// # Errors
-    /// Returns [`NetError`] on truncation, corruption, or unknown version/tag.
-    pub fn decode(datagram: &[u8]) -> Result<Self, NetError> {
+    /// Returns [`NetError`] on truncation, a bad MAC, or an unknown version/tag.
+    pub fn decode(datagram: &[u8], key: &[u8]) -> Result<Self, NetError> {
         if datagram.len() < HEADER_LEN {
             return Err(NetError::TruncatedDatagram {
                 actual: datagram.len(),
@@ -151,26 +160,18 @@ impl NetPacket {
         let sequence = u32::from_le_bytes([datagram[8], datagram[9], datagram[10], datagram[11]]);
         let ack = u32::from_le_bytes([datagram[12], datagram[13], datagram[14], datagram[15]]);
         let ack_bits = u32::from_le_bytes([datagram[16], datagram[17], datagram[18], datagram[19]]);
-        let expected_crc = u64::from_le_bytes([
-            datagram[20],
-            datagram[21],
-            datagram[22],
-            datagram[23],
-            datagram[24],
-            datagram[25],
-            datagram[26],
-            datagram[27],
-        ]);
+        let mut expected_mac = [0u8; 32];
+        expected_mac.copy_from_slice(&datagram[PREFIX_LEN..HEADER_LEN]);
         let body = &datagram[HEADER_LEN..];
 
-        let mut hasher = Fnv64Hasher::new();
-        hasher.write_bytes(&datagram[..20]);
-        hasher.write_bytes(body);
-        let actual_crc = hasher.finish();
-        if actual_crc != expected_crc {
-            return Err(NetError::ChecksumMismatch {
-                expected: expected_crc,
-                actual: actual_crc,
+        let mut mac_input = Vec::with_capacity(PREFIX_LEN + body.len());
+        mac_input.extend_from_slice(&datagram[..PREFIX_LEN]);
+        mac_input.extend_from_slice(body);
+        let actual_mac = hmac_sha256(key, &mac_input);
+        if !mac_equal(&actual_mac, &expected_mac) {
+            return Err(NetError::MacMismatch {
+                expected: u64::from_le_bytes(expected_mac[..8].try_into().unwrap_or([0; 8])),
+                actual: u64::from_le_bytes(actual_mac[..8].try_into().unwrap_or([0; 8])),
             });
         }
 
@@ -224,25 +225,27 @@ impl ReliabilityTracker {
     }
 
     /// Records an inbound packet `(remote_seq, ack, ack_bits)` and returns newly confirmed local sequences.
+    ///
+    /// Sequence comparisons use wrapping distance. A jump larger than the 32-packet window is ignored
+    /// instead of being adopted as the new latest sequence.
     pub fn on_packet_received(&mut self, remote_seq: u32, ack: u32, ack_bits: u32) -> Vec<u32> {
         match self.latest_remote_seq {
             None => {
                 self.latest_remote_seq = Some(remote_seq);
                 self.remote_recv_mask = 1;
             }
-            Some(prev) if remote_seq > prev => {
-                let shift = remote_seq - prev;
-                self.remote_recv_mask = if shift >= 32 {
-                    1
-                } else {
-                    (self.remote_recv_mask << shift) | 1
-                };
-                self.latest_remote_seq = Some(remote_seq);
-            }
             Some(prev) => {
-                let diff = prev - remote_seq;
-                if diff < 32 {
-                    self.remote_recv_mask |= 1u32 << diff;
+                let ahead = remote_seq.wrapping_sub(prev);
+                if ahead == 0 {
+                    // Duplicate of the latest sequence; the low bit is already set.
+                } else if ahead < 32 {
+                    self.remote_recv_mask = (self.remote_recv_mask << ahead) | 1;
+                    self.latest_remote_seq = Some(remote_seq);
+                } else {
+                    let behind = prev.wrapping_sub(remote_seq);
+                    if behind < 32 {
+                        self.remote_recv_mask |= 1u32 << behind;
+                    }
                 }
             }
         }
@@ -269,6 +272,134 @@ impl ReliabilityTracker {
             self.srtt_ms = self.srtt_ms * 0.875 + sample_ms * 0.125;
         }
     }
+}
+
+fn mac_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// HMAC-SHA256 (`RFC 2104`) over `message` using `key`. Implemented in-tree so `monorok-net` stays std-only.
+#[must_use]
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut kpad = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let hashed = sha256(key);
+        kpad[..32].copy_from_slice(&hashed);
+    } else {
+        kpad[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0u8; BLOCK];
+    let mut opad = [0u8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] = kpad[i] ^ 0x36;
+        opad[i] = kpad[i] ^ 0x5c;
+    }
+    let mut inner = Vec::with_capacity(BLOCK + message.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(message);
+    let inner_hash = sha256(&inner);
+    let mut outer = [0u8; BLOCK + 32];
+    outer[..BLOCK].copy_from_slice(&opad);
+    outer[BLOCK..].copy_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+fn sha256(message: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h = [
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (message.len() as u64).saturating_mul(8);
+    let mut data = Vec::with_capacity(message.len() + 72);
+    data.extend_from_slice(message);
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in data.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, &word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 fn put_f32(buf: &mut Vec<u8>, v: f32) {

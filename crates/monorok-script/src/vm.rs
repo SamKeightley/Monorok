@@ -1,19 +1,17 @@
 //! Luau gameplay parser and deterministic instruction-budgeted interpreter supporting strings,
 //! deterministic `BTreeMap` tables/arrays, `#` length, `..` concatenation, `for .. in` iteration,
-//! `elseif`, DAP breakpoints, and world/input/physics/audio host calls (`SCR-001`..`SCR-008`).
+//! `elseif`, DAP breakpoints, and world/input/audio host calls (`SCR-001`..`SCR-008`).
+//! Physics and navmesh builtins dispatch through [`crate::ScriptHost`].
 
 use std::collections::BTreeMap;
+use std::fmt;
 
-use monorok_ai::NavMesh;
 use monorok_core::{RawHandle, Vec3};
-use monorok_ecs::{AudioEmitter, Transform, Velocity, World};
+use monorok_ecs::{AudioEmitter, Entity, Transform, Velocity, World};
 use monorok_input::{ActionId, DeterministicInputFrame};
-use monorok_physics::{
-    apply_ecs_angular_impulse, apply_ecs_linear_impulse, cast_ecs_ray_distance,
-    sweep_ecs_sphere_distance,
-};
 
 use crate::dap::DapDebugSession;
+use crate::host::{ScriptHost, UnavailableScriptHost};
 use crate::lexer::{tokenize_luau, Token, TokenKind};
 use crate::{
     SandboxPolicy, ScriptAnimParamEvent, ScriptCaptionEvent, ScriptError, ScriptRuntime,
@@ -918,6 +916,36 @@ pub fn compile_luau_script(
     parser.parse_module()
 }
 
+/// Owns the [`ScriptHost`] installed on a [`LuauVm`] and keeps [`Clone`] / [`Debug`] object-safe.
+struct HostSlot {
+    inner: Option<Box<dyn ScriptHost>>,
+}
+
+impl Default for HostSlot {
+    fn default() -> Self {
+        Self {
+            inner: Some(Box::new(UnavailableScriptHost)),
+        }
+    }
+}
+
+impl Clone for HostSlot {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.as_ref().map(|host| host.duplicate()),
+        }
+    }
+}
+
+impl fmt::Debug for HostSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.inner {
+            Some(host) => f.debug_tuple("HostSlot").field(&host.debug_name()).finish(),
+            None => f.debug_tuple("HostSlot").field(&"taken").finish(),
+        }
+    }
+}
+
 /// Live Luau VM hosting register-bytecode modules, reusable register stack, and persistent `state.*` variables (`SCR-005`, `SCR-010`).
 #[derive(Clone, Debug, Default)]
 pub struct LuauVm {
@@ -926,18 +954,44 @@ pub struct LuauVm {
     reg_stack: Vec<LuauValue>,
     module: Option<CompiledLuauScript>,
     reload_count: u32,
+    host: HostSlot,
 }
 
 impl LuauVm {
     #[must_use]
     pub fn new(sandbox: SandboxPolicy) -> Self {
+        Self::with_host(sandbox, UnavailableScriptHost)
+    }
+
+    /// Builds a VM whose physics and navmesh builtins call `host`.
+    #[must_use]
+    pub fn with_host(sandbox: SandboxPolicy, host: impl ScriptHost + 'static) -> Self {
         Self {
             sandbox,
             state_vars: BTreeMap::new(),
             reg_stack: Vec::with_capacity(64),
             module: None,
             reload_count: 0,
+            host: HostSlot {
+                inner: Some(Box::new(host)),
+            },
         }
+    }
+
+    /// Replaces the host used by physics and navmesh builtins.
+    pub fn set_host(&mut self, host: impl ScriptHost + 'static) {
+        self.host.inner = Some(Box::new(host));
+    }
+
+    fn borrow_host<R>(&mut self, f: impl FnOnce(&mut Self, &mut dyn ScriptHost) -> R) -> R {
+        let mut host = self
+            .host
+            .inner
+            .take()
+            .unwrap_or_else(|| Box::new(UnavailableScriptHost));
+        let out = f(self, &mut *host);
+        self.host.inner = Some(host);
+        out
     }
 
     #[must_use]
@@ -959,6 +1013,13 @@ impl LuauVm {
         self.state_vars.get(key).cloned().unwrap_or(LuauValue::Nil)
     }
 
+    /// Gate for host builtins. Filesystem, network, and OS-environment access stay denied until the
+    /// matching [`SandboxPolicy`] flag is set.
+    #[must_use]
+    pub fn host_capability_allowed(&self, capability: &str) -> bool {
+        self.sandbox.host_capability_allowed(capability)
+    }
+
     /// Compiles and hot-swaps `.luau` code while preserving all `state.*` variables (`SCR-005`).
     ///
     /// # Errors
@@ -974,23 +1035,26 @@ impl LuauVm {
         self.module = Some(compiled);
         self.reload_count += 1;
 
-        if let Some(module) = &self.module {
-            let mut ops = 0u32;
-            let _ = crate::bytecode::execute_bytecode_chunk(
-                &module.source_name,
-                &module.top_level_bytecode,
-                &module.bytecode_functions,
-                &self.sandbox,
-                &mut self.state_vars,
-                &mut self.reg_stack,
-                0,
-                &[],
-                world,
-                input,
-                &mut ops,
-            )?;
-        }
-        Ok(self.reload_count)
+        self.borrow_host(|vm, host| {
+            if let Some(module) = &vm.module {
+                let mut ops = 0u32;
+                crate::bytecode::execute_bytecode_chunk(
+                    &module.source_name,
+                    &module.top_level_bytecode,
+                    &module.bytecode_functions,
+                    &vm.sandbox,
+                    &mut vm.state_vars,
+                    &mut vm.reg_stack,
+                    0,
+                    &[],
+                    world,
+                    input,
+                    host,
+                    &mut ops,
+                )?;
+            }
+            Ok(vm.reload_count)
+        })
     }
 
     /// Invokes a named Luau function via the zero-allocation register bytecode VM (`SCR-010`).
@@ -1004,30 +1068,33 @@ impl LuauVm {
         world: &mut World,
         input: &DeterministicInputFrame,
     ) -> Result<LuauValue, ScriptError> {
-        let Some(module) = &self.module else {
-            return Err(make_err("<unloaded>", 1, "no Luau module loaded"));
-        };
-        let Some(chunk) = module.bytecode_functions.get(func_name) else {
-            return Err(make_err(
+        self.borrow_host(|vm, host| {
+            let Some(module) = &vm.module else {
+                return Err(make_err("<unloaded>", 1, "no Luau module loaded"));
+            };
+            let Some(chunk) = module.bytecode_functions.get(func_name) else {
+                return Err(make_err(
+                    &module.source_name,
+                    1,
+                    format!("function '{func_name}' not found"),
+                ));
+            };
+            let mut ops = 0u32;
+            crate::bytecode::execute_bytecode_chunk(
                 &module.source_name,
-                1,
-                format!("function '{func_name}' not found"),
-            ));
-        };
-        let mut ops = 0u32;
-        crate::bytecode::execute_bytecode_chunk(
-            &module.source_name,
-            chunk,
-            &module.bytecode_functions,
-            &self.sandbox,
-            &mut self.state_vars,
-            &mut self.reg_stack,
-            0,
-            args,
-            world,
-            input,
-            &mut ops,
-        )
+                chunk,
+                &module.bytecode_functions,
+                &vm.sandbox,
+                &mut vm.state_vars,
+                &mut vm.reg_stack,
+                0,
+                args,
+                world,
+                input,
+                host,
+                &mut ops,
+            )
+        })
     }
 
     /// Invokes a named Luau function with an optional [`DapDebugSession`] attached (`SCR-008`).
@@ -1042,42 +1109,45 @@ impl LuauVm {
         input: &DeterministicInputFrame,
         mut debugger: Option<&mut DapDebugSession>,
     ) -> Result<LuauValue, ScriptError> {
-        let Some(module) = &self.module else {
-            return Err(make_err("<unloaded>", 1, "no Luau module loaded"));
-        };
-        let file = module.source_name.clone();
-        let Some(func) = module.functions.get(func_name).cloned() else {
-            return Err(make_err(
-                &file,
-                1,
-                format!("function '{func_name}' not found"),
-            ));
-        };
-        let mut locals = BTreeMap::new();
-        for (idx, param) in func.params.iter().enumerate() {
-            locals.insert(
-                param.clone(),
-                args.get(idx).cloned().unwrap_or(LuauValue::Nil),
-            );
-        }
-        if let Some(dbg) = debugger.as_deref_mut() {
-            dbg.push_frame(func_name, &file, 1);
-        }
-        let mut ops = 0u32;
-        let flow = self.exec_block(
-            &func.body,
-            &mut locals,
-            world,
-            input,
-            &mut ops,
-            debugger.as_deref_mut(),
-        )?;
-        if let Some(dbg) = debugger {
-            dbg.pop_frame();
-        }
-        Ok(match flow {
-            BlockFlow::Return(v) => v,
-            BlockFlow::Normal | BlockFlow::Break | BlockFlow::Paused => LuauValue::Nil,
+        self.borrow_host(|vm, host| {
+            let Some(module) = &vm.module else {
+                return Err(make_err("<unloaded>", 1, "no Luau module loaded"));
+            };
+            let file = module.source_name.clone();
+            let Some(func) = module.functions.get(func_name).cloned() else {
+                return Err(make_err(
+                    &file,
+                    1,
+                    format!("function '{func_name}' not found"),
+                ));
+            };
+            let mut locals = BTreeMap::new();
+            for (idx, param) in func.params.iter().enumerate() {
+                locals.insert(
+                    param.clone(),
+                    args.get(idx).cloned().unwrap_or(LuauValue::Nil),
+                );
+            }
+            if let Some(dbg) = debugger.as_deref_mut() {
+                dbg.push_frame(func_name, &file, 1);
+            }
+            let mut ops = 0u32;
+            let flow = vm.exec_block(
+                &func.body,
+                &mut locals,
+                world,
+                input,
+                host,
+                &mut ops,
+                debugger.as_deref_mut(),
+            )?;
+            if let Some(dbg) = debugger {
+                dbg.pop_frame();
+            }
+            Ok(match flow {
+                BlockFlow::Return(v) => v,
+                BlockFlow::Normal | BlockFlow::Break | BlockFlow::Paused => LuauValue::Nil,
+            })
         })
     }
 
@@ -1100,13 +1170,14 @@ impl LuauVm {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn exec_block(
         &mut self,
         stmts: &[Stmt],
         locals: &mut BTreeMap<String, LuauValue>,
         world: &mut World,
         input: &DeterministicInputFrame,
+        host: &mut dyn ScriptHost,
         ops: &mut u32,
         mut debugger: Option<&mut DapDebugSession>,
     ) -> Result<BlockFlow, ScriptError> {
@@ -1127,12 +1198,12 @@ impl LuauVm {
             match stmt {
                 Stmt::Local { name, expr, line } | Stmt::AssignVar { name, expr, line } => {
                     self.charge_op(*line, ops)?;
-                    let val = self.eval_expr(expr, locals, world, input, ops)?;
+                    let val = self.eval_expr(expr, locals, world, input, host, ops)?;
                     locals.insert(name.clone(), val);
                 }
                 Stmt::AssignState { field, expr, line } => {
                     self.charge_op(*line, ops)?;
-                    let val = self.eval_expr(expr, locals, world, input, ops)?;
+                    let val = self.eval_expr(expr, locals, world, input, host, ops)?;
                     self.state_vars.insert(field.clone(), val);
                 }
                 Stmt::AssignTableField {
@@ -1143,8 +1214,8 @@ impl LuauVm {
                     line,
                 } => {
                     self.charge_op(*line, ops)?;
-                    let k_val = self.eval_expr(key_expr, locals, world, input, ops)?;
-                    let v = self.eval_expr(val_expr, locals, world, input, ops)?;
+                    let k_val = self.eval_expr(key_expr, locals, world, input, host, ops)?;
+                    let v = self.eval_expr(val_expr, locals, world, input, host, ops)?;
                     let target_slot = if *is_state {
                         self.state_vars.get_mut(var_name)
                     } else {
@@ -1167,13 +1238,17 @@ impl LuauVm {
                     self.charge_op(*line, ops)?;
                     let mut matched = false;
                     for (cond, body) in branches {
-                        if self.eval_expr(cond, locals, world, input, ops)?.is_truthy() {
+                        if self
+                            .eval_expr(cond, locals, world, input, host, ops)?
+                            .is_truthy()
+                        {
                             matched = true;
                             let flow = self.exec_block(
                                 body,
                                 locals,
                                 world,
                                 input,
+                                host,
                                 ops,
                                 debugger.as_deref_mut(),
                             )?;
@@ -1189,6 +1264,7 @@ impl LuauVm {
                             locals,
                             world,
                             input,
+                            host,
                             ops,
                             debugger.as_deref_mut(),
                         )?;
@@ -1198,13 +1274,17 @@ impl LuauVm {
                     }
                 }
                 Stmt::While { cond, body, line } => {
-                    while self.eval_expr(cond, locals, world, input, ops)?.is_truthy() {
+                    while self
+                        .eval_expr(cond, locals, world, input, host, ops)?
+                        .is_truthy()
+                    {
                         self.charge_op(*line, ops)?;
                         let flow = self.exec_block(
                             body,
                             locals,
                             world,
                             input,
+                            host,
                             ops,
                             debugger.as_deref_mut(),
                         )?;
@@ -1224,16 +1304,16 @@ impl LuauVm {
                     line,
                 } => {
                     let mut cur = f64::from(
-                        self.eval_expr(start, locals, world, input, ops)?
+                        self.eval_expr(start, locals, world, input, host, ops)?
                             .as_f32(&file, *line)?,
                     );
                     let end = f64::from(
-                        self.eval_expr(limit, locals, world, input, ops)?
+                        self.eval_expr(limit, locals, world, input, host, ops)?
                             .as_f32(&file, *line)?,
                     );
                     let delta = if let Some(s_expr) = step {
                         f64::from(
-                            self.eval_expr(s_expr, locals, world, input, ops)?
+                            self.eval_expr(s_expr, locals, world, input, host, ops)?
                                 .as_f32(&file, *line)?,
                         )
                     } else {
@@ -1250,6 +1330,7 @@ impl LuauVm {
                             locals,
                             world,
                             input,
+                            host,
                             ops,
                             debugger.as_deref_mut(),
                         )?;
@@ -1268,7 +1349,7 @@ impl LuauVm {
                     line,
                 } => {
                     let LuauValue::Table(tbl) =
-                        self.eval_expr(iter_expr, locals, world, input, ops)?
+                        self.eval_expr(iter_expr, locals, world, input, host, ops)?
                     else {
                         return Err(make_err(&file, *line, "for..in requires a table value"));
                     };
@@ -1281,6 +1362,7 @@ impl LuauVm {
                             locals,
                             world,
                             input,
+                            host,
                             ops,
                             debugger.as_deref_mut(),
                         )?;
@@ -1298,27 +1380,28 @@ impl LuauVm {
                 Stmt::Return { expr, line } => {
                     self.charge_op(*line, ops)?;
                     let val = match expr {
-                        Some(e) => self.eval_expr(e, locals, world, input, ops)?,
+                        Some(e) => self.eval_expr(e, locals, world, input, host, ops)?,
                         None => LuauValue::Nil,
                     };
                     return Ok(BlockFlow::Return(val));
                 }
                 Stmt::Evaluate { expr, line } => {
                     self.charge_op(*line, ops)?;
-                    let _ = self.eval_expr(expr, locals, world, input, ops)?;
+                    let _ = self.eval_expr(expr, locals, world, input, host, ops)?;
                 }
             }
         }
         Ok(BlockFlow::Normal)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn eval_expr(
         &mut self,
         expr: &Expr,
         locals: &mut BTreeMap<String, LuauValue>,
         world: &mut World,
         input: &DeterministicInputFrame,
+        host: &mut dyn ScriptHost,
         ops: &mut u32,
     ) -> Result<LuauValue, ScriptError> {
         let file = self
@@ -1337,7 +1420,7 @@ impl LuauVm {
                 let array_cap = entries.iter().filter(|(k, _)| k.is_none()).count();
                 let mut tbl = LuauTable::with_array_capacity(array_cap);
                 for (opt_k, val_expr) in entries {
-                    let v = self.eval_expr(val_expr, locals, world, input, ops)?;
+                    let v = self.eval_expr(val_expr, locals, world, input, host, ops)?;
                     if let Some(k) = opt_k {
                         tbl.set_str(k.clone(), v);
                     } else {
@@ -1347,7 +1430,7 @@ impl LuauVm {
                 Ok(LuauValue::Table(tbl))
             }
             Expr::Member { base, field, line } => {
-                let b = self.eval_expr(base, locals, world, input, ops)?;
+                let b = self.eval_expr(base, locals, world, input, host, ops)?;
                 match b {
                     LuauValue::Vec3(v) => match field.as_str() {
                         "x" => Ok(LuauValue::Number(f64::from(v.x))),
@@ -1368,36 +1451,40 @@ impl LuauVm {
                 }
             }
             Expr::Index { base, index, line } => {
-                let b = self.eval_expr(base, locals, world, input, ops)?;
-                let idx_v = self.eval_expr(index, locals, world, input, ops)?;
+                let b = self.eval_expr(base, locals, world, input, host, ops)?;
+                let idx_v = self.eval_expr(index, locals, world, input, host, ops)?;
                 let LuauValue::Table(tbl) = b else {
                     return Err(make_err(&file, *line, "bracket indexing requires a table"));
                 };
                 tbl.get_value_key(&idx_v, &file, *line)
             }
-            Expr::Len { inner, line } => match self.eval_expr(inner, locals, world, input, ops)? {
-                LuauValue::Str(s) => Ok(LuauValue::Number(s.len() as f64)),
-                LuauValue::Table(tbl) => Ok(LuauValue::Number(tbl.luau_len() as f64)),
-                other => Err(make_err(
-                    &file,
-                    *line,
-                    format!("cannot take length '#' of {other:?}"),
-                )),
-            },
-            Expr::Neg { inner, line } => match self.eval_expr(inner, locals, world, input, ops)? {
-                LuauValue::Number(n) => Ok(LuauValue::Number(-n)),
-                LuauValue::Vec3(v) => Ok(LuauValue::Vec3(-v)),
-                other => Err(make_err(&file, *line, format!("cannot negate {other:?}"))),
-            },
+            Expr::Len { inner, line } => {
+                match self.eval_expr(inner, locals, world, input, host, ops)? {
+                    LuauValue::Str(s) => Ok(LuauValue::Number(s.len() as f64)),
+                    LuauValue::Table(tbl) => Ok(LuauValue::Number(tbl.luau_len() as f64)),
+                    other => Err(make_err(
+                        &file,
+                        *line,
+                        format!("cannot take length '#' of {other:?}"),
+                    )),
+                }
+            }
+            Expr::Neg { inner, line } => {
+                match self.eval_expr(inner, locals, world, input, host, ops)? {
+                    LuauValue::Number(n) => Ok(LuauValue::Number(-n)),
+                    LuauValue::Vec3(v) => Ok(LuauValue::Vec3(-v)),
+                    other => Err(make_err(&file, *line, format!("cannot negate {other:?}"))),
+                }
+            }
             Expr::Not { inner } => {
-                let v = self.eval_expr(inner, locals, world, input, ops)?;
+                let v = self.eval_expr(inner, locals, world, input, host, ops)?;
                 Ok(LuauValue::Bool(!v.is_truthy()))
             }
             Expr::Binary { op, lhs, rhs, line } => {
-                let left = self.eval_expr(lhs, locals, world, input, ops)?;
+                let left = self.eval_expr(lhs, locals, world, input, host, ops)?;
                 if *op == BinOp::And {
                     return if left.is_truthy() {
-                        self.eval_expr(rhs, locals, world, input, ops)
+                        self.eval_expr(rhs, locals, world, input, host, ops)
                     } else {
                         Ok(left)
                     };
@@ -1406,19 +1493,19 @@ impl LuauVm {
                     return if left.is_truthy() {
                         Ok(left)
                     } else {
-                        self.eval_expr(rhs, locals, world, input, ops)
+                        self.eval_expr(rhs, locals, world, input, host, ops)
                     };
                 }
-                let right = self.eval_expr(rhs, locals, world, input, ops)?;
+                let right = self.eval_expr(rhs, locals, world, input, host, ops)?;
                 eval_binary_values(&file, *line, *op, left, right)
             }
             Expr::Call { target, args, line } => {
                 self.charge_op(*line, ops)?;
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
-                    eval_args.push(self.eval_expr(a, locals, world, input, ops)?);
+                    eval_args.push(self.eval_expr(a, locals, world, input, host, ops)?);
                 }
-                self.dispatch_call(&file, *line, target, &eval_args, world, input, ops)
+                self.dispatch_call(&file, *line, target, &eval_args, world, input, host, ops)
             }
         }
     }
@@ -1432,9 +1519,12 @@ impl LuauVm {
         args: &[LuauValue],
         world: &mut World,
         input: &DeterministicInputFrame,
+        host: &mut dyn ScriptHost,
         ops: &mut u32,
     ) -> Result<LuauValue, ScriptError> {
-        if let Some(res) = dispatch_host_builtin(file, line, target, args, world, input) {
+        if let Some(res) =
+            dispatch_host_builtin(file, line, self.sandbox, target, args, world, input, host)
+        {
             return res;
         }
         let Some(func) = self
@@ -1453,7 +1543,7 @@ impl LuauVm {
             child_locals.insert(p.clone(), args.get(i).cloned().unwrap_or(LuauValue::Nil));
         }
         Ok(
-            match self.exec_block(&func.body, &mut child_locals, world, input, ops, None)? {
+            match self.exec_block(&func.body, &mut child_locals, world, input, host, ops, None)? {
                 BlockFlow::Return(v) => v,
                 BlockFlow::Normal | BlockFlow::Break | BlockFlow::Paused => LuauValue::Nil,
             },
@@ -1461,24 +1551,22 @@ impl LuauVm {
     }
 }
 
-pub(crate) fn cast_world_ray_distance(
-    world: &World,
-    origin: Vec3,
-    dir: Vec3,
-    max_d: f32,
-) -> Option<f32> {
-    cast_ecs_ray_distance(world, origin, dir, max_d)
-}
-
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn dispatch_host_builtin(
     file: &str,
     line: u32,
+    sandbox: SandboxPolicy,
     target: &str,
     args: &[LuauValue],
     world: &mut World,
     input: &DeterministicInputFrame,
+    host: &mut dyn ScriptHost,
 ) -> Option<Result<LuauValue, ScriptError>> {
+    if let Some(builtin) = crate::bytecode::HostBuiltinId::from_name(target) {
+        if let Err(err) = crate::bytecode::reject_blocked_capability(sandbox, builtin, file, line) {
+            return Some(Err(err));
+        }
+    }
     let first = args.first().cloned().unwrap_or(LuauValue::Nil);
     match target {
         "tostring" => Some(Ok(LuauValue::Str(first.display_string()))),
@@ -1592,8 +1680,7 @@ fn dispatch_host_builtin(
             let o = args[0].as_vec3(file, line)?;
             let d = args[1].as_vec3(file, line)?;
             let max_d = args[2].as_f32(file, line)?;
-            Ok(cast_world_ray_distance(world, o, d, max_d)
-                .map_or(LuauValue::Nil, |dist| LuauValue::Number(f64::from(dist))))
+            host_cast_ray(host, world, file, line, o, d, max_d)
         })()),
         "audio.play_sfx" => Some((|| {
             if args.len() != 2 {
@@ -1623,8 +1710,7 @@ fn dispatch_host_builtin(
             let r = args[1].as_f32(file, line)?;
             let d = args[2].as_vec3(file, line)?;
             let max_d = args[3].as_f32(file, line)?;
-            Ok(cast_world_sphere_distance(world, o, r, d, max_d)
-                .map_or(LuauValue::Nil, |dist| LuauValue::Number(f64::from(dist))))
+            host_cast_sphere(host, world, file, line, o, r, d, max_d)
         })()),
         "physics.apply_impulse" => Some((|| {
             if args.len() != 2 {
@@ -1637,7 +1723,7 @@ fn dispatch_host_builtin(
             let e = ScriptRuntime::validate_entity_handle(args[0].as_handle(file, line)?)
                 .map_err(|err| make_err(file, line, err.to_string()))?;
             let imp = args[1].as_vec3(file, line)?;
-            Ok(LuauValue::Bool(apply_entity_linear_impulse(world, e, imp)))
+            host_apply_impulse(host, world, file, line, e, imp)
         })()),
         "physics.apply_torque_impulse" => Some((|| {
             if args.len() != 2 {
@@ -1650,7 +1736,7 @@ fn dispatch_host_builtin(
             let e = ScriptRuntime::validate_entity_handle(args[0].as_handle(file, line)?)
                 .map_err(|err| make_err(file, line, err.to_string()))?;
             let tq = args[1].as_vec3(file, line)?;
-            Ok(LuauValue::Bool(apply_entity_torque_impulse(world, e, tq)))
+            host_apply_torque(host, world, file, line, e, tq)
         })()),
         "audio.set_emitter" => Some((|| {
             if args.len() != 4 {
@@ -1719,9 +1805,7 @@ fn dispatch_host_builtin(
             }
             let start = args[0].as_vec3(file, line)?;
             let goal = args[1].as_vec3(file, line)?;
-            Ok(LuauValue::Vec3(query_world_navmesh_next(
-                world, start, goal,
-            )))
+            host_find_path(host, world, file, line, start, goal)
         })()),
         "ui.push_caption" => Some((|| {
             if args.len() != 2 {
@@ -1743,30 +1827,85 @@ fn dispatch_host_builtin(
     }
 }
 
-pub(crate) fn cast_world_sphere_distance(
+pub(crate) fn stamp_host_error(file: &str, line: u32, err: ScriptError) -> ScriptError {
+    if err.file.is_empty() {
+        make_err(file, line, err.message)
+    } else {
+        err
+    }
+}
+
+pub(crate) fn host_cast_ray(
+    host: &mut dyn ScriptHost,
     world: &World,
+    file: &str,
+    line: u32,
+    origin: Vec3,
+    direction: Vec3,
+    max_distance: f32,
+) -> Result<LuauValue, ScriptError> {
+    match host.cast_ray(world, origin, direction, max_distance) {
+        Ok(Some(dist)) => Ok(LuauValue::Number(f64::from(dist))),
+        Ok(None) => Ok(LuauValue::Nil),
+        Err(err) => Err(stamp_host_error(file, line, err)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn host_cast_sphere(
+    host: &mut dyn ScriptHost,
+    world: &World,
+    file: &str,
+    line: u32,
     origin: Vec3,
     radius: f32,
-    dir: Vec3,
-    max_d: f32,
-) -> Option<f32> {
-    sweep_ecs_sphere_distance(world, origin, radius, dir, max_d)
+    direction: Vec3,
+    max_distance: f32,
+) -> Result<LuauValue, ScriptError> {
+    match host.cast_sphere(world, origin, radius, direction, max_distance) {
+        Ok(Some(dist)) => Ok(LuauValue::Number(f64::from(dist))),
+        Ok(None) => Ok(LuauValue::Nil),
+        Err(err) => Err(stamp_host_error(file, line, err)),
+    }
 }
 
-pub(crate) fn apply_entity_linear_impulse(
+pub(crate) fn host_apply_impulse(
+    host: &mut dyn ScriptHost,
     world: &mut World,
-    entity: monorok_ecs::Entity,
+    file: &str,
+    line: u32,
+    entity: Entity,
     impulse: Vec3,
-) -> bool {
-    apply_ecs_linear_impulse(world, entity, impulse)
+) -> Result<LuauValue, ScriptError> {
+    host.apply_impulse(world, entity, impulse)
+        .map(LuauValue::Bool)
+        .map_err(|err| stamp_host_error(file, line, err))
 }
 
-pub(crate) fn apply_entity_torque_impulse(
+pub(crate) fn host_apply_torque(
+    host: &mut dyn ScriptHost,
     world: &mut World,
-    entity: monorok_ecs::Entity,
+    file: &str,
+    line: u32,
+    entity: Entity,
     torque: Vec3,
-) -> bool {
-    apply_ecs_angular_impulse(world, entity, torque)
+) -> Result<LuauValue, ScriptError> {
+    host.apply_torque_impulse(world, entity, torque)
+        .map(LuauValue::Bool)
+        .map_err(|err| stamp_host_error(file, line, err))
+}
+
+pub(crate) fn host_find_path(
+    host: &mut dyn ScriptHost,
+    world: &World,
+    file: &str,
+    line: u32,
+    start: Vec3,
+    goal: Vec3,
+) -> Result<LuauValue, ScriptError> {
+    host.find_path_next(world, start, goal)
+        .map(LuauValue::Vec3)
+        .map_err(|err| stamp_host_error(file, line, err))
 }
 
 pub(crate) fn set_entity_audio_emitter(
@@ -1791,17 +1930,6 @@ pub(crate) fn set_entity_audio_emitter(
         tick,
     );
     true
-}
-
-pub(crate) fn query_world_navmesh_next(world: &World, start: Vec3, goal: Vec3) -> Vec3 {
-    if let Some(nav) = world.resource::<NavMesh>() {
-        if let Some(path) = nav.find_path(start, goal) {
-            if let Some(wp) = path.waypoints.get(1).or_else(|| path.waypoints.last()) {
-                return wp.position;
-            }
-        }
-    }
-    goal
 }
 
 pub(crate) fn eval_binary_values(

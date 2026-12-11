@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 monorok-core = { workspace = true }
+monorok-rhi = { workspace = true }
 
 [lints]
 workspace = true

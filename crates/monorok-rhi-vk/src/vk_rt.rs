@@ -1767,9 +1767,9 @@ impl VulkanHardwareRuntime {
         spirv_bytes: &[u8],
         meshes: &[crate::GpuRtMeshAsset],
         instances: &[crate::GpuRtMeshInstance],
-        queries: &[monorok_core::GpuWaveProbeQuery],
+        queries: &[monorok_rhi::GpuWaveProbeQuery],
         next_timeline_value: u64,
-    ) -> Result<Vec<monorok_core::GpuWaveProbeResult>, RhiError> {
+    ) -> Result<Vec<monorok_rhi::GpuWaveProbeResult>, RhiError> {
         let rt = self.load_rt_fns().ok_or(RhiError::BackendInitFailed)?;
         if spirv_bytes.len() % 4 != 0
             || meshes.is_empty()
@@ -1991,7 +1991,7 @@ impl VulkanHardwareRuntime {
         for chunk in words.chunks_exact(16) {
             let mut arr = [0u32; 16];
             arr.copy_from_slice(chunk);
-            results.push(monorok_core::GpuWaveProbeResult::from_u32_words(&arr));
+            results.push(monorok_rhi::GpuWaveProbeResult::from_u32_words(&arr));
         }
         Ok(results)
     }

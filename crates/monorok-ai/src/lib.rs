@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! `monorok-ai`: Deterministic 3D navigation meshes (`TriMesh` + `HeightField` generation, dynamic
-//! obstacle carving, off-mesh links, A* + Simple Stupid Funnel string-pulling), ORCA/RVO local
-//! crowd avoidance, Behavior Trees, and Infinite-Axis Utility AI (`SPEC.md AI-001`..`AI-004`).
+//! `monorok-ai`: Navigation meshes, crowd avoidance, behavior trees, and utility AI
+//! (`SPEC.md AI-001`..`AI-004`), plus standalone perception and comms models (acoustics,
+//! fire control, camouflage, forensics, gossip, and deep-space links).
 
 pub mod acoustic;
 pub mod ballistic_fire_control;
@@ -21,7 +21,8 @@ pub mod space_stealth;
 pub mod theory_of_mind;
 
 pub use acoustic::{
-    AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, HeardSoundReport,
+    AcousticAiSensor, AcousticStimulus, AcousticStimulusKind, AiAlertState, HeardEvent,
+    HeardSoundReport,
 };
 pub use ballistic_fire_control::{
     BallisticInterceptEnvelope, FireControlArc, FireControlSolution, MrsiSalvoEntry,
@@ -43,7 +44,8 @@ pub use memetic_gossip::{
     EpistemicRumor, GossipChannelEdge, GossipLinkMedium, MemeticGossipNetwork,
 };
 pub use navmesh::{
-    NavMesh, NavMeshBuildConfig, NavPath, NavPathScratch, NavPoly, NavWaypoint, OffMeshLink,
+    NavAcousticAperture, NavMesh, NavMeshBuildConfig, NavPath, NavPathScratch, NavPoly,
+    NavWaypoint, OffMeshLink, MAX_NAV_ACOUSTIC_APERTURES,
 };
 pub use pavlovian_conditioner::{
     ConditionedResponse, PavlovianThreatConditioner, StimulusEvaluation,
@@ -257,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn navmesh_auto_portals_and_acoustic_ai_sensor_hear_around_corners_and_respect_doors() {
+    fn navmesh_auto_portals_and_acoustic_ai_sensor_use_plain_heard_events() {
         let hf = HeightFieldCollider::new(8, 8, 2.0, &[0.0; 64]);
         let mut nav = NavMesh::build_from_heightfield(&hf, &NavMeshBuildConfig::default());
         let _ = nav.carve_aabb_obstacle(&Aabb {
@@ -267,50 +269,67 @@ mod tests {
         let auto_portals = nav.extract_acoustic_portals(5.5, 1.8, 1.5);
         assert!(
             !auto_portals.is_empty(),
-            "expected NavMesh chokepoint portals"
+            "expected NavMesh chokepoint apertures"
         );
-
-        let mut graph = monorok_audio::AcousticPortalGraph::from_portals(vec![
-            monorok_audio::AcousticPortal::new(10, Vec3::new(0.0, 1.5, 0.0), 1.2),
-            monorok_audio::AcousticPortal::new(20, Vec3::new(5.0, 1.5, 0.0), 1.2),
-        ]);
+        assert!(auto_portals.len() <= MAX_NAV_ACOUSTIC_APERTURES);
+        assert!(auto_portals.iter().all(|p| {
+            p.id >= 200
+                && p.half_width > 0.0
+                && p.position.x.is_finite()
+                && p.position.y.is_finite()
+                && p.position.z.is_finite()
+        }));
 
         let mut sensor = AcousticAiSensor::new(30.0, 56.0);
         let mut bb = Blackboard::new();
-        let ai_pos = Vec3::new(0.0, 1.5, -5.0);
-        let step_stim = AcousticStimulus::new(
-            Vec3::new(0.0, 1.5, 5.0),
-            62.0, // Moderate footstep behind closed center door (`z = 0`), audible via East gap `(5, 1.5, 0)`!
+        // Caller already solved propagation: the footstep is heard at the east gap, not the emitter.
+        let mut east_gap = HeardEvent::new(
+            Vec3::new(5.0, 1.5, 0.0),
             AcousticStimulusKind::Footstep,
+            40.0,
         );
+        east_gap.true_source = Vec3::new(0.0, 1.5, 5.0);
+        east_gap.portal_hops = 1;
+        east_gap.arrival_delay_ms = 18.0;
 
-        // Shut center door `10`; East corridor `20` remains open!
-        assert!(graph.set_portal_open(10, false));
         let heard = sensor
-            .ingest_stimulus(ai_pos, Vec3::X, &step_stim, &mut graph, |a, b| {
-                if (a.z < 0.0 && b.z > 0.0) || (a.z > 0.0 && b.z < 0.0) {
-                    let t = (0.0 - a.z) / (b.z - a.z);
-                    let x = a.x + (b.x - a.x) * t;
-                    return !(3.8..=6.2).contains(&x);
-                }
-                false
-            })
-            .expect("AI should hear footstep diffracting around open East portal");
-
+            .ingest_stimulus(&east_gap)
+            .expect("AI should register a footstep louder than the hearing floor");
         assert_eq!(heard.portal_hops, 1);
+        assert_eq!(heard.kind, AcousticStimulusKind::Footstep);
         assert!(heard.investigate_portal_pos.x > 3.5);
         assert_eq!(sensor.alert_state, AiAlertState::Suspicious);
+        assert_eq!(sensor.investigate_target, Some(east_gap.position));
         sensor.sync_to_blackboard(&mut bb);
         assert!(bb.get_float("suspicion").unwrap_or(0.0) >= 0.22);
+        assert!(!bb.get_bool("is_hunting"));
 
-        // Now shut East corridor `20` as well -> quiet footstep (`48 dB`) is completely muffled below threshold!
-        assert!(graph.set_portal_open(20, false));
-        let quiet_step = AcousticStimulus::new(
+        // A muffled event below the hearing floor does not clear suspicion.
+        let muffled = HeardEvent {
+            sealed: true,
+            loudness_db: 20.0,
+            ..east_gap
+        };
+        assert!(sensor.ingest_stimulus(&muffled).is_none());
+        assert_eq!(sensor.alert_state, AiAlertState::Suspicious);
+
+        // A loud direct percept (no extra attenuation inside the sensor) escalates to hunting.
+        let hunt = AcousticStimulus::new(
             Vec3::new(0.0, 1.5, 5.0),
-            48.0,
-            AcousticStimulusKind::Footstep,
-        );
-        let blocked = sensor.ingest_stimulus(ai_pos, Vec3::X, &quiet_step, &mut graph, |_, _| true);
-        assert!(blocked.is_none());
+            70.0,
+            AcousticStimulusKind::AlertCall,
+        )
+        .to_heard_event();
+        let hunted = sensor
+            .ingest_stimulus(&hunt)
+            .expect("loud direct call should be audible");
+        assert_eq!(hunted.portal_hops, 0);
+        assert_eq!(hunted.kind, AcousticStimulusKind::AlertCall);
+        assert_eq!(sensor.alert_state, AiAlertState::Hunting);
+        assert_eq!(sensor.investigate_target, Some(hunt.true_source));
+
+        sensor.step_decay(10.0);
+        assert_eq!(sensor.alert_state, AiAlertState::Patrol);
+        assert_eq!(sensor.investigate_target, None);
     }
 }

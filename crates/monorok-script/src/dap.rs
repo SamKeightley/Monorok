@@ -180,18 +180,26 @@ impl DapDebugSession {
         let snap = self.last_pause.as_ref()?;
         let seq = self.seq;
         self.seq += 1;
+        let reason = json_escape(snap.reason);
+        let file = json_escape(&snap.file);
         let mut out = String::new();
         let _ = write!(
             out,
-            "{{\"seq\":{seq},\"type\":\"event\",\"event\":\"stopped\",\"body\":{{\"reason\":\"{}\",\"source\":\"{}\",\"line\":{},\"threadId\":1}}}}",
-            snap.reason, snap.file, snap.line
+            "{{\"seq\":{seq},\"type\":\"event\",\"event\":\"stopped\",\"body\":{{\"reason\":\"{reason}\",\"source\":\"{file}\",\"line\":{},\"threadId\":1}}}}",
+            snap.line
         );
         Some(out)
     }
 }
 
+/// Largest DAP body accepted from an IDE. Larger `Content-Length` values drop the connection.
+pub const DAP_MAX_CONTENT_LENGTH: usize = 64 * 1024;
+const DAP_MAX_BUFFER: usize = DAP_MAX_CONTENT_LENGTH + 4096;
+
 /// Non-blocking `std::net::TcpListener` Debug Adapter Protocol (`DAP`) server framing
 /// `Content-Length` JSON-RPC 2.0 messages for live VS Code / IDE attachment (`SCR-008`).
+///
+/// Binds refuse non-loopback addresses unless [`DapTcpServer::bind_allowing_remote`] is used.
 #[derive(Debug)]
 pub struct DapTcpServer {
     listener: std::net::TcpListener,
@@ -199,13 +207,43 @@ pub struct DapTcpServer {
     recv_buf: Vec<u8>,
 }
 
+fn is_loopback_addr(addr: std::net::SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback(),
+        std::net::IpAddr::V6(ip) => ip.is_loopback(),
+    }
+}
+
 impl DapTcpServer {
-    /// Binds a non-blocking local TCP DAP endpoint (pass `"127.0.0.1:0"` for an ephemeral port).
+    /// Binds a non-blocking loopback TCP DAP endpoint (pass `"127.0.0.1:0"` for an ephemeral port).
+    ///
+    /// # Errors
+    /// Returns [`std::io::Error`] if the address is not loopback, or if binding fails.
+    pub fn bind(addr: &str) -> std::io::Result<Self> {
+        Self::bind_inner(addr, false)
+    }
+
+    /// Binds a non-blocking DAP endpoint on any address, including non-loopback interfaces.
+    ///
+    /// This is the explicit opt-in for exposing the debug adapter beyond localhost.
     ///
     /// # Errors
     /// Returns [`std::io::Error`] if binding or non-blocking configuration fails.
-    pub fn bind(addr: &str) -> std::io::Result<Self> {
+    pub fn bind_allowing_remote(addr: &str) -> std::io::Result<Self> {
+        Self::bind_inner(addr, true)
+    }
+
+    fn bind_inner(addr: &str, allow_non_loopback: bool) -> std::io::Result<Self> {
         let listener = std::net::TcpListener::bind(addr)?;
+        if !allow_non_loopback {
+            let local = listener.local_addr()?;
+            if !is_loopback_addr(local) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "DAP refuses non-loopback binds; call bind_allowing_remote to opt in",
+                ));
+            }
+        }
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
@@ -250,7 +288,16 @@ impl DapTcpServer {
                 self.recv_buf.clear();
                 return 0;
             }
-            Ok(n) => self.recv_buf.extend_from_slice(&scratch[..n]),
+            Ok(n) => {
+                let room = DAP_MAX_BUFFER.saturating_sub(self.recv_buf.len());
+                let take = n.min(room);
+                self.recv_buf.extend_from_slice(&scratch[..take]);
+                if n > room || self.recv_buf.len() > DAP_MAX_BUFFER {
+                    self.client = None;
+                    self.recv_buf.clear();
+                    return 0;
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(_) => {
                 self.client = None;
@@ -280,6 +327,10 @@ fn try_pop_dap_frame(buf: &mut Vec<u8>) -> Option<String> {
         }
     }
     let len = content_len?;
+    if len > DAP_MAX_CONTENT_LENGTH {
+        buf.clear();
+        return None;
+    }
     let total = header_end + 4 + len;
     if buf.len() < total {
         return None;
@@ -307,6 +358,32 @@ fn extract_json_u32_field(json: &str, key: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
+/// Escapes a string for a JSON double-quoted value. Covers quotes, backslashes, and controls.
+#[must_use]
+pub fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let n = c as u32;
+                out.push_str("\\u");
+                out.push(HEX[((n >> 12) & 0xF) as usize] as char);
+                out.push(HEX[((n >> 8) & 0xF) as usize] as char);
+                out.push(HEX[((n >> 4) & 0xF) as usize] as char);
+                out.push(HEX[(n & 0xF) as usize] as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn handle_dap_json_command(json: &str, session: &mut DapDebugSession) -> String {
     let cmd = extract_json_str_field(json, "command").unwrap_or("unknown");
     match cmd {
@@ -317,8 +394,9 @@ fn handle_dap_json_command(json: &str, session: &mut DapDebugSession) -> String 
             let file = extract_json_str_field(json, "path").unwrap_or("main.luau");
             let line = extract_json_u32_field(json, "line").unwrap_or(1);
             session.set_breakpoint(file, line);
+            let file_json = json_escape(file);
             format!(
-                "{{\"type\":\"response\",\"command\":\"setBreakpoints\",\"success\":true,\"body\":{{\"breakpoints\":[{{\"verified\":true,\"line\":{line}}}]}}}}"
+                "{{\"type\":\"response\",\"command\":\"setBreakpoints\",\"success\":true,\"body\":{{\"breakpoints\":[{{\"verified\":true,\"line\":{line},\"source\":\"{file_json}\"}}]}}}}"
             )
         }
         "continue" => {
@@ -336,11 +414,32 @@ fn handle_dap_json_command(json: &str, session: &mut DapDebugSession) -> String 
         "evaluate" => {
             let expr = extract_json_str_field(json, "expression").unwrap_or("");
             let val = session.evaluate_watch(expr).unwrap_or("nil");
-            let escaped = val.replace('"', "'");
+            let escaped = json_escape(val);
             format!(
                 "{{\"type\":\"response\",\"command\":\"evaluate\",\"success\":true,\"body\":{{\"result\":\"{escaped}\"}}}}"
             )
         }
-        _ => format!("{{\"type\":\"response\",\"command\":\"{cmd}\",\"success\":true}}"),
+        _ => {
+            let command = json_escape(cmd);
+            format!("{{\"type\":\"response\",\"command\":\"{command}\",\"success\":true}}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dap_refuses_non_loopback_caps_frames_and_escapes_json() {
+        assert!(DapTcpServer::bind("0.0.0.0:0").is_err());
+        let server = DapTcpServer::bind("127.0.0.1:0").unwrap();
+        assert!(server.local_addr().unwrap().ip().is_loopback());
+        assert!(DapTcpServer::bind_allowing_remote("127.0.0.1:0").is_ok());
+        let mut buf = b"Content-Length: 99999999\r\n\r\n".to_vec();
+        assert!(try_pop_dap_frame(&mut buf).is_none());
+        assert_eq!(buf, Vec::<u8>::new());
+        assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
+        assert_eq!(json_escape("\u{0001}"), "\\u0001");
     }
 }

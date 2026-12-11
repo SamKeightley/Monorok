@@ -259,7 +259,7 @@ impl WindowHostControl {
 }
 
 /// Composable application builder assembling [`Plugin`]s, resources, states, assets, UI, and systems
-/// with full `Engine::run_app_windowed` AAAA rendering and audio parity (`ENT-009`, `D-014`).
+/// with full `Engine::run_app_windowed` renderer rendering and audio parity (`ENT-009`, `D-014`).
 #[derive(Debug)]
 pub struct AppBuilder {
     pub world: World,
@@ -354,8 +354,12 @@ impl AppBuilder {
         self.plugin_count
     }
 
-    /// Steps one frame through `Input -> FixedUpdate -> Update -> LateUpdate -> RenderExtract`,
-    /// advances skeletal animation rigs, and rotates double-buffered events (`API-006`, `ENT-008`).
+    /// Steps one simulation tick of exactly `dt` through
+    /// `Input -> FixedUpdate -> Update -> LateUpdate -> RenderExtract`.
+    ///
+    /// Hosts that receive a variable frame time accumulate with [`monorok_core::FixedClock`] and
+    /// call this once per fixed tick (the same policy as headless and windowed `Game` loops).
+    /// This method itself does not substep.
     pub fn step_frame(&mut self, dt: f32) {
         for stage in [
             ScheduleStage::Input,

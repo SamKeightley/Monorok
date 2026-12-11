@@ -69,10 +69,80 @@ pub fn serialize_scene_to_mrks(scene: &Scene) -> String {
         let _ = writeln!(
             out,
             "node {} | parent={} | active={} | pos={:.4},{:.4},{:.4} | rot={:.4},{:.4},{:.4},{:.4} | scale={:.4},{:.4},{:.4} | name={}",
-            node.id, parent, u8::from(node.active), p.x, p.y, p.z, q.x, q.y, q.z, q.w, s.x, s.y, s.z, node.name
+            node.id,
+            parent,
+            u8::from(node.active),
+            p.x,
+            p.y,
+            p.z,
+            q.x,
+            q.y,
+            q.z,
+            q.w,
+            s.x,
+            s.y,
+            s.z,
+            escape_mrks_name(&node.name)
         );
     }
     out
+}
+
+fn escape_mrks_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_mrks_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') | None => out.push('\\'),
+                Some('|') => out.push('|'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Splits on unescaped `|` so a name containing `|` cannot invent later fields.
+fn split_mrks_fields(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut fields = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            fields.push(&line[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    fields.push(&line[start..]);
+    fields
 }
 
 fn parse_floats(csv: &str) -> Vec<f32> {
@@ -108,51 +178,68 @@ pub fn deserialize_scene_from_mrks(src: &str) -> Result<Scene, SceneError> {
     }
 
     let mut scene = Scene::new(scene_id, scene_name, asset_pack);
-    for line in node_lines {
-        let mut parent = 0u32;
-        let mut active = true;
-        let mut pos = Vec3::ZERO;
-        let mut rot = Quat::IDENTITY;
-        let mut scale = Vec3::ONE;
-        let mut name = "Node".to_string();
-
-        for seg in line.split('|').skip(1) {
-            let trimmed = seg.trim();
-            if let Some(v) = trimmed.strip_prefix("parent=") {
-                parent = v.parse().unwrap_or(0);
-            } else if let Some(v) = trimmed.strip_prefix("active=") {
-                active = v != "0";
-            } else if let Some(v) = trimmed.strip_prefix("pos=") {
-                let f = parse_floats(v);
-                if f.len() == 3 {
-                    pos = Vec3::new(f[0], f[1], f[2]);
-                }
-            } else if let Some(v) = trimmed.strip_prefix("rot=") {
-                let f = parse_floats(v);
-                if f.len() == 4 {
-                    rot = Quat::new(f[0], f[1], f[2], f[3]).normalize();
-                }
-            } else if let Some(v) = trimmed.strip_prefix("scale=") {
-                let f = parse_floats(v);
-                if f.len() == 3 {
-                    scale = Vec3::new(f[0], f[1], f[2]);
-                }
-            } else if let Some(v) = trimmed.strip_prefix("name=") {
-                name = v.to_string();
+    scene.begin_deferred_propagation();
+    let loaded = (|| -> Result<(), SceneError> {
+        for line in node_lines {
+            let fields = split_mrks_fields(line);
+            let header = fields.first().copied().unwrap_or("").trim();
+            let id_token = header.strip_prefix("node").unwrap_or(header).trim();
+            let expected = scene.nodes().len() as u32;
+            let id: u32 = id_token
+                .parse()
+                .map_err(|_| SceneError::InvalidSceneNodeId { id: 0, expected })?;
+            if id != expected {
+                return Err(SceneError::InvalidSceneNodeId { id, expected });
             }
+
+            let mut parent = 0u32;
+            let mut active = true;
+            let mut pos = Vec3::ZERO;
+            let mut rot = Quat::IDENTITY;
+            let mut scale = Vec3::ONE;
+            let mut name = "Node".to_string();
+
+            for seg in fields.iter().skip(1) {
+                let trimmed = seg.trim();
+                if let Some(v) = trimmed.strip_prefix("parent=") {
+                    parent = v.parse().unwrap_or(0);
+                } else if let Some(v) = trimmed.strip_prefix("active=") {
+                    active = v != "0";
+                } else if let Some(v) = trimmed.strip_prefix("pos=") {
+                    let f = parse_floats(v);
+                    if f.len() == 3 {
+                        pos = Vec3::new(f[0], f[1], f[2]);
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("rot=") {
+                    let f = parse_floats(v);
+                    if f.len() == 4 {
+                        rot = Quat::new(f[0], f[1], f[2], f[3]).normalize();
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("scale=") {
+                    let f = parse_floats(v);
+                    if f.len() == 3 {
+                        scale = Vec3::new(f[0], f[1], f[2]);
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("name=") {
+                    name = unescape_mrks_name(v);
+                }
+            }
+            let nid = scene.add_child_node(
+                parent,
+                name,
+                Transform {
+                    position: pos,
+                    rotation: rot,
+                    scale,
+                },
+                None,
+            )?;
+            scene.set_node_active(nid, active)?;
         }
-        let nid = scene.add_child_node(
-            parent,
-            name,
-            Transform {
-                position: pos,
-                rotation: rot,
-                scale,
-            },
-            None,
-        )?;
-        scene.set_node_active(nid, active)?;
-    }
+        Ok(())
+    })();
+    scene.end_deferred_propagation(None);
+    loaded?;
     Ok(scene)
 }
 
@@ -281,10 +368,13 @@ pub fn decode_scene_binary_payload(bytes: &[u8]) -> Result<Scene, SceneError> {
     pos += 4;
 
     let mut scene = Scene::new(scene_id, scene_name, asset_pack);
+    scene.begin_deferred_propagation();
+    let mut failed: Option<SceneError> = None;
     for _ in 0..count {
-        let hdr = bytes
-            .get(pos..pos + 45)
-            .ok_or(SceneError::NodeNotFound(0))?;
+        let Some(hdr) = bytes.get(pos..pos + 45) else {
+            failed = Some(SceneError::NodeNotFound(0));
+            break;
+        };
         let parent = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let active = hdr[4] != 0;
         let read_f32 = |idx: usize| -> f32 {
@@ -297,9 +387,66 @@ pub fn decode_scene_binary_payload(bytes: &[u8]) -> Result<Scene, SceneError> {
             scale: Vec3::new(read_f32(7), read_f32(8), read_f32(9)),
         };
         pos += 45;
-        let name = read_str(&mut pos).ok_or(SceneError::NodeNotFound(0))?;
-        let nid = scene.add_child_node(parent, name, tr, None)?;
-        scene.set_node_active(nid, active)?;
+        let Some(name) = read_str(&mut pos) else {
+            failed = Some(SceneError::NodeNotFound(0));
+            break;
+        };
+        match scene.add_child_node(parent, name, tr, None) {
+            Ok(nid) => {
+                if let Err(err) = scene.set_node_active(nid, active) {
+                    failed = Some(err);
+                    break;
+                }
+            }
+            Err(err) => {
+                failed = Some(err);
+                break;
+            }
+        }
+    }
+    scene.end_deferred_propagation(None);
+    if let Some(err) = failed {
+        return Err(err);
     }
     Ok(scene)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mrks_roundtrip_keeps_ids_and_does_not_let_a_name_rewrite_the_parent() {
+        let mut scene = Scene::new(SceneId(3), "Gate", "scenes/gate.mrk");
+        let id = scene
+            .add_child_node(
+                0,
+                "Door | parent=9\nWing",
+                Transform::from_xyz(1.0, 2.0, 3.0),
+                None,
+            )
+            .unwrap();
+        let text = serialize_scene_to_mrks(&scene);
+        let loaded = deserialize_scene_from_mrks(&text).unwrap();
+        let node = loaded.nodes().iter().find(|n| n.id == id).unwrap();
+        assert_eq!(node.name, "Door | parent=9\nWing");
+        assert_eq!(node.parent, Some(0));
+        assert_eq!(node.local_transform.position, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(node.world_transform.position, Vec3::new(1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn mrks_rejects_forward_node_ids() {
+        let src = "\
+mrks_version = 1
+scene_id = 1
+scene_name = T
+asset_pack = a.mrk
+node 4 | parent=0 | active=1 | pos=0.0000,0.0000,0.0000 | rot=0.0000,0.0000,0.0000,1.0000 | scale=1.0000,1.0000,1.0000 | name=Late
+";
+        assert!(matches!(
+            deserialize_scene_from_mrks(src),
+            Err(SceneError::InvalidSceneNodeId { id: 4, expected: 1 })
+        ));
+    }
 }

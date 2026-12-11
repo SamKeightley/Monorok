@@ -89,11 +89,27 @@ pub fn lz4_compress(input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Hard cap on LZ4 uncompressed output. Claimed lengths above this are rejected before allocation.
+pub const LZ4_MAX_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
 /// Decompresses an [`lz4_compress`] block in 100% Safe Rust (`AST-009`).
 ///
 /// # Errors
-/// Returns [`AssetError::PayloadOutOfBounds`] if the LZ4 stream is truncated or malformed.
+/// Returns [`AssetError::PayloadOutOfBounds`] if the LZ4 stream is truncated, over the size cap, or malformed.
 pub fn lz4_decompress(compressed: &[u8]) -> Result<Vec<u8>, AssetError> {
+    lz4_decompress_capped(compressed, LZ4_MAX_UNCOMPRESSED_BYTES, None)
+}
+
+/// Same as [`lz4_decompress`], additionally clamping to `toc_uncompressed` when the pack TOC recorded it.
+///
+/// # Errors
+/// Returns [`AssetError::PayloadOutOfBounds`] if the stream is truncated, claims more than `hard_cap`
+/// or `toc_uncompressed`, or is malformed.
+pub fn lz4_decompress_capped(
+    compressed: &[u8],
+    hard_cap: usize,
+    toc_uncompressed: Option<usize>,
+) -> Result<Vec<u8>, AssetError> {
     if compressed.len() < 4 {
         return Err(AssetError::TruncatedHeader {
             actual_bytes: compressed.len(),
@@ -101,7 +117,15 @@ pub fn lz4_decompress(compressed: &[u8]) -> Result<Vec<u8>, AssetError> {
     }
     let expected_len =
         u32::from_le_bytes([compressed[0], compressed[1], compressed[2], compressed[3]]) as usize;
-    let mut out = Vec::with_capacity(expected_len);
+    let cap = toc_uncompressed.map_or(hard_cap, |n| n.min(hard_cap));
+    if expected_len > cap {
+        return Err(AssetError::PayloadOutOfBounds {
+            offset: 0,
+            len: expected_len as u64,
+            file_len: cap,
+        });
+    }
+    let mut out = Vec::new();
     let mut cursor = 4usize;
 
     let file_len = compressed.len();
@@ -129,6 +153,13 @@ pub fn lz4_decompress(compressed: &[u8]) -> Result<Vec<u8>, AssetError> {
 
         let lit_end = cursor.checked_add(lit_len).ok_or_else(|| oob(cursor))?;
         let lits = compressed.get(cursor..lit_end).ok_or_else(|| oob(cursor))?;
+        if out.len().saturating_add(lits.len()) > cap {
+            return Err(AssetError::PayloadOutOfBounds {
+                offset: cursor as u64,
+                len: lits.len() as u64,
+                file_len: cap,
+            });
+        }
         out.extend_from_slice(lits);
         cursor = lit_end;
 
@@ -154,6 +185,13 @@ pub fn lz4_decompress(compressed: &[u8]) -> Result<Vec<u8>, AssetError> {
                     break;
                 }
             }
+        }
+        if out.len().saturating_add(match_len) > cap {
+            return Err(AssetError::PayloadOutOfBounds {
+                offset: cursor as u64,
+                len: match_len as u64,
+                file_len: cap,
+            });
         }
 
         for _ in 0..match_len {
@@ -360,7 +398,11 @@ impl<'a> MrkPackArchive<'a> {
                 file_len: self.bytes.len(),
             })?;
         let data = if entry.compressed_lz4 {
-            lz4_decompress(raw_slice)?
+            lz4_decompress_capped(
+                raw_slice,
+                LZ4_MAX_UNCOMPRESSED_BYTES,
+                Some(entry.uncompressed_bytes as usize),
+            )?
         } else {
             raw_slice.to_vec()
         };
@@ -437,5 +479,21 @@ impl AsyncStreamingQueue {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.heap.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lz4_rejects_a_claimed_length_above_the_cap_before_allocating() {
+        let mut blob = (u32::MAX).to_le_bytes().to_vec();
+        blob.extend_from_slice(&[0, 0]);
+        let err = lz4_decompress(&blob).expect_err("huge claim");
+        assert!(matches!(err, AssetError::PayloadOutOfBounds { .. }));
+        let round = b"monorok-lz4-cap";
+        let compressed = lz4_compress(round);
+        assert_eq!(lz4_decompress(&compressed).unwrap(), round);
     }
 }

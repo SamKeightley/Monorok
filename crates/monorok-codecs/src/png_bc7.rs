@@ -1,11 +1,12 @@
 //! Clean-room PNG (RFC 2083 + RFC 1950/1951 zlib/DEFLATE) decoder/encoder, box-filtered mipmap
 //! pyramid generator, and GPU `BC7` Mode 6 128-bit RGBA8 block compressor (`AST-001`, `AST-003`).
 
-use monorok_core::StableId;
-
-use crate::{pack_mrk_container, AssetError, AssetKind};
+use crate::AssetError;
 
 const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+/// Maximum decoded edge length. Rejected before any image-sized allocation.
+const PNG_MAX_EDGE: u32 = 8192;
+const PNG_MAX_BYTES: usize = 8192 * 8192 * 4;
 const BC7_WEIGHTS_4BIT: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
 /// Decoded 8-bit RGBA image level (`AST-001`).
@@ -194,11 +195,20 @@ fn dynamic_trees(bits: &mut BitReader<'_>) -> Option<(HuffmanTree, HuffmanTree)>
     ))
 }
 
+fn push_budget(out: &mut Vec<u8>, byte: u8, budget: usize) -> Option<()> {
+    if out.len() >= budget {
+        return None;
+    }
+    out.push(byte);
+    Some(())
+}
+
 fn decode_huffman_block(
     bits: &mut BitReader<'_>,
     lit_tree: &HuffmanTree,
     dist_tree: &HuffmanTree,
     out: &mut Vec<u8>,
+    budget: usize,
 ) -> Option<()> {
     const LEN_BASE: [usize; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
@@ -219,7 +229,7 @@ fn decode_huffman_block(
     loop {
         let sym = lit_tree.decode(bits)?;
         match sym.cmp(&256) {
-            std::cmp::Ordering::Less => out.push(sym as u8),
+            std::cmp::Ordering::Less => push_budget(out, sym as u8, budget)?,
             std::cmp::Ordering::Equal => return Some(()),
             std::cmp::Ordering::Greater => {
                 let l_idx = (sym as usize).checked_sub(257)?;
@@ -228,19 +238,19 @@ fn decode_huffman_block(
                 let d_sym = dist_tree.decode(bits)? as usize;
                 let dist =
                     *DIST_BASE.get(d_sym)? + bits.read_bits(*DIST_EXTRA.get(d_sym)?)? as usize;
-                if dist == 0 || dist > out.len() {
+                if dist == 0 || dist > out.len() || out.len().saturating_add(length) > budget {
                     return None;
                 }
                 for _ in 0..length {
                     let b = out[out.len() - dist];
-                    out.push(b);
+                    push_budget(out, b, budget)?;
                 }
             }
         }
     }
 }
 
-fn inflate_zlib(zlib: &[u8]) -> Option<Vec<u8>> {
+fn inflate_zlib(zlib: &[u8], budget: usize) -> Option<Vec<u8>> {
     if zlib.len() < 6 {
         return None;
     }
@@ -274,16 +284,19 @@ fn inflate_zlib(zlib: &[u8]) -> Option<Vec<u8>> {
                 if len != !nlen {
                     return None;
                 }
+                if out.len().saturating_add(usize::from(len)) > budget {
+                    return None;
+                }
                 let raw = bits.read_bytes_aligned(usize::from(len))?;
                 out.extend_from_slice(raw);
             }
             1 => {
                 let (lt, dt) = fixed_trees()?;
-                decode_huffman_block(&mut bits, &lt, &dt, &mut out)?;
+                decode_huffman_block(&mut bits, &lt, &dt, &mut out, budget)?;
             }
             2 => {
                 let (lt, dt) = dynamic_trees(&mut bits)?;
-                decode_huffman_block(&mut bits, &lt, &dt, &mut out)?;
+                decode_huffman_block(&mut bits, &lt, &dt, &mut out, budget)?;
             }
             _ => return None,
         }
@@ -364,6 +377,18 @@ pub fn decode_png_to_rgba8(png: &[u8]) -> Result<DecodedRgba8Image, AssetError> 
             });
         }
         let body = &png[body_start..body_end];
+        let stored_crc = u32::from_be_bytes([
+            png[body_end],
+            png[body_end + 1],
+            png[body_end + 2],
+            png[body_end + 3],
+        ]);
+        if crc32_png(kind, body) != stored_crc {
+            return Err(AssetError::ChecksumMismatch {
+                expected: u64::from(stored_crc),
+                actual: u64::from(crc32_png(kind, body)),
+            });
+        }
         if &kind == b"IHDR" && body.len() >= 13 {
             width = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
             height = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
@@ -382,21 +407,51 @@ pub fn decode_png_to_rgba8(png: &[u8]) -> Result<DecodedRgba8Image, AssetError> 
         cursor = body_end + 4;
     }
 
-    if width == 0 || height == 0 {
-        return Err(AssetError::UnknownAssetKind { raw: 0 });
+    if width == 0 || height == 0 || width > PNG_MAX_EDGE || height > PNG_MAX_EDGE {
+        return Err(AssetError::PayloadOutOfBounds {
+            offset: 0,
+            len: u64::from(width) * u64::from(height),
+            file_len: png.len(),
+        });
     }
-    let raw = inflate_zlib(&idat).ok_or(AssetError::ChecksumMismatch {
-        expected: 1,
-        actual: 0,
-    })?;
-
     let bpp: usize = match color_type {
         0 => 1,
         2 => 3,
         _ => 4,
     };
-    let stride = (width as usize) * bpp;
-    let expected_raw = (height as usize) * (1 + stride);
+    let stride = (width as usize)
+        .checked_mul(bpp)
+        .ok_or(AssetError::PayloadOutOfBounds {
+            offset: 0,
+            len: u64::from(width),
+            file_len: png.len(),
+        })?;
+    let expected_raw = (height as usize)
+        .checked_mul(stride.saturating_add(1))
+        .ok_or(AssetError::PayloadOutOfBounds {
+            offset: 0,
+            len: u64::from(height),
+            file_len: png.len(),
+        })?;
+    let rgba_bytes = (height as usize)
+        .checked_mul(width as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(AssetError::PayloadOutOfBounds {
+            offset: 0,
+            len: u64::from(width) * u64::from(height),
+            file_len: png.len(),
+        })?;
+    if expected_raw > PNG_MAX_BYTES || rgba_bytes > PNG_MAX_BYTES {
+        return Err(AssetError::PayloadOutOfBounds {
+            offset: 0,
+            len: expected_raw as u64,
+            file_len: PNG_MAX_BYTES,
+        });
+    }
+    let raw = inflate_zlib(&idat, expected_raw).ok_or(AssetError::ChecksumMismatch {
+        expected: 1,
+        actual: 0,
+    })?;
     if raw.len() < expected_raw {
         return Err(AssetError::PayloadOutOfBounds {
             offset: 0,
@@ -725,33 +780,36 @@ pub fn decode_bc7_mode6_block(block: &[u8; 16]) -> [[u8; 4]; 16] {
     out
 }
 
-/// Decodes a `.png` file, builds its full RGBA8 mipmap chain, compresses every mip level into
-/// GPU `BC7` Mode 6 blocks, and packs the result into a `.mrk` `CompressedTextureBc` container (`AST-003`).
-///
-/// # Errors
-/// Returns [`AssetError`] if PNG decoding fails.
-pub fn cook_png_to_mipmapped_bc7_mrk(
-    stable_id: StableId,
-    png_bytes: &[u8],
-) -> Result<(Vec<u8>, u32), AssetError> {
-    let img = decode_png_to_rgba8(png_bytes)?;
-    let mips = generate_rgba8_mip_chain(img.width, img.height, &img.rgba)?;
-    let mip_count = mips.len() as u32;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&img.width.to_le_bytes());
-    payload.extend_from_slice(&img.height.to_le_bytes());
-    payload.extend_from_slice(&mip_count.to_le_bytes());
-    payload.extend_from_slice(&7u32.to_le_bytes()); // Format tag 7 = BC7_UNORM
+    #[test]
+    fn png_rejects_a_bad_chunk_crc_and_an_edge_past_the_cap() {
+        let mut bad = PNG_SIG.to_vec();
+        bad.extend_from_slice(&13u32.to_be_bytes());
+        bad.extend_from_slice(b"IHDR");
+        bad.extend_from_slice(&[0u8; 13]);
+        bad.extend_from_slice(&0u32.to_be_bytes());
+        assert!(matches!(
+            decode_png_to_rgba8(&bad),
+            Err(AssetError::ChecksumMismatch { .. })
+        ));
 
-    for mip in &mips {
-        let bc7 = compress_rgba8_to_bc7_mode6(mip.width, mip.height, &mip.rgba)?;
-        payload.extend_from_slice(&(bc7.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&bc7);
+        let mut body = [0u8; 13];
+        body[0..4].copy_from_slice(&9000u32.to_be_bytes());
+        body[4..8].copy_from_slice(&9000u32.to_be_bytes());
+        body[8] = 8;
+        body[9] = 6;
+        let crc = crc32_png(*b"IHDR", &body);
+        let mut huge = PNG_SIG.to_vec();
+        huge.extend_from_slice(&13u32.to_be_bytes());
+        huge.extend_from_slice(b"IHDR");
+        huge.extend_from_slice(&body);
+        huge.extend_from_slice(&crc.to_be_bytes());
+        assert!(matches!(
+            decode_png_to_rgba8(&huge),
+            Err(AssetError::PayloadOutOfBounds { .. })
+        ));
     }
-
-    Ok((
-        pack_mrk_container(AssetKind::CompressedTextureBc, stable_id, &payload),
-        mip_count,
-    ))
 }

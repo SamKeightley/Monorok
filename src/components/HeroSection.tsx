@@ -17,7 +17,7 @@ export function HeroSection({ onExploreArchitecture }: HeroSectionProps) {
   return (
     <section id="overview" className="border-b border-white/[0.08]">
       <div className="mx-auto max-w-[1360px] px-6 pt-12 pb-16 lg:px-10 lg:pt-16 lg:pb-20">
-        {/* Top split: Editorial Thesis + Focal 16:9 AAAA Render Showcase */}
+        {/* Top split: Editorial Thesis + Focal 16:9 renderer Render Showcase */}
         <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:items-stretch lg:gap-12">
           <div className="flex flex-col justify-between lg:col-span-5">
             <div>
@@ -29,7 +29,7 @@ export function HeroSection({ onExploreArchitecture }: HeroSectionProps) {
                 className="mt-5 font-display font-bold tracking-tight text-[#F4F4F6] leading-[1.06]"
                 style={{ fontSize: 'clamp(2.35rem, 4vw, 3.65rem)' }}
               >
-                Deterministic Safe Rust for AAAA Desktop Games.
+                Deterministic Safe Rust for renderer Desktop Games.
               </h1>
 
               <p className="mt-6 max-w-[54ch] text-base leading-relaxed text-[#B4BAC6]">
@@ -68,7 +68,7 @@ export function HeroSection({ onExploreArchitecture }: HeroSectionProps) {
               {!imgFailed ? (
                 <img
                   src={HERO_IMAGE_PATH}
-                  alt="Monorok AAAA real-time render target showing carved volcanic basalt monoliths, volumetric twilight rays, and wet puddle reflections"
+                  alt="Monorok renderer real-time render target showing carved volcanic basalt monoliths, volumetric twilight rays, and wet puddle reflections"
                   referrerPolicy="no-referrer"
                   onError={() => setImgFailed(true)}
                   className="h-full w-full object-cover"

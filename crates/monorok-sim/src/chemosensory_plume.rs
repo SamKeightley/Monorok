@@ -13,7 +13,9 @@
 //!    outside, starving the fire below its limiting oxygen index (`LOI ~ 15%` ambient `O2`) so flames
 //!    self-extinguish deterministically while unburned fuel remains!
 
-use crate::{q16_mul_exact32, Fnv64Hasher, JobPool, Vec2, Q16_ONE};
+use monorok_core::{Fnv64Hasher, JobPool, Vec2};
+
+use crate::{q16_mul_exact32, Q16_ONE};
 
 /// Limiting Oxygen Index (`0.15 * Q16_ONE == 9_830`) below which hydrocarbon flames self-extinguish!
 pub const LIMITING_OXYGEN_Q16: i32 = 9_830;

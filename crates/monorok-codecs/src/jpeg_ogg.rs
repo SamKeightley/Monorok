@@ -1,16 +1,14 @@
 //! Baseline ITU-T T.81 JPEG (`SOF0` / `DHT` / `DQT` / `SOS` 8x8 FDCT/IDCT) image codec and
 //! Xiph `OggS` CRC-32 page container + 4-bit IMA-ADPCM audio stream codec (`AST-001`, `AUD-004`).
 
-use monorok_core::StableId;
-
-use crate::{
-    compress_rgba8_to_bc7_mode6, generate_rgba8_mip_chain, pack_mrk_container, AssetError,
-    AssetKind, DecodedRgba8Image, DecodedWav,
-};
+use crate::{AssetError, DecodedRgba8Image, DecodedWav};
 
 // ============================================================================
 // Baseline JPEG Encoder & Decoder (`AST-001`)
 // ============================================================================
+
+const JPEG_MAX_EDGE: u32 = 8192;
+const JPEG_MAX_BYTES: usize = 8192 * 8192 * 4;
 
 const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
@@ -643,16 +641,32 @@ pub fn decode_jpeg_to_rgba8(bytes: &[u8]) -> Result<DecodedRgba8Image, AssetErro
                 }
                 height = u32::from(u16::from_be_bytes([seg[1], seg[2]]));
                 width = u32::from(u16::from_be_bytes([seg[3], seg[4]]));
+                if width == 0 || height == 0 || width > JPEG_MAX_EDGE || height > JPEG_MAX_EDGE {
+                    return Err(AssetError::PayloadOutOfBounds {
+                        offset: 0,
+                        len: u64::from(width) * u64::from(height),
+                        file_len: bytes.len(),
+                    });
+                }
                 let ncomp = usize::from(seg[5]);
                 comps.clear();
                 for i in 0..ncomp {
                     let base = 6 + i * 3;
                     if base + 3 <= seg.len() {
                         let hv = seg[base + 1];
+                        let h_samp = usize::from(hv >> 4);
+                        let v_samp = usize::from(hv & 0x0F);
+                        if !(1..=4).contains(&h_samp) || !(1..=4).contains(&v_samp) {
+                            return Err(AssetError::PayloadOutOfBounds {
+                                offset: base as u64,
+                                len: u64::from(hv),
+                                file_len: bytes.len(),
+                            });
+                        }
                         comps.push(JpegComp {
                             id: seg[base],
-                            h_samp: usize::from((hv >> 4).max(1)),
-                            v_samp: usize::from((hv & 0x0F).max(1)),
+                            h_samp,
+                            v_samp,
                             qt_id: usize::from(seg[base + 2]).min(3),
                             dc_tab: 0,
                             ac_tab: 0,
@@ -709,8 +723,17 @@ pub fn decode_jpeg_to_rgba8(bytes: &[u8]) -> Result<DecodedRgba8Image, AssetErro
                 let mcu_h = max_v * 8;
                 let mcus_x = (width as usize).div_ceil(mcu_w);
                 let mcus_y = (height as usize).div_ceil(mcu_h);
+                let rgba_len = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    .filter(|n| *n <= JPEG_MAX_BYTES)
+                    .ok_or(AssetError::PayloadOutOfBounds {
+                        offset: 0,
+                        len: u64::from(width) * u64::from(height),
+                        file_len: bytes.len(),
+                    })?;
 
-                let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
+                let mut rgba = vec![255u8; rgba_len];
                 let mut br = JpegBitReader::new(bytes, cursor);
                 let mut prev_dc = [0i16; 4];
                 let mut mcu_counter = 0usize;
@@ -810,36 +833,6 @@ pub fn decode_jpeg_to_rgba8(bytes: &[u8]) -> Result<DecodedRgba8Image, AssetErro
     }
 
     Err(AssetError::UnknownAssetKind { raw: 0xFFD8 })
-}
-
-/// Decodes a baseline `.jpg`/`.jpeg` texture, generates its RGBA8 mip chain, compresses every mip
-/// into GPU `BC7` Mode 6 blocks, and packs a `.mrk` container (`AST-001`, `AST-003`).
-///
-/// # Errors
-/// Returns [`AssetError`] if JPEG decoding or mip/BC7 compression fails.
-pub fn cook_jpeg_to_mipmapped_bc7_mrk(
-    stable_id: StableId,
-    jpeg_bytes: &[u8],
-) -> Result<(Vec<u8>, u32), AssetError> {
-    let base = decode_jpeg_to_rgba8(jpeg_bytes)?;
-    let mips = generate_rgba8_mip_chain(base.width, base.height, &base.rgba)?;
-    let mip_count = mips.len() as u32;
-
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&base.width.to_le_bytes());
-    payload.extend_from_slice(&base.height.to_le_bytes());
-    payload.extend_from_slice(&mip_count.to_le_bytes());
-    payload.extend_from_slice(&7u32.to_le_bytes()); // BC7 format tag = 7
-
-    for mip in &mips {
-        let bc7 = compress_rgba8_to_bc7_mode6(mip.width, mip.height, &mip.rgba)?;
-        payload.extend_from_slice(&(bc7.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&bc7);
-    }
-    Ok((
-        pack_mrk_container(AssetKind::CompressedTextureBc, stable_id, &payload),
-        mip_count,
-    ))
 }
 
 // ============================================================================
@@ -1153,4 +1146,28 @@ pub fn decode_ogg_audio(bytes: &[u8]) -> Result<DecodedWav, AssetError> {
         channels,
         samples,
     })
+}
+
+#[cfg(test)]
+mod jpeg_cap_tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_rejects_huge_dimensions_and_zero_sampling_factors() {
+        let huge = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08, 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
+        ];
+        assert!(matches!(
+            decode_jpeg_to_rgba8(&huge),
+            Err(AssetError::PayloadOutOfBounds { .. })
+        ));
+        let bad_samp = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x00,
+            0x00,
+        ];
+        assert!(matches!(
+            decode_jpeg_to_rgba8(&bad_samp),
+            Err(AssetError::PayloadOutOfBounds { .. })
+        ));
+    }
 }

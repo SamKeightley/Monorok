@@ -6,12 +6,12 @@
 pub mod asset_store;
 pub mod cryogenic_glazing;
 pub mod geomorphic_erosion;
-pub mod homomorphic_save;
+pub mod landmark_save;
 pub mod metric_portals;
 pub mod phototropic_biome;
 pub mod pluvial_hydrology;
-pub mod precognitive_streamer;
 pub mod serialization;
+pub mod speculative_streamer;
 pub mod streaming;
 pub mod turing_morphogenesis;
 pub mod weather_front;
@@ -20,9 +20,9 @@ pub use cryogenic_glazing::{
     CryogenicSurfaceGlazing, CryogenicSurfaceState, SubstrateThermalBacking,
 };
 pub use geomorphic_erosion::{ErosionStepReport, GeomorphicErosionField};
-pub use homomorphic_save::{
-    CausalSaveFact, HomomorphicRestoreReport, HomomorphicSaveJournal, SaveJournalError,
-    MRKSAVE_MAGIC, MRKSAVE_VERSION,
+pub use landmark_save::{
+    CausalSaveFact, LandmarkRestoreReport, LandmarkSaveJournal, SaveJournalError, MRKSAVE_MAGIC,
+    MRKSAVE_VERSION,
 };
 pub use metric_portals::{
     ConformalPortalLink, MetricPortalManifold, PortalAperture, PortalRaySegment,
@@ -30,9 +30,9 @@ pub use metric_portals::{
 };
 pub use phototropic_biome::{BiomePatch, BiomeStepReport, PhototropicBiomeField};
 pub use pluvial_hydrology::{CanopyOccluderAabb, PluvialCanopyHydrology, WetSurfaceAppearance};
-pub use precognitive_streamer::{
-    PlayerIntentBranch, PrecognitivePrefetchPlan, PrecognitiveStreamer, PredictedSectorPrefetch,
-    PredictedVsmPagePrefetch,
+pub use speculative_streamer::{
+    PlayerIntentBranch, PredictedSectorPrefetch, PredictedVsmPagePrefetch, SpeculativePrefetchPlan,
+    SpeculativeSectorStreamer,
 };
 pub use turing_morphogenesis::{TuringMorphogenesisShader, TuringPatternPreset};
 pub use weather_front::{
@@ -47,14 +47,47 @@ pub use asset_store::{
     RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
     SurfaceInteractionStamp,
 };
-pub use monorok_core::{
-    CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip, GpuDecalCmd,
-    GpuFogVolume, GpuVfxEmitterCmd, GpuVsmCascadeDesc, GpuXrayParticleCollisionTables,
-    GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
-    GpuXrayParticleStaticTables, GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES,
-    MAX_GPU_VFX_EMITTERS, VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES, VSM_PAGE_GRID_DIM,
-    VSM_PHYSICAL_PAGE_PX,
+pub use monorok_core::{CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip};
+pub use monorok_rhi::{
+    evaluate_wave_probe_cpu, GpuDecalCmd, GpuFogVolume, GpuVfxEmitterCmd, GpuVsmCascadeDesc,
+    GpuWaveProbeQuery, GpuWaveProbeResult, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
+    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables,
+    GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES, MAX_GPU_VFX_EMITTERS,
+    VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES, VSM_PAGE_GRID_DIM, VSM_PHYSICAL_PAGE_PX,
 };
+
+/// Packs a simulator [`monorok_sim::ParticleBurst`] into the renderer's emitter upload.
+#[must_use]
+pub const fn particle_burst_to_gpu(burst: &monorok_sim::ParticleBurst) -> GpuVfxEmitterCmd {
+    let origin = burst.origin;
+    let direction = burst.direction;
+    let gravity = burst.gravity;
+    GpuVfxEmitterCmd {
+        origin_spread: [origin.x, origin.y, origin.z, burst.spread_rad],
+        dir_speed_min: [direction.x, direction.y, direction.z, burst.speed_min],
+        gravity_speed_max: [gravity.x, gravity.y, gravity.z, burst.speed_max],
+        physics_params: [
+            burst.drag,
+            burst.curl_strength,
+            burst.curl_frequency,
+            burst.restitution,
+        ],
+        life_size_floor: [
+            burst.lifetime_sec,
+            burst.start_size,
+            burst.end_size,
+            burst.floor_y,
+        ],
+        tint_rgba: burst.tint_rgba,
+        pool_range: [burst.pool_first, burst.pool_capacity, 0, burst.spawn_count],
+        stretch_seed_blend: [
+            burst.velocity_stretch.to_bits(),
+            burst.seed,
+            burst.blend_mode,
+            burst.flags,
+        ],
+    }
+}
 pub use serialization::{
     decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload,
     instantiate_prefab_with_overrides, serialize_scene_to_mrks, PrefabPropertyOverride,
@@ -90,7 +123,20 @@ pub enum SceneError {
     CannotUnloadActiveScene(SceneId),
     NodeNotFound(u32),
     CannotModifyRootHierarchy,
-    CyclicHierarchyDetected { node_id: u32, target_parent_id: u32 },
+    CyclicHierarchyDetected {
+        node_id: u32,
+        target_parent_id: u32,
+    },
+    /// Prefab node `node_index` named a parent that is not an earlier node.
+    InvalidPrefabParent {
+        parent_index: usize,
+        node_index: usize,
+    },
+    /// `.mrks` `node {id}` was a duplicate, a hole, or a forward reference.
+    InvalidSceneNodeId {
+        id: u32,
+        expected: u32,
+    },
 }
 
 impl fmt::Display for SceneError {
@@ -118,6 +164,17 @@ impl fmt::Display for SceneError {
             } => write!(
                 f,
                 "cannot reparent node {node_id} under {target_parent_id}: would create a transform cycle"
+            ),
+            Self::InvalidPrefabParent {
+                parent_index,
+                node_index,
+            } => write!(
+                f,
+                "prefab node {node_index} references parent index {parent_index}, which is not an earlier node"
+            ),
+            Self::InvalidSceneNodeId { id, expected } => write!(
+                f,
+                "scene file node id {id} is not the next id {expected}; forward references and duplicates are rejected"
             ),
         }
     }
@@ -169,19 +226,27 @@ impl Prefab {
         }
     }
 
+    /// # Errors
+    /// Returns [`SceneError::InvalidPrefabParent`] when `parent_index` is not an earlier node.
     pub fn add_child(
         &mut self,
         parent_index: usize,
         name: impl Into<String>,
         local_transform: Transform,
-    ) -> usize {
+    ) -> Result<usize, SceneError> {
         let idx = self.nodes.len();
+        if parent_index >= idx {
+            return Err(SceneError::InvalidPrefabParent {
+                parent_index,
+                node_index: idx,
+            });
+        }
         self.nodes.push(PrefabNodeDesc {
             name: name.into(),
             parent_index: Some(parent_index),
             local_transform,
         });
-        idx
+        Ok(idx)
     }
 }
 
@@ -194,6 +259,8 @@ pub struct Scene {
     pub status: SceneStatus,
     nodes: Vec<SceneNode>,
     bfs_scratch: Vec<u32>,
+    /// While non-zero, hierarchy edits skip [`Self::propagate_transforms`] until the bulk edit ends.
+    propagate_defer: u32,
 }
 
 impl Scene {
@@ -221,6 +288,26 @@ impl Scene {
             status: SceneStatus::Unloaded,
             nodes: vec![root],
             bfs_scratch: Vec::with_capacity(32),
+            propagate_defer: 0,
+        }
+    }
+
+    /// Defers world-transform propagation so a load can dirty the hierarchy once.
+    pub fn begin_deferred_propagation(&mut self) {
+        self.propagate_defer = self.propagate_defer.saturating_add(1);
+    }
+
+    /// Ends one deferred batch and propagates when the outermost batch finishes.
+    pub fn end_deferred_propagation(&mut self, world: Option<&mut World>) {
+        self.propagate_defer = self.propagate_defer.saturating_sub(1);
+        if self.propagate_defer == 0 {
+            self.propagate_transforms(world);
+        }
+    }
+
+    fn note_hierarchy_edit(&mut self) {
+        if self.propagate_defer == 0 {
+            self.propagate_transforms(None);
         }
     }
 
@@ -259,7 +346,7 @@ impl Scene {
             active: true,
         });
         self.nodes[parent_id as usize].children.push(child_id);
-        self.propagate_transforms(None);
+        self.note_hierarchy_edit();
         Ok(child_id)
     }
 
@@ -277,11 +364,22 @@ impl Scene {
         if parent_id as usize >= self.nodes.len() {
             return Err(SceneError::NodeNotFound(parent_id));
         }
+        self.begin_deferred_propagation();
         let mut created_ids = Vec::with_capacity(prefab.nodes.len());
+        let mut failed: Option<SceneError> = None;
         for (idx, desc) in prefab.nodes.iter().enumerate() {
             let attach_parent = match desc.parent_index {
                 None => parent_id,
-                Some(p_idx) => created_ids[p_idx],
+                Some(p_idx) => match created_ids.get(p_idx).copied() {
+                    Some(id) if p_idx < idx => id,
+                    _ => {
+                        failed = Some(SceneError::InvalidPrefabParent {
+                            parent_index: p_idx,
+                            node_index: idx,
+                        });
+                        break;
+                    }
+                },
             };
             let local = if idx == 0 {
                 instance_offset.mul_transform(&desc.local_transform)
@@ -289,11 +387,17 @@ impl Scene {
                 desc.local_transform
             };
             let entity = world.as_deref_mut().map(World::spawn);
-            let node_id = self.add_child_node(attach_parent, desc.name.clone(), local, entity)?;
-            created_ids.push(node_id);
+            match self.add_child_node(attach_parent, desc.name.clone(), local, entity) {
+                Ok(node_id) => created_ids.push(node_id),
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
+            }
         }
-        if let Some(ecs) = world {
-            self.propagate_transforms(Some(ecs));
+        self.end_deferred_propagation(world);
+        if let Some(err) = failed {
+            return Err(err);
         }
         Ok(created_ids)
     }
@@ -338,7 +442,7 @@ impl Scene {
         }
         self.nodes[node_id as usize].parent = Some(new_parent_id);
         self.nodes[new_parent_id as usize].children.push(node_id);
-        self.propagate_transforms(None);
+        self.note_hierarchy_edit();
         Ok(())
     }
 
@@ -352,7 +456,7 @@ impl Scene {
             .get_mut(node_id as usize)
             .ok_or(SceneError::NodeNotFound(node_id))?;
         node.active = active;
-        self.propagate_transforms(None);
+        self.note_hierarchy_edit();
         Ok(())
     }
 
@@ -366,7 +470,7 @@ impl Scene {
             .get_mut(node_id as usize)
             .ok_or(SceneError::NodeNotFound(node_id))?;
         node.local_transform.position += delta;
-        self.propagate_transforms(None);
+        self.note_hierarchy_edit();
         Ok(())
     }
 
@@ -385,7 +489,7 @@ impl Scene {
             .get_mut(node_id as usize)
             .ok_or(SceneError::NodeNotFound(node_id))?;
         node.local_transform = local_transform;
-        self.propagate_transforms(None);
+        self.note_hierarchy_edit();
         Ok(())
     }
 
@@ -556,7 +660,9 @@ mod tests {
         let mut scene = Scene::new(SceneId(2), "Citadel", "levels/citadel.mrk");
 
         let mut torch_prefab = Prefab::new("BrazierTorch", Transform::IDENTITY);
-        torch_prefab.add_child(0, "FlameEmitter", Transform::from_xyz(0.0, 1.5, 0.0));
+        torch_prefab
+            .add_child(0, "FlameEmitter", Transform::from_xyz(0.0, 1.5, 0.0))
+            .expect("prefab child");
 
         let ids = scene
             .instantiate_prefab(
@@ -617,6 +723,28 @@ mod tests {
     }
 
     #[test]
+    fn instantiate_prefab_rejects_a_forward_parent_index() {
+        let mut scene = Scene::new(SceneId(1), "Yard", "scenes/yard.mrk");
+        let mut prefab = Prefab::new("Broken", Transform::IDENTITY);
+        prefab.nodes.push(crate::PrefabNodeDesc {
+            name: "Orphan".into(),
+            parent_index: Some(5),
+            local_transform: Transform::IDENTITY,
+        });
+        let err = scene
+            .instantiate_prefab(0, &prefab, Transform::IDENTITY, None)
+            .expect_err("forward parent");
+        assert!(matches!(
+            err,
+            SceneError::InvalidPrefabParent {
+                parent_index: 5,
+                node_index: 1
+            }
+        ));
+        assert!(prefab.add_child(9, "Nope", Transform::IDENTITY).is_err());
+    }
+
+    #[test]
     fn hires_textures_sky_cubemaps_and_gpu_skin_streams_track_dirty_state() {
         let mut store = EngineAssetStore::default();
         let gen0 = store.topology_generation();
@@ -660,5 +788,42 @@ mod tests {
         ];
         assert!(store.update_gpu_skin_bones(mesh_id, &[ident], &[ident]));
         assert_eq!(store.take_dirty_deformable_meshes(), vec![mesh_id]);
+    }
+
+    #[test]
+    fn particle_burst_packs_into_the_gpu_emitter_layout() {
+        let burst = monorok_sim::ParticleBurst {
+            origin: monorok_core::Vec3::new(1.0, 2.0, 3.0),
+            spread_rad: 0.4,
+            direction: monorok_core::Vec3::Y,
+            speed_min: 1.5,
+            gravity: monorok_core::Vec3::new(0.0, -9.81, 0.0),
+            speed_max: 6.0,
+            drag: 0.2,
+            curl_strength: 0.3,
+            curl_frequency: 0.4,
+            restitution: 0.5,
+            lifetime_sec: 0.8,
+            start_size: 0.1,
+            end_size: 0.02,
+            floor_y: -1.0e9,
+            tint_rgba: [1.7, 0.4, 0.1, 1.0],
+            pool_first: 12,
+            pool_capacity: 256,
+            spawn_count: 9,
+            velocity_stretch: 2.5,
+            seed: 7,
+            blend_mode: 1,
+            flags: 1,
+        };
+        let cmd = particle_burst_to_gpu(&burst);
+        assert_eq!(cmd.origin_spread, [1.0, 2.0, 3.0, 0.4]);
+        assert_eq!(cmd.dir_speed_min[3], 1.5);
+        assert_eq!(cmd.gravity_speed_max[1], -9.81);
+        assert_eq!(cmd.physics_params, [0.2, 0.3, 0.4, 0.5]);
+        assert_eq!(cmd.tint_rgba, [1.7, 0.4, 0.1, 1.0]);
+        assert_eq!(cmd.pool_range, [12, 256, 0, 9]);
+        assert_eq!(cmd.stretch_seed_blend[0], 2.5_f32.to_bits());
+        assert_eq!(cmd.stretch_seed_blend[1], 7);
     }
 }
