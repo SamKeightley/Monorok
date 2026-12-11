@@ -29,23 +29,6 @@ pub use profiler::{
 };
 pub use substance::{PhysicalSubstance, SubstanceMechanicalProps, SubstanceOpticalProps};
 
-/// Vacuum speed of light in metres per second.
-///
-/// Temporary `monorok-ai` compatibility constant. The canonical definition moved to
-/// `monorok-sim` (`tof_lidar`). Delete this alias after `monorok-ai` imports it from there.
-/// `monorok-core` cannot depend on `monorok-sim`.
-pub const VACUUM_LIGHT_SPEED_MPS: f32 = 299_792_458.0;
-/// Cosmic microwave background temperature in Kelvin.
-///
-/// Temporary `monorok-ai` compatibility constant. The canonical definition moved to
-/// `monorok-sim` (`space_radiators`). Delete this alias after `monorok-ai` imports it from there.
-pub const COSMIC_BACKGROUND_KELVIN: f32 = 2.725;
-/// Stefan-Boltzmann constant in watts per square metre per kelvin to the fourth.
-///
-/// Temporary `monorok-ai` compatibility constant. The canonical definition moved to
-/// `monorok-sim` (`space_radiators`). Delete this alias after `monorok-ai` imports it from there.
-pub const STEFAN_BOLTZMANN_W_M2_K4: f32 = 5.670_374_4e-8;
-
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::error::Error;

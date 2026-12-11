@@ -32,10 +32,10 @@ pub mod live_overlay;
 pub mod multiverse;
 pub mod plugins;
 pub mod scene_prover;
-pub mod temporal_hot_reload;
-pub mod transactional_tick;
 #[cfg(feature = "scripting")]
 mod script_host;
+pub mod temporal_hot_reload;
+pub mod transactional_tick;
 
 /// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
 pub mod runtime_store {
@@ -148,7 +148,7 @@ pub use monorok_scene as scene;
 #[cfg(feature = "animation")]
 pub use monorok_scene::RuntimeSkinnedRig;
 pub use monorok_scene::{
-    BiomePatch, BiomeStepReport, CanopyOccluderAabb, CompressedTextureAsset,
+    particle_burst_to_gpu, BiomePatch, BiomeStepReport, CanopyOccluderAabb, CompressedTextureAsset,
     CompressedTextureFormat, CompressedTextureMip, ConformalPortalLink, CryogenicSurfaceGlazing,
     CryogenicSurfaceState, DirectGpuInstanceDesc, EngineAssetStore, ErosionStepReport,
     GeomorphicErosionField, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
@@ -178,11 +178,11 @@ pub use monorok_sim::{
     IsomorphicFieldParamsQ16, KirchhoffGridSolver, KirchhoffStepReport, LorentzEddyBrakeField,
     LorentzInteractionReport, MagneticConductorProps, MagnetosphericRadiationBelt,
     MarshallPalmerRainSpectrum, MirageRefractiveGradient, NestedInertialFrameBridge,
-    OracleStarSystemState, OrbitalBody64, PaschenArcEvent, PhaseCell, PhaseChangeContinuum,
-    PhaseSignifiers, PhaseState, PhotoelasticEvaluation, PhotoelasticStressOptics,
-    PhotonSailEvaluation, PhotonSailRadiationPressure, PiezoCrystalProfile, PiezoHarvestPulse,
-    PiezoMechanoElectricCoupler, QuenchInteractionResult, RadiationExposureReport,
-    RadiationShieldLayer, RadiatorThermalReport, RainSpectrumEvaluation,
+    OracleStarSystemState, OrbitalBody64, ParticleBurst, PaschenArcEvent, PhaseCell,
+    PhaseChangeContinuum, PhaseSignifiers, PhaseState, PhotoelasticEvaluation,
+    PhotoelasticStressOptics, PhotonSailEvaluation, PhotonSailRadiationPressure,
+    PiezoCrystalProfile, PiezoHarvestPulse, PiezoMechanoElectricCoupler, QuenchInteractionResult,
+    RadiationExposureReport, RadiationShieldLayer, RadiatorThermalReport, RainSpectrumEvaluation,
     RainSurfaceAcousticProfile, RcsAllocationSolution, RcsControlAllocationMatrix,
     RcsThrusterNozzle, RefractedRayResult, ResistiveBranch, RespiratoryExposure,
     RetardedObservation, SpectrumPartitionSlab, StefanBoltzmannRadiatorLoop, StellarClass,
@@ -364,8 +364,10 @@ pub mod prelude {
         PhysicsSyncBridge, PhysicsWorld, RigidBodyDesc, RopeChain, Sensor, SoftBodyObstacle,
         SpatialQueryFilter, VoronoiFractureShard,
     };
-    pub use monorok_scene::{GpuDecalCmd, GpuFogVolume, Prefab, Scene, SceneId, SceneManager};
-    pub use monorok_sim::{evaluate_wave_probe_cpu, GpuWaveProbeQuery, GpuWaveProbeResult};
+    pub use monorok_scene::{
+        evaluate_wave_probe_cpu, particle_burst_to_gpu, GpuDecalCmd, GpuFogVolume,
+        GpuWaveProbeQuery, GpuWaveProbeResult, Prefab, Scene, SceneId, SceneManager,
+    };
     #[cfg(feature = "ui")]
     pub use monorok_ui::{
         eval_math_expr, AreaSplitLayout, CommandPaletteEntry, DragResponse, ImmediateUi, PieSlice,

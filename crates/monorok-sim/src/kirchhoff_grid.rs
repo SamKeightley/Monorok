@@ -11,15 +11,14 @@
 //!   [`CapacitorBank`]s discharge `C * dV/dt` to sustain emergency loads.
 //! - **Electro-Thermal `EntropySHARC` Coupling & $I^2 t$ Breakers:** Branch currents deposit
 //!   `P = I^2 * R * dt` Joule heat directly into [`EntropySharcGrid`], boil away water-film shorts,
-//!   spawn plasma arc [`GpuVfxEmitterCmd`]s, and trip [`ThermalMagneticBreaker`]s when accumulated
+//!   spawn plasma arc [`ParticleBurst`]s, and trip [`ThermalMagneticBreaker`]s when accumulated
 //!   `I^2 * t` exceeds rated clearing energy!
 
 use monorok_math::Vec3;
 
 use monorok_core::PhysicalSubstance;
-use monorok_rhi::GpuVfxEmitterCmd;
 
-use crate::{EntropySharcGrid, AMBIENT_KELVIN};
+use crate::{EntropySharcGrid, ParticleBurst, AMBIENT_KELVIN};
 
 /// SI electrical conductivity derived from a [`PhysicalSubstance`] (`PHY-015`).
 ///
@@ -113,7 +112,7 @@ pub struct ExposedTerminalPair {
 pub struct KirchhoffStepReport {
     pub total_joule_heat_deposited_j: f32,
     pub breakers_tripped_this_step: Vec<usize>,
-    pub arc_vfx_cmds: Vec<GpuVfxEmitterCmd>,
+    pub arc_bursts: Vec<ParticleBurst>,
 }
 
 /// Zero-steady-state-allocation Nodal Conductance (`G * v = i`) power-grid & short-circuit solver (`PHY-015`).
@@ -299,7 +298,7 @@ impl KirchhoffGridSolver {
     }
 
     /// Solves `G * v = i` nodal potentials, discharges/charges capacitors, deposits $I^2 R \Delta t$
-    /// Joule heat into `entropy`, emits plasma arc [`GpuVfxEmitterCmd`]s on live shorts, and updates
+    /// Joule heat into `entropy`, emits plasma arc [`ParticleBurst`]s on live shorts, and updates
     /// $I^2 t$ breaker states!
     #[allow(clippy::too_many_lines)]
     pub fn step_grid(
@@ -433,15 +432,29 @@ impl KirchhoffGridSolver {
 
             if r.is_fault_short && watts > 2_500.0 {
                 let intensity = (watts / 25_000.0).clamp(0.6, 4.0);
-                report.arc_vfx_cmds.push(GpuVfxEmitterCmd {
-                    origin_spread: [r.world_pos.x, r.world_pos.y, r.world_pos.z, 0.08],
-                    dir_speed_min: [0.0, 1.0, 0.0, 2.5 * intensity],
-                    gravity_speed_max: [0.0, -9.81, 0.0, 8.5 * intensity],
-                    physics_params: [0.4, 0.65, 0.2, 0.0],
-                    life_size_floor: [0.32, 0.025, 0.005, -1.0e9],
+                report.arc_bursts.push(ParticleBurst {
+                    origin: r.world_pos,
+                    spread_rad: 0.08,
+                    direction: Vec3::Y,
+                    speed_min: 2.5 * intensity,
+                    gravity: Vec3::new(0.0, -9.81, 0.0),
+                    speed_max: 8.5 * intensity,
+                    drag: 0.4,
+                    curl_strength: 0.65,
+                    curl_frequency: 0.2,
+                    restitution: 0.0,
+                    lifetime_sec: 0.32,
+                    start_size: 0.025,
+                    end_size: 0.005,
+                    floor_y: -1.0e9,
                     tint_rgba: [1.8 * intensity, 2.2 * intensity, 3.5 * intensity, 1.0],
-                    pool_range: [vfx_pool_first, 256, 0, (24.0 * intensity) as u32],
-                    stretch_seed_blend: [2.2_f32.to_bits(), seed.wrapping_add(idx as u32), 0, 1],
+                    pool_first: vfx_pool_first,
+                    pool_capacity: 256,
+                    spawn_count: (24.0 * intensity) as u32,
+                    velocity_stretch: 2.2,
+                    seed: seed.wrapping_add(idx as u32),
+                    blend_mode: 0,
+                    flags: 1,
                 });
             }
         }
@@ -603,7 +616,7 @@ mod tests {
         // 1. Nominal operation: both rails sit cleanly around ~234 V!
         let nom = grid.step_grid(1.0 / 60.0, Some(&mut entropy), 0, 1);
         assert!(grid.node_voltage(1) > 230.0 && grid.node_voltage(2) > 230.0);
-        assert!(nom.arc_vfx_cmds.is_empty() && !grid.breakers()[brk].tripped);
+        assert!(nom.arc_bursts.is_empty() && !grid.breakers()[brk].tripped);
 
         // 2. Drop a `SEASONED_OAK` wooden plank across `node 2 -> 0`: dielectric insulator -> 0 fault!
         grid.bridge_nodes_with_substance(
@@ -617,7 +630,7 @@ mod tests {
         );
         let oak_rep = grid.step_grid(1.0 / 60.0, Some(&mut entropy), 0, 2);
         assert!(grid.node_voltage(2) > 230.0);
-        assert!(oak_rep.arc_vfx_cmds.is_empty() && !grid.breakers()[brk].tripped);
+        assert!(oak_rep.arc_bursts.is_empty() && !grid.breakers()[brk].tripped);
 
         // 3. Drop a `STRUCTURAL_STEEL` crowbar across `node 2 -> 0` at `short_pos`:
         let short_pos = Vec3::new(6.0, 0.2, 0.0);
@@ -639,7 +652,7 @@ mod tests {
             grid.node_voltage(1),
             grid.node_voltage(2)
         );
-        assert_eq!(fault_tick1.arc_vfx_cmds.len(), 1);
+        assert_eq!(fault_tick1.arc_bursts.len(), 1);
         assert!(
             entropy.sample_at(short_pos).temperature_k > AMBIENT_KELVIN + 40.0,
             "Joule I^2*R heating must heat crowbar cell in EntropySHARC ({} K)",

@@ -49,12 +49,45 @@ pub use asset_store::{
 };
 pub use monorok_core::{CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip};
 pub use monorok_rhi::{
-    GpuDecalCmd, GpuFogVolume, GpuVfxEmitterCmd, GpuVsmCascadeDesc, GpuXrayParticleCollisionTables,
-    GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
-    GpuXrayParticleStaticTables, GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES,
-    MAX_GPU_VFX_EMITTERS, VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES, VSM_PAGE_GRID_DIM,
-    VSM_PHYSICAL_PAGE_PX,
+    evaluate_wave_probe_cpu, GpuDecalCmd, GpuFogVolume, GpuVfxEmitterCmd, GpuVsmCascadeDesc,
+    GpuWaveProbeQuery, GpuWaveProbeResult, GpuXrayParticleCollisionTables, GpuXrayParticleDispatch,
+    GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan, GpuXrayParticleStaticTables,
+    GPU_VFX_POOL_CAPACITY, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES, MAX_GPU_VFX_EMITTERS,
+    VSM_CLIPMAP_CASCADES, VSM_MAX_PHYSICAL_PAGES, VSM_PAGE_GRID_DIM, VSM_PHYSICAL_PAGE_PX,
 };
+
+/// Packs a simulator [`monorok_sim::ParticleBurst`] into the renderer's emitter upload.
+#[must_use]
+pub const fn particle_burst_to_gpu(burst: &monorok_sim::ParticleBurst) -> GpuVfxEmitterCmd {
+    let origin = burst.origin;
+    let direction = burst.direction;
+    let gravity = burst.gravity;
+    GpuVfxEmitterCmd {
+        origin_spread: [origin.x, origin.y, origin.z, burst.spread_rad],
+        dir_speed_min: [direction.x, direction.y, direction.z, burst.speed_min],
+        gravity_speed_max: [gravity.x, gravity.y, gravity.z, burst.speed_max],
+        physics_params: [
+            burst.drag,
+            burst.curl_strength,
+            burst.curl_frequency,
+            burst.restitution,
+        ],
+        life_size_floor: [
+            burst.lifetime_sec,
+            burst.start_size,
+            burst.end_size,
+            burst.floor_y,
+        ],
+        tint_rgba: burst.tint_rgba,
+        pool_range: [burst.pool_first, burst.pool_capacity, 0, burst.spawn_count],
+        stretch_seed_blend: [
+            burst.velocity_stretch.to_bits(),
+            burst.seed,
+            burst.blend_mode,
+            burst.flags,
+        ],
+    }
+}
 pub use serialization::{
     decode_scene_binary_payload, deserialize_scene_from_mrks, encode_scene_binary_payload,
     instantiate_prefab_with_overrides, serialize_scene_to_mrks, PrefabPropertyOverride,
@@ -755,5 +788,42 @@ mod tests {
         ];
         assert!(store.update_gpu_skin_bones(mesh_id, &[ident], &[ident]));
         assert_eq!(store.take_dirty_deformable_meshes(), vec![mesh_id]);
+    }
+
+    #[test]
+    fn particle_burst_packs_into_the_gpu_emitter_layout() {
+        let burst = monorok_sim::ParticleBurst {
+            origin: monorok_core::Vec3::new(1.0, 2.0, 3.0),
+            spread_rad: 0.4,
+            direction: monorok_core::Vec3::Y,
+            speed_min: 1.5,
+            gravity: monorok_core::Vec3::new(0.0, -9.81, 0.0),
+            speed_max: 6.0,
+            drag: 0.2,
+            curl_strength: 0.3,
+            curl_frequency: 0.4,
+            restitution: 0.5,
+            lifetime_sec: 0.8,
+            start_size: 0.1,
+            end_size: 0.02,
+            floor_y: -1.0e9,
+            tint_rgba: [1.7, 0.4, 0.1, 1.0],
+            pool_first: 12,
+            pool_capacity: 256,
+            spawn_count: 9,
+            velocity_stretch: 2.5,
+            seed: 7,
+            blend_mode: 1,
+            flags: 1,
+        };
+        let cmd = particle_burst_to_gpu(&burst);
+        assert_eq!(cmd.origin_spread, [1.0, 2.0, 3.0, 0.4]);
+        assert_eq!(cmd.dir_speed_min[3], 1.5);
+        assert_eq!(cmd.gravity_speed_max[1], -9.81);
+        assert_eq!(cmd.physics_params, [0.2, 0.3, 0.4, 0.5]);
+        assert_eq!(cmd.tint_rgba, [1.7, 0.4, 0.1, 1.0]);
+        assert_eq!(cmd.pool_range, [12, 256, 0, 9]);
+        assert_eq!(cmd.stretch_seed_blend[0], 2.5_f32.to_bits());
+        assert_eq!(cmd.stretch_seed_blend[1], 7);
     }
 }

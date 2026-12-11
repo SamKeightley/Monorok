@@ -1,36 +1,66 @@
-//! Impact-spark [`GpuVfxEmitterCmd`] synthesis for a [`PhysicalSubstance`] (`PHY-010`).
+//! Impact-spark bursts for a [`PhysicalSubstance`] (`PHY-010`).
 //!
-//! The material tensor stays in `monorok-core`. Building the GPU emitter packet lives here so
-//! `monorok-core` does not depend on `monorok-rhi`.
+//! The material tensor stays in `monorok-core`. A burst is a physical particle description.
+//! Packing it into a GPU emitter command happens at the scene boundary, so this crate does
+//! not depend on `monorok-rhi`.
 
 use monorok_core::{PhysicalSubstance, Vec3};
-use monorok_rhi::GpuVfxEmitterCmd;
 
-/// Builds a blackbody impact-spark [`GpuVfxEmitterCmd`] from a [`PhysicalSubstance`].
+/// CPU-side particle burst produced by a simulator.
+///
+/// Fields match the renderer emitter layout one-to-one. `pool_first` is the caller's slot
+/// in the particle pool, not a GPU handle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleBurst {
+    pub origin: Vec3,
+    pub spread_rad: f32,
+    pub direction: Vec3,
+    pub speed_min: f32,
+    pub gravity: Vec3,
+    pub speed_max: f32,
+    pub drag: f32,
+    pub curl_strength: f32,
+    pub curl_frequency: f32,
+    pub restitution: f32,
+    pub lifetime_sec: f32,
+    pub start_size: f32,
+    pub end_size: f32,
+    pub floor_y: f32,
+    pub tint_rgba: [f32; 4],
+    pub pool_first: u32,
+    pub pool_capacity: u32,
+    pub spawn_count: u32,
+    pub velocity_stretch: f32,
+    pub seed: u32,
+    pub blend_mode: u32,
+    pub flags: u32,
+}
+
+/// Builds a blackbody impact-spark [`ParticleBurst`] from a [`PhysicalSubstance`].
 pub trait SubstanceImpactSparks {
-    /// Evaluates localized adiabatic shear-band flash heating from `impact_energy_joules`; if the
-    /// flash temperature exceeds `self.spark_flash_kelvin`, synthesizes a physically colored
-    /// [`GpuVfxEmitterCmd`] burst (`Some(cmd)`), otherwise returns `None` (e.g. wood, water, snow)!
+    /// Evaluates localized adiabatic shear-band flash heating from `impact_energy_joules`.
+    /// Returns a burst when the flash exceeds `self.spark_flash_kelvin`, and `None` otherwise
+    /// (wood, water, snow).
     #[must_use]
-    fn derive_impact_spark_emitter(
+    fn derive_impact_spark(
         &self,
         impact_origin: Vec3,
         impact_normal: Vec3,
         impact_energy_joules: f32,
         pool_first: u32,
         seed: u32,
-    ) -> Option<GpuVfxEmitterCmd>;
+    ) -> Option<ParticleBurst>;
 }
 
 impl SubstanceImpactSparks for PhysicalSubstance {
-    fn derive_impact_spark_emitter(
+    fn derive_impact_spark(
         &self,
         impact_origin: Vec3,
         impact_normal: Vec3,
         impact_energy_joules: f32,
         pool_first: u32,
         seed: u32,
-    ) -> Option<GpuVfxEmitterCmd> {
+    ) -> Option<ParticleBurst> {
         if impact_energy_joules <= 0.05 {
             return None;
         }
@@ -51,20 +81,34 @@ impl SubstanceImpactSparks for PhysicalSubstance {
         let count = ((impact_energy_joules * 0.8) as u32).clamp(6, 96);
         let speed_max = (impact_energy_joules.sqrt() * 2.2).clamp(3.0, 22.0);
 
-        Some(GpuVfxEmitterCmd {
-            origin_spread: [impact_origin.x, impact_origin.y, impact_origin.z, 0.85],
-            dir_speed_min: [dir.x, dir.y, dir.z, speed_max * 0.35],
-            gravity_speed_max: [0.0, -9.81, 0.0, speed_max],
-            physics_params: [0.45, 0.8, 1.6, mech.restitution],
-            life_size_floor: [0.42, 0.035, 0.008, -1.0e9],
+        Some(ParticleBurst {
+            origin: impact_origin,
+            spread_rad: 0.85,
+            direction: dir,
+            speed_min: speed_max * 0.35,
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            speed_max,
+            drag: 0.45,
+            curl_strength: 0.8,
+            curl_frequency: 1.6,
+            restitution: mech.restitution,
+            lifetime_sec: 0.42,
+            start_size: 0.035,
+            end_size: 0.008,
+            floor_y: -1.0e9,
             tint_rgba: [
                 bb[0] * emissive_gain,
                 bb[1] * emissive_gain,
                 bb[2] * emissive_gain,
                 1.0,
             ],
-            pool_range: [pool_first, 256, 0, count],
-            stretch_seed_blend: [2.5_f32.to_bits(), seed, 1, 1],
+            pool_first,
+            pool_capacity: 256,
+            spawn_count: count,
+            velocity_stretch: 2.5,
+            seed,
+            blend_mode: 1,
+            flags: 1,
         })
     }
 }
@@ -78,11 +122,11 @@ mod tests {
         let steel = PhysicalSubstance::STRUCTURAL_STEEL;
         let snow = PhysicalSubstance::FRESH_SNOW;
         let spark = steel
-            .derive_impact_spark_emitter(Vec3::ZERO, Vec3::Y, 25.0, 0, 7)
+            .derive_impact_spark(Vec3::ZERO, Vec3::Y, 25.0, 0, 7)
             .expect("expected pyrophoric steel sparks on 25 J impact");
         assert!(spark.tint_rgba[0] > 1.5);
         assert!(snow
-            .derive_impact_spark_emitter(Vec3::ZERO, Vec3::Y, 25.0, 0, 7)
+            .derive_impact_spark(Vec3::ZERO, Vec3::Y, 25.0, 0, 7)
             .is_none());
     }
 }

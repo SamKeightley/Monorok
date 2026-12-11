@@ -11,5 +11,6 @@ workspace = true
 
 [dependencies]
 monorok-core = { workspace = true }
+monorok-sim = { workspace = true }
 monorok-ecs = { workspace = true }
 monorok-physics = { workspace = true }

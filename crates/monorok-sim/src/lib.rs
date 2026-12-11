@@ -37,7 +37,6 @@ pub mod substance_sparks;
 pub mod surface_history;
 pub mod tof_lidar;
 pub mod triboelectric_field;
-pub mod wave_probes;
 pub mod whipple_spall;
 
 pub use aerocapture_sheath::{AerocaptureStepReport, SuttonGravesAerocaptureSheath};
@@ -116,9 +115,4 @@ pub use triboelectric_field::{
 };
 pub use whipple_spall::{HypervelocityImpactOutcome, WhippleHypervelocitySpall};
 
-pub use wave_probes::{
-    evaluate_wave_probe_cpu, GpuWaveProbeQuery, GpuWaveProbeResult, WAVE_PROBE_MODE_ACOUSTIC_IR,
-    WAVE_PROBE_MODE_ALL, WAVE_PROBE_MODE_PHOTOMETRIC, WAVE_PROBE_MODE_RADAR_CONE,
-};
-
-pub use substance_sparks::SubstanceImpactSparks;
+pub use substance_sparks::{ParticleBurst, SubstanceImpactSparks};
