@@ -20,12 +20,12 @@ use monorok_rhi::{
 };
 
 use crate::vk_common::{
-    build_persistent_blas_ex, compile_cached_pso, create_sparse_rgba8_2d_array,
-    pack_mipmapped_array_layer_stage, pack_mipmapped_atlas_tile_stage,
-    prepare_unbuilt_persistent_blas_ex, update_mipmapped_rgba8_atlas_tile,
-    update_rgba8_2d_image_in_place, upload_bindless_2d_images_batch,
-    upload_mipmapped_rgba8_sampled_atlas, upload_rgba8_sampled_atlas,
-    upload_sparse_tiled_rgba8_atlas, CachedComputePso, PersistentBlasEntry, UnbuiltBlasBuildDesc,
+    compile_cached_pso, create_sparse_rgba8_2d_array, pack_mipmapped_array_layer_stage,
+    pack_mipmapped_atlas_tile_stage, prepare_unbuilt_persistent_blas_ex,
+    update_mipmapped_rgba8_atlas_tile, update_rgba8_2d_image_in_place,
+    upload_bindless_2d_images_batch, upload_mipmapped_rgba8_sampled_atlas,
+    upload_rgba8_sampled_atlas, upload_sparse_tiled_rgba8_atlas, CachedComputePso,
+    PersistentBlasEntry, UnbuiltBlasBuildDesc,
 };
 use crate::vk_gpu_vfx::{VfxFrameDispatchCtx, VfxPipelineAttachments, VulkanGpuVfxPool};
 use crate::vk_hal::imp::{
@@ -845,6 +845,105 @@ impl VulkanRenderer {
         let mut max_deform_scratch = 0u64;
         let mut sum_deform_scratch = 0u64;
 
+        let flush_blas_batch = |batch: &mut Vec<UnbuiltBlasBuildDesc>| {
+            if batch.is_empty() {
+                return;
+            }
+            // SAFETY: Submits up to 64 independent BLAS builds in a single GPU command buffer,
+            // waits once for completion, and frees temporary per-BLAS scratch buffers.
+            unsafe {
+                let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+                let begin = VkCommandBufferBeginInfo {
+                    s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    p_inheritance_info: null(),
+                };
+                let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+                let mut geoms = Vec::with_capacity(batch.len());
+                let mut ranges = Vec::with_capacity(batch.len());
+                for b in batch.iter() {
+                    geoms.push(VkAsGeometryKHR {
+                        s_type: STYPE_AS_GEOMETRY_KHR,
+                        p_next: null(),
+                        geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                        geometry: VkAsGeometryDataKHR {
+                            triangles: VkAsGeometryTrianglesDataKHR {
+                                s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
+                                p_next: null(),
+                                vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
+                                vertex_data: b.vtx_addr,
+                                vertex_stride: 12,
+                                max_vertex: b.vertex_count - 1,
+                                index_type: VK_INDEX_TYPE_UINT32,
+                                index_data: b.idx_addr,
+                                transform_data: 0,
+                            },
+                        },
+                        flags: if b.opaque_geometry {
+                            VK_GEOMETRY_OPAQUE_BIT_KHR
+                        } else {
+                            0
+                        },
+                    });
+                    ranges.push(VkAsBuildRangeInfoKHR {
+                        primitive_count: b.prim_count,
+                        primitive_offset: 0,
+                        first_vertex: 0,
+                        transform_offset: 0,
+                    });
+                }
+                let mut infos = Vec::with_capacity(batch.len());
+                let mut range_ptrs = Vec::with_capacity(batch.len());
+                for (i, b) in batch.iter().enumerate() {
+                    let flags = if b.deformable {
+                        VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
+                    } else {
+                        VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
+                    };
+                    infos.push(VkAsBuildGeometryInfoKHR {
+                        s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
+                        p_next: null(),
+                        ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
+                        flags,
+                        mode: VK_BUILD_AS_MODE_BUILD_KHR,
+                        src_as: 0,
+                        dst_as: b.blas,
+                        geometry_count: 1,
+                        p_geometries: addr_of!(geoms[i]),
+                        pp_geometries: null(),
+                        scratch_data: b.scratch_aligned_addr,
+                    });
+                    range_ptrs.push(addr_of!(ranges[i]));
+                }
+                (rt.cmd_build_as)(
+                    guard.command_buffer,
+                    infos.len() as u32,
+                    infos.as_ptr(),
+                    range_ptrs.as_ptr(),
+                );
+                let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+                let submit = VkSubmitInfo {
+                    s_type: STYPE_SUBMIT_INFO,
+                    p_next: null(),
+                    wait_semaphore_count: 0,
+                    p_wait_semaphores: null(),
+                    p_wait_dst_stage_mask: null(),
+                    command_buffer_count: 1,
+                    p_command_buffers: addr_of!(guard.command_buffer),
+                    signal_semaphore_count: 0,
+                    p_signal_semaphores: null(),
+                };
+                let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+                let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+                for b in batch.drain(..) {
+                    (guard.dev_fns.destroy_buffer)(guard.device, b.scratch_buf, null());
+                    (guard.dev_fns.free_memory)(guard.device, b.scratch_mem, null());
+                }
+            }
+        };
+        let mut pending_blas_batch = Vec::with_capacity(64);
+
         for (mi, mesh) in desc.meshes.iter().enumerate() {
             let first_vtx = packed_vertices.len() as u32;
             let first_tri = packed_triangles.len() as u32;
@@ -870,9 +969,19 @@ impl VulkanRenderer {
             }
             let deformable = desc.deformable_flags.get(mi).copied().unwrap_or(false);
             let opaque = desc.opaque_flags.get(mi).copied().unwrap_or(true);
-            let entry = build_persistent_blas_ex(
+            let (entry, build_desc) = match prepare_unbuilt_persistent_blas_ex(
                 &guard, &rt, mesh, deformable, opaque, first_vtx, first_tri,
-            )?;
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    flush_blas_batch(&mut pending_blas_batch);
+                    return Err(err);
+                }
+            };
+            pending_blas_batch.push(build_desc);
+            if pending_blas_batch.len() >= 64 {
+                flush_blas_batch(&mut pending_blas_batch);
+            }
             if deformable {
                 blas_deform_offsets.push((deform_pos_total_bytes, deform_ssbo_total_bytes));
                 deform_pos_total_bytes += mesh.positions.len() * 12;
@@ -886,6 +995,7 @@ impl VulkanRenderer {
             blas_entries.push(entry);
             blas_opaque_flags.push(opaque);
         }
+        flush_blas_batch(&mut pending_blas_batch);
 
         let interactive_slack = desc.width >= 640;
         let deform_scratch_cap = if max_deform_scratch == 0 && !interactive_slack {

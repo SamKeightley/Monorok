@@ -62,8 +62,9 @@ fn mtime_key(meta: &fs::Metadata) -> u128 {
     meta.modified()
         .ok()
         .and_then(|t: SystemTime| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| ((d.as_secs() as u128) << 32) | u128::from(d.subsec_nanos()))
-        .unwrap_or(0)
+        .map_or(0, |d| {
+            (u128::from(d.as_secs()) << 32) | u128::from(d.subsec_nanos())
+        })
 }
 
 fn hash_file(path: &Path) -> Option<u64> {
@@ -343,9 +344,11 @@ mod os_notify {
 
         let handles = [stop.stop_event, notify];
         // Drain a notification that arrived while the baseline was hashing.
+        // SAFETY: Non-blocking poll (`dw_milliseconds = 0`) on valid event and notification handles.
         let primed = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 0) };
         if primed == WAIT_OBJECT_0 + 1 {
             super::diff_snapshots(&mut baseline, root, queue);
+            // SAFETY: Rearms valid `notify` handle after draining initial notification.
             unsafe {
                 let _ = FindNextChangeNotification(notify);
             }
