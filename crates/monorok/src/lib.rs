@@ -1838,16 +1838,25 @@ impl Engine {
         #[cfg(not(any(feature = "backend-vulkan", feature = "backend-dx12")))]
         let _ = (&mut last_surface_extent, backend_pref);
 
+        if visible {
+            window.pump_keepalive();
+        }
         #[cfg(all(
             feature = "backend-vulkan",
             feature = "shaders",
             any(target_os = "windows", target_os = "linux")
         ))]
         let mut gpu_cache = runtime_store::WindowedPersistentGpuCache::initialize(&vk_gpu);
+        if visible {
+            window.pump_keepalive();
+        }
         #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
         let mut dx12_cache = dx12_gpu
             .as_ref()
             .map(runtime_store::Dx12PersistentGpuCache::initialize);
+        if visible {
+            window.pump_keepalive();
+        }
 
         let mut live_watchers: Vec<DirectoryWatcher> = session
             .hot_reload_dirs()
@@ -2003,6 +2012,9 @@ impl Engine {
                 visible,
                 &mut fixed_ticks_run,
             );
+            if visible {
+                window.pump_keepalive();
+            }
             if session.quit_requested() {
                 break;
             }
@@ -2142,6 +2154,9 @@ impl Engine {
             #[cfg(all(not(feature = "assets"), not(feature = "backend-vulkan")))]
             let _ = (pending_shot, handled_by_dx12);
 
+            if visible && frames_rendered == 0 {
+                window.focus_window();
+            }
             frames_rendered += 1;
         }
 

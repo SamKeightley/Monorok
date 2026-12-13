@@ -2053,7 +2053,7 @@ pub(crate) fn prepare_unbuilt_persistent_blas_ex(
     ))
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(dead_code, clippy::too_many_lines)]
 pub(crate) fn build_persistent_blas_ex(
     hw: &VulkanHardwareRuntime,
     rt: &RtExtensionFns,

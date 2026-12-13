@@ -44,14 +44,20 @@ mod imp {
     const TME_LEAVE: Dword = 0x0000_0002;
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
+    const HWND_TOPMOST: Hwnd = -1;
+    const HWND_NOTOPMOST: Hwnd = -2;
+    const SWP_NOSIZE: Uint = 0x0001;
+    const SWP_NOMOVE: Uint = 0x0002;
     const SWP_NOZORDER: Uint = 0x0004;
     const SWP_FRAMECHANGED: Uint = 0x0020;
+    const SWP_SHOWWINDOW: Uint = 0x0040;
 
     const WM_DESTROY: Uint = 0x0002;
     const WM_SIZE: Uint = 0x0005;
     const WM_KILLFOCUS: Uint = 0x0008;
     const WM_CLOSE: Uint = 0x0010;
     const WM_QUIT: Uint = 0x0012;
+    const WM_ERASEBKGND: Uint = 0x0014;
     const WM_SETCURSOR: Uint = 0x0020;
     const WM_INPUT: Uint = 0x00FF;
     const WM_KEYDOWN: Uint = 0x0100;
@@ -85,6 +91,7 @@ mod imp {
 
     type WndProcFn = unsafe extern "system" fn(Hwnd, Uint, Wparam, Lparam) -> Lresult;
     type SetProcessDpiAwarenessContextFn = unsafe extern "system" fn(isize) -> Bool;
+    type DisableProcessWindowsGhostingFn = unsafe extern "system" fn();
     type GetDpiForWindowFn = unsafe extern "system" fn(Hwnd) -> Uint;
     type XInputGetStateFn = unsafe extern "system" fn(Dword, *mut XInputState) -> Dword;
 
@@ -198,6 +205,12 @@ mod imp {
         fn LoadLibraryW(lp_lib_file_name: *const u16) -> Hmodule;
         fn FreeLibrary(h_lib_module: Hmodule) -> Bool;
         fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const std::ffi::c_char) -> *mut c_void;
+        fn GetCurrentThreadId() -> Dword;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateSolidBrush(color: Dword) -> Hbrush;
     }
 
     #[link(name = "user32")]
@@ -220,6 +233,13 @@ mod imp {
         fn DestroyWindow(h_wnd: Hwnd) -> Bool;
         fn ShowWindow(h_wnd: Hwnd, n_cmd_show: i32) -> Bool;
         fn SetForegroundWindow(h_wnd: Hwnd) -> Bool;
+        fn GetForegroundWindow() -> Hwnd;
+        fn GetWindowThreadProcessId(h_wnd: Hwnd, lpdw_process_id: *mut Dword) -> Dword;
+        fn AttachThreadInput(id_attach: Dword, id_attach_to: Dword, f_attach: Bool) -> Bool;
+        fn BringWindowToTop(h_wnd: Hwnd) -> Bool;
+        fn SetActiveWindow(h_wnd: Hwnd) -> Hwnd;
+        fn SetFocus(h_wnd: Hwnd) -> Hwnd;
+        fn FillRect(h_dc: isize, lprc: *const Rect, hbr: Hbrush) -> i32;
         fn DefWindowProcW(h_wnd: Hwnd, msg: Uint, w_param: Wparam, l_param: Lparam) -> Lresult;
         fn PeekMessageW(
             lp_msg: *mut Msg,
@@ -299,6 +319,7 @@ mod imp {
         close_requested: bool,
         cursor_visible: bool,
         tracking_mouse_leave: bool,
+        dark_brush: Hbrush,
         events: Vec<QueuedEvent>,
     }
 
@@ -452,6 +473,75 @@ mod imp {
         }
     }
 
+    fn disable_windows_ghosting() {
+        static DISABLE_GHOSTING: Once = Once::new();
+        DISABLE_GHOSTING.call_once(|| {
+            let user32_name = encode_wide_nul("user32.dll");
+            // SAFETY: `user32_name` is NUL-terminated UTF-16; `user32.dll` is already loaded.
+            let user32 = unsafe { GetModuleHandleW(user32_name.as_ptr()) };
+            if user32 != 0 {
+                // SAFETY: Static NUL-terminated ASCII symbol queried on `user32.dll`.
+                let proc_ptr =
+                    unsafe { GetProcAddress(user32, c"DisableProcessWindowsGhosting".as_ptr()) };
+                if !proc_ptr.is_null() {
+                    // SAFETY: `DisableProcessWindowsGhosting` takes no arguments and prevents DWM
+                    // from replacing the game window with a white "Not Responding" ghost window
+                    // (`AppHangB1`) during heavy initial shader compilation or asset loading.
+                    unsafe {
+                        let disable_fn: DisableProcessWindowsGhostingFn =
+                            std::mem::transmute(proc_ptr);
+                        disable_fn();
+                    }
+                }
+            }
+        });
+    }
+
+    fn focus_and_raise_window(hwnd: Hwnd) {
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: Attaches thread input briefly when launched from a foreground terminal so Windows
+        // grants foreground activation to the newly opened game window without requiring Alt-Tab.
+        unsafe {
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if fg != 0 && fg != hwnd {
+                GetWindowThreadProcessId(fg, null_mut())
+            } else {
+                0
+            };
+            let attached =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
+            let _ = SetFocus(hwnd);
+            if attached {
+                let _ = AttachThreadInput(fg_tid, cur_tid, 0);
+            }
+        }
+    }
+
     fn query_window_dpi_percent(hwnd: Hwnd) -> u16 {
         let user32_name = encode_wide_nul("user32.dll");
         // SAFETY: `user32_name` is NUL-terminated UTF-16.
@@ -533,6 +623,22 @@ mod imp {
                         state.dpi_scale_percent = ((new_dpi * 100 + 48) / 96) as u16;
                     }
                     return 0;
+                }
+                WM_ERASEBKGND => {
+                    if state.dark_brush != 0 && w_param != 0 {
+                        let mut rc = Rect {
+                            left: 0,
+                            top: 0,
+                            right: state.width as i32,
+                            bottom: state.height as i32,
+                        };
+                        // SAFETY: Fills client background with dark obsidian brush prior to swapchain presentation.
+                        unsafe {
+                            let _ = GetClientRect(hwnd, addr_of_mut!(rc));
+                            let _ = FillRect(w_param as isize, addr_of!(rc), state.dark_brush);
+                        }
+                    }
+                    return 1;
                 }
                 WM_SETCURSOR => {
                     if !state.cursor_visible && (l_param as usize & 0xFFFF) == HTCLIENT {
@@ -773,14 +879,21 @@ mod imp {
     }
 
     static REGISTER_CLASS: Once = Once::new();
+    static DARK_BG_BRUSH: std::sync::OnceLock<Hbrush> = std::sync::OnceLock::new();
 
     impl PlatformWindowInner {
         #[allow(clippy::too_many_lines)]
         pub(super) fn create(config: &WindowConfig, visible: bool) -> Result<Self, String> {
             enable_per_monitor_dpi_v2();
+            if visible {
+                disable_windows_ghosting();
+            }
             // SAFETY: Passing `null()` returns the current process `HINSTANCE`.
             let hinstance = unsafe { GetModuleHandleW(null()) };
             let class_name = encode_wide_nul("MonorokEngineWindowClass");
+            // SAFETY: Creates process-lifetime solid obsidian `HBRUSH` (`#0E1012` in `0x00BBGGRR`).
+            let dark_brush =
+                *DARK_BG_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(0x0012_100E) });
 
             REGISTER_CLASS.call_once(|| {
                 // SAFETY: `IDC_ARROW` is a standard system cursor resource constant.
@@ -794,7 +907,7 @@ mod imp {
                     h_instance: hinstance,
                     h_icon: 0,
                     h_cursor: cursor,
-                    hbr_background: 0,
+                    hbr_background: dark_brush,
                     lpsz_menu_name: null(),
                     lpsz_class_name: class_name.as_ptr(),
                     h_icon_sm: 0,
@@ -856,6 +969,7 @@ mod imp {
                 close_requested: false,
                 cursor_visible: true,
                 tracking_mouse_leave: false,
+                dark_brush,
                 events: Vec::with_capacity(32),
             });
             let state_ptr = Box::into_raw(cb_state);
@@ -925,7 +1039,7 @@ mod imp {
                             SetWindowPos(hwnd, 0, 0, 0, sw, sh, SWP_NOZORDER | SWP_FRAMECHANGED);
                     }
                     let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = SetForegroundWindow(hwnd);
+                    focus_and_raise_window(hwnd);
                     let mut rc = Rect {
                         left: 0,
                         top: 0,
@@ -1076,6 +1190,39 @@ mod imp {
                 if GetClientRect(self.hwnd, addr_of_mut!(rc)) != 0 && !self.state_ptr.is_null() {
                     (*self.state_ptr).width = (rc.right - rc.left).max(64) as u32;
                     (*self.state_ptr).height = (rc.bottom - rc.top).max(64) as u32;
+                }
+            }
+            focus_and_raise_window(self.hwnd);
+        }
+
+        pub(super) fn focus_window(&self) {
+            if self.visible && self.hwnd != 0 {
+                focus_and_raise_window(self.hwnd);
+            }
+        }
+
+        pub(super) fn pump_keepalive(&mut self) {
+            if self.hwnd == 0 {
+                return;
+            }
+            // SAFETY: Drains pending Win32 messages into `WindowCallbackState::events` so Windows
+            // keeps the window responsive during multi-second shader/level initialization without
+            // discarding any keyboard or mouse events.
+            let mut msg: Msg = unsafe { zeroed() };
+            loop {
+                // SAFETY: `msg` is a valid stack `Msg`.
+                let has_msg = unsafe { PeekMessageW(addr_of_mut!(msg), 0, 0, 0, PM_REMOVE) };
+                if has_msg == 0 {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    self.request_close();
+                } else {
+                    // SAFETY: Translates and dispatches dequeued Win32 `MSG`.
+                    unsafe {
+                        let _ = TranslateMessage(addr_of!(msg));
+                        let _ = DispatchMessageW(addr_of!(msg));
+                    }
                 }
             }
         }
@@ -1538,6 +1685,10 @@ mod imp {
             self.close_requested = true;
         }
 
+        pub(super) fn focus_window(&self) {}
+
+        pub(super) fn pump_keepalive(&mut self) {}
+
         pub(super) fn post_synthetic_key_down(&mut self, vk_code: u16) {
             self.synthetic_keys.push(vk_code);
         }
@@ -1786,6 +1937,10 @@ mod imp {
             self.close_requested = true;
         }
 
+        pub(super) fn focus_window(&self) {}
+
+        pub(super) fn pump_keepalive(&mut self) {}
+
         pub(super) fn post_synthetic_key_down(&mut self, vk_code: u16) {
             self.synthetic_keys.push(vk_code);
         }
@@ -1908,6 +2063,16 @@ impl Win32Window {
     /// Updates the OS window title bar text dynamically at runtime.
     pub fn set_title(&self, title: &str) {
         self.inner.set_title(title);
+    }
+
+    /// Raises and focuses the OS window when visible.
+    pub fn focus_window(&self) {
+        self.inner.focus_window();
+    }
+
+    /// Pumps OS keepalive/paint messages during heavy synchronous loading without losing input events.
+    pub fn pump_keepalive(&mut self) {
+        self.inner.pump_keepalive();
     }
 
     /// Enqueues a synthetic virtual-key press (`WM_KEYDOWN` on Windows) for deterministic testing.
