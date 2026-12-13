@@ -97,6 +97,7 @@ unsafe fn emit_batched_blas_refits(
     blas_entries: &[PersistentBlasEntry],
     blas_opaque_flags: &[bool],
     default_opaque: bool,
+    full_rebuild: bool,
     deform_scratch_addr: u64,
     deform_scratch_cap: u64,
 ) -> u64 {
@@ -115,7 +116,14 @@ unsafe fn emit_batched_blas_refits(
         let mut chunk_end = idx;
         while chunk_end < mesh_indices.len() {
             let mi = mesh_indices[chunk_end];
-            let req = (blas_entries[mi].update_scratch_size.max(256) + 255) & !255;
+            let raw_req = if full_rebuild {
+                blas_entries[mi]
+                    .build_scratch_size
+                    .max(blas_entries[mi].update_scratch_size)
+            } else {
+                blas_entries[mi].update_scratch_size
+            };
+            let req = (raw_req.max(256) + 255) & !255;
             if chunk_end > idx && scratch_used + req > deform_scratch_cap {
                 break;
             }
@@ -161,19 +169,30 @@ unsafe fn emit_batched_blas_refits(
                 transform_offset: 0,
             });
             scratch_offs.push(cur_off);
-            cur_off += (entry.update_scratch_size.max(256) + 255) & !255;
+            let raw_req = if full_rebuild {
+                entry.build_scratch_size.max(entry.update_scratch_size)
+            } else {
+                entry.update_scratch_size
+            };
+            cur_off += (raw_req.max(256) + 255) & !255;
         }
         let mut infos = Vec::with_capacity(n);
         let mut range_ptrs = Vec::with_capacity(n);
         for (k, &mi) in chunk.iter().enumerate() {
             let entry = &blas_entries[mi];
+            let can_rebuild = full_rebuild
+                && ((entry.build_scratch_size.max(256) + 255) & !255) <= deform_scratch_cap;
             infos.push(VkAsBuildGeometryInfoKHR {
                 s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
                 p_next: null(),
                 ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
                 flags: VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
-                mode: VK_BUILD_AS_MODE_UPDATE_KHR,
-                src_as: entry.blas,
+                mode: if can_rebuild {
+                    VK_BUILD_AS_MODE_BUILD_KHR
+                } else {
+                    VK_BUILD_AS_MODE_UPDATE_KHR
+                },
+                src_as: if can_rebuild { 0 } else { entry.blas },
                 dst_as: entry.blas,
                 geometry_count: 1,
                 p_geometries: addr_of!(geoms[k]),
@@ -859,8 +878,9 @@ impl VulkanRenderer {
                 blas_deform_offsets.push((deform_pos_total_bytes, deform_ssbo_total_bytes));
                 deform_pos_total_bytes += mesh.positions.len() * 12;
                 deform_ssbo_total_bytes += mesh.positions.len() * size_of::<RendererVertex>();
-                max_deform_scratch = max_deform_scratch.max(entry.update_scratch_size);
-                sum_deform_scratch += (entry.update_scratch_size.max(256) + 255) & !255;
+                let req_scratch = entry.build_scratch_size.max(entry.update_scratch_size);
+                max_deform_scratch = max_deform_scratch.max(req_scratch);
+                sum_deform_scratch += (req_scratch.max(256) + 255) & !255;
             } else {
                 blas_deform_offsets.push((0, 0));
             }
@@ -2289,7 +2309,7 @@ impl VulkanRenderer {
             self.deform_gpu_pos_cap = cap;
         }
         if self.deform_scratch_buf == 0 {
-            let cap = 1024 * 1024u64;
+            let cap = 4 * 1024 * 1024u64;
             let (sb, sm, sr) = guard.create_bda_buffer(
                 &rt,
                 cap + 256,
@@ -3376,7 +3396,9 @@ impl VulkanRenderer {
             let (entry, build_desc) = prepare_unbuilt_persistent_blas_ex(
                 &guard, &rt, mesh, deformable, opaque, cur_vtx, cur_tri,
             )?;
-            if deformable && entry.update_scratch_size > self.deform_scratch_cap {
+            if deformable
+                && entry.build_scratch_size.max(entry.update_scratch_size) > self.deform_scratch_cap
+            {
                 // Clean up newly created BLASes and trigger slack growth rebuild.
                 // SAFETY: Releases unreferenced BLAS handles and buffers prepared in this failed batch.
                 unsafe {
@@ -5668,6 +5690,7 @@ impl VulkanRenderer {
                                 &self.blas_entries,
                                 &self.blas_opaque_flags,
                                 true,
+                                false,
                                 self.deform_scratch_addr,
                                 self.deform_scratch_cap,
                             );
@@ -6265,6 +6288,7 @@ impl VulkanRenderer {
                                 &self.blas_entries,
                                 &self.blas_opaque_flags,
                                 false,
+                                true,
                                 self.deform_scratch_addr,
                                 self.deform_scratch_cap,
                             );
@@ -6371,6 +6395,7 @@ impl VulkanRenderer {
                             &self.pending_blas_refits,
                             &self.blas_entries,
                             &self.blas_opaque_flags,
+                            true,
                             true,
                             self.deform_scratch_addr,
                             self.deform_scratch_cap,

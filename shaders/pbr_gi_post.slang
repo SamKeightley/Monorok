@@ -1226,17 +1226,33 @@ float3 queryCausticPhotonGrid(float3 worldPos)
     return lerp(lerp(c00, c10, fx), lerp(c01, c11, fx), fz);
 }
 
-float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW, uint tilePx)
+float3 traceShadowTransmittanceEx(
+    float3 origin,
+    float3 dir,
+    float tMax,
+    uint texW,
+    uint tilePx,
+    bool receiverIsFoliage
+)
 {
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = dir;
-    ray.TMin = 0.015;
+    ray.TMin = receiverIsFoliage ? 0.015 : 0.008;
     ray.TMax = max(0.02, tMax);
     bool causticsActive = (uint(round(max(0.0, gUniforms[0].skyParams0.w))) & 4u) != 0u;
     float3 foliageTrans = float3(1.0, 1.0, 1.0);
     uint foliageHits = 0u;
     uint candChecks = 0u;
+    // Opaque terrain/rock receivers get crisp `88%`-depth grass-blade & leaf shadows on the very
+    // first layer, while foliage receivers attenuate gently on layer 1 so intersecting grass X-cards
+    // never cast harsh black stripes onto themselves!
+    float3 firstLeafTrans = receiverIsFoliage
+        ? float3(0.48, 0.56, 0.36)
+        : float3(0.10, 0.13, 0.07);
+    float3 deeperLeafTrans = receiverIsFoliage
+        ? float3(0.26, 0.32, 0.18)
+        : float3(0.14, 0.18, 0.09);
 
     if (!causticsActive)
     {
@@ -1245,13 +1261,8 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
         rqFast.TraceRayInline(gSceneTlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, ray);
         while (rqFast.Proceed())
         {
-            if (rqFast.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            if (rqFast.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecks < 24u)
             {
-                if (candChecks >= 12u)
-                {
-                    rqFast.Abort();
-                    break;
-                }
                 candChecks += 1u;
                 uint candInst = rqFast.CandidateInstanceID();
                 if (evalAlphaCutoutPasses(
@@ -1265,7 +1276,7 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
                     GpuMaterial candMat = gMaterials[gInstances[candInst].materialIndex];
                     if (isFoliageMaterial(candMat))
                     {
-                        foliageTrans *= float3(0.14, 0.18, 0.09);
+                        foliageTrans *= (foliageHits == 0u) ? firstLeafTrans : deeperLeafTrans;
                         foliageHits += 1u;
                         if (foliageHits >= 3u)
                         {
@@ -1288,13 +1299,8 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
     rq.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, ray);
     while (rq.Proceed())
     {
-        if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecks < 24u)
         {
-            if (candChecks >= 12u)
-            {
-                rq.Abort();
-                break;
-            }
             candChecks += 1u;
             uint candInst = rq.CandidateInstanceID();
             if (evalAlphaCutoutPasses(
@@ -1308,7 +1314,7 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
                 GpuMaterial candMat = gMaterials[gInstances[candInst].materialIndex];
                 if (isFoliageMaterial(candMat))
                 {
-                    foliageTrans *= float3(0.14, 0.18, 0.09);
+                    foliageTrans *= (foliageHits == 0u) ? firstLeafTrans : deeperLeafTrans;
                     foliageHits += 1u;
                     if (foliageHits >= 3u)
                     {
@@ -1346,6 +1352,11 @@ float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW
     float causticGain = transmission * (0.015 + rimShadow + pow(ndL, focusPower) * focusPeak);
     float3 glassTint = lerp(float3(1.0, 0.96, 0.88), cMat.baseColor.xyz, 0.90);
     return glassTint * (causticGain * foliageTrans);
+}
+
+float3 traceShadowTransmittance(float3 origin, float3 dir, float tMax, uint texW, uint tilePx)
+{
+    return traceShadowTransmittanceEx(origin, dir, tMax, texW, tilePx, false);
 }
 
 float3 evaluateLightAttenuation(GpuPunctualLight light, float3 worldPos, out float3 outLDir, out float outDist)
@@ -1450,8 +1461,8 @@ float3 shadeSecondaryHit(
         float secTermFade = (secIsFoliage || secSubsurf > 0.05) ? 1.0 : smoothstep(-0.02, 0.06, secFaceSun);
         if (secTermFade > 0.001)
         {
-            float3 secSunOrig = secIsFoliage ? (hitPos + toSun * 0.055) : biasPos;
-            float3 sunTr = traceShadowTransmittance(secSunOrig, toSun, 180.0, texW, tilePx);
+            float3 secSunOrig = secIsFoliage ? (hitPos + toSun * 0.14) : biasPos;
+            float3 sunTr = traceShadowTransmittanceEx(secSunOrig, toSun, 180.0, texW, tilePx, secIsFoliage);
             float3 bsdf = evalDisneyMultiLobeBsdf(nWorld, -inRayDir, toSun, albedo, metal, rough, 0.0, 0.2, 0.0, 0.5, secSubsurf, irid, filmNm);
             hdr += bsdf * sunColor * sunScale * sunTr * secTermFade;
         }
@@ -2340,7 +2351,7 @@ void csPrimaryReStirGiVolumetrics(
         // Offset secondary/shadow/GI rays along the true geometric triangle plane (`nFace`) scaled
         // by hit distance (`Ray Tracing Gems` Ch. 6) so grazing low-poly terrain & curved meshes
         // never self-occlude into shadow-terminator stripes!
-        float rayBiasDist = max(0.028, hitDist * 0.0022);
+        float rayBiasDist = max(0.016, hitDist * 0.0016);
         float3 rayOriginBias = hitPos + normalize(nFace * 0.78 + nGeom * 0.22) * rayBiasDist;
 
         // ====================================================================
@@ -2557,9 +2568,9 @@ void csPrimaryReStirGiVolumetrics(
                 if (terminatorFade > 0.001)
                 {
                     float3 sunRayOrigin = isFoliage
-                        ? (hitPos + toSun * max(0.055, hitDist * 0.003))
+                        ? (hitPos + toSun * max(0.14, hitDist * 0.003))
                         : rayOriginBias;
-                    float3 sunTrans = traceShadowTransmittance(sunRayOrigin, toSun, 220.0, texW, tilePx);
+                    float3 sunTrans = traceShadowTransmittanceEx(sunRayOrigin, toSun, 220.0, texW, tilePx, isFoliage);
                     float3 sunBsdf = evalDisneyMultiLobeBsdf(
                         nWorld, -rayDir, toSun, albedo, metallic, roughness,
                         clearcoat, clearcoatRough, sheenInt, sheenRough, subsurf, iridescenceInt, filmThickNm
@@ -3897,9 +3908,9 @@ void csSvgfAtrousWavelet(
     float centerRough = centerNR.w;
     float centerLuma = dot(centerRad, float3(0.2126, 0.7152, 0.0722));
     float sharpMirrorSuppress = smoothstep(0.032, 0.095, centerRough) * (centerVfx ? 0.10 : 1.0);
-    // Demodulated irradiance on diffuse walls has zero texture detail to blur, so allow wide,
-    // silky-smooth GI filtering across coplanar surfaces while `wN` + `wZ` protect crisp corners!
-    float phiL = lerp(1.6, 9.0, centerRough) * max(centerStd, 0.08) + lerp(0.04, 0.28, centerRough);
+    // Tighter luminance edge-stopping (`phiL`) preserves crisp ray-traced grass-blade and dappled
+    // foliage shadows on rough terrain while still smoothing low-variance indirect GI!
+    float phiL = lerp(0.85, 2.25, centerRough) * max(centerStd, 0.025) + lerp(0.015, 0.055, centerRough);
 
     float sumW = 0.0;
     float sumVar = 0.0;
@@ -4008,8 +4019,8 @@ void csSvgfTemporalAndCinematicPost(
     float centerLuma = dot(centerRad, float3(0.2126, 0.7152, 0.0722));
     float centerStd = atrousActive ? gAtrousBuffer[idx].w : 0.25;
     float phiL = atrousActive
-        ? (lerp(1.25, 3.8, centerRough) * max(centerStd, 0.025) + 0.02)
-        : lerp(1.4, 5.2, centerRough);
+        ? (lerp(0.75, 1.75, centerRough) * max(centerStd, 0.018) + 0.015)
+        : lerp(1.1, 2.8, centerRough);
 
     float sumW = 0.0;
     float3 sumHdr = float3(0.0, 0.0, 0.0);
