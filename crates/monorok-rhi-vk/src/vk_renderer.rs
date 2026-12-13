@@ -70,10 +70,9 @@ use crate::vk_rt::{
     VK_AS_TYPE_BOTTOM_LEVEL_KHR, VK_AS_TYPE_TOP_LEVEL_KHR,
     VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR, VK_BUFFER_USAGE_AS_STORAGE_BIT_KHR,
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR, VK_BUILD_AS_MODE_BUILD_KHR,
-    VK_BUILD_AS_MODE_UPDATE_KHR, VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
-    VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
-    VK_FORMAT_R32G32B32_SFLOAT, VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR,
-    VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR,
+    VK_BUILD_AS_MODE_UPDATE_KHR, VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR,
+    VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_FORMAT_R32G32B32_SFLOAT,
+    VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR, VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR,
     VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR, VK_GEOMETRY_OPAQUE_BIT_KHR,
     VK_GEOMETRY_TYPE_INSTANCES_KHR, VK_GEOMETRY_TYPE_TRIANGLES_KHR, VK_INDEX_TYPE_UINT32,
 };
@@ -186,7 +185,7 @@ unsafe fn emit_batched_blas_refits(
                 s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
                 p_next: null(),
                 ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
-                flags: VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
+                flags: VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR,
                 mode: if can_rebuild {
                     VK_BUILD_AS_MODE_BUILD_KHR
                 } else {
@@ -2309,7 +2308,7 @@ impl VulkanRenderer {
             self.deform_gpu_pos_cap = cap;
         }
         if self.deform_scratch_buf == 0 {
-            let cap = 4 * 1024 * 1024u64;
+            let cap = 8 * 1024 * 1024u64;
             let (sb, sm, sr) = guard.create_bda_buffer(
                 &rt,
                 cap + 256,
@@ -5204,7 +5203,7 @@ impl VulkanRenderer {
                             },
                         };
                         let flags = if b.deformable {
-                            VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR
+                            VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
                         } else {
                             VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
                         };
