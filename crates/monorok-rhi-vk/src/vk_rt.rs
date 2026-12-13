@@ -62,6 +62,7 @@ pub(crate) const VK_AS_TYPE_TOP_LEVEL_KHR: u32 = 0;
 pub(crate) const VK_AS_TYPE_BOTTOM_LEVEL_KHR: u32 = 1;
 pub(crate) const VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR: u32 = 0x0000_0001;
 pub(crate) const VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR: u32 = 0x0000_0004;
+#[allow(dead_code)]
 pub(crate) const VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR: u32 = 0x0000_0008;
 pub(crate) const VK_BUILD_AS_MODE_BUILD_KHR: u32 = 0;
 pub(crate) const VK_BUILD_AS_MODE_UPDATE_KHR: u32 = 1;

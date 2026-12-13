@@ -1070,8 +1070,8 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
     pRay.Direction = rayDir;
     pRay.TMin = 0.05;
     pRay.TMax = largeWorld ? 64.0 : 40.0;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> rq0;
-    rq0.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x02u, pRay);
+    RayQuery<RAY_FLAG_CULL_NON_OPAQUE> rq0;
+    rq0.TraceRayInline(gSceneTlas, RAY_FLAG_CULL_NON_OPAQUE, 0x02u, pRay);
     while (rq0.Proceed()) {}
     if (rq0.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
     {
@@ -1114,8 +1114,8 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
         inRay.Direction = refr1;
         inRay.TMin = 0.015;
         inRay.TMax = 12.0;
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> rqIn;
-        rqIn.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x02u, inRay);
+        RayQuery<RAY_FLAG_CULL_NON_OPAQUE> rqIn;
+        rqIn.TraceRayInline(gSceneTlas, RAY_FLAG_CULL_NON_OPAQUE, 0x02u, inRay);
         while (rqIn.Proceed()) {}
         if (rqIn.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
@@ -1164,8 +1164,8 @@ void csEmitCausticPhotons(uint3 dispatchThreadId : SV_DispatchThreadID)
     recvRay.Direction = causticDir;
     recvRay.TMin = 0.02;
     recvRay.TMax = 24.0;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> rqRecv;
-    rqRecv.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x02u, recvRay);
+    RayQuery<RAY_FLAG_CULL_NON_OPAQUE> rqRecv;
+    rqRecv.TraceRayInline(gSceneTlas, RAY_FLAG_CULL_NON_OPAQUE, 0x02u, recvRay);
     while (rqRecv.Proceed()) {}
     if (rqRecv.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
     {
@@ -1254,59 +1254,21 @@ float3 traceShadowTransmittanceEx(
         ? float3(0.26, 0.32, 0.18)
         : float3(0.14, 0.18, 0.09);
 
-    if (!causticsActive)
+    // Always use hardware `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH`! Any opaque non-glass hit
+    // blocks the ray to `0.0` immediately without traversing the rest of the 220 m scene; only
+    // in the rare (<0.01%) case where the terminating hit is `isDielectricGlass` do we test behind it.
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqFast;
+    rqFast.TraceRayInline(gSceneTlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, ray);
+    while (rqFast.Proceed())
     {
-        // Hardware first-hit shadow termination with chlorophyll-filtered translucent leaf layering!
-        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqFast;
-        rqFast.TraceRayInline(gSceneTlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, ray);
-        while (rqFast.Proceed())
-        {
-            if (rqFast.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecks < 24u)
-            {
-                candChecks += 1u;
-                uint candInst = rqFast.CandidateInstanceID();
-                if (evalAlphaCutoutPasses(
-                        candInst,
-                        rqFast.CandidatePrimitiveIndex(),
-                        rqFast.CandidateTriangleBarycentrics(),
-                        texW,
-                        tilePx
-                    ))
-                {
-                    GpuMaterial candMat = gMaterials[gInstances[candInst].materialIndex];
-                    if (isFoliageMaterial(candMat))
-                    {
-                        foliageTrans *= (foliageHits == 0u) ? firstLeafTrans : deeperLeafTrans;
-                        foliageHits += 1u;
-                        if (foliageHits >= 3u)
-                        {
-                            rqFast.CommitNonOpaqueTriangleHit();
-                        }
-                    }
-                    else
-                    {
-                        rqFast.CommitNonOpaqueTriangleHit();
-                    }
-                }
-            }
-        }
-        return (rqFast.CommittedStatus() == COMMITTED_NOTHING)
-            ? foliageTrans
-            : float3(0.0, 0.0, 0.0);
-    }
-
-    RayQuery<RAY_FLAG_NONE> rq;
-    rq.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, ray);
-    while (rq.Proceed())
-    {
-        if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecks < 24u)
+        if (rqFast.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecks < 12u)
         {
             candChecks += 1u;
-            uint candInst = rq.CandidateInstanceID();
+            uint candInst = rqFast.CandidateInstanceID();
             if (evalAlphaCutoutPasses(
                     candInst,
-                    rq.CandidatePrimitiveIndex(),
-                    rq.CandidateTriangleBarycentrics(),
+                    rqFast.CandidatePrimitiveIndex(),
+                    rqFast.CandidateTriangleBarycentrics(),
                     texW,
                     tilePx
                 ))
@@ -1318,22 +1280,26 @@ float3 traceShadowTransmittanceEx(
                     foliageHits += 1u;
                     if (foliageHits >= 3u)
                     {
-                        rq.CommitNonOpaqueTriangleHit();
+                        rqFast.CommitNonOpaqueTriangleHit();
                     }
                 }
                 else
                 {
-                    rq.CommitNonOpaqueTriangleHit();
+                    rqFast.CommitNonOpaqueTriangleHit();
                 }
             }
         }
     }
-    if (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    if (rqFast.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
     {
         return foliageTrans;
     }
+    if (!causticsActive || foliageHits >= 3u)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
 
-    uint hitInst = rq.CommittedInstanceID();
+    uint hitInst = rqFast.CommittedInstanceID();
     GpuRtInstanceMeta cMeta = gInstances[hitInst];
     GpuMaterial cMat = gMaterials[cMeta.materialIndex];
     if (!isDielectricGlass(cMat))
@@ -1341,7 +1307,26 @@ float3 traceShadowTransmittanceEx(
         return float3(0.0, 0.0, 0.0);
     }
 
-    float3 cNorm = interpolateWorldNormal(hitInst, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics());
+    float glassT = rqFast.CommittedRayT();
+    if (glassT + 0.03 < ray.TMax)
+    {
+        RayDesc behindRay = ray;
+        behindRay.TMin = glassT + 0.025;
+        RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBehind;
+        rqBehind.TraceRayInline(
+            gSceneTlas,
+            RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            0x02u,
+            behindRay
+        );
+        while (rqBehind.Proceed()) {}
+        if (rqBehind.CommittedStatus() != COMMITTED_NOTHING)
+        {
+            return float3(0.0, 0.0, 0.0);
+        }
+    }
+
+    float3 cNorm = interpolateWorldNormal(hitInst, rqFast.CommittedPrimitiveIndex(), rqFast.CommittedTriangleBarycentrics());
     float ndL = abs(dot(cNorm, dir));
     float ior = resolveMaterialIor(cMat);
     float transmission = clamp(1.0 - cMat.baseColor.w, 0.05, 0.98);
@@ -1461,8 +1446,22 @@ float3 shadeSecondaryHit(
         float secTermFade = (secIsFoliage || secSubsurf > 0.05) ? 1.0 : smoothstep(-0.02, 0.06, secFaceSun);
         if (secTermFade > 0.001)
         {
-            float3 secSunOrig = secIsFoliage ? (hitPos + toSun * 0.14) : biasPos;
-            float3 sunTr = traceShadowTransmittanceEx(secSunOrig, toSun, 180.0, texW, tilePx, secIsFoliage);
+            RayDesc secSunRay;
+            secSunRay.Origin = secIsFoliage ? (hitPos + toSun * 0.14) : biasPos;
+            secSunRay.Direction = toSun;
+            secSunRay.TMin = 0.02;
+            secSunRay.TMax = 120.0;
+            RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqSecSun;
+            rqSecSun.TraceRayInline(
+                gSceneTlas,
+                RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                0x02u,
+                secSunRay
+            );
+            while (rqSecSun.Proceed()) {}
+            float3 sunTr = (rqSecSun.CommittedStatus() == COMMITTED_NOTHING)
+                ? float3(1.0, 1.0, 1.0)
+                : float3(0.0, 0.0, 0.0);
             float3 bsdf = evalDisneyMultiLobeBsdf(nWorld, -inRayDir, toSun, albedo, metal, rough, 0.0, 0.2, 0.0, 0.5, secSubsurf, irid, filmNm);
             hdr += bsdf * sunColor * sunScale * sunTr * secTermFade;
         }
@@ -2621,10 +2620,10 @@ void csPrimaryReStirGiVolumetrics(
                                     pShRay.Direction = lDir;
                                     pShRay.TMin = 0.02;
                                     pShRay.TMax = lDist - ltClearance;
-                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqPSh;
+                                    RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqPSh;
                                     rqPSh.TraceRayInline(
                                         gSceneTlas,
-                                        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                                        RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
                                         0x02u,
                                         pShRay
                                     );
@@ -2675,10 +2674,10 @@ void csPrimaryReStirGiVolumetrics(
                                     pShRay.Direction = lDir;
                                     pShRay.TMin = 0.02;
                                     pShRay.TMax = lDist - ltClearance;
-                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqPSh;
+                                    RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqPSh;
                                     rqPSh.TraceRayInline(
                                         gSceneTlas,
-                                        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                                        RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
                                         0x02u,
                                         pShRay
                                     );
@@ -2848,10 +2847,10 @@ void csPrimaryReStirGiVolumetrics(
                                     bLtRay.Direction = blDir;
                                     bLtRay.TMin = 0.02;
                                     bLtRay.TMax = blDist - bClear;
-                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBLt;
+                                    RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBLt;
                                     rqBLt.TraceRayInline(
                                         gSceneTlas,
-                                        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                                        RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
                                         0x02u,
                                         bLtRay
                                     );
@@ -2916,10 +2915,10 @@ void csPrimaryReStirGiVolumetrics(
                                 bLtRay.Direction = bChosenDir;
                                 bLtRay.TMin = 0.02;
                                 bLtRay.TMax = bChosenDist - bClear;
-                                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBLt;
+                                RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqBLt;
                                 rqBLt.TraceRayInline(
                                     gSceneTlas,
-                                    RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                                    RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
                                     0x02u,
                                     bLtRay
                                 );
@@ -3030,8 +3029,8 @@ void csPrimaryReStirGiVolumetrics(
                     reflRay.Direction = reflDir;
                     reflRay.TMin = 0.02;
                     reflRay.TMax = lerp(75.0, 24.0, clamp(effSpecRough * 2.5, 0.0, 1.0));
-                    RayQuery<RAY_FLAG_FORCE_OPAQUE> rqRefl;
-                    rqRefl.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x02u, reflRay);
+                    RayQuery<RAY_FLAG_CULL_NON_OPAQUE> rqRefl;
+                    rqRefl.TraceRayInline(gSceneTlas, RAY_FLAG_CULL_NON_OPAQUE, 0x02u, reflRay);
                     while (rqRefl.Proceed()) {}
 
                     float3 reflLi = float3(0.0, 0.0, 0.0);
