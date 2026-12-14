@@ -263,24 +263,45 @@ mod imp {
                 cb_size: 0,
             };
 
-            let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            let event_flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             // 50 ms shared-mode buffer duration in 100-ns reference-time units (`500_000`) so VSync
             // waits or OS thread scheduling jitter never starve the hardware render client.
+            let mut use_event_callback = true;
             // SAFETY: Slot 3 of `IAudioClient` is `Initialize`.
-            let init_hr = unsafe {
+            let mut init_hr = unsafe {
                 let init_fn: InitializeFn = vtbl_fn(audio_client, 3);
                 init_fn(
                     audio_client,
                     AUDCLNT_SHAREMODE_SHARED,
-                    flags,
+                    event_flags,
                     500_000,
                     0,
                     addr_of!(wfx),
                     null(),
                 )
             };
+            if init_hr < 0 {
+                // Many USB/Bluetooth/HDMI Windows drivers reject `EVENTCALLBACK | AUTOCONVERTPCM`
+                // together with `E_INVALIDARG`; fall back cleanly to timer-driven `AUTOCONVERTPCM`!
+                use_event_callback = false;
+                let poll_flags =
+                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                // SAFETY: Retries `IAudioClient::Initialize` in shared polling mode on valid `audio_client`.
+                init_hr = unsafe {
+                    let init_fn: InitializeFn = vtbl_fn(audio_client, 3);
+                    init_fn(
+                        audio_client,
+                        AUDCLNT_SHAREMODE_SHARED,
+                        poll_flags,
+                        500_000,
+                        0,
+                        addr_of!(wfx),
+                        null(),
+                    )
+                };
+            }
             if init_hr < 0 {
                 // SAFETY: Releases `audio_client`.
                 unsafe {
@@ -289,21 +310,26 @@ mod imp {
                 return None;
             }
 
-            // SAFETY: Creates auto-reset Win32 event for WASAPI period wakeups.
-            let sample_ready_event = unsafe { CreateEventW(null(), 0, 0, null()) };
-            // SAFETY: Slot 13 of `IAudioClient` is `SetEventHandle`.
-            let ev_hr = unsafe {
-                let set_ev: SetEventHandleFn = vtbl_fn(audio_client, 13);
-                set_ev(audio_client, sample_ready_event)
-            };
-            if ev_hr < 0 {
-                // SAFETY: Cleans up event and client on error.
-                unsafe {
-                    let _ = CloseHandle(sample_ready_event);
-                    com_release(audio_client);
+            let sample_ready_event = if use_event_callback {
+                // SAFETY: Creates auto-reset Win32 event for WASAPI period wakeups.
+                let ev = unsafe { CreateEventW(null(), 0, 0, null()) };
+                // SAFETY: Slot 13 of `IAudioClient` is `SetEventHandle`.
+                let ev_hr = unsafe {
+                    let set_ev: SetEventHandleFn = vtbl_fn(audio_client, 13);
+                    set_ev(audio_client, ev)
+                };
+                if ev_hr < 0 {
+                    // SAFETY: Cleans up event and client on error.
+                    unsafe {
+                        let _ = CloseHandle(ev);
+                        com_release(audio_client);
+                    }
+                    return None;
                 }
-                return None;
-            }
+                ev
+            } else {
+                0
+            };
 
             let mut buffer_frames = 0u32;
             // SAFETY: Slot 4 of `IAudioClient` is `GetBufferSize`.
@@ -325,7 +351,9 @@ mod imp {
             if svc_hr < 0 || render_client.is_null() {
                 // SAFETY: Cleans up event and `audio_client`.
                 unsafe {
-                    let _ = CloseHandle(sample_ready_event);
+                    if sample_ready_event != 0 {
+                        let _ = CloseHandle(sample_ready_event);
+                    }
                     com_release(audio_client);
                 }
                 return None;
@@ -340,7 +368,9 @@ mod imp {
                 // SAFETY: Cleans up COM interfaces and event handle.
                 unsafe {
                     com_release(render_client);
-                    let _ = CloseHandle(sample_ready_event);
+                    if sample_ready_event != 0 {
+                        let _ = CloseHandle(sample_ready_event);
+                    }
                     com_release(audio_client);
                 }
                 return None;
@@ -528,9 +558,15 @@ mod imp {
 
         while !stop.flag.load(Ordering::Acquire) {
             if let Some(sess) = session.as_mut() {
-                let handles = [stop.handle, sess.sample_ready_event];
-                // SAFETY: Waits on `[stop_event, sample_ready_event]` with 20ms timeout.
-                let wr = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 20) };
+                let wr = if sess.sample_ready_event != 0 {
+                    let handles = [stop.handle, sess.sample_ready_event];
+                    // SAFETY: Waits on `[stop_event, sample_ready_event]` with 20ms timeout.
+                    unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 20) }
+                } else {
+                    let handles = [stop.handle];
+                    // SAFETY: Polls WASAPI padding every 5ms when driver runs in timer-driven `AUTOCONVERTPCM` mode.
+                    unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, 5) }
+                };
                 if wr == WAIT_OBJECT_0 {
                     break;
                 }
