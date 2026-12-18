@@ -89,7 +89,8 @@ pub enum LoopStreamCmd {
 /// `AcousticPortal` control across both API styles (`AUD-002`..`AUD-010`).
 #[derive(Clone, Debug)]
 pub struct AudioHostQueue {
-    pending_clips: Vec<Vec<f32>>,
+    pending_clips: Vec<(bool, Vec<f32>)>,
+    pending_replacements: Vec<(AudioClipId, bool, Vec<f32>)>,
     next_clip_id: u16,
     pending_one_shots: Vec<OneShotAudioCmd>,
     pending_loop_cmds: Vec<LoopStreamCmd>,
@@ -111,6 +112,7 @@ impl AudioHostQueue {
     pub const fn new() -> Self {
         Self {
             pending_clips: Vec::new(),
+            pending_replacements: Vec::new(),
             next_clip_id: BUILTIN_AUDIO_CLIP_COUNT,
             pending_one_shots: Vec::new(),
             pending_loop_cmds: Vec::new(),
@@ -126,8 +128,27 @@ impl AudioHostQueue {
     pub fn register_pcm_48k(&mut self, mono_pcm: Vec<f32>) -> AudioClipId {
         let id = AudioClipId(self.next_clip_id);
         self.next_clip_id = self.next_clip_id.saturating_add(1);
-        self.pending_clips.push(mono_pcm);
+        self.pending_clips.push((false, mono_pcm));
         id
+    }
+
+    /// Registers an interleaved stereo (L, R) 48 kHz PCM clip for 2D `Music` / `Ambient` loops
+    /// without collapsing to mono.
+    pub fn register_stereo_pcm_48k(&mut self, stereo_lr_pcm: Vec<f32>) -> AudioClipId {
+        let id = AudioClipId(self.next_clip_id);
+        self.next_clip_id = self.next_clip_id.saturating_add(1);
+        self.pending_clips.push((true, stereo_lr_pcm));
+        id
+    }
+
+    /// Replaces the mono 48 kHz PCM buffer of an existing [`AudioClipId`] slot in place.
+    pub fn replace_pcm_48k(&mut self, id: AudioClipId, mono_pcm: Vec<f32>) {
+        self.pending_replacements.push((id, false, mono_pcm));
+    }
+
+    /// Replaces the interleaved stereo 48 kHz PCM buffer of an existing [`AudioClipId`] slot in place.
+    pub fn replace_stereo_pcm_48k(&mut self, id: AudioClipId, stereo_lr_pcm: Vec<f32>) {
+        self.pending_replacements.push((id, true, stereo_lr_pcm));
     }
 
     /// Decodes any `8/16/24/32-bit PCM` or `IEEE float` `.wav` file, resamples to 48 kHz mono,
@@ -158,17 +179,53 @@ impl AudioHostQueue {
     }
 
     pub fn play_sfx_2d(&mut self, clip: AudioClipId, gain_db: f32) {
+        self.play_sfx_2d_on_bus(clip, AudioBus::Sfx, gain_db);
+    }
+
+    pub fn play_sfx_2d_on_bus(&mut self, clip: AudioClipId, bus: AudioBus, gain_db: f32) {
         self.pending_one_shots.push(OneShotAudioCmd {
             clip,
-            bus: AudioBus::Sfx,
+            bus,
             gain_db,
             pitch: 1.0,
             spatial_3d: None,
         });
     }
 
+    pub fn play_voice_2d(&mut self, clip: AudioClipId, gain_db: f32) {
+        self.play_sfx_2d_on_bus(clip, AudioBus::Voice, gain_db);
+    }
+
     pub fn play_sfx_3d(&mut self, clip: AudioClipId, position: Vec3, velocity: Vec3, gain_db: f32) {
         self.play_sfx_3d_pitched(clip, position, velocity, gain_db, 1.0);
+    }
+
+    pub fn play_sfx_3d_on_bus(
+        &mut self,
+        clip: AudioClipId,
+        bus: AudioBus,
+        position: Vec3,
+        velocity: Vec3,
+        gain_db: f32,
+        pitch: f32,
+    ) {
+        self.pending_one_shots.push(OneShotAudioCmd {
+            clip,
+            bus,
+            gain_db,
+            pitch,
+            spatial_3d: Some((position, velocity)),
+        });
+    }
+
+    pub fn play_voice_3d(
+        &mut self,
+        clip: AudioClipId,
+        position: Vec3,
+        velocity: Vec3,
+        gain_db: f32,
+    ) {
+        self.play_sfx_3d_on_bus(clip, AudioBus::Voice, position, velocity, gain_db, 1.0);
     }
 
     pub fn play_sfx_3d_pitched(
@@ -244,11 +301,23 @@ impl AudioHostQueue {
 
     /// Drains all queued clips, bus gains, reverb zones, portals, loops, and one-shot commands into `live_audio`.
     pub fn flush_into(&mut self, live_audio: &mut LiveAudioBridge) {
-        for pcm in self.pending_clips.drain(..) {
-            let _ = live_audio.register_mono_clip(pcm);
+        for (is_stereo, pcm) in self.pending_clips.drain(..) {
+            if is_stereo {
+                let _ = live_audio.register_stereo_clip(pcm);
+            } else {
+                let _ = live_audio.register_mono_clip(pcm);
+            }
+        }
+        for (id, is_stereo, pcm) in self.pending_replacements.drain(..) {
+            if is_stereo {
+                let _ = live_audio.replace_stereo_clip(id, pcm);
+            } else {
+                let _ = live_audio.replace_mono_clip(id, pcm);
+            }
         }
         for (bus, db) in self.pending_bus_gains.drain(..) {
             live_audio.graph.set_bus_gain_db(bus, db);
+            live_audio.bus_gain_linear[bus_index(bus)] = db_to_linear(db);
         }
         if self.pending_clear_reverb_zones {
             live_audio.reverb_zones.clear();
@@ -280,6 +349,35 @@ struct FadingLoopVoice {
     target_db: f32,
     rate_db_per_sec: f32,
     stop_at_target: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FadingStereoLoopVoice {
+    clip: AudioClipId,
+    bus: AudioBus,
+    frame_cursor: usize,
+    current_db: f32,
+    target_db: f32,
+    rate_db_per_sec: f32,
+    stop_at_target: bool,
+}
+
+const fn bus_index(bus: AudioBus) -> usize {
+    match bus {
+        AudioBus::Master => 0,
+        AudioBus::Music => 1,
+        AudioBus::Sfx => 2,
+        AudioBus::Voice => 3,
+        AudioBus::Ambient => 4,
+    }
+}
+
+fn db_to_linear(db: f32) -> f32 {
+    if db <= -80.0 {
+        0.0
+    } else {
+        10.0_f32.powf(db * 0.05)
+    }
 }
 
 fn bus_from_id(bus_id: u16) -> AudioBus {
@@ -320,9 +418,12 @@ pub struct LiveAudioBridge {
     prev_listener_pos: Option<Vec3>,
     last_physics_event_frame: Option<u64>,
     sfx_bank: Vec<Vec<f32>>,
+    stereo_clips: BTreeMap<AudioClipId, Vec<f32>>,
+    bus_gain_linear: [f32; 5],
     one_shot_queue: Vec<OneShotAudioCmd>,
     loop_cmd_queue: Vec<LoopStreamCmd>,
     active_loops: Vec<FadingLoopVoice>,
+    active_stereo_loops: Vec<FadingStereoLoopVoice>,
     emitter_slots: BTreeMap<Entity, usize>,
     emitter_acoustics_cache: BTreeMap<Entity, (Vec3, f32, f32, f32, f32, f32)>,
     portal_probe_cursor: usize,
@@ -390,9 +491,12 @@ impl LiveAudioBridge {
             prev_listener_pos: None,
             last_physics_event_frame: None,
             sfx_bank,
+            stereo_clips: BTreeMap::new(),
+            bus_gain_linear: [1.0; 5],
             one_shot_queue: Vec::new(),
             loop_cmd_queue: Vec::new(),
             active_loops: Vec::new(),
+            active_stereo_loops: Vec::new(),
             emitter_slots: BTreeMap::new(),
             emitter_acoustics_cache: BTreeMap::new(),
             portal_probe_cursor: 0,
@@ -427,6 +531,13 @@ impl LiveAudioBridge {
         AudioClipId(id)
     }
 
+    /// Registers an interleaved stereo (L, R) 48 kHz PCM clip for 2D `Music` / `Ambient` loops.
+    pub fn register_stereo_clip(&mut self, stereo_lr_pcm: Vec<f32>) -> AudioClipId {
+        let id = self.register_mono_clip(Vec::new());
+        self.stereo_clips.insert(id, stereo_lr_pcm);
+        id
+    }
+
     /// Replaces the PCM buffer of an existing [`AudioClipId`] slot in place (for streaming/swapping
     /// music tracks or FMV audio without growing the clip bank).
     pub fn replace_mono_clip(&mut self, id: AudioClipId, mono_pcm: Vec<f32>) -> bool {
@@ -434,6 +545,22 @@ impl LiveAudioBridge {
             return false;
         };
         *slot = mono_pcm;
+        let _ = self.stereo_clips.remove(&id);
+        true
+    }
+
+    /// Replaces the interleaved stereo (L, R) PCM buffer of an existing [`AudioClipId`] slot.
+    pub fn replace_stereo_clip(&mut self, id: AudioClipId, stereo_lr_pcm: Vec<f32>) -> bool {
+        let Some(slot) = self.sfx_bank.get_mut(usize::from(id.0)) else {
+            return false;
+        };
+        slot.clear();
+        self.stereo_clips.insert(id, stereo_lr_pcm);
+        for sv in &mut self.active_stereo_loops {
+            if sv.clip == id {
+                sv.frame_cursor = 0;
+            }
+        }
         true
     }
 
@@ -452,6 +579,7 @@ impl LiveAudioBridge {
         self.samples_pushed_total
     }
 
+    #[allow(clippy::too_many_lines)]
     fn process_loop_fades(&mut self, dt_sec: f32) {
         let cmds = std::mem::take(&mut self.loop_cmd_queue);
         for cmd in cmds {
@@ -477,33 +605,58 @@ impl LiveAudioBridge {
                             }
                         }
                     }
+                    for sv in &mut self.active_stereo_loops {
+                        if sv.bus == bus && !sv.stop_at_target {
+                            if fade <= 1e-3 {
+                                sv.current_db = -60.0;
+                                sv.target_db = -60.0;
+                                sv.stop_at_target = true;
+                            } else {
+                                sv.target_db = -60.0;
+                                sv.rate_db_per_sec = ((sv.current_db + 60.0).abs() / fade).max(6.0);
+                                sv.stop_at_target = true;
+                            }
+                        }
+                    }
 
                     let start_db = if fade <= 1e-3 { target_gain_db } else { -48.0 };
-                    let reverb_send = if bus == AudioBus::Ambient { 0.28 } else { 0.05 };
-                    if let Some(slot) = self.graph.spawn_voice(SpatialVoiceDesc {
-                        clip_id: clip.0,
-                        bus,
-                        gain_db: start_db,
-                        base_pitch: 1.0,
-                        spatialized: false,
-                        looping: true,
-                        reverb_send,
-                        priority: 30,
-                        ..SpatialVoiceDesc::default()
-                    }) {
-                        let rate = if fade <= 1e-3 {
-                            1_000.0
-                        } else {
-                            ((target_gain_db - start_db).abs() / fade).max(6.0)
-                        };
-                        self.active_loops.push(FadingLoopVoice {
-                            slot,
+                    let rate = if fade <= 1e-3 {
+                        1_000.0
+                    } else {
+                        ((target_gain_db - start_db).abs() / fade).max(6.0)
+                    };
+                    if self.stereo_clips.contains_key(&clip) {
+                        self.active_stereo_loops.push(FadingStereoLoopVoice {
+                            clip,
                             bus,
+                            frame_cursor: 0,
                             current_db: start_db,
                             target_db: target_gain_db,
                             rate_db_per_sec: rate,
                             stop_at_target: false,
                         });
+                    } else {
+                        let reverb_send = if bus == AudioBus::Ambient { 0.28 } else { 0.05 };
+                        if let Some(slot) = self.graph.spawn_voice(SpatialVoiceDesc {
+                            clip_id: clip.0,
+                            bus,
+                            gain_db: start_db,
+                            base_pitch: 1.0,
+                            spatialized: false,
+                            looping: true,
+                            reverb_send,
+                            priority: 30,
+                            ..SpatialVoiceDesc::default()
+                        }) {
+                            self.active_loops.push(FadingLoopVoice {
+                                slot,
+                                bus,
+                                current_db: start_db,
+                                target_db: target_gain_db,
+                                rate_db_per_sec: rate,
+                                stop_at_target: false,
+                            });
+                        }
                     }
                 }
                 LoopStreamCmd::Stop { bus, fade_out_sec } => {
@@ -519,6 +672,19 @@ impl LiveAudioBridge {
                                 lv.target_db = -60.0;
                                 lv.rate_db_per_sec = ((lv.current_db + 60.0).abs() / fade).max(6.0);
                                 lv.stop_at_target = true;
+                            }
+                        }
+                    }
+                    for sv in &mut self.active_stereo_loops {
+                        if sv.bus == bus {
+                            if fade <= 1e-3 {
+                                sv.current_db = -60.0;
+                                sv.target_db = -60.0;
+                                sv.stop_at_target = true;
+                            } else {
+                                sv.target_db = -60.0;
+                                sv.rate_db_per_sec = ((sv.current_db + 60.0).abs() / fade).max(6.0);
+                                sv.stop_at_target = true;
                             }
                         }
                     }
@@ -552,6 +718,57 @@ impl LiveAudioBridge {
             } else {
                 idx += 1;
             }
+        }
+        let mut sidx = 0usize;
+        while sidx < self.active_stereo_loops.len() {
+            let sv = &mut self.active_stereo_loops[sidx];
+            let diff = sv.target_db - sv.current_db;
+            let max_step = sv.rate_db_per_sec * step_dt;
+            let remove = if diff.abs() <= max_step {
+                sv.current_db = sv.target_db;
+                sv.stop_at_target
+            } else {
+                sv.current_db += diff.signum() * max_step;
+                false
+            };
+            if remove {
+                self.active_stereo_loops.swap_remove(sidx);
+            } else {
+                sidx += 1;
+            }
+        }
+    }
+
+    fn mix_stereo_loops_into(&mut self, frames: usize) {
+        if self.active_stereo_loops.is_empty() {
+            return;
+        }
+        let master = self.bus_gain_linear[0];
+        let out = &mut self.stereo_scratch[..frames * 2];
+        for sv in &mut self.active_stereo_loops {
+            let Some(pcm) = self.stereo_clips.get(&sv.clip) else {
+                continue;
+            };
+            let total_frames = pcm.len() / 2;
+            if total_frames == 0 {
+                continue;
+            }
+            let gain =
+                db_to_linear(sv.current_db) * self.bus_gain_linear[bus_index(sv.bus)] * master;
+            if gain <= 1e-6 {
+                sv.frame_cursor = (sv.frame_cursor + frames) % total_frames;
+                continue;
+            }
+            let mut cur = sv.frame_cursor % total_frames;
+            for f in 0..frames {
+                out[f * 2] = (out[f * 2] + pcm[cur * 2] * gain).clamp(-1.0, 1.0);
+                out[f * 2 + 1] = (out[f * 2 + 1] + pcm[cur * 2 + 1] * gain).clamp(-1.0, 1.0);
+                cur += 1;
+                if cur == total_frames {
+                    cur = 0;
+                }
+            }
+            sv.frame_cursor = cur;
         }
     }
 
@@ -1031,6 +1248,7 @@ impl LiveAudioBridge {
             self.process_loop_fades(block_dt);
             self.graph
                 .render_stereo_block(&self.sfx_bank, &mut self.stereo_scratch[..SAMPLE_LEN]);
+            self.mix_stereo_loops_into(BLOCK_FRAMES);
             let pushed = ring.push_samples(&self.stereo_scratch[..SAMPLE_LEN]);
             self.samples_pushed_total += pushed as u64;
             total_pushed += pushed;
@@ -1088,6 +1306,7 @@ impl LiveAudioBridge {
         let sample_len = frames * 2;
         self.graph
             .render_stereo_block(&self.sfx_bank, &mut self.stereo_scratch[..sample_len]);
+        self.mix_stereo_loops_into(frames);
         if post_underrun_reseed {
             let ramp_frames = frames.min(128);
             for f in 0..ramp_frames {
@@ -1198,5 +1417,29 @@ mod tests {
             );
         }
         assert_eq!(bridge.active_loop_stream_count(), 1);
+
+        // Verify stereo 2D loop registration and in-place mono replacement via AudioHostQueue.
+        let mut fresh_bridge = LiveAudioBridge::default();
+        let mut queue = AudioHostQueue::new();
+        let mono_id = queue.register_pcm_48k(vec![0.2; 1024]);
+        let stereo_id =
+            queue.register_stereo_pcm_48k(vec![0.25, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, -0.25]);
+        queue.replace_pcm_48k(mono_id, vec![0.1; 1024]);
+        queue.play_voice_2d(mono_id, -6.0);
+        queue.play_music_loop(stereo_id, -3.0, 0.0);
+        queue.flush_into(&mut fresh_bridge);
+        let mut drain_buf = [0.0_f32; 8192];
+        let _ = ring.pop_samples_or_silence(&mut drain_buf);
+        let _ = fresh_bridge.step_and_push_to_ring(
+            &mut world,
+            Vec3::new(0.0, 1.5, 5.0),
+            Vec3::ZERO,
+            1.0 / 60.0,
+            &ring,
+        );
+        assert!(fresh_bridge
+            .active_stereo_loops
+            .iter()
+            .any(|v| v.clip == stereo_id));
     }
 }

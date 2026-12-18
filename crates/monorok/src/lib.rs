@@ -1349,6 +1349,31 @@ impl EngineContext {
         self.audio.register_pcm_48k(mono_pcm)
     }
 
+    /// Registers an interleaved stereo (L, R) 48 kHz PCM clip for 2D `Music` / `Ambient` loops.
+    #[cfg(feature = "audio")]
+    pub fn register_audio_stereo_pcm_48k(
+        &mut self,
+        stereo_lr_pcm: Vec<f32>,
+    ) -> audio_bridge::AudioClipId {
+        self.audio.register_stereo_pcm_48k(stereo_lr_pcm)
+    }
+
+    /// Replaces the mono 48 kHz PCM buffer of an existing [`AudioClipId`] slot in place.
+    #[cfg(feature = "audio")]
+    pub fn replace_audio_pcm_48k(&mut self, id: audio_bridge::AudioClipId, mono_pcm: Vec<f32>) {
+        self.audio.replace_pcm_48k(id, mono_pcm);
+    }
+
+    /// Replaces the interleaved stereo 48 kHz PCM buffer of an existing [`AudioClipId`] slot.
+    #[cfg(feature = "audio")]
+    pub fn replace_audio_stereo_pcm_48k(
+        &mut self,
+        id: audio_bridge::AudioClipId,
+        stereo_lr_pcm: Vec<f32>,
+    ) {
+        self.audio.replace_stereo_pcm_48k(id, stereo_lr_pcm);
+    }
+
     /// Decodes any `8/16/24/32-bit PCM` or `IEEE float` `.wav` file, resamples to 48 kHz mono,
     /// and registers it into the live audio bank (`AST-001`, `AUD-004`).
     ///
@@ -1378,6 +1403,35 @@ impl EngineContext {
     #[cfg(feature = "audio")]
     pub fn play_sfx_2d(&mut self, clip: audio_bridge::AudioClipId, gain_db: f32) {
         self.audio.play_sfx_2d(clip, gain_db);
+    }
+
+    /// Triggers a non-spatial 2D sound on an explicit [`monorok_audio::AudioBus`].
+    #[cfg(feature = "audio")]
+    pub fn play_sfx_2d_on_bus(
+        &mut self,
+        clip: audio_bridge::AudioClipId,
+        bus: monorok_audio::AudioBus,
+        gain_db: f32,
+    ) {
+        self.audio.play_sfx_2d_on_bus(clip, bus, gain_db);
+    }
+
+    /// Triggers a non-spatial 2D voice clip on `AudioBus::Voice`.
+    #[cfg(feature = "audio")]
+    pub fn play_voice_2d(&mut self, clip: audio_bridge::AudioClipId, gain_db: f32) {
+        self.audio.play_voice_2d(clip, gain_db);
+    }
+
+    /// Triggers a 3D spatialized voice clip on `AudioBus::Voice`.
+    #[cfg(feature = "audio")]
+    pub fn play_voice_3d(
+        &mut self,
+        clip: audio_bridge::AudioClipId,
+        position: Vec3,
+        velocity: Vec3,
+        gain_db: f32,
+    ) {
+        self.audio.play_voice_3d(clip, position, velocity, gain_db);
     }
 
     /// Triggers a 3D spatialized sound effect with Woodworth ITD binaural panning & Doppler shift.
