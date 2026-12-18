@@ -2308,6 +2308,22 @@ void csPrimaryReStirGiVolumetrics(
         // Live Weather + Coupled Physics Ripples & Snow Tracks!
         if ((weatherMode == 3u || weatherMode == 4u) && weatherInt > 0.01 && !isDielectricGlass(mat))
         {
+            // Overhead opaque roof/bridge occlusion so rain wetness and ripples stay outdoors.
+            RayDesc wetRoofRay;
+            wetRoofRay.Origin = hitPos + nGeom * 0.05;
+            wetRoofRay.Direction = float3(0.0, 1.0, 0.0);
+            wetRoofRay.TMin = 0.06;
+            wetRoofRay.TMax = 28.0;
+            RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqWetRoof;
+            rqWetRoof.TraceRayInline(
+                gSceneTlas,
+                RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                0x02u,
+                wetRoofRay
+            );
+            while (rqWetRoof.Proceed()) {}
+            if (rqWetRoof.CommittedStatus() == COMMITTED_NOTHING)
+            {
             float wetness = weatherInt * clamp(nGeom.y * 0.8 + 0.35, 0.0, 1.0);
             albedo *= lerp(1.0, isFoliage ? 0.78 : 0.58, wetness * (1.0 - metallic));
             clearcoat = max(clearcoat, wetness * (isFoliage ? 0.55 : 0.94));
@@ -2322,6 +2338,7 @@ void csPrimaryReStirGiVolumetrics(
                 float wave = sin(rDist * 34.0 - timeSec * 14.0 + phase) * exp(-rDist * 5.0) * weatherInt * 0.14;
                 float2 rGrad = (rDist > 1e-3) ? (pLocal / rDist) * wave : float2(0.0, 0.0);
                 nWorld = normalize(float3(nWorld.x + rGrad.x, nWorld.y, nWorld.z + rGrad.y));
+            }
             }
         }
         else if (weatherMode == 5u && weatherInt > 0.01 && !isDielectricGlass(mat))
@@ -3014,7 +3031,7 @@ void csPrimaryReStirGiVolumetrics(
             // so matte concrete/wood/plaster never wastes millions of rays or injects 1-SPP reflection speckle!
             float3 indirectSpec = float3(0.0, 0.0, 0.0);
             float effSpecRough = (clearcoat > 0.25) ? min(roughness, clearcoatRough) : roughness;
-            if ((flags & 4u) != 0u && (effSpecRough < 0.28 || metallic > 0.28 || clearcoat > 0.12))
+            if ((flags & 4u) != 0u && effSpecRough < 0.24)
             {
                 float2 specBlue = ignBlue2d(px + 37u, py + 53u, frameIdx);
                 float2 rJit = (effSpecRough > 0.055)
@@ -3215,9 +3232,27 @@ void csPrimaryReStirGiVolumetrics(
                         float3 vlRad = evaluateLightAttenuation(vlt, samplePos, vlDir, vlDist);
                         if (dot(vlRad, float3(1.0, 1.0, 1.0)) > 1e-4)
                         {
-                            float3 vlTr = ((flags & 8u) != 0u && vlt.outerRadiusShadowVol.z > 0.5 && vlDist > 0.05)
-                                ? traceShadowTransmittance(samplePos, vlDir, vlDist - 0.03, texW, tilePx)
-                                : float3(1.0, 1.0, 1.0);
+                            float3 vlTr = float3(1.0, 1.0, 1.0);
+                            if ((flags & 8u) != 0u && vlt.outerRadiusShadowVol.z > 0.5 && vlDist > 0.05)
+                            {
+                                RayDesc vlRay;
+                                vlRay.Origin = samplePos;
+                                vlRay.Direction = vlDir;
+                                vlRay.TMin = 0.04;
+                                vlRay.TMax = vlDist - 0.03;
+                                RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqVl;
+                                rqVl.TraceRayInline(
+                                    gSceneTlas,
+                                    RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                                    0x02u,
+                                    vlRay
+                                );
+                                while (rqVl.Proceed()) {}
+                                if (rqVl.CommittedStatus() != COMMITTED_NOTHING)
+                                {
+                                    vlTr = float3(0.0, 0.0, 0.0);
+                                }
+                            }
                             float spotPhase = 0.45 + hgPhaseFunction(dot(rayDir, vlDir), phaseG * 0.65) * 6.0;
                             inScatter += vlRad * vlTr * (spotPhase * vlt.outerRadiusShadowVol.w);
                         }

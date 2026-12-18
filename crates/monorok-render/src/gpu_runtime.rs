@@ -502,18 +502,147 @@ impl WindowedPersistentGpuCache {
         let _ = sc.load_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
         let hits_before = sc.cache_hits();
 
-        let compile_entry =
-            |sc: &mut monorok_shader::SlangCompiler, path: &std::path::Path, entry: &str| {
-                sc.compile_file(
-                    path,
-                    Some(&shaders_dir),
-                    entry,
-                    monorok_shader::ShaderStage::Compute,
-                    monorok_shader::ShaderTarget::Spirv1_5,
-                )
-                .ok()
-                .map(|c| c.bytecode)
-            };
+        let shader_path = shaders_dir.join("pbr_gi_post.slang");
+        let ui_path = shaders_dir.join("ui_msdf_composite.slang");
+        let mod_path = shaders_dir.join("modern_vis64_pbr_raster.slang");
+        let skin_path = shaders_dir.join("gpu_skinning.slang");
+        let fsr_path = shaders_dir.join("temporal_upscale_fsr.slang");
+        let vfx_path = shaders_dir.join("vfx_particles.slang");
+        let decal_path = shaders_dir.join("gpu_decals.slang");
+        let froxel_path = shaders_dir.join("froxel_fog.slang");
+        let vsm_path = shaders_dir.join("vsm_shadow.slang");
+        let xray_part_path = shaders_dir.join("xray_particles_gpu.slang");
+
+        let mut reqs: Vec<(&std::path::Path, &'static str)> = Vec::with_capacity(48);
+        macro_rules! push_req {
+            ($tag:expr, $file:expr, $entry:expr) => {{
+                let _ = $tag;
+                let idx = reqs.len();
+                reqs.push(($file.as_path(), $entry));
+                idx
+            }};
+        }
+
+        let rt_ids = if has_rt && shader_path.is_file() {
+            Some([
+                push_req!("pbr", &shader_path, "csEmitCausticPhotons"),
+                push_req!("pbr", &shader_path, "csBuildClusteredLightGrid"),
+                push_req!("pbr", &shader_path, "csPrimaryReStirGiVolumetrics"),
+                push_req!("pbr", &shader_path, "csBuildLuminanceHistogram"),
+                push_req!("pbr", &shader_path, "csResolveLuminanceHistogram"),
+                push_req!("pbr", &shader_path, "csSvgfAtrousWavelet"),
+                push_req!("pbr", &shader_path, "csSvgfTemporalAndCinematicPost"),
+            ])
+        } else {
+            None
+        };
+        let ui_ids = if ui_path.is_file() {
+            Some([
+                push_req!("ui", &ui_path, "csBinUiTiles"),
+                push_req!("ui", &ui_path, "csCompositeUiSpritesAndMsdf"),
+            ])
+        } else {
+            None
+        };
+        let mod_ids = if mod_path.is_file() {
+            Some([
+                push_req!("mod", &mod_path, "csClassifyMeshletsPhase1"),
+                push_req!("mod", &mod_path, "csBinCompactedPhase1"),
+                push_req!("mod", &mod_path, "csClearPhase2TileBins"),
+                push_req!("mod", &mod_path, "csRetestAndBinPhase2"),
+                push_req!("mod", &mod_path, "csRasterVis64MergePhase2"),
+                push_req!("mod", &mod_path, "csClearModernVisBuffers"),
+                push_req!("mod", &mod_path, "csRasterDepthPrepass"),
+                push_req!("mod", &mod_path, "csRasterVis64Write"),
+                push_req!("mod", &mod_path, "csBuildModernHiZMip"),
+                push_req!("mod", &mod_path, "csShadeModernVis64PbrAndPost"),
+            ])
+        } else {
+            None
+        };
+        let skin_ids = if skin_path.is_file() {
+            Some([
+                push_req!("skin", &skin_path, "csSkinVertices"),
+                push_req!("skin", &skin_path, "csSkinVerticesBatch"),
+                push_req!("skin", &skin_path, "csSkinModernVerticesBatch"),
+                push_req!("skin", &skin_path, "csDownsampleHiZMip"),
+            ])
+        } else {
+            None
+        };
+        let fsr_id = if fsr_path.is_file() {
+            Some(push_req!("fsr", &fsr_path, "csFsrEasuRcasUpscale"))
+        } else {
+            None
+        };
+        let vfx_ids = if vfx_path.is_file() {
+            Some([
+                push_req!("vfx", &vfx_path, "csClearGpuVfxBins"),
+                push_req!("vfx", &vfx_path, "csStepAndCollideGpuVfxPool"),
+                push_req!("vfx", &vfx_path, "csCompositeGpuVfxTiled"),
+            ])
+        } else {
+            None
+        };
+        let decal_id = if decal_path.is_file() {
+            Some(push_req!("decal", &decal_path, "csProjectDbufferDecals"))
+        } else {
+            None
+        };
+        let froxel_ids = if froxel_path.is_file() {
+            Some([
+                push_req!("froxel", &froxel_path, "csInjectAndTemporalFroxelFog"),
+                push_req!("froxel", &froxel_path, "csMarchFroxelRayTransmittance"),
+                push_req!("froxel", &froxel_path, "csCompositeFroxelAerialPerspective"),
+            ])
+        } else {
+            None
+        };
+        let vsm_ids = if vsm_path.is_file() {
+            Some([
+                push_req!("vsm", &vsm_path, "csResetVsmPageTable"),
+                push_req!("vsm", &vsm_path, "csMarkNeededVsmPages"),
+                push_req!("vsm", &vsm_path, "csClearAllocatedVsmPages"),
+                push_req!("vsm", &vsm_path, "csRasterVsmShadowTris"),
+                push_req!("vsm", &vsm_path, "csEvaluateVsmDirectionalMask"),
+            ])
+        } else {
+            None
+        };
+        let xray_ids = if has_rt && xray_part_path.is_file() {
+            Some([
+                push_req!("xray", &xray_part_path, "csParticleWrite"),
+                push_req!("xray", &xray_part_path, "csParticlePlayer"),
+                push_req!("xray", &xray_part_path, "csParticleEffectMain"),
+                push_req!("xray", &xray_part_path, "csParticleEffectChild"),
+                push_req!("xray", &xray_part_path, "csParticleFinish"),
+                push_req!("xray", &xray_part_path, "csParticleExpandQuads"),
+                push_req!("xray", &xray_part_path, "csParticleClearTailQuads"),
+            ])
+        } else {
+            None
+        };
+
+        let shader_reqs: Vec<monorok_shader::ShaderCompileRequest<'_>> = reqs
+            .iter()
+            .map(
+                |&(shader_file, entry_point)| monorok_shader::ShaderCompileRequest {
+                    shader_file,
+                    include_dir: Some(&shaders_dir),
+                    entry_point,
+                    stage: monorok_shader::ShaderStage::Compute,
+                    target: monorok_shader::ShaderTarget::Spirv1_5,
+                },
+            )
+            .collect();
+        let expected_hits = shader_reqs.len() as u64;
+        let mut compiled: Vec<Option<Vec<u8>>> = sc
+            .compile_files_parallel(&shader_reqs)
+            .into_iter()
+            .map(|r| r.ok().map(|c| c.bytecode))
+            .collect();
+        let mut take =
+            |id: usize| -> Option<Vec<u8>> { compiled.get_mut(id).and_then(Option::take) };
 
         let (
             photon_spirv,
@@ -523,36 +652,24 @@ impl WindowedPersistentGpuCache {
             hist_resolve_spirv,
             atrous_spirv,
             post_spirv,
-        ) = if has_rt {
-            let shader_path = shaders_dir.join("pbr_gi_post.slang");
-            if shader_path.is_file() {
-                (
-                    compile_entry(&mut sc, &shader_path, "csEmitCausticPhotons"),
-                    compile_entry(&mut sc, &shader_path, "csBuildClusteredLightGrid"),
-                    compile_entry(&mut sc, &shader_path, "csPrimaryReStirGiVolumetrics"),
-                    compile_entry(&mut sc, &shader_path, "csBuildLuminanceHistogram"),
-                    compile_entry(&mut sc, &shader_path, "csResolveLuminanceHistogram"),
-                    compile_entry(&mut sc, &shader_path, "csSvgfAtrousWavelet"),
-                    compile_entry(&mut sc, &shader_path, "csSvgfTemporalAndCinematicPost"),
-                )
-            } else {
-                (None, None, None, None, None, None, None)
-            }
+        ) = if let Some(ids) = rt_ids {
+            (
+                take(ids[0]),
+                take(ids[1]),
+                take(ids[2]),
+                take(ids[3]),
+                take(ids[4]),
+                take(ids[5]),
+                take(ids[6]),
+            )
         } else {
             (None, None, None, None, None, None, None)
         };
-
-        let ui_path = shaders_dir.join("ui_msdf_composite.slang");
-        let (ui_bin_spirv, ui_spirv) = if ui_path.is_file() {
-            (
-                compile_entry(&mut sc, &ui_path, "csBinUiTiles"),
-                compile_entry(&mut sc, &ui_path, "csCompositeUiSpritesAndMsdf"),
-            )
+        let (ui_bin_spirv, ui_spirv) = if let Some(ids) = ui_ids {
+            (take(ids[0]), take(ids[1]))
         } else {
             (None, None)
         };
-
-        let mod_path = shaders_dir.join("modern_vis64_pbr_raster.slang");
         let (
             modern_clear_spirv,
             modern_depth_spirv,
@@ -560,119 +677,75 @@ impl WindowedPersistentGpuCache {
             modern_hiz_spirv,
             modern_shade_spirv,
             modern_two_phase_spirvs,
-        ) = if mod_path.is_file() {
+        ) = if let Some(ids) = mod_ids {
             let tp = match (
-                compile_entry(&mut sc, &mod_path, "csClassifyMeshletsPhase1"),
-                compile_entry(&mut sc, &mod_path, "csBinCompactedPhase1"),
-                compile_entry(&mut sc, &mod_path, "csClearPhase2TileBins"),
-                compile_entry(&mut sc, &mod_path, "csRetestAndBinPhase2"),
-                compile_entry(&mut sc, &mod_path, "csRasterVis64MergePhase2"),
+                take(ids[0]),
+                take(ids[1]),
+                take(ids[2]),
+                take(ids[3]),
+                take(ids[4]),
             ) {
                 (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4)) => Some([s0, s1, s2, s3, s4]),
                 _ => None,
             };
             (
-                compile_entry(&mut sc, &mod_path, "csClearModernVisBuffers"),
-                compile_entry(&mut sc, &mod_path, "csRasterDepthPrepass"),
-                compile_entry(&mut sc, &mod_path, "csRasterVis64Write"),
-                compile_entry(&mut sc, &mod_path, "csBuildModernHiZMip"),
-                compile_entry(&mut sc, &mod_path, "csShadeModernVis64PbrAndPost"),
+                take(ids[5]),
+                take(ids[6]),
+                take(ids[7]),
+                take(ids[8]),
+                take(ids[9]),
                 tp,
             )
         } else {
             (None, None, None, None, None, None)
         };
-
-        let skin_path = shaders_dir.join("gpu_skinning.slang");
         let (skin_spirv, skin_batch_spirv, modern_skin_batch_spirv, hiz_spirv) =
-            if skin_path.is_file() {
-                (
-                    compile_entry(&mut sc, &skin_path, "csSkinVertices"),
-                    compile_entry(&mut sc, &skin_path, "csSkinVerticesBatch"),
-                    compile_entry(&mut sc, &skin_path, "csSkinModernVerticesBatch"),
-                    compile_entry(&mut sc, &skin_path, "csDownsampleHiZMip"),
-                )
+            if let Some(ids) = skin_ids {
+                (take(ids[0]), take(ids[1]), take(ids[2]), take(ids[3]))
             } else {
                 (None, None, None, None)
             };
-
-        let fsr_path = shaders_dir.join("temporal_upscale_fsr.slang");
-        let fsr_spirv = if fsr_path.is_file() {
-            compile_entry(&mut sc, &fsr_path, "csFsrEasuRcasUpscale")
-        } else {
-            None
-        };
-
-        let vfx_path = shaders_dir.join("vfx_particles.slang");
-        let gpu_vfx_spirvs = if vfx_path.is_file() {
-            match (
-                compile_entry(&mut sc, &vfx_path, "csClearGpuVfxBins"),
-                compile_entry(&mut sc, &vfx_path, "csStepAndCollideGpuVfxPool"),
-                compile_entry(&mut sc, &vfx_path, "csCompositeGpuVfxTiled"),
-            ) {
+        let fsr_spirv = fsr_id.and_then(&mut take);
+        let gpu_vfx_spirvs =
+            vfx_ids.and_then(|ids| match (take(ids[0]), take(ids[1]), take(ids[2])) {
                 (Some(v0), Some(v1), Some(v2)) => Some([v0, v1, v2]),
                 _ => None,
-            }
-        } else {
-            None
-        };
-
-        let decal_path = shaders_dir.join("gpu_decals.slang");
-        let decal_spirv = if decal_path.is_file() {
-            compile_entry(&mut sc, &decal_path, "csProjectDbufferDecals")
-        } else {
-            None
-        };
-        let froxel_path = shaders_dir.join("froxel_fog.slang");
-        let froxel_spirvs = if froxel_path.is_file() {
-            match (
-                compile_entry(&mut sc, &froxel_path, "csInjectAndTemporalFroxelFog"),
-                compile_entry(&mut sc, &froxel_path, "csMarchFroxelRayTransmittance"),
-                compile_entry(&mut sc, &froxel_path, "csCompositeFroxelAerialPerspective"),
-            ) {
+            });
+        let decal_spirv = decal_id.and_then(&mut take);
+        let froxel_spirvs =
+            froxel_ids.and_then(|ids| match (take(ids[0]), take(ids[1]), take(ids[2])) {
                 (Some(f0), Some(f1), Some(f2)) => Some([f0, f1, f2]),
                 _ => None,
-            }
-        } else {
-            None
-        };
-        let vsm_path = shaders_dir.join("vsm_shadow.slang");
-        let vsm_spirvs = if vsm_path.is_file() {
+            });
+        let vsm_spirvs = vsm_ids.and_then(|ids| {
             match (
-                compile_entry(&mut sc, &vsm_path, "csResetVsmPageTable"),
-                compile_entry(&mut sc, &vsm_path, "csMarkNeededVsmPages"),
-                compile_entry(&mut sc, &vsm_path, "csClearAllocatedVsmPages"),
-                compile_entry(&mut sc, &vsm_path, "csRasterVsmShadowTris"),
-                compile_entry(&mut sc, &vsm_path, "csEvaluateVsmDirectionalMask"),
+                take(ids[0]),
+                take(ids[1]),
+                take(ids[2]),
+                take(ids[3]),
+                take(ids[4]),
             ) {
                 (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4)) => Some([s0, s1, s2, s3, s4]),
                 _ => None,
             }
-        } else {
-            None
-        };
-
-        let xray_part_path = shaders_dir.join("xray_particles_gpu.slang");
-        let xray_particle_spirvs = if has_rt && xray_part_path.is_file() {
+        });
+        let xray_particle_spirvs = xray_ids.and_then(|ids| {
             match (
-                compile_entry(&mut sc, &xray_part_path, "csParticleWrite"),
-                compile_entry(&mut sc, &xray_part_path, "csParticlePlayer"),
-                compile_entry(&mut sc, &xray_part_path, "csParticleEffectMain"),
-                compile_entry(&mut sc, &xray_part_path, "csParticleEffectChild"),
-                compile_entry(&mut sc, &xray_part_path, "csParticleFinish"),
-                compile_entry(&mut sc, &xray_part_path, "csParticleExpandQuads"),
-                compile_entry(&mut sc, &xray_part_path, "csParticleClearTailQuads"),
+                take(ids[0]),
+                take(ids[1]),
+                take(ids[2]),
+                take(ids[3]),
+                take(ids[4]),
+                take(ids[5]),
+                take(ids[6]),
             ) {
                 (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4), Some(s5), Some(s6)) => {
                     Some([s0, s1, s2, s3, s4, s5, s6])
                 }
                 _ => None,
             }
-        } else {
-            None
-        };
+        });
 
-        let expected_hits = if has_rt { 33 } else { 20 };
         if ui_bin_spirv.is_some() && sc.cache_hits().saturating_sub(hits_before) < expected_hits {
             let _ = sc.save_disk_cache(&disk_cache_dir, vendor_id, device_id, driver_ver);
         }

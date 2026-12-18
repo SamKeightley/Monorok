@@ -325,6 +325,16 @@ impl Default for SlangCompiler {
     }
 }
 
+/// Descriptor for one shader entry-point compilation passed to [`SlangCompiler::compile_files_parallel`].
+#[derive(Clone, Copy, Debug)]
+pub struct ShaderCompileRequest<'a> {
+    pub shader_file: &'a Path,
+    pub include_dir: Option<&'a Path>,
+    pub entry_point: &'a str,
+    pub stage: ShaderStage,
+    pub target: ShaderTarget,
+}
+
 impl SlangCompiler {
     /// Locates `slangc` via `SLANGC`, `VULKAN_SDK/Bin`, common Windows Vulkan SDK roots, or `PATH`.
     #[must_use]
@@ -537,6 +547,211 @@ impl SlangCompiler {
         };
         self.cache.insert(key, blob.clone());
         Ok(blob)
+    }
+
+    /// Compiles a batch of shader entry points, reading and hashing each distinct source file once
+    /// and running `slangc` for cache misses concurrently across a bounded worker pool.
+    #[allow(clippy::too_many_lines)]
+    pub fn compile_files_parallel(
+        &mut self,
+        requests: &[ShaderCompileRequest<'_>],
+    ) -> Vec<Result<CompiledShaderBlob, ShaderError>> {
+        struct MissJob<'a> {
+            index: usize,
+            req: ShaderCompileRequest<'a>,
+            key: CacheKey,
+            source_fnv64: u64,
+        }
+        let mut results: Vec<Option<Result<CompiledShaderBlob, ShaderError>>> =
+            (0..requests.len()).map(|_| None).collect();
+        if requests.is_empty() {
+            return Vec::new();
+        }
+
+        // Hash each distinct (shader_file, include_dir) once across all entry points.
+        let mut file_hashes: BTreeMap<(PathBuf, Option<PathBuf>), Result<u64, String>> =
+            BTreeMap::new();
+        let mut misses: Vec<MissJob<'_>> = Vec::new();
+
+        for (index, &req) in requests.iter().enumerate() {
+            let entry_owned = sanitize_shader_entry_point(req.entry_point);
+            let file_key = (
+                req.shader_file.to_path_buf(),
+                req.include_dir.map(Path::to_path_buf),
+            );
+            let hash_res = file_hashes.entry(file_key).or_insert_with(|| {
+                let src_bytes = std::fs::read(req.shader_file).map_err(|e| e.to_string())?;
+                Ok(Self::hash_shader_with_includes(
+                    &src_bytes,
+                    req.shader_file,
+                    req.include_dir,
+                ))
+            });
+            let source_fnv64 = match hash_res {
+                Ok(h) => *h,
+                Err(detail) => {
+                    results[index] = Some(Err(ShaderError::IoFailure {
+                        path: req.shader_file.display().to_string(),
+                        detail: detail.clone(),
+                    }));
+                    continue;
+                }
+            };
+            let key = CacheKey {
+                source_fnv64,
+                entry_point: entry_owned,
+                target: req.target,
+            };
+            if let Some(cached) = self.cache.get(&key) {
+                self.cache_hits += 1;
+                results[index] = Some(Ok(cached.clone()));
+            } else {
+                misses.push(MissJob {
+                    index,
+                    req,
+                    key,
+                    source_fnv64,
+                });
+            }
+        }
+
+        if !misses.is_empty() {
+            let Some(slangc) = self.slangc_path.clone() else {
+                for job in misses {
+                    results[job.index] = Some(Err(ShaderError::CompilerNotFound));
+                }
+                return results
+                    .into_iter()
+                    .map(|r| r.unwrap_or(Err(ShaderError::CompilerNotFound)))
+                    .collect();
+            };
+
+            let worker_count = std::thread::available_parallelism()
+                .map_or(4, std::num::NonZeroUsize::get)
+                .clamp(1, 8)
+                .min(misses.len());
+            let cursor = std::sync::atomic::AtomicUsize::new(0);
+            let pid = std::process::id();
+            let miss_results: Vec<
+                std::sync::Mutex<Option<Result<CompiledShaderBlob, ShaderError>>>,
+            > = (0..misses.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        let mi = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if mi >= misses.len() {
+                            break;
+                        }
+                        let job = &misses[mi];
+                        let entry_point = job.key.entry_point.as_str();
+                        let temp_out = std::env::temp_dir().join(format!(
+                            "monorok_shader_{pid}_{mi}_{:016x}_{entry_point}.bin",
+                            job.source_fnv64
+                        ));
+                        let mut cmd = Command::new(&slangc);
+                        cmd.arg(job.req.shader_file)
+                            .arg("-target")
+                            .arg(job.req.target.slang_target_flag())
+                            .arg("-entry")
+                            .arg(entry_point)
+                            .arg("-stage")
+                            .arg(job.req.stage.slang_stage_flag())
+                            .arg("-o")
+                            .arg(&temp_out);
+                        if job.req.target == ShaderTarget::Spirv1_5 {
+                            cmd.arg("-fvk-use-entrypoint-name");
+                        } else if job.req.target == ShaderTarget::DxilSm6_6 {
+                            cmd.arg("-profile").arg("sm_6_5");
+                        }
+                        if let Some(inc) = job.req.include_dir {
+                            cmd.arg("-I").arg(inc);
+                        }
+                        let outcome = match cmd.output() {
+                            Err(e) => Err(ShaderError::IoFailure {
+                                path: slangc.display().to_string(),
+                                detail: e.to_string(),
+                            }),
+                            Ok(output) if !output.status.success() => {
+                                Err(ShaderError::CompilationFailed {
+                                    file: job.req.shader_file.display().to_string(),
+                                    entry: entry_point.to_string(),
+                                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                                })
+                            }
+                            Ok(_) => match std::fs::read(&temp_out) {
+                                Err(e) => Err(ShaderError::IoFailure {
+                                    path: temp_out.display().to_string(),
+                                    detail: e.to_string(),
+                                }),
+                                Ok(bytecode) => {
+                                    let _ = std::fs::remove_file(&temp_out);
+                                    if job.req.target == ShaderTarget::Spirv1_5 {
+                                        if bytecode.len() < 4 {
+                                            Err(ShaderError::InvalidSpirvHeader {
+                                                byte_len: bytecode.len(),
+                                            })
+                                        } else {
+                                            let magic = u32::from_le_bytes([
+                                                bytecode[0],
+                                                bytecode[1],
+                                                bytecode[2],
+                                                bytecode[3],
+                                            ]);
+                                            if magic == SPIRV_MAGIC {
+                                                Ok(CompiledShaderBlob {
+                                                    entry_point: entry_point.to_string(),
+                                                    target: job.req.target,
+                                                    stage: job.req.stage,
+                                                    source_fnv64: job.source_fnv64,
+                                                    reload_generation: 1,
+                                                    bytecode,
+                                                })
+                                            } else {
+                                                Err(ShaderError::InvalidSpirvHeader {
+                                                    byte_len: bytecode.len(),
+                                                })
+                                            }
+                                        }
+                                    } else {
+                                        Ok(CompiledShaderBlob {
+                                            entry_point: entry_point.to_string(),
+                                            target: job.req.target,
+                                            stage: job.req.stage,
+                                            source_fnv64: job.source_fnv64,
+                                            reload_generation: 1,
+                                            bytecode,
+                                        })
+                                    }
+                                }
+                            },
+                        };
+                        if let Ok(mut guard) = miss_results[mi].lock() {
+                            *guard = Some(outcome);
+                        }
+                    });
+                }
+            });
+
+            for (job, slot) in misses.into_iter().zip(miss_results) {
+                let res = slot
+                    .into_inner()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(Err(ShaderError::CompilerNotFound));
+                if let Ok(ref blob) = res {
+                    self.cache.insert(job.key, blob.clone());
+                }
+                results[job.index] = Some(res);
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or(Err(ShaderError::CompilerNotFound)))
+            .collect()
     }
 
     /// Compiles generated in-memory `.slang` source (e.g. from [`MaterialGraph`]) into target bytecode (`SHD-006`).
