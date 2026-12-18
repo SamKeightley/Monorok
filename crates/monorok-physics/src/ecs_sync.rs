@@ -1,7 +1,7 @@
 //! Automatic two-way ECS ↔ [`PhysicsWorld`] synchronization, spatial queries, impulses, and
 //! [`CollisionEvent`](crate::CollisionEvent) forwarding (`PHY-004`, `PHY-005`, `PHY-007`).
 
-use monorok_core::Vec3;
+use monorok_core::{Quat, Vec3};
 use monorok_ecs::{
     DeterministicSystem, Entity, PreviousTransform, RigidBodyMode, Transform, Velocity, World,
 };
@@ -30,8 +30,9 @@ pub struct PhysicsSyncBridge {
 /// transforms, pulling simulated 6-DOF poses onto every [`PhysicsBodyLink`] entity, and emitting
 /// [`crate::CollisionEvent`]s into `world.events` with zero `PhysicsWorld` cloning.
 pub fn sync_physics_world_step(physics: &mut PhysicsWorld, world: &mut World, dt: f32) {
+    reconcile_despawned_entities_in(physics, world);
     ensure_bodies_registered_in(physics, world);
-    push_ecs_kinematics_in(physics, world);
+    push_ecs_kinematics_in(physics, world, dt);
     let _ = physics.step_deterministic(dt);
     pull_physics_results_from(physics, world);
 }
@@ -44,10 +45,68 @@ pub fn sync_physics_world_step_parallel(
     pool: &monorok_core::JobPool,
     dt: f32,
 ) {
+    reconcile_despawned_entities_in(physics, world);
     ensure_bodies_registered_in(physics, world);
-    push_ecs_kinematics_in(physics, world);
+    push_ecs_kinematics_in(physics, world, dt);
     let _ = physics.step_deterministic_parallel(pool, dt);
     pull_physics_results_from(physics, world);
+}
+
+fn reconcile_despawned_entities_in(physics: &mut PhysicsWorld, world: &mut World) {
+    // 1. Track any externally-linked entities still present in `world`, and strip links from live
+    //    entities whose `PhysicsBody` component was removed.
+    let mut orphaned_entities: Vec<(Entity, BodyHandle)> = Vec::new();
+    if let Some(col) = world.custom_column::<PhysicsBodyLink>() {
+        for (entity, &PhysicsBodyLink(handle)) in col.iter() {
+            if !world.is_alive(entity) || world.physics_bodies.get(entity).is_none() {
+                orphaned_entities.push((entity, handle));
+            } else if physics.body(handle).is_some()
+                && !physics
+                    .ecs_entity_links
+                    .iter()
+                    .any(|&(e, h)| e == entity && h == handle)
+            {
+                physics.ecs_entity_links.push((entity, handle));
+            }
+        }
+    }
+    for (entity, handle) in orphaned_entities {
+        let _ = physics.remove_body(handle);
+        if world.is_alive(entity) {
+            let _ = world.remove_custom::<PhysicsBodyLink>(entity);
+        }
+    }
+
+    // 2. Remove physics bodies whose owning ECS entities were despawned (or unlinked) so no ghost
+    //    colliders remain in the simulation.
+    let mut stale_handles: Vec<BodyHandle> = Vec::new();
+    let mut unlink_entities: Vec<Entity> = Vec::new();
+    for &(entity, handle) in &physics.ecs_entity_links {
+        let alive = world.is_alive(entity);
+        let has_pb = alive && world.physics_bodies.get(entity).is_some();
+        let linked_same =
+            alive && world.get_custom::<PhysicsBodyLink>(entity) == Some(&PhysicsBodyLink(handle));
+        if !alive || !has_pb || !linked_same {
+            stale_handles.push(handle);
+            if alive && !has_pb && linked_same {
+                unlink_entities.push(entity);
+            }
+        }
+    }
+    for handle in stale_handles {
+        let _ = physics.remove_body(handle);
+    }
+    for entity in unlink_entities {
+        let _ = world.remove_custom::<PhysicsBodyLink>(entity);
+    }
+    let mut links = std::mem::take(&mut physics.ecs_entity_links);
+    links.retain(|&(entity, handle)| {
+        world.is_alive(entity)
+            && world.physics_bodies.get(entity).is_some()
+            && world.get_custom::<PhysicsBodyLink>(entity) == Some(&PhysicsBodyLink(handle))
+            && physics.body(handle).is_some()
+    });
+    physics.ecs_entity_links = links;
 }
 
 fn ensure_bodies_registered_in(physics: &mut PhysicsWorld, world: &mut World) {
@@ -103,19 +162,74 @@ fn ensure_bodies_registered_in(physics: &mut PhysicsWorld, world: &mut World) {
             physics.set_body_sensor(handle, true);
         }
         world.insert_custom(entity, PhysicsBodyLink(handle));
+        physics.ecs_entity_links.push((entity, handle));
     }
 }
 
-fn push_ecs_kinematics_in(physics: &mut PhysicsWorld, world: &World) {
+fn push_ecs_kinematics_in(physics: &mut PhysicsWorld, world: &World, dt: f32) {
+    let valid_dt = dt.is_finite() && dt > 1e-6;
     for (entity, pb) in world.physics_bodies.iter() {
         let Some(PhysicsBodyLink(handle)) = world.get_custom::<PhysicsBodyLink>(entity).copied()
         else {
             continue;
         };
-        if pb.mode == RigidBodyMode::Kinematic {
-            if let (Some(tr), Some(st)) = (world.transforms.get(entity), physics.body_mut(handle)) {
+        if pb.mode != RigidBodyMode::Kinematic {
+            continue;
+        }
+        let (Some(tr), Some(cur)) = (world.transforms.get(entity), physics.body(handle).copied())
+        else {
+            continue;
+        };
+        if !crate::vec3_is_finite(tr.position) || !crate::quat_is_finite(tr.rotation) {
+            continue;
+        }
+        let rot_norm_sq = tr.rotation.dot(tr.rotation);
+        let next_rot = if rot_norm_sq > 1e-12 {
+            tr.rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let (lin_vel, ang_vel) = if valid_dt {
+            let raw_lin = (tr.position - cur.position) / dt;
+            let lin = if crate::vec3_is_finite(raw_lin) {
+                raw_lin
+            } else {
+                Vec3::ZERO
+            };
+            let mut dq = next_rot * cur.orientation.conjugate();
+            if dq.w < 0.0 {
+                dq = Quat::new(-dq.x, -dq.y, -dq.z, -dq.w);
+            }
+            let v = Vec3::new(dq.x, dq.y, dq.z);
+            let sin_half = v.length();
+            let rot_vec = if sin_half > 1e-6 {
+                (v / sin_half) * (2.0 * sin_half.atan2(dq.w))
+            } else {
+                v * 2.0
+            };
+            let raw_ang = rot_vec / dt;
+            let ang = if crate::vec3_is_finite(raw_ang) {
+                raw_ang
+            } else {
+                Vec3::ZERO
+            };
+            (lin, ang)
+        } else {
+            (Vec3::ZERO, Vec3::ZERO)
+        };
+
+        let pose_changed = (tr.position - cur.position).length_sq() > 1e-12
+            || cur.orientation.dot(next_rot).abs() < 1.0 - 1e-6;
+        let vel_changed = (lin_vel - cur.velocity).length_sq() > 1e-12
+            || (ang_vel - cur.angular_velocity).length_sq() > 1e-12;
+        let moving = lin_vel.length_sq() > 1e-10 || ang_vel.length_sq() > 1e-10;
+        if pose_changed || vel_changed || cur.sleeping == moving {
+            if let Some(st) = physics.body_mut(handle) {
                 st.position = tr.position;
-                st.orientation = tr.rotation;
+                st.orientation = next_rot;
+                st.velocity = lin_vel;
+                st.angular_velocity = ang_vel;
+                st.sleeping = !moving;
             }
         }
     }

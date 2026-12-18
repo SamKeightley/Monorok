@@ -1,4 +1,4 @@
-//! Jolt Physics `IslandBuilder` connected-component solver partitioning (`PHY-002`, `PHY-004`, `DET-004`):
+//! Connected-component island partitioning for the solver (`PHY-002`, `PHY-004`, `DET-004`):
 //! - Deterministic zero-steady-state-allocation Union-Find (`DisjointSet`) grouping dynamic rigid
 //!   bodies linked by active contact manifolds or bilateral/articulated joints into independent
 //!   `SimulationIsland`s using `O(1)` slot-indexed lookup tables instead of heap `BTreeMap`s.
@@ -36,6 +36,7 @@ pub struct IslandBuilder {
     root_to_island: Vec<u32>,
     dense_handles: Vec<BodyHandle>,
     islands_pool: Vec<SimulationIsland>,
+    active_islands: usize,
 }
 
 impl IslandBuilder {
@@ -49,7 +50,14 @@ impl IslandBuilder {
             root_to_island: Vec::new(),
             dense_handles: Vec::new(),
             islands_pool: Vec::new(),
+            active_islands: 0,
         }
+    }
+
+    /// Returns the most recently built [`SimulationIsland`] slice without rebuilding.
+    #[must_use]
+    pub fn islands(&self) -> &[SimulationIsland] {
+        &self.islands_pool[..self.active_islands]
     }
 
     #[inline]
@@ -115,6 +123,7 @@ impl IslandBuilder {
                 isl.manifold_indices.clear();
                 isl.constraint_indices.clear();
             }
+            self.active_islands = 0;
             return &[];
         }
 
@@ -221,11 +230,12 @@ impl IslandBuilder {
             self.slot_to_dense[h.index as usize] = u32::MAX;
         }
 
+        self.active_islands = active_islands;
         &self.islands_pool[..active_islands]
     }
 }
 
-/// Evaluates Jolt-style atomic island sleep/wake state across all dynamic bodies in `island`.
+/// Evaluates atomic island sleep and wake across all dynamic bodies in `island`.
 #[must_use]
 pub fn evaluate_island_sleep<F>(
     island: &SimulationIsland,
@@ -241,8 +251,14 @@ where
 
     for &h in &island.dynamic_bodies {
         if let Some(b) = get_body(h) {
-            let energetic = b.velocity.length_sq() >= sleep_vel_sq
-                || b.angular_velocity.length_sq() >= sleep_vel_sq;
+            let lin_sq = b.velocity.length_sq();
+            let ang_sq = b.angular_velocity.length_sq();
+            let energetic = !crate::vec3_is_finite(b.velocity)
+                || !crate::vec3_is_finite(b.angular_velocity)
+                || !lin_sq.is_finite()
+                || !ang_sq.is_finite()
+                || lin_sq >= sleep_vel_sq
+                || ang_sq >= sleep_vel_sq;
             if energetic {
                 any_energetic = true;
                 all_ready_to_sleep = false;
@@ -261,9 +277,15 @@ where
     }
 }
 
-/// Partitions `(manifold_idx, local_body_a, local_body_b)` edges within a connected island into up to
-/// `64` conflict-free color batches using `O(1)` 64-bit `trailing_ones()` bitmasks (`0` body-write
-/// hazards inside any single color batch, enabling 4/8-wide SIMD or multi-core intra-island solving).
+/// Partitions `(manifold_idx, local_body_a, local_body_b)` edges within a connected island into
+/// conflict-free color batches using `O(1)` 64-bit `trailing_ones()` multi-word bitmasks (`0`
+/// body-write hazards inside any parallel color batch, enabling 4/8-wide SIMD or multi-core
+/// intra-island solving).
+///
+/// If an edge's incident dynamic bodies exhaust all `out_color_batches.len()` slots, the overflow
+/// edge is placed in the final slot (`out_color_batches.last()`), which callers should run
+/// sequentially when `used_colors == out_color_batches.len()`. For guaranteed conflict-free
+/// dynamic batch allocation at arbitrary vertex degrees, use [`color_island_manifold_batches_dynamic`].
 pub fn color_island_manifold_batches(
     body_count: usize,
     dynamic_body_count: usize,
@@ -277,32 +299,112 @@ pub fn color_island_manifold_batches(
     if edges.is_empty() || out_color_batches.is_empty() {
         return 0;
     }
-    let max_colors = out_color_batches.len().min(64);
+    let dyn_limit = dynamic_body_count.min(body_count);
+    let max_colors = out_color_batches.len();
+    let words_per_body = max_colors.div_ceil(64).max(1);
     body_color_masks_scratch.clear();
-    body_color_masks_scratch.resize(body_count, 0u64);
+    body_color_masks_scratch.resize(dyn_limit.saturating_mul(words_per_body), 0u64);
     let mut used_colors = 0usize;
 
     for &(edge_id, ia, ib) in edges {
-        let mask_a = if ia < dynamic_body_count {
-            body_color_masks_scratch[ia]
-        } else {
-            0
-        };
-        let mask_b = if ib < dynamic_body_count {
-            body_color_masks_scratch[ib]
-        } else {
-            0
-        };
-        let combined = mask_a | mask_b;
-        let color = (combined.trailing_ones() as usize).min(max_colors - 1);
-        if color < 63 {
-            let bit = 1u64 << color;
-            if ia < dynamic_body_count {
-                body_color_masks_scratch[ia] |= bit;
+        let mut chosen_color: Option<usize> = None;
+        for word in 0..words_per_body {
+            let mask_a = if ia < dyn_limit {
+                body_color_masks_scratch[ia * words_per_body + word]
+            } else {
+                0
+            };
+            let mask_b = if ib < dyn_limit {
+                body_color_masks_scratch[ib * words_per_body + word]
+            } else {
+                0
+            };
+            let free_bit = (mask_a | mask_b).trailing_ones() as usize;
+            if free_bit < 64 {
+                let candidate = word * 64 + free_bit;
+                if candidate < max_colors {
+                    let bit = 1u64 << free_bit;
+                    if ia < dyn_limit {
+                        body_color_masks_scratch[ia * words_per_body + word] |= bit;
+                    }
+                    if ib < dyn_limit {
+                        body_color_masks_scratch[ib * words_per_body + word] |= bit;
+                    }
+                    chosen_color = Some(candidate);
+                    break;
+                }
             }
-            if ib < dynamic_body_count {
-                body_color_masks_scratch[ib] |= bit;
+        }
+        let color = chosen_color.unwrap_or(max_colors - 1);
+        out_color_batches[color].push(edge_id);
+        used_colors = used_colors.max(color + 1);
+    }
+    used_colors
+}
+
+/// Unbounded conflict-free variant of [`color_island_manifold_batches`] that dynamically grows
+/// `out_color_batches` for arbitrarily high-degree hubs so no batch ever contains a write hazard.
+pub fn color_island_manifold_batches_dynamic(
+    body_count: usize,
+    dynamic_body_count: usize,
+    edges: &[(usize, usize, usize)],
+    body_color_masks_scratch: &mut Vec<u64>,
+    out_color_batches: &mut Vec<Vec<usize>>,
+) -> usize {
+    for batch in out_color_batches.iter_mut() {
+        batch.clear();
+    }
+    if edges.is_empty() {
+        return 0;
+    }
+    let dyn_limit = dynamic_body_count.min(body_count);
+    let mut degrees = vec![0usize; dyn_limit];
+    let mut max_deg = 0usize;
+    for &(_, ia, ib) in edges {
+        if ia < dyn_limit {
+            degrees[ia] += 1;
+            max_deg = max_deg.max(degrees[ia]);
+        }
+        if ib < dyn_limit && ib != ia {
+            degrees[ib] += 1;
+            max_deg = max_deg.max(degrees[ib]);
+        }
+    }
+    // Greedy edge coloring never exceeds `2 * max_deg - 1` colors.
+    let color_cap = max_deg.saturating_mul(2).max(1);
+    let words_per_body = color_cap.div_ceil(64).max(1);
+    body_color_masks_scratch.clear();
+    body_color_masks_scratch.resize(dyn_limit.saturating_mul(words_per_body), 0u64);
+    let mut used_colors = 0usize;
+
+    for &(edge_id, ia, ib) in edges {
+        let mut color = 0usize;
+        for word in 0..words_per_body {
+            let mask_a = if ia < dyn_limit {
+                body_color_masks_scratch[ia * words_per_body + word]
+            } else {
+                0
+            };
+            let mask_b = if ib < dyn_limit {
+                body_color_masks_scratch[ib * words_per_body + word]
+            } else {
+                0
+            };
+            let free_bit = (mask_a | mask_b).trailing_ones() as usize;
+            if free_bit < 64 {
+                color = word * 64 + free_bit;
+                let bit = 1u64 << free_bit;
+                if ia < dyn_limit {
+                    body_color_masks_scratch[ia * words_per_body + word] |= bit;
+                }
+                if ib < dyn_limit {
+                    body_color_masks_scratch[ib * words_per_body + word] |= bit;
+                }
+                break;
             }
+        }
+        if color >= out_color_batches.len() {
+            out_color_batches.resize_with(color + 1, Vec::new);
         }
         out_color_batches[color].push(edge_id);
         used_colors = used_colors.max(color + 1);
@@ -352,5 +454,28 @@ mod tests {
             }
         }
         assert_eq!(total_assigned, edges.len());
+    }
+
+    #[test]
+    fn island_coloring_handles_oob_dynamic_count_and_high_degree_hubs() {
+        // Degree-80 star graph centered on dynamic body 0 (> 64 colors!).
+        let edges: Vec<(usize, usize, usize)> = (0..80).map(|i| (i, 0, i + 1)).collect();
+        let mut masks = Vec::new();
+        // Deliberately pass dynamic_body_count > body_count to confirm no OOB panic.
+        let mut fixed_batches: Vec<Vec<usize>> = (0..96).map(|_| Vec::new()).collect();
+        let used = color_island_manifold_batches(81, 200, &edges, &mut masks, &mut fixed_batches);
+        assert_eq!(used, 80);
+        for batch in &fixed_batches[..used] {
+            assert_eq!(batch.len(), 1, "star hub edges must be conflict-free");
+        }
+
+        // Dynamic batch allocation grows automatically for arbitrary degrees.
+        let mut dyn_batches: Vec<Vec<usize>> = Vec::new();
+        let used_dyn =
+            color_island_manifold_batches_dynamic(81, 200, &edges, &mut masks, &mut dyn_batches);
+        assert_eq!(used_dyn, 80);
+        for batch in &dyn_batches[..used_dyn] {
+            assert_eq!(batch.len(), 1);
+        }
     }
 }

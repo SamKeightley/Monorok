@@ -231,32 +231,36 @@ impl PredictiveMotorCortex {
                     };
 
                     // Stance-width lateral stabilizing margin (`ZMP` inside `[-width/2, +width/2]`):
-                    let active_leg_health =
-                        if (state.gait_phase + step as f32 * 0.12).fract() < base_right_bias {
-                            rh
-                        } else {
-                            lh
-                        };
+                    let active_leg_health = if (state.gait_phase + step as f32 * 0.12)
+                        .rem_euclid(1.0)
+                        < base_right_bias
+                    {
+                        rh
+                    } else {
+                        lh
+                    };
                     let max_leg_tau = (rig.max_ankle_hip_torque_nm * active_leg_health)
-                        .min(max_horiz_friction_n * 0.25);
-                    let ankle_stabilizing_x =
-                        (-tilt[0] * 320.0 - ang_vel[0] * 48.0).clamp(-max_leg_tau, max_leg_tau);
-                    let ankle_stabilizing_z =
-                        (-tilt[1] * 320.0 - ang_vel[1] * 48.0).clamp(-max_leg_tau, max_leg_tau);
+                        .min(max_horiz_friction_n * 0.25)
+                        .max(0.0);
+                    let ankle_stabilizing_x = crate::safe_clamp(
+                        -tilt[0] * 320.0 - ang_vel[0] * 48.0,
+                        -max_leg_tau,
+                        max_leg_tau,
+                    );
+                    let ankle_stabilizing_z = crate::safe_clamp(
+                        -tilt[1] * 320.0 - ang_vel[1] * 48.0,
+                        -max_leg_tau,
+                        max_leg_tau,
+                    );
 
                     // Arm-windmill flywheel torque (`wm` gain) cancels angular-momentum slip spikes!
                     let arm_tau_x = (-ang_vel[0] * 65.0 - slip_disturbance * 0.8) * wm;
                     let arm_tau_z = (-ang_vel[1] * 65.0 - slip_disturbance * 0.8) * wm;
+                    let max_arm_tau = rig.max_arm_windmill_torque_nm.max(0.0);
                     let arm_tau = Vec3::new(
-                        arm_tau_x.clamp(
-                            -rig.max_arm_windmill_torque_nm,
-                            rig.max_arm_windmill_torque_nm,
-                        ),
+                        crate::safe_clamp(arm_tau_x, -max_arm_tau, max_arm_tau),
                         0.0,
-                        arm_tau_z.clamp(
-                            -rig.max_arm_windmill_torque_nm,
-                            rig.max_arm_windmill_torque_nm,
-                        ),
+                        crate::safe_clamp(arm_tau_z, -max_arm_tau, max_arm_tau),
                     );
 
                     if step == 0 {

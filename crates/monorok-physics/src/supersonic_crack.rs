@@ -65,6 +65,22 @@ impl SupersonicCrackBoomWavefront {
         max_flight_dist_m: f32,
         listener_pos_m: Vec3,
     ) -> AcousticShotArrival {
+        if !crate::vec3_is_finite(muzzle_pos_m)
+            || !crate::vec3_is_finite(bullet_vel_mps)
+            || !crate::vec3_is_finite(listener_pos_m)
+            || !max_flight_dist_m.is_finite()
+            || !self.speed_of_sound_mps.is_finite()
+        {
+            return AcousticShotArrival {
+                heard_supersonic_crack: false,
+                crack_arrival_s: None,
+                muzzle_thump_arrival_s: 0.0,
+                crack_overpressure_pa: 0.0,
+                n_wave_duration_s: 0.0,
+                crack_apparent_direction: Vec3::ZERO,
+                miss_distance_m: 0.0,
+            };
+        }
         let c_s = self.speed_of_sound_mps.max(50.0);
         let to_listener = listener_pos_m - muzzle_pos_m;
         let muzzle_dist = to_listener.length();
@@ -85,7 +101,8 @@ impl SupersonicCrackBoomWavefront {
 
         let dir = bullet_vel_mps / speed;
         let along = to_listener.dot(dir);
-        let closest_on_seg = muzzle_pos_m + dir * along.clamp(0.0, max_flight_dist_m.max(0.0));
+        let closest_on_seg =
+            muzzle_pos_m + dir * crate::safe_clamp(along, 0.0, max_flight_dist_m.max(0.0));
         let miss_vec = listener_pos_m - closest_on_seg;
         let miss_b = miss_vec.length();
 
@@ -109,7 +126,7 @@ impl SupersonicCrackBoomWavefront {
         let b_perp = perp_vec.length().max(0.05);
         let s_emit = along - b_perp / beta;
 
-        if s_emit < 0.0 || s_emit > max_flight_dist_m {
+        if !s_emit.is_finite() || s_emit < 0.0 || s_emit > max_flight_dist_m {
             return AcousticShotArrival {
                 heard_supersonic_crack: false,
                 crack_arrival_s: None,
@@ -155,6 +172,13 @@ impl SupersonicCrackBoomWavefront {
         t_muzzle_thump_s: f32,
         avg_bullet_speed_mps: f32,
     ) -> Option<AcousticShooterFix> {
+        if !t_crack_s.is_finite()
+            || !t_muzzle_thump_s.is_finite()
+            || !avg_bullet_speed_mps.is_finite()
+            || !self.speed_of_sound_mps.is_finite()
+        {
+            return None;
+        }
         let dt = t_muzzle_thump_s - t_crack_s;
         let c_s = self.speed_of_sound_mps.max(50.0);
         if dt <= 0.0 || avg_bullet_speed_mps <= c_s * 1.02 {

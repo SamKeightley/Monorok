@@ -11,8 +11,8 @@
 //!   half-space bisector clipping generating watertight [`ConvexHullCollider`] debris shards
 //!   with strict tetrahedral volume & mass conservation.
 
-use monorok_core::{DeterministicRng, Quat, Vec2, Vec3};
-use monorok_sim::SubstanceEntropyCoupling;
+use monorok_core::{DeterministicRng, Vec2, Vec3};
+use monorok_sim::{GpuEntropySharcCell, SubstanceEntropyCoupling};
 
 use crate::narrowphase::ConvexHullCollider;
 use crate::{Aabb, BodyHandle, PhysicsWorld, RigidBodyDesc};
@@ -189,31 +189,51 @@ impl ClothPatch {
         wind_velocity: Vec3,
         obstacles: &[SoftBodyObstacle],
     ) {
-        if dt <= 1e-6 || self.positions.is_empty() {
+        if !dt.is_finite() || dt <= 1e-6 || self.positions.is_empty() {
             return;
+        }
+        let n = self.positions.len();
+        if self.velocities.len() < n {
+            self.velocities.resize(n, Vec3::ZERO);
+        }
+        if self.inv_masses.len() < n {
+            self.inv_masses.resize(n, 0.0);
+        }
+        if self.normals.len() < n {
+            self.normals.resize(n, Vec3::Y);
+        }
+        if self.prev_frame_positions.len() != n {
+            self.prev_frame_positions.resize(n, Vec3::ZERO);
+        }
+        if self.substep_prev.len() != n {
+            self.substep_prev.resize(n, Vec3::ZERO);
         }
         self.prev_frame_positions.copy_from_slice(&self.positions);
         let subs = substeps.clamp(1, 32);
         let h = dt / (subs as f32);
         let inv_h = 1.0 / h;
         let inv_h2 = inv_h * inv_h;
-        let vel_damp = (1.0 - self.damping).clamp(0.0, 1.0);
+        let vel_damp = crate::safe_clamp(1.0 - self.damping, 0.0, 1.0);
 
         // Apply aerodynamic wind impulse once per frame across triangles before substepping.
         if self.wind_drag_coeff > 0.0 && wind_velocity.length_sq() > 1e-6 {
             for tri in self.indices.chunks_exact(3) {
                 let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= n || i1 >= n || i2 >= n {
+                    continue;
+                }
                 let e1 = self.positions[i1] - self.positions[i0];
                 let e2 = self.positions[i2] - self.positions[i0];
                 let cross = e1.cross(e2);
                 let double_area = cross.length();
                 if double_area > 1e-6 {
-                    let n = cross / double_area;
+                    let n_tri = cross / double_area;
                     let v_tri =
                         (self.velocities[i0] + self.velocities[i1] + self.velocities[i2]) / 3.0;
                     let v_rel = wind_velocity - v_tri;
-                    let f_wind =
-                        n * (v_rel.dot(n) * (0.5 * self.wind_drag_coeff * double_area) * dt / 3.0);
+                    let f_wind = n_tri
+                        * (v_rel.dot(n_tri) * (0.5 * self.wind_drag_coeff * double_area) * dt
+                            / 3.0);
                     for idx in [i0, i1, i2] {
                         let w = self.inv_masses[idx];
                         if w > 0.0 {
@@ -226,7 +246,7 @@ impl ClothPatch {
 
         for _ in 0..subs {
             self.substep_prev.copy_from_slice(&self.positions);
-            for i in 0..self.positions.len() {
+            for i in 0..n {
                 let w = self.inv_masses[i];
                 if w > 0.0 {
                     self.velocities[i] = (self.velocities[i] + gravity * h) * vel_damp;
@@ -237,6 +257,9 @@ impl ClothPatch {
             // XPBD distance constraint projection (`alpha_tilde = alpha / h^2`).
             for c in &self.constraints {
                 let (ia, ib) = (c.i as usize, c.j as usize);
+                if ia >= n || ib >= n {
+                    continue;
+                }
                 let wa = self.inv_masses[ia];
                 let wb = self.inv_masses[ib];
                 let w_sum = wa + wb;
@@ -249,8 +272,12 @@ impl ClothPatch {
                     continue;
                 }
                 let err = len - c.rest_len;
-                let alpha_tilde = c.compliance * inv_h2;
-                let dlambda = -err / (w_sum + alpha_tilde);
+                let alpha_tilde = c.compliance.max(0.0) * inv_h2;
+                let denom = w_sum + alpha_tilde;
+                if !denom.is_finite() || denom <= 1e-12 {
+                    continue;
+                }
+                let dlambda = -err / denom;
                 let corr = (delta / len) * dlambda;
                 if wa > 0.0 {
                     self.positions[ia] += corr * wa;
@@ -262,7 +289,7 @@ impl ClothPatch {
 
             // Obstacle collision + tangential Coulomb friction.
             let thick = self.particle_thickness;
-            for i in 0..self.positions.len() {
+            for i in 0..n {
                 if self.inv_masses[i] <= 0.0 {
                     continue;
                 }
@@ -275,12 +302,17 @@ impl ClothPatch {
                             offset,
                             friction,
                         } => {
-                            let dist = p.dot(normal) - (offset + thick);
+                            let n_len = normal.length();
+                            if !n_len.is_finite() || n_len <= 1e-6 {
+                                continue;
+                            }
+                            let unit_n = normal / n_len;
+                            let dist = p.dot(unit_n) - (offset + thick);
                             if dist < 0.0 {
-                                p -= normal * dist;
+                                p -= unit_n * dist;
                                 let disp = p - p_old;
-                                let tang = disp - normal * disp.dot(normal);
-                                p -= tang * friction.clamp(0.0, 1.0);
+                                let tang = disp - unit_n * disp.dot(unit_n);
+                                p -= tang * crate::safe_clamp(friction, 0.0, 1.0);
                             }
                         }
                         SoftBodyObstacle::Sphere {
@@ -293,11 +325,11 @@ impl ClothPatch {
                             let d2 = diff.length_sq();
                             if d2 < r_eff * r_eff {
                                 let d = d2.sqrt();
-                                let n = if d > 1e-6 { diff / d } else { Vec3::Y };
-                                p = center + n * r_eff;
+                                let nrm = if d > 1e-6 { diff / d } else { Vec3::Y };
+                                p = center + nrm * r_eff;
                                 let disp = p - p_old;
-                                let tang = disp - n * disp.dot(n);
-                                p -= tang * friction.clamp(0.0, 1.0);
+                                let tang = disp - nrm * disp.dot(nrm);
+                                p -= tang * crate::safe_clamp(friction, 0.0, 1.0);
                             }
                         }
                     }
@@ -312,9 +344,16 @@ impl ClothPatch {
 
     /// Recomputes area-weighted smooth vertex normals in-place (`0` heap allocations).
     pub fn recompute_normals(&mut self) {
+        let n = self.positions.len();
+        if self.normals.len() < n {
+            self.normals.resize(n, Vec3::Y);
+        }
         self.normals.fill(Vec3::ZERO);
         for tri in self.indices.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= n || i1 >= n || i2 >= n {
+                continue;
+            }
             let fnrm = (self.positions[i1] - self.positions[i0])
                 .cross(self.positions[i2] - self.positions[i0]);
             self.normals[i0] += fnrm;
@@ -423,14 +462,23 @@ impl RopeChain {
     /// Steps the XPBD cable forward by `dt` over `substeps` iterations (`0` heap allocations).
     pub fn step(&mut self, dt: f32, substeps: u32, gravity: Vec3, obstacles: &[SoftBodyObstacle]) {
         let n = self.positions.len();
-        if dt <= 1e-6 || n < 2 {
+        if !dt.is_finite() || dt <= 1e-6 || n < 2 {
             return;
+        }
+        if self.substep_prev.len() != n {
+            self.substep_prev.resize(n, Vec3::ZERO);
+        }
+        if self.velocities.len() < n {
+            self.velocities.resize(n, Vec3::ZERO);
+        }
+        if self.inv_masses.len() < n {
+            self.inv_masses.resize(n, 0.0);
         }
         let subs = substeps.clamp(1, 32);
         let h = dt / (subs as f32);
         let inv_h = 1.0 / h;
         let inv_h2 = inv_h * inv_h;
-        let damp = (1.0 - self.damping).clamp(0.0, 1.0);
+        let damp = crate::safe_clamp(1.0 - self.damping, 0.0, 1.0);
         let mut accum_end_impulse = Vec3::ZERO;
 
         for _ in 0..subs {
@@ -454,8 +502,12 @@ impl RopeChain {
                     continue;
                 }
                 let err = len - self.segment_rest_len;
-                let alpha_tilde = self.compliance * inv_h2;
-                let dlambda = -err / (w_sum + alpha_tilde);
+                let alpha_tilde = self.compliance.max(0.0) * inv_h2;
+                let denom = w_sum + alpha_tilde;
+                if !denom.is_finite() || denom <= 1e-12 {
+                    continue;
+                }
+                let dlambda = -err / denom;
                 let dir = delta / len;
                 let corr = dir * dlambda;
                 if wa > 0.0 {
@@ -476,9 +528,14 @@ impl RopeChain {
                 let mut p = self.positions[i];
                 for obs in obstacles {
                     if let SoftBodyObstacle::Plane { normal, offset, .. } = *obs {
-                        let d = p.dot(normal) - (offset + 0.015);
+                        let n_len = normal.length();
+                        if !n_len.is_finite() || n_len <= 1e-6 {
+                            continue;
+                        }
+                        let unit_n = normal / n_len;
+                        let d = p.dot(unit_n) - (offset + 0.015);
                         if d < 0.0 {
-                            p -= normal * d;
+                            p -= unit_n * d;
                         }
                     } else if let SoftBodyObstacle::Sphere { center, radius, .. } = *obs {
                         let r_eff = radius + 0.015;
@@ -709,9 +766,9 @@ pub fn fracture_convex_voronoi(
         bounds_half_extents.z.max(1e-3),
     );
     let clamped_impact = Vec3::new(
-        impact_point_local.x.clamp(-he.x * 0.85, he.x * 0.85),
-        impact_point_local.y.clamp(-he.y * 0.85, he.y * 0.85),
-        impact_point_local.z.clamp(-he.z * 0.85, he.z * 0.85),
+        crate::safe_clamp(impact_point_local.x, -he.x * 0.85, he.x * 0.85),
+        crate::safe_clamp(impact_point_local.y, -he.y * 0.85, he.y * 0.85),
+        crate::safe_clamp(impact_point_local.z, -he.z * 0.85, he.z * 0.85),
     );
 
     let seed32 = ((seed ^ (seed >> 32)) as u32) ^ 0x564F_5233;
@@ -938,7 +995,7 @@ impl PhysicsWorld {
     }
 
     /// Evaluates coupled thermo-elastic & Griffith fracture on `target_body` using local
-    /// [`GpuEntropySharcCell`](monorok_sim::GpuEntropySharcCell) state (`PHY-011`):
+    /// [`GpuEntropySharcCell`] state (`PHY-011`):
     /// - Shatters spontaneously (even at `0 N·s` mechanical impulse!) when biaxial thermal-shock
     ///   stress from quenching exceeds `critical_fracture_stress_mpa`,
     /// - Shatters at drastically reduced impact impulse under sub-DBTT cryogenic embrittlement or
@@ -948,7 +1005,7 @@ impl PhysicsWorld {
         &mut self,
         target_body: BodyHandle,
         substance: &monorok_core::PhysicalSubstance,
-        entropy_cell: &monorok_sim::GpuEntropySharcCell,
+        entropy_cell: &GpuEntropySharcCell,
         rapid_thermal_shock_dt_k: f32,
         impact_world_point: Vec3,
         impact_world_impulse: Vec3,
@@ -1022,11 +1079,6 @@ impl PhysicsWorld {
             self.apply_impulse_at_point(attached_body, impulse, attach_world);
         }
     }
-}
-
-#[allow(dead_code)]
-fn _assert_quat_used(q: Quat) -> Quat {
-    q
 }
 
 #[cfg(test)]

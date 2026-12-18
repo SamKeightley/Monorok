@@ -10,7 +10,7 @@ use monorok_core::{Quat, Vec3};
 use crate::bvh::{HeightFieldCollider, TriMeshCollider};
 use crate::{Aabb, ColliderShape};
 
-/// Child primitive inside a Jolt-style [`CompoundCollider`] (`StaticCompoundShape`).
+/// Child primitive inside a [`CompoundCollider`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompoundSubShape {
     pub local_position: Vec3,
@@ -24,33 +24,66 @@ pub struct CompoundSubShape {
 pub struct CompoundCollider {
     pub children: Vec<CompoundSubShape>,
     bounds: Aabb,
+    bounding_radius: f32,
+    ccd_core_radius: f32,
 }
 
 impl CompoundCollider {
     #[must_use]
     pub fn new(children: Vec<CompoundSubShape>) -> Self {
+        Self::new_with_hulls(children, &[])
+    }
+
+    #[must_use]
+    pub fn new_with_hulls(children: Vec<CompoundSubShape>, hulls: &[ConvexHullCollider]) -> Self {
         if children.is_empty() {
             return Self {
                 children,
                 bounds: Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.25)),
+                bounding_radius: 0.25,
+                ccd_core_radius: 0.25,
             };
         }
         let mut bounds: Option<Aabb> = None;
+        let mut max_radius = 0.0_f32;
+        let mut min_core = f32::INFINITY;
         for child in &children {
             let cb = compute_world_aabb(
                 child.shape,
                 child.local_position,
                 child.local_rotation,
-                &[],
+                hulls,
                 &[],
                 &[],
             );
             bounds = Some(bounds.map_or(cb, |acc| acc.union(cb)));
+            let child_r = match child.shape {
+                ColliderShape::ConvexHull { hull_id } => hulls
+                    .get(hull_id as usize)
+                    .map_or(0.5, ConvexHullCollider::bounding_radius),
+                s => s.bounding_radius(),
+            };
+            max_radius = max_radius.max(child.local_position.length() + child_r);
+            let child_core = match child.shape {
+                ColliderShape::ConvexHull { hull_id } => hulls
+                    .get(hull_id as usize)
+                    .map_or(0.25, ConvexHullCollider::ccd_core_radius),
+                s => s.ccd_core_radius(),
+            };
+            min_core = min_core.min(child_core);
         }
+        let final_bounds =
+            bounds.unwrap_or_else(|| Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.25)));
+        let ccd_core_radius = if min_core.is_finite() {
+            min_core.max(0.05)
+        } else {
+            0.25
+        };
         Self {
             children,
-            bounds: bounds
-                .unwrap_or_else(|| Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.25))),
+            bounds: final_bounds,
+            bounding_radius: max_radius.max(0.05),
+            ccd_core_radius,
         }
     }
 
@@ -59,10 +92,31 @@ impl CompoundCollider {
         self.bounds
     }
 
+    #[must_use]
+    pub const fn bounding_radius(&self) -> f32 {
+        self.bounding_radius
+    }
+
+    #[must_use]
+    pub const fn ccd_core_radius(&self) -> f32 {
+        self.ccd_core_radius
+    }
+
     /// Computes principal local inverse inertia `(1/Ix, 1/Iy, 1/Iz)` via the **Parallel Axis Theorem**
     /// (`I_axis += m_child * (r^2 - r_axis^2)`).
     #[must_use]
     pub fn compute_local_inv_inertia(&self, total_inv_mass: f32) -> Vec3 {
+        self.compute_local_inv_inertia_with_hulls(total_inv_mass, &[])
+    }
+
+    /// Computes principal local inverse inertia `(1/Ix, 1/Iy, 1/Iz)` resolving any child
+    /// [`ColliderShape::ConvexHull`] shapes against `hulls`.
+    #[must_use]
+    pub fn compute_local_inv_inertia_with_hulls(
+        &self,
+        total_inv_mass: f32,
+        hulls: &[ConvexHullCollider],
+    ) -> Vec3 {
         if total_inv_mass <= 0.0 || self.children.is_empty() {
             return Vec3::ZERO;
         }
@@ -71,7 +125,13 @@ impl CompoundCollider {
         let child_inv_m = 1.0 / child_mass.max(1e-5);
         let mut diag_i = Vec3::ZERO;
         for c in &self.children {
-            let ci_inv = crate::dynamics6dof::compute_local_inv_inertia(c.shape, child_inv_m);
+            let ci_inv = match c.shape {
+                ColliderShape::ConvexHull { hull_id } => hulls.get(hull_id as usize).map_or_else(
+                    || crate::dynamics6dof::compute_local_inv_inertia(c.shape, child_inv_m),
+                    |h| h.compute_local_inv_inertia(child_inv_m),
+                ),
+                other => crate::dynamics6dof::compute_local_inv_inertia(other, child_inv_m),
+            };
             let ci = Vec3::new(
                 if ci_inv.x > 0.0 { 1.0 / ci_inv.x } else { 0.0 },
                 if ci_inv.y > 0.0 { 1.0 / ci_inv.y } else { 0.0 },
@@ -99,6 +159,8 @@ impl CompoundCollider {
 pub struct ConvexHullCollider {
     pub points: Vec<Vec3>,
     bounds: Aabb,
+    bounding_radius: f32,
+    ccd_core_radius: f32,
 }
 
 impl ConvexHullCollider {
@@ -108,23 +170,51 @@ impl ConvexHullCollider {
             return Self {
                 points,
                 bounds: Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.25)),
+                bounding_radius: 0.25,
+                ccd_core_radius: 0.25,
             };
         }
         let mut min = points[0];
         let mut max = points[0];
+        let mut max_r_sq = points[0].length_sq();
         for &p in &points[1..] {
             min = min.min(p);
             max = max.max(p);
+            max_r_sq = max_r_sq.max(p.length_sq());
         }
+        let he = (max - min) * 0.5;
+        let ccd_core_radius = he.x.min(he.y).min(he.z).max(0.05);
         Self {
             points,
             bounds: Aabb { min, max },
+            bounding_radius: max_r_sq.sqrt().max(0.05),
+            ccd_core_radius,
         }
     }
 
     #[must_use]
     pub const fn local_bounds(&self) -> Aabb {
         self.bounds
+    }
+
+    #[must_use]
+    pub const fn bounding_radius(&self) -> f32 {
+        self.bounding_radius
+    }
+
+    #[must_use]
+    pub const fn ccd_core_radius(&self) -> f32 {
+        self.ccd_core_radius
+    }
+
+    /// Computes principal local inverse inertia `(1/Ix, 1/Iy, 1/Iz)` from the precomputed local bounds.
+    #[must_use]
+    pub fn compute_local_inv_inertia(&self, inv_mass: f32) -> Vec3 {
+        let he = ((self.bounds.max - self.bounds.min) * 0.5).max(Vec3::splat(0.01));
+        crate::dynamics6dof::compute_local_inv_inertia(
+            ColliderShape::Box { half_extents: he },
+            inv_mass,
+        )
     }
 
     #[must_use]
@@ -301,6 +391,7 @@ pub fn closest_points_segment_segment(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) ->
 /// Exact oriented raycast against any [`ColliderShape`] (`PHY-001`, `PHY-006`).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 pub fn cast_ray_oriented_shape(
     origin: Vec3,
     dir: Vec3,
@@ -362,18 +453,64 @@ pub fn cast_ray_oriented_shape(
                 .map(|(t, ln)| (t, (rot * ln).normalize_or_zero()))
         }
         ColliderShape::HeightField { field_id } => {
+            if !crate::vec3_is_finite(origin)
+                || !crate::vec3_is_finite(dir)
+                || !crate::vec3_is_finite(pos)
+                || max_t.is_nan()
+                || max_t < 0.0
+                || dir.length_sq() < 1e-12
+            {
+                return None;
+            }
             let hf = heightfields.get(field_id as usize)?;
             let local_o = origin - pos;
-            let step = (hf.cell_size * 0.5).max(0.05);
-            let mut t = 0.0_f32;
-            while t <= max_t {
+            let bounds = hf.local_bounds();
+            let mut t_enter = 0.0_f32;
+            let mut t_exit = max_t;
+            for (o, d, b_min, b_max) in [
+                (local_o.x, dir.x, bounds.min.x, bounds.max.x),
+                (local_o.y, dir.y, bounds.min.y, bounds.max.y),
+                (local_o.z, dir.z, bounds.min.z, bounds.max.z),
+            ] {
+                if d.abs() < 1e-7 {
+                    if o < b_min || o > b_max {
+                        return None;
+                    }
+                } else {
+                    let inv_d = 1.0 / d;
+                    let mut t1 = (b_min - o) * inv_d;
+                    let mut t2 = (b_max - o) * inv_d;
+                    if t1 > t2 {
+                        std::mem::swap(&mut t1, &mut t2);
+                    }
+                    t_enter = t_enter.max(t1);
+                    t_exit = t_exit.min(t2);
+                    if t_enter > t_exit {
+                        return None;
+                    }
+                }
+            }
+            if !t_enter.is_finite() || !t_exit.is_finite() || t_enter > t_exit {
+                return None;
+            }
+            let max_hf_ray_steps: usize = 65_536;
+            let span = (t_exit - t_enter).max(0.0);
+            let base_step = (hf.cell_size * 0.5).max(0.05);
+            let step = base_step.max(span / (max_hf_ray_steps as f32));
+            let num_steps = ((span / step).ceil() as usize).min(max_hf_ray_steps);
+            for step_idx in 0..=num_steps {
+                let t = (t_enter + (step_idx as f32) * step).min(t_exit);
                 let p = local_o + dir * t;
                 if let Some((h, n)) = hf.sample_height_and_normal(p.x, p.z) {
                     if p.y <= h {
-                        return Some(((t - step * 0.5).max(0.0), n));
+                        let hit_t = if step_idx == 0 {
+                            t
+                        } else {
+                            (t - step * 0.5).max(t_enter)
+                        };
+                        return Some((hit_t, n));
                     }
                 }
-                t += step;
             }
             None
         }
@@ -395,7 +532,7 @@ fn cast_ray_capsule(
     let mut best: Option<(f32, Vec3)> = None;
 
     // 1. Infinite cylinder along local Y clamped to `[-half_height, +half_height]`.
-    let spine_pt = Vec3::new(0.0, ro.y.clamp(-half_height, half_height), 0.0);
+    let spine_pt = Vec3::new(0.0, crate::safe_clamp(ro.y, -half_height, half_height), 0.0);
     let spine_diff = ro - spine_pt;
     if spine_diff.length_sq() < radius * radius {
         let ln = if spine_diff.length_sq() > 1e-10 {
@@ -511,9 +648,9 @@ fn collide_sphere_obb(
     let inv_r = box_rot.conjugate();
     let local_s = inv_r * (sphere_pos - box_pos);
     let clamped = Vec3::new(
-        local_s.x.clamp(-ext.x, ext.x),
-        local_s.y.clamp(-ext.y, ext.y),
-        local_s.z.clamp(-ext.z, ext.z),
+        crate::safe_clamp(local_s.x, -ext.x, ext.x),
+        crate::safe_clamp(local_s.y, -ext.y, ext.y),
+        crate::safe_clamp(local_s.z, -ext.z, ext.z),
     );
     let diff = local_s - clamped;
     let dist_sq = diff.length_sq();
@@ -564,7 +701,7 @@ fn collide_sphere_cylinder(
     } else {
         (ls.x, ls.z)
     };
-    let cy = ls.y.clamp(-cyl_hh, cyl_hh);
+    let cy = crate::safe_clamp(ls.y, -cyl_hh, cyl_hh);
     let clamped = Vec3::new(cx, cy, cz);
     let diff = ls - clamped;
     let dist_sq = diff.length_sq();
@@ -632,18 +769,53 @@ fn collide_capsule_cylinder(
     best
 }
 
-fn clip_polygon_against_plane(poly: &[Vec3], plane_n: Vec3, plane_d: f32) -> Vec<Vec3> {
-    if poly.is_empty() {
-        return Vec::new();
+#[derive(Clone, Copy)]
+struct StackPoly<const N: usize> {
+    pts: [Vec3; N],
+    len: usize,
+}
+
+impl<const N: usize> StackPoly<N> {
+    const fn new() -> Self {
+        Self {
+            pts: [Vec3::ZERO; N],
+            len: 0,
+        }
     }
-    let mut out = Vec::with_capacity(poly.len() + 2);
-    let mut prev = poly[poly.len() - 1];
+
+    #[inline]
+    fn push(&mut self, p: Vec3) {
+        if self.len < N {
+            self.pts[self.len] = p;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Vec3] {
+        &self.pts[..self.len]
+    }
+}
+
+fn clip_polygon_against_plane_stack<const N: usize>(
+    poly: &StackPoly<N>,
+    plane_n: Vec3,
+    plane_d: f32,
+) -> StackPoly<N> {
+    let mut out = StackPoly::new();
+    if poly.len == 0 {
+        return out;
+    }
+    let mut prev = poly.pts[poly.len - 1];
     let mut prev_dist = plane_n.dot(prev) - plane_d;
-    for &curr in poly {
+    for &curr in poly.as_slice() {
         let curr_dist = plane_n.dot(curr) - plane_d;
         if (prev_dist <= 0.0 && curr_dist > 0.0) || (prev_dist > 0.0 && curr_dist <= 0.0) {
-            let t = prev_dist / (prev_dist - curr_dist);
-            out.push(prev + (curr - prev) * t);
+            let denom = prev_dist - curr_dist;
+            if denom.abs() > 1e-8 {
+                let t = prev_dist / denom;
+                out.push(prev + (curr - prev) * t);
+            }
         }
         if curr_dist <= 0.0 {
             out.push(curr);
@@ -663,6 +835,15 @@ fn collide_obb_obb(
     rot_b: Quat,
     ext_b: Vec3,
 ) -> Option<NarrowphaseManifold> {
+    if !crate::vec3_is_finite(pos_a)
+        || !crate::vec3_is_finite(pos_b)
+        || !crate::vec3_is_finite(ext_a)
+        || !crate::vec3_is_finite(ext_b)
+        || !crate::quat_is_finite(rot_a)
+        || !crate::quat_is_finite(rot_b)
+    {
+        return None;
+    }
     let axes_a = [rot_a * Vec3::X, rot_a * Vec3::Y, rot_a * Vec3::Z];
     let axes_b = [rot_b * Vec3::X, rot_b * Vec3::Y, rot_b * Vec3::Z];
     let ext_arr_a = [ext_a.x, ext_a.y, ext_a.z];
@@ -690,7 +871,7 @@ fn collide_obb_obb(
         let rb = project_radius(&axes_b, &ext_arr_b, axis);
         let sep = t_world.dot(axis).abs();
         let pen = ra + rb - sep;
-        if pen <= 0.0 {
+        if !pen.is_finite() || pen <= 0.0 {
             return None;
         }
         if pen < min_pen {
@@ -716,7 +897,7 @@ fn collide_obb_obb(
             let rb = project_radius(&axes_b, &ext_arr_b, axis);
             let sep = t_world.dot(axis).abs();
             let pen = ra + rb - sep;
-            if pen <= 0.0 {
+            if !pen.is_finite() || pen <= 0.0 {
                 return None;
             }
             // Bias slightly toward face axes (`* 0.98 - 0.002`) for stable flat box stacking!
@@ -726,6 +907,10 @@ fn collide_obb_obb(
                 best_code = 6 + i * 3 + j;
             }
         }
+    }
+
+    if !min_pen.is_finite() {
+        return None;
     }
 
     if best_code >= 6 {
@@ -784,12 +969,11 @@ fn collide_obb_obb(
     let inc_center = inc_pos + inc_axes[inc_idx] * (inc_sign * inc_ext[inc_idx]);
     let u_vec = inc_axes[iu] * inc_ext[iu];
     let v_vec = inc_axes[iv] * inc_ext[iv];
-    let mut poly = vec![
-        inc_center - u_vec - v_vec,
-        inc_center + u_vec - v_vec,
-        inc_center + u_vec + v_vec,
-        inc_center - u_vec + v_vec,
-    ];
+    let mut poly: StackPoly<16> = StackPoly::new();
+    poly.push(inc_center - u_vec - v_vec);
+    poly.push(inc_center + u_vec - v_vec);
+    poly.push(inc_center + u_vec + v_vec);
+    poly.push(inc_center - u_vec + v_vec);
 
     let ru = (ref_face_idx + 1) % 3;
     let rv = (ref_face_idx + 2) % 3;
@@ -801,27 +985,29 @@ fn collide_obb_obb(
         (-ref_axes[rv], ref_ext[rv]),
     ] {
         let plane_d = side_n.dot(ref_face_center) + half_len;
-        poly = clip_polygon_against_plane(&poly, side_n, plane_d);
-        if poly.is_empty() {
+        poly = clip_polygon_against_plane_stack(&poly, side_n, plane_d);
+        if poly.len == 0 {
             break;
         }
     }
 
-    let mut valid_pts: Vec<(Vec3, f32)> = Vec::with_capacity(poly.len());
+    let mut valid_pts = [(Vec3::ZERO, 0.0_f32); 16];
+    let mut valid_len = 0usize;
     let ref_plane_d = ref_n.dot(ref_face_center);
-    for p in poly {
+    for &p in poly.as_slice() {
         let depth = ref_plane_d - ref_n.dot(p);
-        if depth > -0.005 {
+        if depth > -0.005 && valid_len < 16 {
             let clamped_d = depth.max(1e-4);
-            valid_pts.push((p + ref_n * (clamped_d * 0.5), clamped_d));
+            valid_pts[valid_len] = (p + ref_n * (clamped_d * 0.5), clamped_d);
+            valid_len += 1;
         }
     }
 
     let mut pts = [Vec3::ZERO; 4];
     let mut pens = [0.0_f32; 4];
     let mut count = 0usize;
-    if valid_pts.len() <= 4 {
-        for (pt, pen) in valid_pts {
+    if valid_len <= 4 {
+        for &(pt, pen) in &valid_pts[..valid_len] {
             pts[count] = pt;
             pens[count] = pen;
             count += 1;
@@ -833,7 +1019,7 @@ fn collide_obb_obb(
         let dirs = [u_ax + v_ax, u_ax - v_ax, -u_ax - v_ax, -u_ax + v_ax];
         let mut chosen = [usize::MAX; 4];
         for dir in dirs {
-            if let Some((best_i, _)) = valid_pts
+            if let Some((best_i, _)) = valid_pts[..valid_len]
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| !chosen[..count].contains(i))
@@ -893,18 +1079,19 @@ where
     ];
 
     let mut ref_pts = [Vec3::ZERO; 4];
-    let mut inc_poly = Vec::with_capacity(4);
+    let mut inc_poly: StackPoly<16> = StackPoly::new();
     for (k, &off) in offsets.iter().enumerate() {
         ref_pts[k] = support_a(best_n + off);
         let cand_b = support_b(-best_n + off);
         if inc_poly
+            .as_slice()
             .iter()
-            .all(|&existing: &Vec3| (existing - cand_b).length_sq() > 1e-5)
+            .all(|&existing| (existing - cand_b).length_sq() > 1e-5)
         {
             inc_poly.push(cand_b);
         }
     }
-    if inc_poly.len() < 2 {
+    if inc_poly.len < 2 {
         return NarrowphaseManifold::single(best_n, best_dist.max(1e-4), fallback_pt);
     }
 
@@ -924,15 +1111,15 @@ where
         ref_plane_d = ref_plane_d.max(rp.dot(best_n));
     }
 
-    if (max_u - min_u) > 1e-3 && (max_v - min_v) > 1e-3 && inc_poly.len() >= 3 {
+    if (max_u - min_u) > 1e-3 && (max_v - min_v) > 1e-3 && inc_poly.len >= 3 {
         for &(side_n, plane_d) in &[
             (t1, max_u + 1e-3),
             (-t1, -min_u + 1e-3),
             (t2, max_v + 1e-3),
             (-t2, -min_v + 1e-3),
         ] {
-            inc_poly = clip_polygon_against_plane(&inc_poly, side_n, plane_d);
-            if inc_poly.is_empty() {
+            inc_poly = clip_polygon_against_plane_stack(&inc_poly, side_n, plane_d);
+            if inc_poly.len == 0 {
                 break;
             }
         }
@@ -942,20 +1129,25 @@ where
     let mut pens = [0.0_f32; 4];
     let mut count = 0usize;
     let dirs = [t1 + t2, t1 - t2, -t1 - t2, -t1 + t2];
-    let mut valid: Vec<(Vec3, f32)> = Vec::with_capacity(inc_poly.len());
-    for p in inc_poly {
+    let mut valid = [(Vec3::ZERO, 0.0_f32); 16];
+    let mut valid_len = 0usize;
+    for &p in inc_poly.as_slice() {
         let depth = ref_plane_d - best_n.dot(p);
-        if depth > -0.01 {
-            let pen = depth.clamp(1e-4, best_dist.max(1e-4) * 1.5 + 0.01);
+        if depth > -0.01 && valid_len < 16 {
+            let pen = crate::safe_clamp(depth, 1e-4, best_dist.max(1e-4) * 1.5 + 0.01);
             let cp = p + best_n * (pen * 0.5);
-            if valid.iter().all(|&(vp, _)| (vp - cp).length_sq() > 2.5e-5) {
-                valid.push((cp, pen));
+            if valid[..valid_len]
+                .iter()
+                .all(|&(vp, _)| (vp - cp).length_sq() > 2.5e-5)
+            {
+                valid[valid_len] = (cp, pen);
+                valid_len += 1;
             }
         }
     }
 
-    if valid.len() <= 4 {
-        for (cp, pen) in valid {
+    if valid_len <= 4 {
+        for &(cp, pen) in &valid[..valid_len] {
             pts[count] = cp;
             pens[count] = pen;
             count += 1;
@@ -963,7 +1155,7 @@ where
     } else {
         let mut chosen = [usize::MAX; 4];
         for dir in dirs {
-            if let Some((bi, _)) = valid
+            if let Some((bi, _)) = valid[..valid_len]
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| !chosen[..count].contains(i))
@@ -989,9 +1181,50 @@ where
     }
 }
 
-/// Clean-room GJK + EPA convex collision solver returning up to 4 clipped face contacts (`PHY-001`, `PHY-004`).
+#[derive(Clone, Copy)]
+struct GjkSimplex {
+    pts: [(Vec3, Vec3, Vec3); 4],
+    len: usize,
+}
+
+impl GjkSimplex {
+    const fn new() -> Self {
+        Self {
+            pts: [(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO); 4],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, v: (Vec3, Vec3, Vec3)) {
+        if self.len < 4 {
+            self.pts[self.len] = v;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, idx: usize) {
+        if idx < self.len {
+            let mut i = idx;
+            while i + 1 < self.len {
+                self.pts[i] = self.pts[i + 1];
+                i += 1;
+            }
+            self.len -= 1;
+        }
+    }
+
+    #[inline]
+    fn swap(&mut self, i: usize, j: usize) {
+        self.pts.swap(i, j);
+    }
+}
+
+/// Clean-room zero-allocation GJK + EPA convex collision solver returning up to 4 clipped face
+/// contacts (`PHY-001`, `PHY-004`). Returns `None` on separated or degenerate non-finite geometry.
 #[allow(clippy::too_many_lines)]
-fn collide_gjk_epa<FA, FB>(
+pub(crate) fn collide_gjk_epa<FA, FB>(
     support_a: FA,
     support_b: FB,
     initial_dir: Vec3,
@@ -1011,7 +1244,7 @@ where
     } else {
         Vec3::X
     };
-    let mut simplex: Vec<(Vec3, Vec3, Vec3)> = Vec::with_capacity(4);
+    let mut simplex = GjkSimplex::new();
     let p0 = minkowski(dir);
     simplex.push(p0);
     dir = -p0.0;
@@ -1045,39 +1278,55 @@ where
         Vec3::Z,
         Vec3::NEG_Z,
     ] {
-        if simplex.len() >= 4 {
+        if simplex.len >= 4 {
             break;
         }
         let cand = minkowski(axis);
-        if simplex.iter().all(|s| (s.0 - cand.0).length_sq() > 1e-6) {
+        if simplex.pts[..simplex.len]
+            .iter()
+            .all(|s| (s.0 - cand.0).length_sq() > 1e-6)
+        {
             simplex.push(cand);
         }
     }
-    if simplex.len() < 4 {
-        let pt = simplex[0].1.lerp(simplex[0].2, 0.5);
-        return Some(NarrowphaseManifold::single(
-            initial_dir.normalize_or_zero(),
-            0.02,
-            pt,
-        ));
+    if simplex.len < 4 {
+        let fallback_n = initial_dir.normalize_or_zero();
+        // Only accept <4 simplex when it has nonzero extent (reject collapsed zero-volume hulls).
+        if fallback_n == Vec3::ZERO || simplex.len < 2 {
+            return None;
+        }
+        let pt = simplex.pts[0].1.lerp(simplex.pts[0].2, 0.5);
+        return Some(NarrowphaseManifold::single(fallback_n, 0.02, pt));
     }
 
-    // EPA polytope expansion (up to 24 iterations).
-    let mut verts = simplex;
-    let mut faces: Vec<[usize; 3]> = vec![[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]];
+    // Stack-allocated EPA polytope expansion (up to 24 iterations, 0 heap allocations).
+    let mut verts = [(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO); 32];
+    verts[..4].copy_from_slice(&simplex.pts);
+    let mut vert_len = 4usize;
+
+    let mut faces = [[0usize; 3]; 96];
+    faces[0] = [0, 1, 2];
+    faces[1] = [0, 3, 1];
+    faces[2] = [0, 2, 3];
+    faces[3] = [1, 3, 2];
+    let mut face_len = 4usize;
+
     let centroid = (verts[0].0 + verts[1].0 + verts[2].0 + verts[3].0) * 0.25;
-    for f in &mut faces {
+    for f in &mut faces[..face_len] {
         let n = (verts[f[1]].0 - verts[f[0]].0).cross(verts[f[2]].0 - verts[f[0]].0);
         if n.dot(verts[f[0]].0 - centroid) < 0.0 {
             f.swap(1, 2);
         }
     }
 
+    let mut last_valid: Option<(Vec3, f32, Vec3)> = None;
+    let mut horizon = [(0usize, 0usize); 64];
+
     for _ in 0..24 {
         let mut best_f = 0usize;
         let mut best_dist = f32::INFINITY;
-        let mut best_n = Vec3::Y;
-        for (fi, f) in faces.iter().enumerate() {
+        let mut best_n = Vec3::ZERO;
+        for (fi, f) in faces[..face_len].iter().enumerate() {
             let (a, b, c) = (verts[f[0]].0, verts[f[1]].0, verts[f[2]].0);
             let n = (b - a).cross(c - a).normalize_or_zero();
             if n == Vec3::ZERO {
@@ -1090,61 +1339,81 @@ where
                 best_n = n;
             }
         }
+        if !best_dist.is_finite() || best_n == Vec3::ZERO {
+            return None;
+        }
         let sup = minkowski(best_n);
         let d_new = sup.0.dot(best_n);
-        if d_new - best_dist < 1e-3 || faces.len() > 64 {
-            let f = faces[best_f];
-            let ca = (verts[f[0]].1 + verts[f[1]].1 + verts[f[2]].1) / 3.0;
-            let cb = (verts[f[0]].2 + verts[f[1]].2 + verts[f[2]].2) / 3.0;
+        if !d_new.is_finite() {
+            return None;
+        }
+        let f = faces[best_f];
+        let ca = (verts[f[0]].1 + verts[f[1]].1 + verts[f[2]].1) / 3.0;
+        let cb = (verts[f[0]].2 + verts[f[1]].2 + verts[f[2]].2) / 3.0;
+        let fallback_pt = ca.lerp(cb, 0.5);
+        last_valid = Some((best_n, best_dist.max(1e-4), fallback_pt));
+
+        if d_new - best_dist < 1e-3 || face_len > 64 || vert_len >= verts.len() {
             return Some(build_clipped_epa_manifold(
                 &support_a,
                 &support_b,
                 best_n,
                 best_dist.max(1e-4),
-                ca.lerp(cb, 0.5),
+                fallback_pt,
             ));
         }
 
-        // Remove all faces visible from `sup.0` and stitch horizon edges.
-        let mut horizon: Vec<(usize, usize)> = Vec::new();
-        faces.retain(|f| {
-            let (a, b, c) = (verts[f[0]].0, verts[f[1]].0, verts[f[2]].0);
+        // Remove all faces visible from `sup.0` in-place and stitch horizon edges on the stack.
+        let mut horizon_len = 0usize;
+        let mut write_f = 0usize;
+        for read_f in 0..face_len {
+            let cf = faces[read_f];
+            let (a, b, c) = (verts[cf[0]].0, verts[cf[1]].0, verts[cf[2]].0);
             let n = (b - a).cross(c - a);
             if n.dot(sup.0 - a) > 0.0 {
-                for &(e0, e1) in &[(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
-                    if let Some(pos) = horizon.iter().position(|&(h0, h1)| h0 == e1 && h1 == e0) {
-                        horizon.swap_remove(pos);
-                    } else {
-                        horizon.push((e0, e1));
+                for &(e0, e1) in &[(cf[0], cf[1]), (cf[1], cf[2]), (cf[2], cf[0])] {
+                    if let Some(pos) = horizon[..horizon_len]
+                        .iter()
+                        .position(|&(h0, h1)| h0 == e1 && h1 == e0)
+                    {
+                        horizon_len -= 1;
+                        horizon[pos] = horizon[horizon_len];
+                    } else if horizon_len < horizon.len() {
+                        horizon[horizon_len] = (e0, e1);
+                        horizon_len += 1;
                     }
                 }
-                false
             } else {
-                true
+                faces[write_f] = cf;
+                write_f += 1;
             }
-        });
-        let new_idx = verts.len();
-        verts.push(sup);
-        for (e0, e1) in horizon {
-            faces.push([e0, e1, new_idx]);
         }
-        if faces.is_empty() {
+        face_len = write_f;
+        if horizon_len == 0 {
+            break;
+        }
+        let new_idx = vert_len;
+        verts[vert_len] = sup;
+        vert_len += 1;
+        for &(e0, e1) in &horizon[..horizon_len] {
+            if face_len < faces.len() {
+                faces[face_len] = [e0, e1, new_idx];
+                face_len += 1;
+            }
+        }
+        if face_len == 0 {
             break;
         }
     }
 
-    Some(NarrowphaseManifold::single(
-        initial_dir.normalize_or_zero(),
-        0.02,
-        verts[0].1.lerp(verts[0].2, 0.5),
-    ))
+    last_valid.map(|(n, d, pt)| build_clipped_epa_manifold(&support_a, &support_b, n, d, pt))
 }
 
-fn update_gjk_simplex(simplex: &mut Vec<(Vec3, Vec3, Vec3)>, dir: &mut Vec3) -> bool {
-    match simplex.len() {
+fn update_gjk_simplex(simplex: &mut GjkSimplex, dir: &mut Vec3) -> bool {
+    match simplex.len {
         2 => {
-            let a = simplex[1].0;
-            let b = simplex[0].0;
+            let a = simplex.pts[1].0;
+            let b = simplex.pts[0].0;
             let ab = b - a;
             let ao = -a;
             if ab.dot(ao) > 0.0 {
@@ -1162,9 +1431,9 @@ fn update_gjk_simplex(simplex: &mut Vec<(Vec3, Vec3, Vec3)>, dir: &mut Vec3) -> 
             false
         }
         3 => {
-            let a = simplex[2].0;
-            let b = simplex[1].0;
-            let c = simplex[0].0;
+            let a = simplex.pts[2].0;
+            let b = simplex.pts[1].0;
+            let c = simplex.pts[0].0;
             let ab = b - a;
             let ac = c - a;
             let abc = ab.cross(ac);
@@ -1172,15 +1441,16 @@ fn update_gjk_simplex(simplex: &mut Vec<(Vec3, Vec3, Vec3)>, dir: &mut Vec3) -> 
             if abc.cross(ac).dot(ao) > 0.0 {
                 if ac.dot(ao) > 0.0 {
                     simplex.remove(1);
-                    *dir = ac.cross(ao).cross(ac);
-                } else {
-                    simplex.remove(0);
                     return update_gjk_simplex(simplex, dir);
                 }
-            } else if ab.cross(abc).dot(ao) > 0.0 {
                 simplex.remove(0);
                 return update_gjk_simplex(simplex, dir);
-            } else if abc.dot(ao) > 0.0 {
+            }
+            if ab.cross(abc).dot(ao) > 0.0 {
+                simplex.remove(0);
+                return update_gjk_simplex(simplex, dir);
+            }
+            if abc.dot(ao) > 0.0 {
                 *dir = abc;
             } else {
                 simplex.swap(0, 1);
@@ -1189,10 +1459,18 @@ fn update_gjk_simplex(simplex: &mut Vec<(Vec3, Vec3, Vec3)>, dir: &mut Vec3) -> 
             false
         }
         4 => {
-            let a = simplex[3].0;
-            let b = simplex[2].0;
-            let c = simplex[1].0;
-            let d = simplex[0].0;
+            let a0 = simplex.pts[3].0;
+            let b0 = simplex.pts[2].0;
+            let c0 = simplex.pts[1].0;
+            let d0 = simplex.pts[0].0;
+            // Ensure outward right-handed tetrahedron winding before face Voronoi checks.
+            if (b0 - a0).cross(c0 - a0).dot(d0 - a0) > 0.0 {
+                simplex.swap(0, 1);
+            }
+            let a = simplex.pts[3].0;
+            let b = simplex.pts[2].0;
+            let c = simplex.pts[1].0;
+            let d = simplex.pts[0].0;
             let ao = -a;
             let abc = (b - a).cross(c - a);
             let acd = (c - a).cross(d - a);
@@ -1206,20 +1484,32 @@ fn update_gjk_simplex(simplex: &mut Vec<(Vec3, Vec3, Vec3)>, dir: &mut Vec3) -> 
                 return update_gjk_simplex(simplex, dir);
             }
             if adb.dot(ao) > 0.0 {
-                let a_val = simplex[3];
-                let b_val = simplex[2];
-                let d_val = simplex[0];
-                simplex.clear();
-                simplex.push(b_val);
-                simplex.push(d_val);
-                simplex.push(a_val);
-                *dir = adb;
-                return false;
+                let a_val = simplex.pts[3];
+                let b_val = simplex.pts[2];
+                let d_val = simplex.pts[0];
+                simplex.pts[0] = b_val;
+                simplex.pts[1] = d_val;
+                simplex.pts[2] = a_val;
+                simplex.len = 3;
+                return update_gjk_simplex(simplex, dir);
             }
             true
         }
         _ => false,
     }
+}
+
+#[inline]
+fn transform_manifold_to_world(
+    mut local_m: NarrowphaseManifold,
+    pos_a: Vec3,
+    rot_a: Quat,
+) -> NarrowphaseManifold {
+    local_m.normal = (rot_a * local_m.normal).normalize_or_zero();
+    for pt in &mut local_m.points[..local_m.point_count] {
+        *pt = pos_a + rot_a * *pt;
+    }
+    local_m
 }
 
 fn shape_support_world(
@@ -1427,20 +1717,87 @@ pub fn collide_oriented_shapes(
             },
         ) => collide_capsule_cylinder(pos_b, rot_b, khh, kr, pos_a, rot_a, chh, cr)
             .map(NarrowphaseManifold::flipped),
-        // Static TriMesh vs convex/sphere/box/capsule
+        // Static TriMesh vs Sphere / Capsule / Box / Cylinder / ConvexHull
         (ColliderShape::TriMesh { mesh_id }, other) => {
             let mesh = trimeshes.get(mesh_id as usize)?;
-            let r_bound = other.bounding_radius();
             let inv_r = rot_a.conjugate();
             let local_b = inv_r * (pos_b - pos_a);
-            mesh.collide_sphere_local(local_b, r_bound)
-                .map(|(ln, pen, cp)| {
-                    NarrowphaseManifold::single(
-                        (rot_a * ln).normalize_or_zero(),
-                        pen,
-                        pos_a + rot_a * cp,
-                    )
-                })
+            let local_rot = (inv_r * rot_b).normalize();
+            match other {
+                ColliderShape::Sphere { radius } => {
+                    mesh.collide_sphere_local(local_b, radius)
+                        .map(|(ln, pen, cp)| {
+                            NarrowphaseManifold::single(
+                                (rot_a * ln).normalize_or_zero(),
+                                pen,
+                                pos_a + rot_a * cp,
+                            )
+                        })
+                }
+                ColliderShape::Capsule {
+                    half_height,
+                    radius,
+                } => {
+                    let up_local = local_rot * Vec3::Y;
+                    let seg_a = local_b - up_local * half_height;
+                    let seg_b = local_b + up_local * half_height;
+                    mesh.collide_capsule_local(seg_a, seg_b, radius)
+                        .map(|m| transform_manifold_to_world(m, pos_a, rot_a))
+                }
+                ColliderShape::Box { half_extents } => mesh
+                    .collide_box_local(local_b, local_rot, half_extents)
+                    .map(|m| transform_manifold_to_world(m, pos_a, rot_a)),
+                ColliderShape::Cylinder { .. } | ColliderShape::ConvexHull { .. } => {
+                    let local_aabb = compute_world_aabb(other, local_b, local_rot, hulls, &[], &[]);
+                    let mut best: Option<(f32, NarrowphaseManifold)> = None;
+                    mesh.visit_aabb_triangles(local_aabb, |ti| {
+                        let [i0, i1, i2] = mesh.triangles[ti as usize];
+                        let (v0, v1, v2) = (
+                            mesh.vertices[i0 as usize],
+                            mesh.vertices[i1 as usize],
+                            mesh.vertices[i2 as usize],
+                        );
+                        let tri_center = (v0 + v1 + v2) * (1.0 / 3.0);
+                        let tri_support = |d: Vec3| -> Vec3 {
+                            let d0 = v0.dot(d);
+                            let d1 = v1.dot(d);
+                            let d2 = v2.dot(d);
+                            if d0 >= d1 && d0 >= d2 {
+                                v0
+                            } else if d1 >= d2 {
+                                v1
+                            } else {
+                                v2
+                            }
+                        };
+                        if let Some(mut m) = collide_gjk_epa(
+                            tri_support,
+                            |d| shape_support_world(other, local_b, local_rot, d, hulls),
+                            local_b - tri_center,
+                        ) {
+                            let mut face_n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
+                            if face_n.dot(local_b - tri_center) < 0.0 {
+                                face_n = -face_n;
+                            }
+                            let mask = mesh.active_edge_mask(ti as usize);
+                            if mask == 0 && face_n != Vec3::ZERO && m.normal.dot(face_n) < 0.999 {
+                                m.normal = face_n;
+                            }
+                            let max_p = m.penetrations[..m.point_count]
+                                .iter()
+                                .copied()
+                                .fold(0.0_f32, f32::max);
+                            if best.is_none_or(|(bp, _)| max_p > bp) {
+                                best = Some((max_p, m));
+                            }
+                        }
+                    });
+                    best.map(|(_, m)| transform_manifold_to_world(m, pos_a, rot_a))
+                }
+                ColliderShape::Compound { .. }
+                | ColliderShape::TriMesh { .. }
+                | ColliderShape::HeightField { .. } => None,
+            }
         }
         (other, ColliderShape::TriMesh { mesh_id }) => collide_oriented_shapes(
             ColliderShape::TriMesh { mesh_id },
