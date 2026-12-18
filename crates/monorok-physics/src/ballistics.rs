@@ -87,8 +87,12 @@ impl BallisticAtmosphere {
         let t_k = self.temperature_kelvin.max(150.0);
         let t_c = t_k - 273.15;
         let e_sat_pa = 611.21 * ((18.678 - t_c / 234.5) * (t_c / (257.14 + t_c.max(-200.0)))).exp();
-        let pv = (self.relative_humidity_0_1.clamp(0.0, 1.0) * e_sat_pa)
-            .clamp(0.0, self.pressure_pa * 0.95);
+        let p_cap = (self.pressure_pa * 0.95).max(0.0);
+        let pv = crate::safe_clamp(
+            crate::safe_clamp(self.relative_humidity_0_1, 0.0, 1.0) * e_sat_pa,
+            0.0,
+            p_cap,
+        );
         let pd = (self.pressure_pa - pv).max(0.0);
         (pd / (287.058 * t_k)) + (pv / (461.495 * t_k))
     }

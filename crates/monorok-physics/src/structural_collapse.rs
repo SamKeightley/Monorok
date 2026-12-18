@@ -386,18 +386,8 @@ impl StructuralEquilibriumGraph {
 }
 
 fn promote_static_body_to_dynamic(handle: BodyHandle, mass_kg: f32, physics: &mut PhysicsWorld) {
-    let he = physics
-        .body(handle)
-        .map_or(Vec3::splat(0.5), |b| b.half_extents);
     let inv_m = 1.0 / mass_kg.max(1.0);
-    let inv_i =
-        crate::compute_local_inv_inertia(crate::ColliderShape::Box { half_extents: he }, inv_m);
-    if let Some(b) = physics.body_mut(handle) {
-        b.inv_mass = inv_m;
-        b.inv_inertia_local = inv_i;
-        b.sleeping = false;
-        b.sleep_frames = 0;
-    }
+    physics.set_body_inv_mass(handle, inv_m);
 }
 
 #[cfg(test)]

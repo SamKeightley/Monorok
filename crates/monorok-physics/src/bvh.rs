@@ -1,8 +1,9 @@
 //! `O(N log N)` median-split Bounding Volume Hierarchy (`BvhAabbTree`) broadphase, BVH-accelerated
 //! [`TriMeshCollider`], and grid [`HeightFieldCollider`] (`SPEC.md PHY-001`, `PHY-006`).
 
-use monorok_core::Vec3;
+use monorok_core::{Quat, Vec3};
 
+use crate::narrowphase::{closest_points_segment_segment, NarrowphaseManifold};
 use crate::{ray_intersect_triangle, Aabb, BodyHandle};
 
 impl Aabb {
@@ -86,6 +87,7 @@ impl BvhAabbTree {
     pub fn update_or_rebuild(&mut self, entries: &[(BodyHandle, Aabb)]) -> bool {
         if entries.is_empty() {
             self.nodes.clear();
+            self.slot_to_leaf.fill(u32::MAX);
             self.leaf_count = 0;
             self.root = None;
             return false;
@@ -101,7 +103,7 @@ impl BvhAabbTree {
                     break;
                 }
                 let leaf_idx = self.slot_to_leaf[slot];
-                if leaf_idx == u32::MAX {
+                if leaf_idx == u32::MAX || (leaf_idx as usize) >= self.nodes.len() {
                     missing = true;
                     break;
                 }
@@ -127,6 +129,7 @@ impl BvhAabbTree {
         }
 
         self.nodes.clear();
+        self.slot_to_leaf.fill(u32::MAX);
         self.scratch_items.clear();
         self.scratch_items.reserve(entries.len());
         for &(h, tight) in entries {
@@ -155,6 +158,7 @@ impl BvhAabbTree {
     /// Rebuilds the BVH in place over `entries` without reallocating steady-state buffers (`GEN-008`).
     pub fn rebuild(&mut self, entries: impl IntoIterator<Item = (BodyHandle, Aabb)>) {
         self.nodes.clear();
+        self.slot_to_leaf.fill(u32::MAX);
         self.scratch_items.clear();
         self.scratch_items.extend(entries);
         self.leaf_count = self.scratch_items.len();
@@ -485,54 +489,208 @@ impl BvhAabbTree {
     }
 }
 
-/// Closest point on 3D triangle `(a, b, c)` to query point `p` (Christer Ericson §5.1.5).
+/// Closest point on 3D triangle `(a, b, c)` to query point `p` (Christer Ericson §5.1.5),
+/// also returning the 3-bit Voronoi edge feature mask (`bit 0 = AB`, `bit 1 = BC`, `bit 2 = CA`,
+/// `0 = face interior`, two bits set at vertices).
 #[must_use]
-pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+pub(crate) fn closest_point_on_triangle_with_feature(
+    p: Vec3,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+) -> (Vec3, u8) {
     let ab = b - a;
     let ac = c - a;
     let ap = p - a;
     let d1 = ab.dot(ap);
     let d2 = ac.dot(ap);
     if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
+        return (a, 0b101);
     }
 
     let bp = p - b;
     let d3 = ab.dot(bp);
     let d4 = ac.dot(bp);
     if d3 >= 0.0 && d4 <= d3 {
-        return b;
+        return (b, 0b011);
     }
 
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let v = d1 / (d1 - d3).max(1e-8);
-        return a + ab * v;
+        return (a + ab * v, 0b001);
     }
 
     let cp = p - c;
     let d5 = ab.dot(cp);
     let d6 = ac.dot(cp);
     if d6 >= 0.0 && d5 <= d6 {
-        return c;
+        return (c, 0b110);
     }
 
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let w = d2 / (d2 - d6).max(1e-8);
-        return a + ac * w;
+        return (a + ac * w, 0b100);
     }
 
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-8);
-        return b + (c - b) * w;
+        return (b + (c - b) * w, 0b010);
     }
 
     let denom = 1.0 / (va + vb + vc).max(1e-8);
     let v = vb * denom;
     let w = vc * denom;
-    a + ab * v + ac * w
+    (a + ab * v + ac * w, 0b000)
+}
+
+/// Closest point on 3D triangle `(a, b, c)` to query point `p` (Christer Ericson §5.1.5).
+#[must_use]
+pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    closest_point_on_triangle_with_feature(p, a, b, c).0
+}
+
+#[derive(Clone, Copy)]
+struct TriContactCand {
+    normal: Vec3,
+    pen: f32,
+    point: Vec3,
+}
+
+fn push_tri_candidate<const N: usize>(
+    cands: &mut [TriContactCand; N],
+    len: &mut usize,
+    cand: TriContactCand,
+) {
+    for existing in &mut cands[..*len] {
+        if (existing.point - cand.point).length_sq() < 1e-4
+            && existing.normal.dot(cand.normal) > 0.9
+        {
+            if cand.pen > existing.pen {
+                *existing = cand;
+            }
+            return;
+        }
+    }
+    if *len < N {
+        cands[*len] = cand;
+        *len += 1;
+    } else if let Some((min_i, min_c)) = cands
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a.pen.total_cmp(&b.pen))
+    {
+        if cand.pen > min_c.pen {
+            cands[min_i] = cand;
+        }
+    }
+}
+
+fn finalize_tri_manifold<const N: usize>(
+    cands: &[TriContactCand; N],
+    len: usize,
+) -> Option<NarrowphaseManifold> {
+    if len == 0 {
+        return None;
+    }
+    let mut best_idx = 0usize;
+    let mut best_pen = cands[0].pen;
+    for (i, c) in cands[..len].iter().enumerate().skip(1) {
+        if c.pen > best_pen {
+            best_pen = c.pen;
+            best_idx = i;
+        }
+    }
+    let best_n = cands[best_idx].normal;
+    if best_n == Vec3::ZERO {
+        return None;
+    }
+
+    let mut aligned = [cands[best_idx]; N];
+    let mut aligned_len = 0usize;
+    for &c in &cands[..len] {
+        if c.normal.dot(best_n) > 0.85 {
+            aligned[aligned_len] = c;
+            aligned_len += 1;
+        }
+    }
+
+    let mut pts = [Vec3::ZERO; 4];
+    let mut pens = [0.0_f32; 4];
+    let mut count = 0usize;
+
+    if aligned_len <= 4 {
+        for c in &aligned[..aligned_len] {
+            pts[count] = c.point;
+            pens[count] = c.pen;
+            count += 1;
+        }
+    } else {
+        let ref_axis = if best_n.x.abs() < 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let t1 = best_n.cross(ref_axis).normalize_or_zero();
+        let t2 = best_n.cross(t1).normalize_or_zero();
+        let dirs = [t1 + t2, t1 - t2, -t1 - t2, -t1 + t2];
+        let mut chosen = [usize::MAX; 4];
+        for dir in dirs {
+            if let Some((bi, _)) = aligned[..aligned_len]
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !chosen[..count].contains(i))
+                .max_by(|(_, a), (_, b)| a.point.dot(dir).total_cmp(&b.point.dot(dir)))
+            {
+                chosen[count] = bi;
+                pts[count] = aligned[bi].point;
+                pens[count] = aligned[bi].pen;
+                count += 1;
+            }
+        }
+    }
+
+    (count > 0).then_some(NarrowphaseManifold {
+        normal: best_n,
+        points: pts,
+        penetrations: pens,
+        point_count: count,
+    })
+}
+
+fn clip_poly_plane_12(
+    in_pts: &[Vec3; 12],
+    in_len: usize,
+    plane_n: Vec3,
+    plane_d: f32,
+) -> ([Vec3; 12], usize) {
+    let mut out = [Vec3::ZERO; 12];
+    let mut out_len = 0usize;
+    if in_len == 0 {
+        return (out, 0);
+    }
+    let mut prev = in_pts[in_len - 1];
+    let mut prev_dist = plane_n.dot(prev) - plane_d;
+    for &curr in &in_pts[..in_len] {
+        let curr_dist = plane_n.dot(curr) - plane_d;
+        if (prev_dist <= 0.0 && curr_dist > 0.0) || (prev_dist > 0.0 && curr_dist <= 0.0) {
+            let denom = prev_dist - curr_dist;
+            if denom.abs() > 1e-8 && out_len < 12 {
+                let t = prev_dist / denom;
+                out[out_len] = prev + (curr - prev) * t;
+                out_len += 1;
+            }
+        }
+        if curr_dist <= 0.0 && out_len < 12 {
+            out[out_len] = curr;
+            out_len += 1;
+        }
+        prev = curr;
+        prev_dist = curr_dist;
+    }
+    (out, out_len)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -543,7 +701,7 @@ struct TriBvhNode {
     tri_index: Option<u32>,
 }
 
-/// BVH-accelerated static triangle mesh collider with Jolt-style internal-edge ghost-collision
+/// BVH-accelerated static triangle mesh collider with internal-edge ghost-collision
 /// elimination (`active_edge_masks` bitmask per triangle: bit `0 = AB`, bit `1 = BC`, bit `2 = CA`).
 #[derive(Clone, Debug)]
 pub struct TriMeshCollider {
@@ -553,6 +711,7 @@ pub struct TriMeshCollider {
     nodes: Vec<TriBvhNode>,
     root: Option<u32>,
     bounds: Aabb,
+    bounding_radius: f32,
 }
 
 impl TriMeshCollider {
@@ -575,9 +734,15 @@ impl TriMeshCollider {
                 nodes: Vec::new(),
                 root: None,
                 bounds: Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.1)),
+                bounding_radius: 0.1,
             };
         }
         let active_edge_masks = Self::compute_active_edge_masks(&vertices, &triangles);
+        let bounding_radius = vertices
+            .iter()
+            .map(|v| v.length())
+            .fold(0.0_f32, f32::max)
+            .max(0.1);
         let mut order: Vec<(u32, Aabb)> = triangles
             .iter()
             .enumerate()
@@ -603,6 +768,7 @@ impl TriMeshCollider {
             nodes,
             root: Some(root),
             bounds,
+            bounding_radius,
         }
     }
 
@@ -676,14 +842,23 @@ impl TriMeshCollider {
         } else {
             2
         };
-        items[start..end].sort_by(|(ia, ba), (ib, bb)| {
+        let mid_offset = (end - start) / 2;
+        items[start..end].select_nth_unstable_by(mid_offset, |(ia, ba), (ib, bb)| {
             let ca = ba.center();
             let cb = bb.center();
-            let ka = [ca.x, ca.y, ca.z][axis];
-            let kb = [cb.x, cb.y, cb.z][axis];
+            let ka = match axis {
+                0 => ca.x,
+                1 => ca.y,
+                _ => ca.z,
+            };
+            let kb = match axis {
+                0 => cb.x,
+                1 => cb.y,
+                _ => cb.z,
+            };
             ka.total_cmp(&kb).then_with(|| ia.cmp(ib))
         });
-        let mid = start + (end - start) / 2;
+        let mid = start + mid_offset;
         let id = nodes.len() as u32;
         nodes.push(TriBvhNode {
             aabb: bounds,
@@ -701,6 +876,40 @@ impl TriMeshCollider {
     #[must_use]
     pub const fn local_bounds(&self) -> Aabb {
         self.bounds
+    }
+
+    #[must_use]
+    pub const fn bounding_radius(&self) -> f32 {
+        self.bounding_radius
+    }
+
+    #[must_use]
+    pub fn active_edge_mask(&self, tri_index: usize) -> u8 {
+        self.active_edge_masks
+            .get(tri_index)
+            .copied()
+            .unwrap_or(0b111)
+    }
+
+    /// Zero-allocation BVH visitor yielding every triangle index whose AABB overlaps `query`.
+    pub fn visit_aabb_triangles(&self, query: Aabb, mut visitor: impl FnMut(u32)) {
+        let Some(root) = self.root else {
+            return;
+        };
+        self.visit_tri_aabb_rec(root, &query, &mut visitor);
+    }
+
+    fn visit_tri_aabb_rec(&self, node_idx: u32, query: &Aabb, visitor: &mut impl FnMut(u32)) {
+        let n = &self.nodes[node_idx as usize];
+        if !n.aabb.intersects(query) {
+            return;
+        }
+        if let Some(ti) = n.tri_index {
+            visitor(ti);
+        } else {
+            self.visit_tri_aabb_rec(n.left, query, visitor);
+            self.visit_tri_aabb_rec(n.right, query, visitor);
+        }
     }
 
     #[must_use]
@@ -791,7 +1000,7 @@ impl TriMeshCollider {
                 self.vertices[i1 as usize],
                 self.vertices[i2 as usize],
             );
-            let cp = closest_point_on_triangle(center, a, b, c);
+            let (cp, feature_bits) = closest_point_on_triangle_with_feature(center, a, b, c);
             let diff = center - cp;
             let d = diff.length();
             if d < radius {
@@ -801,14 +1010,11 @@ impl TriMeshCollider {
                     if face_n.dot(diff) < 0.0 {
                         face_n = -face_n;
                     }
-                    let mask = self
-                        .active_edge_masks
-                        .get(ti as usize)
-                        .copied()
-                        .unwrap_or(0b111);
+                    let mask = self.active_edge_mask(ti as usize);
                     let raw_n = if d > 1e-6 { diff / d } else { face_n };
+                    let suppress_edge = feature_bits != 0 && (mask & feature_bits) == 0;
                     let normal =
-                        if mask != 0b111 && face_n != Vec3::ZERO && raw_n.dot(face_n) < 0.999 {
+                        if suppress_edge && face_n != Vec3::ZERO && raw_n.dot(face_n) < 0.999 {
                             face_n
                         } else {
                             raw_n
@@ -822,6 +1028,394 @@ impl TriMeshCollider {
             self.sphere_rec(n.right, center, radius, query, best_pen, best_hit);
         }
     }
+
+    /// Collides a capsule segment `(seg_a, seg_b)` of `radius` in mesh-local space against the BVH
+    /// triangle mesh using exact segment-vs-triangle closest points + active-edge filtering,
+    /// returning a multi-point [`NarrowphaseManifold`] oriented from mesh toward capsule.
+    #[must_use]
+    pub fn collide_capsule_local(
+        &self,
+        seg_a: Vec3,
+        seg_b: Vec3,
+        radius: f32,
+    ) -> Option<NarrowphaseManifold> {
+        let root = self.root?;
+        let r = Vec3::splat(radius);
+        let query = Aabb {
+            min: seg_a.min(seg_b) - r,
+            max: seg_a.max(seg_b) + r,
+        };
+        let mut cands = [TriContactCand {
+            normal: Vec3::Y,
+            pen: 0.0,
+            point: Vec3::ZERO,
+        }; 16];
+        let mut cand_len = 0usize;
+        self.capsule_rec(
+            root,
+            seg_a,
+            seg_b,
+            radius,
+            &query,
+            &mut cands,
+            &mut cand_len,
+        );
+        finalize_tri_manifold(&cands, cand_len)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn capsule_rec(
+        &self,
+        node_idx: u32,
+        seg_a: Vec3,
+        seg_b: Vec3,
+        radius: f32,
+        query: &Aabb,
+        cands: &mut [TriContactCand; 16],
+        cand_len: &mut usize,
+    ) {
+        let n = &self.nodes[node_idx as usize];
+        if !n.aabb.intersects(query) {
+            return;
+        }
+        if let Some(ti) = n.tri_index {
+            let [i0, i1, i2] = self.triangles[ti as usize];
+            let (a, b, c) = (
+                self.vertices[i0 as usize],
+                self.vertices[i1 as usize],
+                self.vertices[i2 as usize],
+            );
+            let face_n = (b - a).cross(c - a).normalize_or_zero();
+            if face_n == Vec3::ZERO {
+                return;
+            }
+            let mask = self.active_edge_mask(ti as usize);
+            let mid = (seg_a + seg_b) * 0.5;
+
+            // 1. Check if capsule spine pierces triangle interior directly.
+            let s0 = (seg_a - a).dot(face_n);
+            let s1 = (seg_b - a).dot(face_n);
+            if ((s0 <= 0.0 && s1 >= 0.0) || (s0 >= 0.0 && s1 <= 0.0)) && (s1 - s0).abs() > 1e-8 {
+                let t_plane = (-s0 / (s1 - s0)).clamp(0.0, 1.0);
+                let p_plane = seg_a + (seg_b - seg_a) * t_plane;
+                let (_, fi) = closest_point_on_triangle_with_feature(p_plane, a, b, c);
+                if fi == 0 {
+                    let side = if (mid - a).dot(face_n) >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let out_n = face_n * side;
+                    let h_back = ((seg_a - a).dot(out_n)).min((seg_b - a).dot(out_n));
+                    let pen = (radius - h_back).max(1e-4);
+                    push_tri_candidate(
+                        cands,
+                        cand_len,
+                        TriContactCand {
+                            normal: out_n,
+                            pen,
+                            point: p_plane,
+                        },
+                    );
+                    return;
+                }
+            }
+
+            // 2. Exact closest points between segment `[seg_a, seg_b]` and triangle `(a, b, c)`.
+            let (cp0, f0) = closest_point_on_triangle_with_feature(seg_a, a, b, c);
+            let mut best_seg = seg_a;
+            let mut best_tri = cp0;
+            let mut best_feat = f0;
+            let mut best_d_sq = (seg_a - cp0).length_sq();
+
+            let (cp1, f1) = closest_point_on_triangle_with_feature(seg_b, a, b, c);
+            let d1_sq = (seg_b - cp1).length_sq();
+            if d1_sq < best_d_sq {
+                best_seg = seg_b;
+                best_tri = cp1;
+                best_feat = f1;
+                best_d_sq = d1_sq;
+            }
+
+            for ((e0, e1), edge_bit) in [((a, b), 0b001u8), ((b, c), 0b010u8), ((c, a), 0b100u8)] {
+                let (cs, ce) = closest_points_segment_segment(seg_a, seg_b, e0, e1);
+                let d_sq = (cs - ce).length_sq();
+                if d_sq < best_d_sq {
+                    let feat = if (ce - a).length_sq() < 1e-10 {
+                        0b101
+                    } else if (ce - b).length_sq() < 1e-10 {
+                        0b011
+                    } else if (ce - c).length_sq() < 1e-10 {
+                        0b110
+                    } else {
+                        edge_bit
+                    };
+                    best_seg = cs;
+                    best_tri = ce;
+                    best_feat = feat;
+                    best_d_sq = d_sq;
+                }
+            }
+
+            let mut emit = |c_seg: Vec3, c_tri: Vec3, feat: u8| {
+                let diff = c_seg - c_tri;
+                let d = diff.length();
+                if d < radius {
+                    let pen = radius - d;
+                    let mut fn_dir = face_n;
+                    if d > 1e-6 {
+                        if fn_dir.dot(diff) < 0.0 {
+                            fn_dir = -fn_dir;
+                        }
+                    } else if fn_dir.dot(mid - a) < 0.0 {
+                        fn_dir = -fn_dir;
+                    }
+                    let raw_n = if d > 1e-6 { diff / d } else { fn_dir };
+                    let suppress_edge = feat != 0 && (mask & feat) == 0;
+                    let normal = if suppress_edge && raw_n.dot(fn_dir) < 0.999 {
+                        fn_dir
+                    } else {
+                        raw_n
+                    };
+                    push_tri_candidate(
+                        cands,
+                        cand_len,
+                        TriContactCand {
+                            normal,
+                            pen,
+                            point: c_tri,
+                        },
+                    );
+                }
+            };
+
+            emit(best_seg, best_tri, best_feat);
+            // Also emit secondary endpoint contact so capsules resting flat on a floor get 2-point support.
+            if (seg_b - seg_a).length_sq() > 1e-4 {
+                if (seg_a - cp0).length_sq() < radius * radius {
+                    emit(seg_a, cp0, f0);
+                }
+                if d1_sq < radius * radius {
+                    emit(seg_b, cp1, f1);
+                }
+            }
+        } else {
+            self.capsule_rec(n.left, seg_a, seg_b, radius, query, cands, cand_len);
+            self.capsule_rec(n.right, seg_a, seg_b, radius, query, cands, cand_len);
+        }
+    }
+
+    /// Collides an oriented box `(box_center, box_rot, half_extents)` in mesh-local space against
+    /// the BVH triangle mesh using 13-axis SAT + stack polygon clipping (up to 4 contact points).
+    #[must_use]
+    pub fn collide_box_local(
+        &self,
+        box_center: Vec3,
+        box_rot: Quat,
+        half_extents: Vec3,
+    ) -> Option<NarrowphaseManifold> {
+        let root = self.root?;
+        let ax = (box_rot * Vec3::X).abs();
+        let ay = (box_rot * Vec3::Y).abs();
+        let az = (box_rot * Vec3::Z).abs();
+        let world_ext = ax * half_extents.x + ay * half_extents.y + az * half_extents.z;
+        let query = Aabb::from_center_extents(box_center, world_ext);
+        let inv_rot = box_rot.conjugate();
+        let mut cands = [TriContactCand {
+            normal: Vec3::Y,
+            pen: 0.0,
+            point: Vec3::ZERO,
+        }; 24];
+        let mut cand_len = 0usize;
+        self.box_rec(
+            root,
+            box_center,
+            box_rot,
+            inv_rot,
+            half_extents,
+            &query,
+            &mut cands,
+            &mut cand_len,
+        );
+        finalize_tri_manifold(&cands, cand_len)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn box_rec(
+        &self,
+        node_idx: u32,
+        box_center: Vec3,
+        box_rot: Quat,
+        inv_rot: Quat,
+        h: Vec3,
+        query: &Aabb,
+        cands: &mut [TriContactCand; 24],
+        cand_len: &mut usize,
+    ) {
+        let n = &self.nodes[node_idx as usize];
+        if !n.aabb.intersects(query) {
+            return;
+        }
+        if let Some(ti) = n.tri_index {
+            let [i0, i1, i2] = self.triangles[ti as usize];
+            let v0 = inv_rot * (self.vertices[i0 as usize] - box_center);
+            let v1 = inv_rot * (self.vertices[i1 as usize] - box_center);
+            let v2 = inv_rot * (self.vertices[i2 as usize] - box_center);
+
+            let e0 = v1 - v0;
+            let e1 = v2 - v1;
+            let e2 = v0 - v2;
+            let tri_n = e0.cross(v2 - v0).normalize_or_zero();
+            if tri_n == Vec3::ZERO {
+                return;
+            }
+            let mask = self.active_edge_mask(ti as usize);
+
+            // 1. Triangle face normal axis.
+            let r_tri = tri_n.x.abs() * h.x + tri_n.y.abs() * h.y + tri_n.z.abs() * h.z;
+            let d_tri = tri_n.dot(v0);
+            let pen_tri = r_tri - d_tri.abs();
+            if pen_tri <= 0.0 {
+                return;
+            }
+            let mut min_pen = pen_tri;
+            let mut best_n_box = if d_tri > 0.0 { -tri_n } else { tri_n };
+
+            // 2. Three box face axes (`X`, `Y`, `Z`).
+            let box_axes = [
+                (v0.x, v1.x, v2.x, h.x, Vec3::X),
+                (v0.y, v1.y, v2.y, h.y, Vec3::Y),
+                (v0.z, v1.z, v2.z, h.z, Vec3::Z),
+            ];
+            for (c0, c1, c2, he, ax) in box_axes {
+                let t_min = c0.min(c1).min(c2);
+                let t_max = c0.max(c1).max(c2);
+                if t_min > he || t_max < -he {
+                    return;
+                }
+                let pen_pos = he + t_max;
+                let pen_neg = he - t_min;
+                let (pen_ax, n_ax) = if pen_pos <= pen_neg {
+                    (pen_pos, ax)
+                } else {
+                    (pen_neg, -ax)
+                };
+                if pen_ax + 0.001 < min_pen {
+                    min_pen = pen_ax;
+                    best_n_box = n_ax;
+                }
+            }
+
+            // 3. Nine edge-cross-edge axes (`box_axis_i × tri_edge_j`).
+            for (edge_idx, edge) in [e0, e1, e2].into_iter().enumerate() {
+                let edge_active = (mask & (1u8 << edge_idx)) != 0;
+                let crosses = [
+                    Vec3::new(0.0, -edge.z, edge.y),
+                    Vec3::new(edge.z, 0.0, -edge.x),
+                    Vec3::new(-edge.y, edge.x, 0.0),
+                ];
+                for raw_axis in crosses {
+                    let len = raw_axis.length();
+                    if len < 1e-4 {
+                        continue;
+                    }
+                    let axis = raw_axis / len;
+                    let r_box = axis.x.abs() * h.x + axis.y.abs() * h.y + axis.z.abs() * h.z;
+                    let p0 = axis.dot(v0);
+                    let p1 = axis.dot(v1);
+                    let p2 = axis.dot(v2);
+                    let t_min = p0.min(p1).min(p2);
+                    let t_max = p0.max(p1).max(p2);
+                    if t_min > r_box || t_max < -r_box {
+                        return;
+                    }
+                    if edge_active {
+                        let pen_pos = r_box + t_max;
+                        let pen_neg = r_box - t_min;
+                        let (pen_ax, n_ax) = if pen_pos <= pen_neg {
+                            (pen_pos, axis)
+                        } else {
+                            (pen_neg, -axis)
+                        };
+                        if pen_ax * 1.02 + 0.002 < min_pen {
+                            min_pen = pen_ax;
+                            best_n_box = n_ax;
+                        }
+                    }
+                }
+            }
+
+            // Clip triangle against the 6 box faces on the stack (`0` heap allocations!).
+            let mut poly = [Vec3::ZERO; 12];
+            poly[0] = v0;
+            poly[1] = v1;
+            poly[2] = v2;
+            let mut poly_len = 3usize;
+            for (pn, pd) in [
+                (Vec3::X, h.x + 1e-4),
+                (Vec3::NEG_X, h.x + 1e-4),
+                (Vec3::Y, h.y + 1e-4),
+                (Vec3::NEG_Y, h.y + 1e-4),
+                (Vec3::Z, h.z + 1e-4),
+                (Vec3::NEG_Z, h.z + 1e-4),
+            ] {
+                let (next_poly, next_len) = clip_poly_plane_12(&poly, poly_len, pn, pd);
+                poly = next_poly;
+                poly_len = next_len;
+                if poly_len == 0 {
+                    break;
+                }
+            }
+
+            let n_mesh = (box_rot * best_n_box).normalize_or_zero();
+            let box_support_d =
+                best_n_box.x.abs() * h.x + best_n_box.y.abs() * h.y + best_n_box.z.abs() * h.z;
+            if poly_len > 0 {
+                let max_pen = min_pen.max(1e-6);
+                let min_depth = 1e-4_f32.min(max_pen);
+                for &p_box in &poly[..poly_len] {
+                    let depth = crate::safe_clamp(
+                        box_support_d + best_n_box.dot(p_box),
+                        min_depth,
+                        max_pen,
+                    );
+                    let cp_box = p_box - best_n_box * (depth * 0.5);
+                    push_tri_candidate(
+                        cands,
+                        cand_len,
+                        TriContactCand {
+                            normal: n_mesh,
+                            pen: depth,
+                            point: box_center + box_rot * cp_box,
+                        },
+                    );
+                }
+            } else {
+                let sup_box = Vec3::new(
+                    if best_n_box.x < 0.0 { h.x } else { -h.x },
+                    if best_n_box.y < 0.0 { h.y } else { -h.y },
+                    if best_n_box.z < 0.0 { h.z } else { -h.z },
+                );
+                let cp_box = sup_box + best_n_box * (min_pen * 0.5);
+                push_tri_candidate(
+                    cands,
+                    cand_len,
+                    TriContactCand {
+                        normal: n_mesh,
+                        pen: min_pen,
+                        point: box_center + box_rot * cp_box,
+                    },
+                );
+            }
+        } else {
+            self.box_rec(
+                n.left, box_center, box_rot, inv_rot, h, query, cands, cand_len,
+            );
+            self.box_rec(
+                n.right, box_center, box_rot, inv_rot, h, query, cands, cand_len,
+            );
+        }
+    }
 }
 
 /// Regular `cols × rows` terrain heightfield collider centered at local `(0, 0, 0)` (`PHY-001`).
@@ -832,6 +1426,7 @@ pub struct HeightFieldCollider {
     pub cell_size: f32,
     pub heights: Vec<f32>,
     bounds: Aabb,
+    bounding_radius: f32,
 }
 
 impl HeightFieldCollider {
@@ -848,15 +1443,18 @@ impl HeightFieldCollider {
         let max_y = h_buf.iter().copied().fold(0.0_f32, f32::max) + 0.1;
         let half_w = ((c - 1) as f32) * cs * 0.5;
         let half_d = ((r - 1) as f32) * cs * 0.5;
+        let bounds = Aabb {
+            min: Vec3::new(-half_w, min_y, -half_d),
+            max: Vec3::new(half_w, max_y, half_d),
+        };
+        let bounding_radius = bounds.min.abs().max(bounds.max.abs()).length().max(0.1);
         Self {
             cols: c,
             rows: r,
             cell_size: cs,
             heights: h_buf,
-            bounds: Aabb {
-                min: Vec3::new(-half_w, min_y, -half_d),
-                max: Vec3::new(half_w, max_y, half_d),
-            },
+            bounds,
+            bounding_radius,
         }
     }
 
@@ -865,16 +1463,31 @@ impl HeightFieldCollider {
         self.bounds
     }
 
+    #[must_use]
+    pub const fn bounding_radius(&self) -> f32 {
+        self.bounding_radius
+    }
+
     /// Bilinearly samples terrain height and analytical surface normal at local `(x, z)`.
     #[must_use]
     pub fn sample_height_and_normal(&self, x: f32, z: f32) -> Option<(f32, Vec3)> {
+        if !x.is_finite()
+            || !z.is_finite()
+            || self.cols < 2
+            || self.rows < 2
+            || self.heights.len() < self.cols.saturating_mul(self.rows)
+            || !self.cell_size.is_finite()
+            || self.cell_size <= 0.0
+        {
+            return None;
+        }
         let half_w = ((self.cols - 1) as f32) * self.cell_size * 0.5;
         let half_d = ((self.rows - 1) as f32) * self.cell_size * 0.5;
         if x < -half_w || x > half_w || z < -half_d || z > half_d {
             return None;
         }
-        let gx = ((x + half_w) / self.cell_size).clamp(0.0, (self.cols - 1) as f32);
-        let gz = ((z + half_d) / self.cell_size).clamp(0.0, (self.rows - 1) as f32);
+        let gx = crate::safe_clamp((x + half_w) / self.cell_size, 0.0, (self.cols - 1) as f32);
+        let gz = crate::safe_clamp((z + half_d) / self.cell_size, 0.0, (self.rows - 1) as f32);
         let ix = (gx.floor() as usize).min(self.cols - 2);
         let iz = (gz.floor() as usize).min(self.rows - 2);
         let tx = gx - (ix as f32);
@@ -892,6 +1505,39 @@ impl HeightFieldCollider {
         let dh_dx = ((h10 - h00) * (1.0 - tz) + (h11 - h01) * tz) / self.cell_size;
         let dh_dz = ((h01 - h00) * (1.0 - tx) + (h11 - h10) * tx) / self.cell_size;
         let normal = Vec3::new(-dh_dx, 1.0, -dh_dz).normalize_or_zero();
+        if !height.is_finite() || !crate::vec3_is_finite(normal) {
+            return None;
+        }
         Some((height, normal))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_vs_trimesh_grazing_contact_does_not_panic() {
+        // A floor triangle at y = 0 and a box penetrating by 2e-5 (< 1e-4):
+        // previously triggered f32::clamp(1e-4, min_pen) panic when min_pen < 1e-4.
+        let mesh = TriMeshCollider::build(
+            vec![
+                Vec3::new(-5.0, 0.0, -5.0),
+                Vec3::new(5.0, 0.0, -5.0),
+                Vec3::new(0.0, 0.0, 5.0),
+            ],
+            &[0, 1, 2],
+        );
+        let half = Vec3::splat(0.5);
+        let center = Vec3::new(0.0, 0.5 - 2.0e-5, 0.0);
+        let m = mesh
+            .collide_box_local(center, Quat::IDENTITY, half)
+            .expect("grazing box-triangle overlap should produce a manifold");
+        assert!(m.point_count >= 1);
+        for i in 0..m.point_count {
+            let p = m.points[i];
+            assert!(p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
+            assert!(m.penetrations[i].is_finite() && m.penetrations[i] > 0.0);
+        }
     }
 }

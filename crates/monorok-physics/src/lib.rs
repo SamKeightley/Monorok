@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
-//! `monorok-physics`: Clean-room Safe Rust 6-DOF rigid-body physics engine (`PHY-001`..`PHY-007`).
+//! Noolith's 6-DOF rigid-body solver (`PHY-001`..`PHY-007`).
+//!
+//! Brought into this workspace from the clean-room solver that shipped inside
+//! Monorok at `bdca5bed`. Same contacts, joints, characters, and parallel
+//! island step. Safe Rust only.
 //! Implements box/sphere/capsule colliders, full 3D rotational inertia & quaternion integration,
 //! `CollisionLayers` + `Sensor` triggers + `CollisionEvent`s, filtered `SpatialQuery` casts/overlaps,
 //! articulated joints (`Fixed`, `Spherical`, `Revolute`, `Prismatic`), ECS `PhysicsSyncBridge`,
@@ -35,8 +39,7 @@ pub use dynamics6dof::{
 };
 pub use ecs_sync::{
     apply_ecs_angular_impulse, apply_ecs_linear_impulse, cast_ecs_ray_distance,
-    sweep_ecs_sphere_distance, sync_physics_world_step,
-    sync_physics_world_step as sync_jolt_world_step, sync_physics_world_step_parallel,
+    sweep_ecs_sphere_distance, sync_physics_world_step, sync_physics_world_step_parallel,
     PhysicsBodyLink, PhysicsSyncBridge, Sensor,
 };
 pub use islands::{
@@ -69,12 +72,96 @@ pub use vehicle::{
 use monorok_core::{Arena, Fnv64Hasher, GenerationId, JobPool, Quat, Vec2, Vec3};
 
 use dynamics6dof::{
-    apply_manifold_warmstart, solve_6dof_contact_impulse, solve_6dof_position_ngs,
-    solve_joint_pair, solve_joint_position_ngs,
+    apply_manifold_warmstart, manifold_tangent_basis, solve_6dof_contact_impulse,
+    solve_6dof_position_ngs, solve_joint_pair, solve_joint_position_ngs, JointLambdaState,
+    JointRestFrame,
 };
 use narrowphase::{cast_ray_oriented_shape, collide_oriented_shapes, compute_world_aabb};
 
 pub type BodyHandle = GenerationId;
+
+/// Panic-free float clamp handling `NaN` values and inverted bounds (`lo > hi`).
+#[inline]
+pub(crate) fn safe_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    match (lo.is_nan(), hi.is_nan()) {
+        (true, true) => {
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
+        }
+        (true, false) => {
+            if v.is_nan() {
+                0.0_f32.min(hi)
+            } else {
+                v.min(hi)
+            }
+        }
+        (false, true) => {
+            if v.is_nan() {
+                0.0_f32.max(lo)
+            } else {
+                v.max(lo)
+            }
+        }
+        (false, false) => {
+            let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            let x = if v.is_nan() { 0.0 } else { v };
+            x.clamp(a, b)
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn vec3_is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+#[inline]
+pub(crate) fn quat_is_finite(q: Quat) -> bool {
+    q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && q.w.is_finite()
+}
+
+#[inline]
+fn sanitize_extent(v: f32) -> f32 {
+    if v.is_finite() {
+        v.abs()
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_collider_shape(shape: ColliderShape) -> ColliderShape {
+    match shape {
+        ColliderShape::Sphere { radius } => ColliderShape::Sphere {
+            radius: sanitize_extent(radius),
+        },
+        ColliderShape::Box { half_extents } => ColliderShape::Box {
+            half_extents: Vec3::new(
+                sanitize_extent(half_extents.x),
+                sanitize_extent(half_extents.y),
+                sanitize_extent(half_extents.z),
+            ),
+        },
+        ColliderShape::Capsule {
+            half_height,
+            radius,
+        } => ColliderShape::Capsule {
+            half_height: sanitize_extent(half_height),
+            radius: sanitize_extent(radius),
+        },
+        ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => ColliderShape::Cylinder {
+            half_height: sanitize_extent(half_height),
+            radius: sanitize_extent(radius),
+        },
+        other => other,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb {
@@ -117,6 +204,15 @@ impl Aabb {
     /// `Some((0.0, outward_normal))` if `dir` is pushing deeper into `self`.
     #[must_use]
     pub fn cast_ray(&self, origin: Vec3, dir: Vec3, max_toi: f32) -> Option<(f32, Vec3)> {
+        if !vec3_is_finite(origin)
+            || !vec3_is_finite(dir)
+            || !vec3_is_finite(self.min)
+            || !vec3_is_finite(self.max)
+            || max_toi.is_nan()
+            || max_toi < 0.0
+        {
+            return None;
+        }
         let mut latest_enter = f32::NEG_INFINITY;
         let mut t_max = max_toi;
         let mut hit_normal = Vec3::Y;
@@ -499,9 +595,12 @@ pub struct PhysicsWorld {
     warm_hash_slots: Vec<(u32, (BodyHandle, BodyHandle), usize)>,
     warm_hash_gen: u32,
     constraints: Vec<JointConstraint>,
+    constraint_rest_frames: Vec<JointRestFrame>,
+    joint_lambdas_scratch: Vec<JointLambdaState>,
+    disabled_collision_pairs: Vec<(BodyHandle, BodyHandle)>,
+    depen_candidates_scratch: Vec<BodyHandle>,
     handles_scratch: Vec<BodyHandle>,
     manifolds_scratch: Vec<ContactManifold>,
-    resolved_pen_scratch: Vec<[f32; 4]>,
     solver_bodies_scratch: Vec<RigidBodyState>,
     solver_handles_scratch: Vec<BodyHandle>,
     par_manifolds_scratch: Vec<(usize, ContactManifold, usize, usize)>,
@@ -513,10 +612,11 @@ pub struct PhysicsWorld {
     prev_contacts: Vec<(BodyHandle, BodyHandle)>,
     curr_contacts: Vec<(BodyHandle, BodyHandle)>,
     events: Vec<CollisionEvent>,
+    pub(crate) ecs_entity_links: Vec<(monorok_ecs::Entity, BodyHandle)>,
 }
 
 /// Compact deterministic rollback snapshot of [`PhysicsWorld`] omitting static mesh/heightfield
-/// colliders, broadphase BVH trees, and all 18 transient per-step solver scratch `Vec`s (`DET-004`).
+/// colliders, broadphase BVH trees, and all transient per-step solver scratch `Vec`s (`DET-004`).
 #[derive(Clone, Debug)]
 pub struct PhysicsSnapshot {
     frame: u64,
@@ -527,6 +627,8 @@ pub struct PhysicsSnapshot {
     sleep_frames_threshold: u16,
     bodies: Arena<RigidBodyState>,
     constraints: Vec<JointConstraint>,
+    constraint_rest_frames: Vec<JointRestFrame>,
+    disabled_collision_pairs: Vec<(BodyHandle, BodyHandle)>,
     warm_cache: Vec<((BodyHandle, BodyHandle), CachedManifold)>,
     prev_contacts: Vec<(BodyHandle, BodyHandle)>,
     persistent_manifold_hits: u64,
@@ -538,14 +640,13 @@ impl PhysicsSnapshot {
     pub fn approx_heap_bytes(&self) -> usize {
         self.bodies.len() * std::mem::size_of::<RigidBodyState>()
             + self.constraints.len() * std::mem::size_of::<JointConstraint>()
+            + self.constraint_rest_frames.len() * std::mem::size_of::<JointRestFrame>()
+            + self.disabled_collision_pairs.len() * std::mem::size_of::<(BodyHandle, BodyHandle)>()
             + self.warm_cache.len()
                 * std::mem::size_of::<((BodyHandle, BodyHandle), CachedManifold)>()
             + self.prev_contacts.len() * std::mem::size_of::<(BodyHandle, BodyHandle)>()
     }
 }
-
-/// Compatibility type alias preserving `JoltWorld` for downstream crates migrating onto [`PhysicsWorld`].
-pub type JoltWorld = PhysicsWorld;
 
 impl Default for PhysicsWorld {
     fn default() -> Self {
@@ -601,9 +702,12 @@ impl PhysicsWorld {
             ],
             warm_hash_gen: 1,
             constraints: Vec::new(),
+            constraint_rest_frames: Vec::new(),
+            joint_lambdas_scratch: Vec::with_capacity(32),
+            disabled_collision_pairs: Vec::new(),
+            depen_candidates_scratch: Vec::with_capacity(32),
             handles_scratch: Vec::with_capacity(64),
             manifolds_scratch: Vec::with_capacity(64),
-            resolved_pen_scratch: Vec::with_capacity(64),
             solver_bodies_scratch: Vec::with_capacity(64),
             solver_handles_scratch: Vec::with_capacity(64),
             par_manifolds_scratch: Vec::with_capacity(64),
@@ -615,6 +719,7 @@ impl PhysicsWorld {
             prev_contacts: Vec::with_capacity(64),
             curr_contacts: Vec::with_capacity(64),
             events: Vec::new(),
+            ecs_entity_links: Vec::new(),
         }
     }
 
@@ -666,6 +771,8 @@ impl PhysicsWorld {
             sleep_frames_threshold: self.sleep_frames_threshold,
             bodies: self.bodies.clone(),
             constraints: self.constraints.clone(),
+            constraint_rest_frames: self.constraint_rest_frames.clone(),
+            disabled_collision_pairs: self.disabled_collision_pairs.clone(),
             warm_cache: self.warm_cache.clone(),
             prev_contacts: self.prev_contacts.clone(),
             persistent_manifold_hits: self.persistent_manifold_hits,
@@ -683,12 +790,16 @@ impl PhysicsWorld {
         self.sleep_frames_threshold = snap.sleep_frames_threshold;
         self.bodies = snap.bodies;
         self.constraints = snap.constraints;
+        self.constraint_rest_frames = snap.constraint_rest_frames;
+        self.disabled_collision_pairs = snap.disabled_collision_pairs;
         self.warm_cache = snap.warm_cache;
         self.prev_contacts = snap.prev_contacts;
         self.persistent_manifold_hits = snap.persistent_manifold_hits;
         self.moving_dirty = true;
         self.non_moving_dirty = true;
         self.events.clear();
+        self.ecs_entity_links
+            .retain(|&(_, h)| self.bodies.get(h).is_some());
         self.rebuild_warm_hash_index();
     }
 
@@ -794,7 +905,7 @@ impl PhysicsWorld {
         sub.heightfields.clone_from(&self.heightfields);
         sub.non_moving_broadphase
             .clone_from(&self.non_moving_broadphase);
-        sub.non_moving_dirty = self.non_moving_dirty;
+        sub.non_moving_dirty = true;
         sub.bodies = snap.bodies.clone();
 
         let candidates: Vec<(BodyHandle, f32, Vec3)> = snap
@@ -816,7 +927,7 @@ impl PhysicsWorld {
                 // Shell membership follows the live pose. Bodies that moved into the shell are
                 // frozen there; bodies that left it are dropped instead of stuck at the snapshot pose.
                 let live = self.bodies.get(h);
-                let live_pos = live.map(|b| b.position).unwrap_or(snap_pos);
+                let live_pos = live.map_or(snap_pos, |b| b.position);
                 if in_radius_sq(live_pos, outer_sq) {
                     if let Some(b) = sub.bodies.get_mut(h) {
                         if let Some(cur) = live {
@@ -835,15 +946,25 @@ impl PhysicsWorld {
             }
         }
 
-        sub.constraints = snap
-            .constraints
+        for (idx, c) in snap.constraints.iter().enumerate() {
+            let (a, b) = c.bodies();
+            if sub.bodies.get(a).is_some()
+                && sub.bodies.get(b).is_some()
+                && (active_set.contains(&a) || active_set.contains(&b))
+            {
+                sub.constraints.push(*c);
+                sub.constraint_rest_frames.push(
+                    snap.constraint_rest_frames
+                        .get(idx)
+                        .copied()
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        sub.disabled_collision_pairs = snap
+            .disabled_collision_pairs
             .iter()
-            .filter(|c| {
-                let (a, b) = c.bodies();
-                sub.bodies.get(a).is_some()
-                    && sub.bodies.get(b).is_some()
-                    && (active_set.contains(&a) || active_set.contains(&b))
-            })
+            .filter(|&&(a, b)| sub.bodies.get(a).is_some() && sub.bodies.get(b).is_some())
             .copied()
             .collect();
         sub.warm_cache = snap
@@ -945,13 +1066,13 @@ impl PhysicsWorld {
             self.warm_hash_slots.fill((0, zero_pair, 0));
             self.warm_hash_gen = 1;
         }
-        let gen = self.warm_hash_gen;
+        let hash_gen = self.warm_hash_gen;
         let mask = self.warm_hash_slots.len() - 1;
         for (idx, &(pair, _)) in self.warm_cache.iter().enumerate() {
             let mut slot = Self::hash_body_pair(pair.0, pair.1) & mask;
             loop {
-                if self.warm_hash_slots[slot].0 != gen {
-                    self.warm_hash_slots[slot] = (gen, pair, idx);
+                if self.warm_hash_slots[slot].0 != hash_gen {
+                    self.warm_hash_slots[slot] = (hash_gen, pair, idx);
                     break;
                 }
                 slot = (slot + 1) & mask;
@@ -964,12 +1085,12 @@ impl PhysicsWorld {
         if self.warm_cache.is_empty() || self.warm_hash_slots.is_empty() {
             return None;
         }
-        let gen = self.warm_hash_gen;
+        let hash_gen = self.warm_hash_gen;
         let mask = self.warm_hash_slots.len() - 1;
         let mut slot = Self::hash_body_pair(ha, hb) & mask;
         for _ in 0..=mask {
             let entry = self.warm_hash_slots[slot];
-            if entry.0 != gen {
+            if entry.0 != hash_gen {
                 return None;
             }
             if entry.1 == (ha, hb) {
@@ -997,10 +1118,13 @@ impl PhysicsWorld {
                 * std::mem::size_of::<Option<NarrowphaseManifold>>()
     }
 
-    /// Registers a multi-part Jolt [`CompoundCollider`] (`StaticCompoundShape`) (`PHY-001`).
+    /// Registers a multi-part [`CompoundCollider`] (`PHY-001`).
     pub fn register_compound(&mut self, children: Vec<CompoundSubShape>) -> ColliderShape {
         let compound_id = self.compounds.len() as u32;
-        self.compounds.push(CompoundCollider::new(children));
+        self.compounds.push(CompoundCollider::new_with_hulls(
+            children,
+            &self.convex_hulls,
+        ));
         ColliderShape::Compound { compound_id }
     }
 
@@ -1031,6 +1155,144 @@ impl PhysicsWorld {
         self.heightfields
             .push(HeightFieldCollider::new(cols, rows, cell_size, heights));
         ColliderShape::HeightField { field_id }
+    }
+
+    /// Returns the exact local-space AABB half-extents for any [`ColliderShape`], resolving
+    /// registered `ConvexHull`, `Compound`, `TriMesh`, and `HeightField` bounds.
+    #[must_use]
+    pub fn shape_half_extents(&self, shape: ColliderShape) -> Vec3 {
+        match shape {
+            ColliderShape::ConvexHull { hull_id } => {
+                self.convex_hulls.get(hull_id as usize).map_or_else(
+                    || shape.half_extents(),
+                    |h| {
+                        let lb = h.local_bounds();
+                        (lb.max - lb.min) * 0.5
+                    },
+                )
+            }
+            ColliderShape::Compound { compound_id } => {
+                self.compounds.get(compound_id as usize).map_or_else(
+                    || shape.half_extents(),
+                    |c| {
+                        let lb = c.local_bounds();
+                        (lb.max - lb.min) * 0.5
+                    },
+                )
+            }
+            ColliderShape::TriMesh { mesh_id } => self.trimeshes.get(mesh_id as usize).map_or_else(
+                || shape.half_extents(),
+                |m| {
+                    let lb = m.local_bounds();
+                    (lb.max - lb.min) * 0.5
+                },
+            ),
+            ColliderShape::HeightField { field_id } => {
+                self.heightfields.get(field_id as usize).map_or_else(
+                    || shape.half_extents(),
+                    |hf| {
+                        let lb = hf.local_bounds();
+                        (lb.max - lb.min) * 0.5
+                    },
+                )
+            }
+            _ => shape.half_extents(),
+        }
+    }
+
+    /// Returns the precomputed bounding sphere radius for any [`ColliderShape`], resolving
+    /// registered `ConvexHull`, `Compound`, `TriMesh`, and `HeightField` geometry.
+    #[must_use]
+    pub fn shape_bounding_radius(&self, shape: ColliderShape) -> f32 {
+        match shape {
+            ColliderShape::ConvexHull { hull_id } => self
+                .convex_hulls
+                .get(hull_id as usize)
+                .map_or(0.5, ConvexHullCollider::bounding_radius),
+            ColliderShape::Compound { compound_id } => self
+                .compounds
+                .get(compound_id as usize)
+                .map_or(0.5, CompoundCollider::bounding_radius),
+            ColliderShape::TriMesh { mesh_id } => self
+                .trimeshes
+                .get(mesh_id as usize)
+                .map_or(0.5, TriMeshCollider::bounding_radius),
+            ColliderShape::HeightField { field_id } => self
+                .heightfields
+                .get(field_id as usize)
+                .map_or(0.5, HeightFieldCollider::bounding_radius),
+            _ => shape.bounding_radius(),
+        }
+    }
+
+    /// Returns the precomputed inner CCD core radius for any [`ColliderShape`].
+    #[must_use]
+    pub fn shape_ccd_core_radius(&self, shape: ColliderShape) -> f32 {
+        match shape {
+            ColliderShape::ConvexHull { hull_id } => self
+                .convex_hulls
+                .get(hull_id as usize)
+                .map_or(0.25, ConvexHullCollider::ccd_core_radius),
+            ColliderShape::Compound { compound_id } => self
+                .compounds
+                .get(compound_id as usize)
+                .map_or(0.25, CompoundCollider::ccd_core_radius),
+            _ => shape.ccd_core_radius(),
+        }
+    }
+
+    /// Computes the local diagonal inverse inertia tensor `(1/Ix, 1/Iy, 1/Iz)` for `shape`,
+    /// resolving registered `ConvexHull` and `Compound` geometry.
+    #[must_use]
+    pub fn compute_shape_local_inv_inertia(&self, shape: ColliderShape, inv_mass: f32) -> Vec3 {
+        match shape {
+            ColliderShape::Compound { compound_id } => {
+                self.compounds.get(compound_id as usize).map_or_else(
+                    || compute_local_inv_inertia(shape, inv_mass),
+                    |c| c.compute_local_inv_inertia_with_hulls(inv_mass, &self.convex_hulls),
+                )
+            }
+            ColliderShape::ConvexHull { hull_id } => {
+                self.convex_hulls.get(hull_id as usize).map_or_else(
+                    || compute_local_inv_inertia(shape, inv_mass),
+                    |h| h.compute_local_inv_inertia(inv_mass),
+                )
+            }
+            _ => compute_local_inv_inertia(shape, inv_mass),
+        }
+    }
+
+    #[inline]
+    fn shape_support_extent(&self, shape: ColliderShape, dir: Vec3) -> f32 {
+        match shape {
+            ColliderShape::Sphere { radius } => radius,
+            ColliderShape::Box { half_extents } => {
+                dir.x.abs() * half_extents.x
+                    + dir.y.abs() * half_extents.y
+                    + dir.z.abs() * half_extents.z
+            }
+            ColliderShape::Capsule {
+                half_height,
+                radius,
+            } => dir.y.abs() * half_height + radius,
+            ColliderShape::Cylinder {
+                half_height,
+                radius,
+            } => dir.y.abs() * half_height + radius * dir.x.hypot(dir.z),
+            ColliderShape::ConvexHull { hull_id } => {
+                self.convex_hulls.get(hull_id as usize).map_or(0.5, |h| {
+                    h.support_world(Vec3::ZERO, Quat::IDENTITY, dir)
+                        .dot(dir)
+                        .max(0.0)
+                })
+            }
+            ColliderShape::Compound { .. }
+            | ColliderShape::TriMesh { .. }
+            | ColliderShape::HeightField { .. } => {
+                let he = self.shape_half_extents(shape);
+                dir.x.abs() * he.x + dir.y.abs() * he.y + dir.z.abs() * he.z
+            }
+        }
     }
 
     #[must_use]
@@ -1239,17 +1501,15 @@ impl PhysicsWorld {
     }
 
     pub fn add_shaped_body(&mut self, desc: RigidBodyDesc, shape: ColliderShape) -> BodyHandle {
-        let inv_mass = desc.inv_mass.max(0.0);
-        let is_static = inv_mass == 0.0;
-        let half_extents = shape.half_extents();
-        let inv_inertia_local = if let ColliderShape::Compound { compound_id } = shape {
-            self.compounds.get(compound_id as usize).map_or_else(
-                || compute_local_inv_inertia(shape, inv_mass),
-                |c| c.compute_local_inv_inertia(inv_mass),
-            )
+        let shape = sanitize_collider_shape(shape);
+        let inv_mass = if desc.inv_mass.is_finite() {
+            desc.inv_mass.max(0.0)
         } else {
-            compute_local_inv_inertia(shape, inv_mass)
+            0.0
         };
+        let is_static = inv_mass == 0.0;
+        let half_extents = self.shape_half_extents(shape);
+        let inv_inertia_local = self.compute_shape_local_inv_inertia(shape, inv_mass);
         let handle = self.bodies.insert(RigidBodyState {
             prev_position: desc.position,
             position: desc.position,
@@ -1262,8 +1522,8 @@ impl PhysicsWorld {
             half_extents,
             inv_mass,
             gravity_scale: 1.0,
-            restitution: desc.restitution.clamp(0.0, 1.0),
-            friction: desc.friction.clamp(0.0, 1.0),
+            restitution: safe_clamp(desc.restitution, 0.0, 1.0),
+            friction: safe_clamp(desc.friction, 0.0, 1.0),
             locked_axes: LockedAxes::NONE,
             external_force: Vec3::ZERO,
             external_torque: Vec3::ZERO,
@@ -1287,9 +1547,82 @@ impl PhysicsWorld {
         }
     }
 
+    /// Updates a body's inverse mass, recomputes its local inverse inertia tensor for its shape,
+    /// and dirties both broadphase BVHs whenever the body transitions between static
+    /// (`inv_mass == 0.0`) and dynamic (`inv_mass > 0.0`).
+    pub fn set_body_inv_mass(&mut self, handle: BodyHandle, inv_mass: f32) {
+        let clamped = inv_mass.max(0.0);
+        let Some((was_static, shape)) = self
+            .bodies
+            .get(handle)
+            .map(|b| (b.inv_mass == 0.0, b.shape))
+        else {
+            return;
+        };
+        let now_static = clamped == 0.0;
+        let new_inv_inertia = self.compute_shape_local_inv_inertia(shape, clamped);
+        if let Some(b) = self.bodies.get_mut(handle) {
+            b.inv_mass = clamped;
+            b.inv_inertia_local = new_inv_inertia;
+            if now_static {
+                b.velocity = Vec3::ZERO;
+                b.angular_velocity = Vec3::ZERO;
+                b.sleeping = true;
+            } else {
+                b.sleeping = false;
+                b.sleep_frames = 0;
+            }
+        }
+        if was_static != now_static {
+            self.non_moving_dirty = true;
+            self.moving_dirty = true;
+        } else if now_static {
+            self.non_moving_dirty = true;
+        } else {
+            self.moving_dirty = true;
+        }
+    }
+
+    #[inline]
+    fn canonical_pair(a: BodyHandle, b: BodyHandle) -> (BodyHandle, BodyHandle) {
+        if (a.index, a.generation) <= (b.index, b.generation) {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// Suppresses narrowphase collision detection between `a` and `b` (e.g. adjacent ragdoll limbs).
+    pub fn disable_collision_pair(&mut self, a: BodyHandle, b: BodyHandle) {
+        if a == b {
+            return;
+        }
+        let key = Self::canonical_pair(a, b);
+        if let Err(pos) = self.disabled_collision_pairs.binary_search(&key) {
+            self.disabled_collision_pairs.insert(pos, key);
+        }
+    }
+
+    /// Re-enables narrowphase collision detection between `a` and `b`.
+    pub fn enable_collision_pair(&mut self, a: BodyHandle, b: BodyHandle) {
+        let key = Self::canonical_pair(a, b);
+        if let Ok(pos) = self.disabled_collision_pairs.binary_search(&key) {
+            self.disabled_collision_pairs.remove(pos);
+        }
+    }
+
+    #[must_use]
+    pub fn is_collision_pair_disabled(&self, a: BodyHandle, b: BodyHandle) -> bool {
+        if self.disabled_collision_pairs.is_empty() {
+            return false;
+        }
+        let key = Self::canonical_pair(a, b);
+        self.disabled_collision_pairs.binary_search(&key).is_ok()
+    }
+
     pub fn add_distance_joint(&mut self, joint: DistanceJoint) {
         let d = joint.target_distance.max(0.0);
-        self.constraints.push(JointConstraint::Distance {
+        self.add_joint_constraint(JointConstraint::Distance {
             body_a: joint.body_a,
             body_b: joint.body_b,
             anchor_a: Vec3::ZERO,
@@ -1301,7 +1634,53 @@ impl PhysicsWorld {
     }
 
     pub fn add_joint_constraint(&mut self, constraint: JointConstraint) {
+        let (ha, hb) = constraint.bodies();
+        let (q_ref, anchor_a) = match (self.bodies.get(ha), self.bodies.get(hb)) {
+            (Some(a), Some(b)) => {
+                let q = (a.orientation.conjugate() * b.orientation).normalize();
+                let a_off = if let JointConstraint::Prismatic { slider_axis, .. } = constraint {
+                    let axis_l = slider_axis.normalize_or_zero();
+                    let d0_local = a.orientation.conjugate() * (b.position - a.position);
+                    if axis_l == Vec3::ZERO {
+                        Vec3::ZERO
+                    } else {
+                        d0_local - axis_l * d0_local.dot(axis_l)
+                    }
+                } else {
+                    Vec3::ZERO
+                };
+                (q, a_off)
+            }
+            _ => (Quat::IDENTITY, Vec3::ZERO),
+        };
         self.constraints.push(constraint);
+        self.constraint_rest_frames.push(JointRestFrame {
+            q_ref,
+            anchor_a,
+            anchor_b: Vec3::ZERO,
+        });
+    }
+
+    /// Registers a [`JointConstraint`] with explicit local rest anchors (for [`JointConstraint::Prismatic`])
+    /// and an optional explicit rest relative orientation `q_ref` (`q_a0^-1 * q_b0`).
+    pub fn add_joint_constraint_with_anchors(
+        &mut self,
+        constraint: JointConstraint,
+        anchor_a: Vec3,
+        anchor_b: Vec3,
+        q_ref: Option<Quat>,
+    ) {
+        let (ha, hb) = constraint.bodies();
+        let rest_q = q_ref.unwrap_or_else(|| match (self.bodies.get(ha), self.bodies.get(hb)) {
+            (Some(a), Some(b)) => (a.orientation.conjugate() * b.orientation).normalize(),
+            _ => Quat::IDENTITY,
+        });
+        self.constraints.push(constraint);
+        self.constraint_rest_frames.push(JointRestFrame {
+            q_ref: rest_q.normalize(),
+            anchor_a,
+            anchor_b,
+        });
     }
 
     #[must_use]
@@ -1314,7 +1693,8 @@ impl PhysicsWorld {
         self.bodies.iter()
     }
 
-    /// Removes `handle` and any joints referencing it from the simulation (`PHY-001`, `PHY-009`).
+    /// Removes `handle` and any joints, disabled collision pairs, or warm-start contacts
+    /// referencing it from the simulation (`PHY-001`, `PHY-009`).
     pub fn remove_body(&mut self, handle: BodyHandle) -> bool {
         let Some(removed) = self.bodies.remove(handle) else {
             return false;
@@ -1324,18 +1704,43 @@ impl PhysicsWorld {
         } else {
             self.moving_dirty = true;
         }
-        self.constraints.retain(|c| {
-            let (a, b) = c.bodies();
-            a != handle && b != handle
-        });
+        let mut write = 0usize;
+        for read in 0..self.constraints.len() {
+            let (a, b) = self.constraints[read].bodies();
+            if a != handle && b != handle {
+                if write != read {
+                    self.constraints[write] = self.constraints[read];
+                    if read < self.constraint_rest_frames.len() {
+                        self.constraint_rest_frames[write] = self.constraint_rest_frames[read];
+                    }
+                }
+                write += 1;
+            }
+        }
+        self.constraints.truncate(write);
+        self.constraint_rest_frames.truncate(write);
+        self.disabled_collision_pairs
+            .retain(|&(a, b)| a != handle && b != handle);
+        let prev_warm_len = self.warm_cache.len();
+        self.warm_cache
+            .retain(|&((a, b), _)| a != handle && b != handle);
+        if self.warm_cache.len() != prev_warm_len {
+            self.rebuild_warm_hash_index();
+        }
+        self.ecs_entity_links.retain(|&(_, h)| h != handle);
         true
     }
 
+    /// Returns a mutable reference to `handle`, marking its broadphase tree dirty.
+    ///
+    /// Note: to transition a body between static (`inv_mass == 0.0`) and dynamic (`inv_mass > 0.0`),
+    /// prefer [`Self::set_body_inv_mass`] so both broadphase BVHs and local inertia are updated.
     #[must_use]
     pub fn body_mut(&mut self, handle: BodyHandle) -> Option<&mut RigidBodyState> {
         if let Some(b) = self.bodies.get(handle) {
             if b.inv_mass == 0.0 {
                 self.non_moving_dirty = true;
+                self.moving_dirty = true;
             } else {
                 self.moving_dirty = true;
             }
@@ -1540,7 +1945,7 @@ impl PhysicsWorld {
         let mut best_dist = max_distance;
 
         self.visit_broadphase_ray(origin, dir, max_distance, |handle, body| {
-            if !filter.matches(handle, body.layers) {
+            if !filter.matches_body(handle, body.layers, body.is_sensor) {
                 return;
             }
             if let Some((dist, normal)) = self.cast_ray_shape_full(
@@ -1589,6 +1994,148 @@ impl PhysicsWorld {
         )
     }
 
+    #[inline]
+    fn sphere_ray_exit(offset_from_center: Vec3, dir: Vec3, radius: f32) -> f32 {
+        let b = offset_from_center.dot(dir);
+        let disc = (b * b + radius * radius - offset_from_center.length_sq()).max(0.0);
+        (-b + disc.sqrt()).max(0.0)
+    }
+
+    /// Sweeps an unrotated `shape` from `origin` along unit `dir` against a `TriMesh` or
+    /// `HeightField` using directional support extent plus multi-point/hemisphere probes.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn sweep_shape_against_surface(
+        &self,
+        origin: Vec3,
+        shape: ColliderShape,
+        dir: Vec3,
+        max_dist: f32,
+        target_shape: ColliderShape,
+        target_pos: Vec3,
+        target_rot: Quat,
+    ) -> Option<(f32, Vec3)> {
+        let mut best: Option<(f32, Vec3)> = None;
+        let mut limit = max_dist;
+        let mut test_probe = |probe_origin: Vec3, t_exit: f32| {
+            if let Some((t_ray, n)) = self.cast_ray_shape_full(
+                probe_origin,
+                dir,
+                limit + t_exit,
+                target_shape,
+                target_pos,
+                target_rot,
+            ) {
+                let t_hit = (t_ray - t_exit).max(0.0);
+                if t_hit <= limit && best.is_none_or(|(bt, _)| t_hit < bt) {
+                    limit = t_hit;
+                    best = Some((t_hit, n));
+                }
+            }
+        };
+
+        match shape {
+            ColliderShape::Capsule {
+                half_height,
+                radius,
+            } => {
+                // 1. Spine hemisphere centers (lower, middle, upper) with exact sphere radius `r`.
+                for y_off in [-half_height, 0.0, half_height] {
+                    test_probe(origin + Vec3::Y * y_off, radius);
+                }
+                // 2. Near-apex lower/upper hemisphere probes to catch low steps and overhead beams.
+                let cap_off = radius * 0.70;
+                if dir.y <= 0.15 {
+                    let u = Vec3::NEG_Y * cap_off;
+                    test_probe(
+                        origin + Vec3::NEG_Y * half_height + u,
+                        Self::sphere_ray_exit(u, dir, radius),
+                    );
+                }
+                if dir.y >= -0.15 {
+                    let u = Vec3::Y * cap_off;
+                    test_probe(
+                        origin + Vec3::Y * half_height + u,
+                        Self::sphere_ray_exit(u, dir, radius),
+                    );
+                }
+                // 3. Lateral flank probes perpendicular to `dir` to catch doorway jambs and ledges.
+                let horiz_len = dir.x.hypot(dir.z);
+                let side = if horiz_len > 1e-4 {
+                    Vec3::new(-dir.z / horiz_len, 0.0, dir.x / horiz_len)
+                } else {
+                    Vec3::X
+                };
+                let flank_r = radius * 0.80;
+                let flank_exit = (1.0_f32 - 0.80 * 0.80).sqrt() * radius;
+                for y_off in [-half_height, half_height] {
+                    let base = origin + Vec3::Y * y_off;
+                    test_probe(base + side * flank_r, flank_exit);
+                    test_probe(base - side * flank_r, flank_exit);
+                }
+                if dir.y.abs() > 0.9 {
+                    let lead_y = if dir.y < 0.0 {
+                        -half_height
+                    } else {
+                        half_height
+                    };
+                    let base = origin + Vec3::Y * lead_y;
+                    test_probe(base + Vec3::Z * flank_r, flank_exit);
+                    test_probe(base - Vec3::Z * flank_r, flank_exit);
+                }
+            }
+            ColliderShape::Sphere { radius } => {
+                test_probe(origin, radius);
+                let (t1, t2) = manifold_tangent_basis(dir);
+                let flank_r = radius * 0.75;
+                let flank_exit = (1.0_f32 - 0.75 * 0.75).sqrt() * radius;
+                for off in [t1 * flank_r, -t1 * flank_r, t2 * flank_r, -t2 * flank_r] {
+                    test_probe(origin + off, flank_exit);
+                }
+            }
+            ColliderShape::Box { half_extents: h } => {
+                let center_exit = self.shape_support_extent(shape, dir);
+                test_probe(origin, center_exit);
+                for sx in [-1.0_f32, 1.0_f32] {
+                    for sy in [-1.0_f32, 1.0_f32] {
+                        for sz in [-1.0_f32, 1.0_f32] {
+                            let corner = Vec3::new(sx * h.x, sy * h.y, sz * h.z);
+                            let proj = corner.dot(dir);
+                            if proj > 1e-4 {
+                                test_probe(origin + corner * 0.96, 0.04 * proj);
+                            }
+                        }
+                    }
+                }
+            }
+            ColliderShape::Cylinder {
+                half_height,
+                radius,
+            } => {
+                let center_exit = self.shape_support_extent(shape, dir);
+                test_probe(origin, center_exit);
+                let horiz_len = dir.x.hypot(dir.z);
+                let side = if horiz_len > 1e-4 {
+                    Vec3::new(-dir.z / horiz_len, 0.0, dir.x / horiz_len)
+                } else {
+                    Vec3::X
+                };
+                let flank_r = radius * 0.80;
+                let flank_exit = (1.0_f32 - 0.80 * 0.80).sqrt() * radius;
+                for y_off in [-half_height * 0.94, half_height * 0.94] {
+                    let base = origin + Vec3::Y * y_off;
+                    test_probe(base, radius);
+                    test_probe(base + side * flank_r, flank_exit);
+                    test_probe(base - side * flank_r, flank_exit);
+                }
+            }
+            _ => {
+                let support_r = self.shape_support_extent(shape, dir);
+                test_probe(origin, support_r);
+            }
+        }
+        best
+    }
+
     /// Filtered BVH-accelerated convex shape-cast (`Box`, `Sphere`, `Capsule`) via Minkowski sum (`PHY-006`).
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -1604,12 +2151,12 @@ impl PhysicsWorld {
         if dir == Vec3::ZERO || max_distance <= 0.0 {
             return None;
         }
-        let query_ext = shape.half_extents();
+        let query_ext = self.shape_half_extents(shape);
         let mut closest: Option<RayHit> = None;
         let mut best_dist = max_distance;
 
         self.visit_broadphase_swept(origin, dir, query_ext, max_distance, |handle, body| {
-            if !filter.matches(handle, body.layers) {
+            if !filter.matches_body(handle, body.layers, body.is_sensor) {
                 return;
             }
             let candidate = if let (
@@ -1693,25 +2240,26 @@ impl PhysicsWorld {
                         )
                     }
                     ColliderShape::TriMesh { .. } | ColliderShape::HeightField { .. } => self
-                        .cast_ray_shape_full(
+                        .sweep_shape_against_surface(
                             origin,
+                            shape,
                             dir,
-                            best_dist + query_ext.y,
+                            best_dist,
                             body.shape,
                             body.position,
                             body.orientation,
-                        )
-                        .map(|(tm_t, tm_n)| ((tm_t - query_ext.y).max(0.0), tm_n)),
+                        ),
                     _ => aabb_hit,
                 }
             };
             if let Some((dist, normal)) = candidate {
                 if dist <= best_dist {
                     best_dist = dist;
+                    let contact_offset = self.shape_support_extent(shape, -normal);
                     closest = Some(RayHit {
                         body: handle,
                         distance: dist,
-                        point: origin + dir * dist - normal * query_ext.x.min(query_ext.y),
+                        point: origin + dir * dist - normal * contact_offset,
                         normal,
                     });
                 }
@@ -1728,7 +2276,7 @@ impl PhysicsWorld {
         mut visitor: impl FnMut(BodyHandle),
     ) {
         let mut test_body = |handle: BodyHandle, body: &RigidBodyState| {
-            if !filter.matches(handle, body.layers) {
+            if !filter.matches_body(handle, body.layers, body.is_sensor) {
                 return;
             }
             let inside = match body.shape {
@@ -1746,7 +2294,7 @@ impl PhysicsWorld {
                     radius,
                 } => {
                     let lp = body.orientation.conjugate() * (point - body.position);
-                    let clamped_y = lp.y.clamp(-half_height, half_height);
+                    let clamped_y = safe_clamp(lp.y, -half_height, half_height);
                     (lp - Vec3::new(0.0, clamped_y, 0.0)).length_sq() <= radius * radius
                 }
                 ColliderShape::Cylinder {
@@ -1809,7 +2357,9 @@ impl PhysicsWorld {
         mut visitor: impl FnMut(BodyHandle),
     ) {
         let mut test_body = |h: BodyHandle, b: &RigidBodyState| {
-            if filter.matches(h, b.layers) && self.body_world_aabb(b).intersects(&query_aabb) {
+            if filter.matches_body(h, b.layers, b.is_sensor)
+                && self.body_world_aabb(b).intersects(&query_aabb)
+            {
                 visitor(h);
             }
         };
@@ -1856,7 +2406,8 @@ impl PhysicsWorld {
             radius,
         };
         let query_ext = Vec3::new(radius + 0.15, half_height + radius + 0.15, radius + 0.15);
-        let mut candidates = Vec::new();
+        let mut candidates = std::mem::take(&mut self.depen_candidates_scratch);
+        candidates.clear();
         self.visit_aabb_intersections(Aabb::from_center_extents(pos, query_ext), filter, |h| {
             candidates.push(h);
         });
@@ -1886,7 +2437,12 @@ impl PhysicsWorld {
                         continue;
                     }
                     any_hit = true;
-                    if b.inv_mass > 0.0 {
+                    let immovable = b.inv_mass <= 1e-5
+                        || (b.locked_axes.0 & 0b111_111) == 0b111_111
+                        || (b.locked_axes.0 & 0b000_111) == 0b000_111;
+                    if immovable {
+                        pos -= m.normal * max_p;
+                    } else {
                         // Split separation: push dynamic crate along `+m.normal` (`capsule -> crate`)
                         // and push character back along `-m.normal` so neither ever intersects!
                         let crate_share = 0.45;
@@ -1912,8 +2468,6 @@ impl PhysicsWorld {
                                 pushed = Some(h);
                             }
                         }
-                    } else {
-                        pos -= m.normal * max_p;
                     }
                 }
             }
@@ -1921,6 +2475,7 @@ impl PhysicsWorld {
                 break;
             }
         }
+        self.depen_candidates_scratch = candidates;
         (pos, pushed)
     }
 
@@ -1971,6 +2526,9 @@ impl PhysicsWorld {
 
     #[inline]
     fn eval_pair_narrowphase(&self, ha: BodyHandle, hb: BodyHandle) -> Option<NarrowphaseManifold> {
+        if self.is_collision_pair_disabled(ha, hb) {
+            return None;
+        }
         let (Some(&a), Some(&b)) = (self.bodies.get(ha), self.bodies.get(hb)) else {
             return None;
         };
@@ -2042,6 +2600,9 @@ impl PhysicsWorld {
             }
             if let Some(cm) = cached {
                 for (ci, cp) in cm.points.iter().enumerate().take(usize::from(cm.count)) {
+                    if matched_cached[ci] {
+                        continue;
+                    }
                     let world_a = a.position + a.orientation * cp.local_a;
                     let world_b = b.position + b.orientation * cp.local_b;
                     let reproj_mid = (world_a + world_b) * 0.5;
@@ -2155,39 +2716,31 @@ impl PhysicsWorld {
         self.manifolds_scratch.clear();
 
         let pair_count = self.pairs_scratch.len();
-        let worker_n = pool.map_or(1, JobPool::worker_count);
-        if worker_n > 1 && pair_count >= 16 {
-            let mut hits = std::mem::take(&mut self.narrowphase_hits_scratch);
-            hits.clear();
-            hits.resize(pair_count, None);
-            let chunk_size = pair_count.div_ceil(worker_n);
-            {
-                let world_ref: &Self = &*self;
-                std::thread::scope(|scope| {
-                    for (chunk_idx, out_chunk) in hits.chunks_mut(chunk_size).enumerate() {
-                        let base_idx = chunk_idx * chunk_size;
-                        scope.spawn(move || {
-                            for (local_i, slot) in out_chunk.iter_mut().enumerate() {
-                                let (ha, hb) = world_ref.pairs_scratch[base_idx + local_i];
-                                *slot = world_ref.eval_pair_narrowphase(ha, hb);
-                            }
-                        });
+        // Keep small/medium scenes (< 128 broadphase pairs) inline on L1 cache.
+        if pair_count >= 128 {
+            if let Some(job_pool) = pool.filter(|p| p.worker_count() > 1) {
+                let chunk_size = pair_count
+                    .div_ceil((job_pool.worker_count() * 2).max(4))
+                    .max(1);
+                let hits = job_pool.parallel_map_deterministic(
+                    &self.pairs_scratch,
+                    chunk_size,
+                    |_, &(ha, hb)| self.eval_pair_narrowphase(ha, hb),
+                );
+                for (p_idx, maybe_np) in hits.iter().copied().enumerate() {
+                    if let Some(np) = maybe_np {
+                        let (ha, hb) = self.pairs_scratch[p_idx];
+                        self.commit_narrowphase_hit(ha, hb, np);
                     }
-                });
-            }
-            for (p_idx, maybe_np) in hits.iter().copied().enumerate() {
-                if let Some(np) = maybe_np {
-                    let (ha, hb) = self.pairs_scratch[p_idx];
-                    self.commit_narrowphase_hit(ha, hb, np);
                 }
+                self.narrowphase_hits_scratch = hits;
+                return;
             }
-            self.narrowphase_hits_scratch = hits;
-        } else {
-            for p_idx in 0..pair_count {
-                let (ha, hb) = self.pairs_scratch[p_idx];
-                if let Some(np) = self.eval_pair_narrowphase(ha, hb) {
-                    self.commit_narrowphase_hit(ha, hb, np);
-                }
+        }
+        for p_idx in 0..pair_count {
+            let (ha, hb) = self.pairs_scratch[p_idx];
+            if let Some(np) = self.eval_pair_narrowphase(ha, hb) {
+                self.commit_narrowphase_hit(ha, hb, np);
             }
         }
     }
@@ -2232,29 +2785,32 @@ impl PhysicsWorld {
     fn solve_island_flat_arrays(
         bodies: &mut [RigidBodyState],
         manifolds: &mut [(usize, ContactManifold, usize, usize)],
-        resolved_pens: &mut [[f32; 4]],
         joint_links: &[(usize, usize, usize)],
         constraints: &[JointConstraint],
+        rest_frames: &[JointRestFrame],
+        joint_lambdas: &mut [JointLambdaState],
         solver_iterations: usize,
         position_iterations: usize,
         sub_dt: f32,
     ) {
+        joint_lambdas.fill(JointLambdaState::default());
+        let default_rest = JointRestFrame::default();
         for _ in 0..solver_iterations {
             for &mut (_, ref mut m, ia, ib) in manifolds.iter_mut() {
                 if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
                     solve_6dof_contact_impulse(m, a, b);
                 }
             }
-            for &(c_idx, ia, ib) in joint_links {
+            for (j_i, &(c_idx, ia, ib)) in joint_links.iter().enumerate() {
                 let joint = constraints[c_idx];
+                let rest = rest_frames.get(c_idx).unwrap_or(&default_rest);
                 if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
-                    solve_joint_pair(&joint, a, b, sub_dt);
+                    solve_joint_pair(&joint, rest, &mut joint_lambdas[j_i], a, b, sub_dt);
                 }
             }
         }
 
         let pos_iters = position_iterations.max(1);
-        let _ = resolved_pens;
         for _ in 0..pos_iters {
             for &(_, ref m, ia, ib) in manifolds.iter() {
                 if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
@@ -2263,22 +2819,35 @@ impl PhysicsWorld {
             }
             for &(c_idx, ia, ib) in joint_links {
                 let joint = constraints[c_idx];
+                let rest = rest_frames.get(c_idx).unwrap_or(&default_rest);
                 if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
-                    solve_joint_position_ngs(&joint, a, b);
+                    solve_joint_position_ngs(&joint, rest, a, b);
                 }
             }
         }
     }
 
+    #[inline]
+    fn lookup_solver_slot(smap: &[u32], sgen: &[u32], h: BodyHandle) -> Option<usize> {
+        let s = h.index as usize;
+        if s < smap.len() && sgen[s] == h.generation && smap[s] != u32::MAX {
+            Some(smap[s] as usize)
+        } else {
+            None
+        }
+    }
+
     #[allow(clippy::too_many_lines, clippy::type_complexity)]
     fn solve_velocity_and_position_constraints(&mut self, sub_dt: f32, pool: Option<&JobPool>) {
+        // Build connected simulation islands ONCE per substep and reuse through solving & sleep!
         let _ = self.refresh_islands_in_place();
         let solver_iters = self.solver_iterations;
         let pos_iters = self.position_iterations;
 
-        if let Some(job_pool) = pool {
-            // Zero-steady-state-allocation parallel `JobPool` island solver packing all islands
-            // contiguously into pre-allocated scratch buffers and splitting disjoint `&mut` slices (`GEN-008`, `DET-004`)!
+        if let Some(job_pool) = pool.filter(|p| p.worker_count() > 1) {
+            // Pack islands contiguously using the already-built `self.island_builder.islands()`,
+            // running inline for small scenes and dispatching large multi-island workloads onto
+            // the caller-supplied `job_pool`.
             let max_slot = self
                 .handles_scratch
                 .iter()
@@ -2300,12 +2869,7 @@ impl PhysicsWorld {
                 let bodies_ref = &self.bodies;
                 let manifolds_ref = &self.manifolds_scratch;
                 let constraints_ref = &self.constraints;
-                let islands_slice = self.island_builder.build_islands_in_place(
-                    &self.dynamic_handles_scratch,
-                    |h| bodies_ref.get(h).is_some_and(|b| b.inv_mass > 0.0),
-                    manifolds_ref,
-                    constraints_ref,
-                );
+                let islands_slice = self.island_builder.islands();
 
                 for isl in islands_slice {
                     let b_start = self.solver_bodies_scratch.len();
@@ -2328,10 +2892,12 @@ impl PhysicsWorld {
                         let local_idx = sb.len() - b_start;
                         sb.push(b);
                         sh.push(h);
-                        if s < self.solver_slot_map.len() {
-                            self.solver_slot_map[s] = local_idx as u32;
-                            self.solver_slot_gen[s] = h.generation;
+                        if s >= self.solver_slot_map.len() {
+                            self.solver_slot_map.resize(s + 1, u32::MAX);
+                            self.solver_slot_gen.resize(s + 1, 0);
                         }
+                        self.solver_slot_map[s] = local_idx as u32;
+                        self.solver_slot_gen[s] = h.generation;
                         Some(local_idx)
                     };
 
@@ -2396,28 +2962,67 @@ impl PhysicsWorld {
                 }
             }
 
-            self.resolved_pen_scratch.clear();
-            self.resolved_pen_scratch
-                .resize(self.par_manifolds_scratch.len(), [0.0; 4]);
-
-            // Partition contiguous scratch buffers into disjoint `&mut` worker groups with `0` heap allocations or `Mutex`es!
             {
                 const MAX_SOLVER_WORKERS: usize = 32;
                 let num_islands = self.par_island_ranges.len();
+                let total_work = self.par_manifolds_scratch.len() + self.par_joints_scratch.len();
                 let worker_n = job_pool
                     .worker_count()
                     .clamp(1, MAX_SOLVER_WORKERS)
                     .min(num_islands.max(1));
-                if worker_n <= 1 || num_islands <= 1 {
+
+                if worker_n > 1 && num_islands >= 4 && total_work >= 64 {
+                    let chunk_size = (num_islands / (worker_n * 2).max(4)).max(1);
+                    let bodies_ro = &self.solver_bodies_scratch;
+                    let manifolds_ro = &self.par_manifolds_scratch;
+                    let joints_ro = &self.par_joints_scratch;
+                    let constraints_ro = &self.constraints;
+                    let rest_frames_ro = &self.constraint_rest_frames;
+
+                    let solved_islands = job_pool.parallel_map_deterministic(
+                        &self.par_island_ranges,
+                        chunk_size,
+                        |_, &(b_start, b_len, _, m_start, m_len, j_start, j_len)| {
+                            let mut local_bodies = bodies_ro[b_start..b_start + b_len].to_vec();
+                            let mut local_manifolds =
+                                manifolds_ro[m_start..m_start + m_len].to_vec();
+                            let mut lambdas = vec![JointLambdaState::default(); j_len];
+                            Self::solve_island_flat_arrays(
+                                &mut local_bodies,
+                                &mut local_manifolds,
+                                &joints_ro[j_start..j_start + j_len],
+                                constraints_ro,
+                                rest_frames_ro,
+                                &mut lambdas,
+                                solver_iters,
+                                pos_iters,
+                                sub_dt,
+                            );
+                            (b_start, local_bodies, m_start, local_manifolds)
+                        },
+                    );
+
+                    for (b_start, local_bodies, m_start, local_manifolds) in solved_islands {
+                        let b_end = b_start + local_bodies.len();
+                        self.solver_bodies_scratch[b_start..b_end].copy_from_slice(&local_bodies);
+                        let m_end = m_start + local_manifolds.len();
+                        self.par_manifolds_scratch[m_start..m_end]
+                            .copy_from_slice(&local_manifolds);
+                    }
+                } else {
+                    self.joint_lambdas_scratch.clear();
+                    self.joint_lambdas_scratch
+                        .resize(self.par_joints_scratch.len(), JointLambdaState::default());
                     let mut b_base = 0usize;
                     let mut m_base = 0usize;
                     for &(_, b_len, _, _, m_len, j_start, j_len) in &self.par_island_ranges {
                         Self::solve_island_flat_arrays(
                             &mut self.solver_bodies_scratch[b_base..b_base + b_len],
                             &mut self.par_manifolds_scratch[m_base..m_base + m_len],
-                            &mut self.resolved_pen_scratch[m_base..m_base + m_len],
                             &self.par_joints_scratch[j_start..j_start + j_len],
                             &self.constraints,
+                            &self.constraint_rest_frames,
+                            &mut self.joint_lambdas_scratch[j_start..j_start + j_len],
                             solver_iters,
                             pos_iters,
                             sub_dt,
@@ -2425,48 +3030,6 @@ impl PhysicsWorld {
                         b_base += b_len;
                         m_base += m_len;
                     }
-                } else {
-                    let constraints_ref = &self.constraints;
-                    let joints_all = &self.par_joints_scratch;
-                    let ranges_all = &self.par_island_ranges;
-                    let per_worker = num_islands.div_ceil(worker_n);
-                    let mut rem_bodies = self.solver_bodies_scratch.as_mut_slice();
-                    let mut rem_mans = self.par_manifolds_scratch.as_mut_slice();
-                    let mut rem_pens = self.resolved_pen_scratch.as_mut_slice();
-                    std::thread::scope(|scope| {
-                        let mut isl_cursor = 0usize;
-                        while isl_cursor < num_islands {
-                            let isl_end = (isl_cursor + per_worker).min(num_islands);
-                            let sub_ranges = &ranges_all[isl_cursor..isl_end];
-                            let total_b: usize = sub_ranges.iter().map(|r| r.1).sum();
-                            let total_m: usize = sub_ranges.iter().map(|r| r.4).sum();
-                            let (b_group, b_rest) = rem_bodies.split_at_mut(total_b);
-                            let (m_group, m_rest) = rem_mans.split_at_mut(total_m);
-                            let (p_group, p_rest) = rem_pens.split_at_mut(total_m);
-                            rem_bodies = b_rest;
-                            rem_mans = m_rest;
-                            rem_pens = p_rest;
-                            isl_cursor = isl_end;
-                            scope.spawn(move || {
-                                let mut local_b = 0usize;
-                                let mut local_m = 0usize;
-                                for &(_, b_len, _, _, m_len, j_start, j_len) in sub_ranges {
-                                    Self::solve_island_flat_arrays(
-                                        &mut b_group[local_b..local_b + b_len],
-                                        &mut m_group[local_m..local_m + m_len],
-                                        &mut p_group[local_m..local_m + m_len],
-                                        &joints_all[j_start..j_start + j_len],
-                                        constraints_ref,
-                                        solver_iters,
-                                        pos_iters,
-                                        sub_dt,
-                                    );
-                                    local_b += b_len;
-                                    local_m += m_len;
-                                }
-                            });
-                        }
-                    });
                 }
             }
 
@@ -2482,7 +3045,7 @@ impl PhysicsWorld {
                 self.manifolds_scratch[m_idx] = m;
             }
         } else {
-            // Zero-steady-state-allocation sequential island solver over pre-allocated `Vec` buffers (`GEN-008`)!
+            // Zero-steady-state-allocation sequential island solver reusing `self.island_builder.islands()`!
             let max_slot = self
                 .handles_scratch
                 .iter()
@@ -2494,23 +3057,16 @@ impl PhysicsWorld {
                 self.solver_slot_gen.resize(max_slot + 1, 0);
             }
 
-            let manifolds_len = self.manifolds_scratch.len();
-            self.resolved_pen_scratch.clear();
-            self.resolved_pen_scratch.resize(manifolds_len, [0.0; 4]);
+            self.joint_lambdas_scratch.clear();
+            self.joint_lambdas_scratch
+                .resize(self.constraints.len(), JointLambdaState::default());
 
-            let islands_slice = {
-                let bodies_ref = &self.bodies;
-                self.island_builder.build_islands_in_place(
-                    &self.dynamic_handles_scratch,
-                    |h| bodies_ref.get(h).is_some_and(|b| b.inv_mass > 0.0),
-                    &self.manifolds_scratch,
-                    &self.constraints,
-                )
-            };
-
-            for isl in islands_slice {
+            let default_rest = JointRestFrame::default();
+            let island_count = self.island_builder.islands().len();
+            for isl_idx in 0..island_count {
                 self.solver_bodies_scratch.clear();
                 self.solver_handles_scratch.clear();
+                let isl = &self.island_builder.islands()[isl_idx];
                 let dyn_count = isl.dynamic_bodies.len();
 
                 {
@@ -2518,8 +3074,8 @@ impl PhysicsWorld {
                     let map_body = |h: BodyHandle,
                                     sb: &mut Vec<RigidBodyState>,
                                     sh: &mut Vec<BodyHandle>,
-                                    smap: &mut [u32],
-                                    sgen: &mut [u32]|
+                                    smap: &mut Vec<u32>,
+                                    sgen: &mut Vec<u32>|
                      -> Option<usize> {
                         let s = h.index as usize;
                         if s < smap.len() && sgen[s] == h.generation && smap[s] != u32::MAX {
@@ -2529,10 +3085,12 @@ impl PhysicsWorld {
                         let idx = sb.len();
                         sb.push(b);
                         sh.push(h);
-                        if s < smap.len() {
-                            smap[s] = idx as u32;
-                            sgen[s] = h.generation;
+                        if s >= smap.len() {
+                            smap.resize(s + 1, u32::MAX);
+                            sgen.resize(s + 1, 0);
                         }
+                        smap[s] = idx as u32;
+                        sgen[s] = h.generation;
                         Some(idx)
                     };
 
@@ -2584,8 +3142,20 @@ impl PhysicsWorld {
                 for _ in 0..solver_iters {
                     for &m_idx in &isl.manifold_indices {
                         let m = &mut self.manifolds_scratch[m_idx];
-                        let ia = self.solver_slot_map[m.body_a.index as usize] as usize;
-                        let ib = self.solver_slot_map[m.body_b.index as usize] as usize;
+                        let (Some(ia), Some(ib)) = (
+                            Self::lookup_solver_slot(
+                                &self.solver_slot_map,
+                                &self.solver_slot_gen,
+                                m.body_a,
+                            ),
+                            Self::lookup_solver_slot(
+                                &self.solver_slot_map,
+                                &self.solver_slot_gen,
+                                m.body_b,
+                            ),
+                        ) else {
+                            continue;
+                        };
                         if let Some((a, b)) =
                             Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
                         {
@@ -2594,13 +3164,36 @@ impl PhysicsWorld {
                     }
                     for &c_idx in &isl.constraint_indices {
                         let joint = self.constraints[c_idx];
+                        let rest = self
+                            .constraint_rest_frames
+                            .get(c_idx)
+                            .unwrap_or(&default_rest);
                         let (ha, hb) = joint.bodies();
-                        let ia = self.solver_slot_map[ha.index as usize] as usize;
-                        let ib = self.solver_slot_map[hb.index as usize] as usize;
+                        let (Some(ia), Some(ib)) = (
+                            Self::lookup_solver_slot(
+                                &self.solver_slot_map,
+                                &self.solver_slot_gen,
+                                ha,
+                            ),
+                            Self::lookup_solver_slot(
+                                &self.solver_slot_map,
+                                &self.solver_slot_gen,
+                                hb,
+                            ),
+                        ) else {
+                            continue;
+                        };
                         if let Some((a, b)) =
                             Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
                         {
-                            solve_joint_pair(&joint, a, b, sub_dt);
+                            solve_joint_pair(
+                                &joint,
+                                rest,
+                                &mut self.joint_lambdas_scratch[c_idx],
+                                a,
+                                b,
+                                sub_dt,
+                            );
                         }
                     }
                 }
@@ -2608,8 +3201,20 @@ impl PhysicsWorld {
                 for _ in 0..pos_iters.max(1) {
                     for &m_idx in &isl.manifold_indices {
                         let m = &self.manifolds_scratch[m_idx];
-                        let ia = self.solver_slot_map[m.body_a.index as usize] as usize;
-                        let ib = self.solver_slot_map[m.body_b.index as usize] as usize;
+                        let (Some(ia), Some(ib)) = (
+                            Self::lookup_solver_slot(
+                                &self.solver_slot_map,
+                                &self.solver_slot_gen,
+                                m.body_a,
+                            ),
+                            Self::lookup_solver_slot(
+                                &self.solver_slot_map,
+                                &self.solver_slot_gen,
+                                m.body_b,
+                            ),
+                        ) else {
+                            continue;
+                        };
                         if let Some((a, b)) =
                             Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
                         {
@@ -2618,13 +3223,29 @@ impl PhysicsWorld {
                     }
                     for &c_idx in &isl.constraint_indices {
                         let joint = self.constraints[c_idx];
+                        let rest = self
+                            .constraint_rest_frames
+                            .get(c_idx)
+                            .unwrap_or(&default_rest);
                         let (ha, hb) = joint.bodies();
-                        let ia = self.solver_slot_map[ha.index as usize] as usize;
-                        let ib = self.solver_slot_map[hb.index as usize] as usize;
+                        let (Some(ia), Some(ib)) = (
+                            Self::lookup_solver_slot(
+                                &self.solver_slot_map,
+                                &self.solver_slot_gen,
+                                ha,
+                            ),
+                            Self::lookup_solver_slot(
+                                &self.solver_slot_map,
+                                &self.solver_slot_gen,
+                                hb,
+                            ),
+                        ) else {
+                            continue;
+                        };
                         if let Some((a, b)) =
                             Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
                         {
-                            solve_joint_position_ngs(&joint, a, b);
+                            solve_joint_position_ngs(&joint, rest, a, b);
                         }
                     }
                 }
@@ -2636,7 +3257,10 @@ impl PhysicsWorld {
                     }
                 }
                 for &h in &self.solver_handles_scratch {
-                    self.solver_slot_map[h.index as usize] = u32::MAX;
+                    let s = h.index as usize;
+                    if s < self.solver_slot_map.len() {
+                        self.solver_slot_map[s] = u32::MAX;
+                    }
                 }
             }
         }
@@ -2727,7 +3351,11 @@ impl PhysicsWorld {
         let r_ext = Vec3::splat(core_radius);
 
         self.visit_broadphase_swept(start_pos, dir, r_ext, step_len, |other_h, other| {
-            if other_h == self_handle || other.is_sensor || !layers.interacts_with(other.layers) {
+            if other_h == self_handle
+                || other.is_sensor
+                || !layers.interacts_with(other.layers)
+                || self.is_collision_pair_disabled(self_handle, other_h)
+            {
                 return;
             }
             let limit = best_toi.unwrap_or(step_len);
@@ -2780,6 +3408,7 @@ impl PhysicsWorld {
         best_toi
     }
 
+    #[allow(clippy::too_many_lines)]
     fn integrate_substep(&mut self, sub_dt: f32) {
         for idx in 0..self.handles_scratch.len() {
             let h = self.handles_scratch[idx];
@@ -2795,7 +3424,7 @@ impl PhysicsWorld {
                     .filter_linear(body.velocity + lin_acc * sub_dt);
                 let step_vec = body.velocity * sub_dt;
                 let step_len = step_vec.length();
-                let core_r = body.shape.ccd_core_radius();
+                let core_r = self.shape_ccd_core_radius(body.shape);
 
                 if body.ccd_enabled && step_len > core_r * 0.5 && step_len > 1e-5 {
                     let dir = step_vec / step_len;
@@ -2813,10 +3442,11 @@ impl PhysicsWorld {
 
                 let i_world = world_inv_inertia_tensor(body.orientation, body.inv_inertia_local);
                 let ang_acc = i_world.mul_vec3(body.external_torque);
+                let ang_damp = 0.998_f32.powf((sub_dt * 60.0).max(0.0));
                 body.angular_velocity = body
                     .locked_axes
-                    .filter_angular((body.angular_velocity + ang_acc * sub_dt) * 0.998);
-                let max_r = body.shape.bounding_radius();
+                    .filter_angular((body.angular_velocity + ang_acc * sub_dt) * ang_damp);
+                let max_r = self.shape_bounding_radius(body.shape);
                 let ang_arc = body.angular_velocity.length() * max_r * sub_dt;
                 if body.ccd_enabled && ang_arc > core_r * 0.5 && max_r > 1e-4 {
                     let steps =
@@ -2826,6 +3456,7 @@ impl PhysicsWorld {
                     let filter = SpatialQueryFilter {
                         mask: body.layers.memberships | body.layers.filters,
                         excluded: Some(h),
+                        exclude_sensors: true,
                     };
                     let step_dt = sub_dt / (steps as f32);
                     let mut orient = body.orientation;
@@ -2833,7 +3464,7 @@ impl PhysicsWorld {
                         let next_q = integrate_orientation(orient, body.angular_velocity, step_dt);
                         let mut hit_handle: Option<BodyHandle> = None;
                         self.visit_aabb_intersections(query_box, filter, |oh| {
-                            if hit_handle.is_some() {
+                            if hit_handle.is_some() || self.is_collision_pair_disabled(h, oh) {
                                 return;
                             }
                             if let Some(ob) = self.bodies.get(oh) {
@@ -2861,7 +3492,7 @@ impl PhysicsWorld {
                             let mut hi = 1.0f32;
                             if let Some(ob) = self.bodies.get(oh).copied() {
                                 for _ in 0..8 {
-                                    let mid = (lo + hi) * 0.5;
+                                    let mid = f32::midpoint(lo, hi);
                                     let q = integrate_orientation(
                                         orient,
                                         body.angular_velocity,
@@ -2967,13 +3598,38 @@ impl PhysicsWorld {
     }
 
     /// Advances the physics world deterministically while solving independent [`SimulationIsland`]s
-    /// in parallel across `pool` worker threads (`DET-004`, Jolt `PhysicsSystem::Update` job graph).
+    /// in parallel across `pool` worker threads (`DET-004`, per-island job graph).
     pub fn step_deterministic_parallel(&mut self, pool: &JobPool, dt: f32) -> StepTelemetry {
         self.step_internal(dt, Some(pool))
     }
 
     #[allow(clippy::too_many_lines)]
     fn step_internal(&mut self, dt: f32, pool: Option<&JobPool>) -> StepTelemetry {
+        if !dt.is_finite() || dt <= 0.0 {
+            let mut active_bodies = 0;
+            let mut sleeping_bodies = 0;
+            for (_, body) in self.bodies.iter() {
+                if body.inv_mass > 0.0 {
+                    if body.sleeping {
+                        sleeping_bodies += 1;
+                    } else {
+                        active_bodies += 1;
+                    }
+                }
+            }
+            let state_hash = if self.compute_state_hash {
+                self.state_hash()
+            } else {
+                0
+            };
+            return StepTelemetry {
+                frame: self.frame,
+                active_bodies,
+                sleeping_bodies,
+                contacts_solved: 0,
+                state_hash,
+            };
+        }
         self.handles_scratch.clear();
         self.dynamic_handles_scratch.clear();
         for (h, body) in self.bodies.iter_mut() {
@@ -2984,11 +3640,11 @@ impl PhysicsWorld {
                 self.dynamic_handles_scratch.push(h);
             }
         }
+        self.curr_contacts.clear();
+
         let sub_count = self.substeps.max(1);
         let sub_dt = dt / (sub_count as f32);
         for _ in 0..sub_count {
-            // Contact Started/Ended is reported from the final substep only.
-            self.curr_contacts.clear();
             self.integrate_substep(sub_dt);
             self.collect_manifolds(pool);
             self.solve_velocity_and_position_constraints(sub_dt, pool);
@@ -2999,18 +3655,10 @@ impl PhysicsWorld {
         // between-tick raycasts, `sweep_sphere`s, and point queries execute in `O(log N)`!
         self.rebuild_broadphase();
 
-        // Atomic Jolt per-island sleep/wake evaluation in place!
+        // Atomic per-island sleep/wake evaluation reusing the already-built final substep islands.
         let sleep_thresh = self.sleep_frames_threshold;
         {
-            let final_islands = {
-                let bodies_ref = &self.bodies;
-                self.island_builder.build_islands_in_place(
-                    &self.dynamic_handles_scratch,
-                    |h| bodies_ref.get(h).is_some_and(|b| b.inv_mass > 0.0),
-                    &self.manifolds_scratch,
-                    &self.constraints,
-                )
-            };
+            let final_islands = self.island_builder.islands();
             self.last_island_count = final_islands.len() as u32;
             for isl in final_islands {
                 let action = evaluate_island_sleep(isl, 0.004, sleep_thresh, |h| {
@@ -3543,9 +4191,6 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn dual_bvh_parallel_islands_compound_cylinder_vehicle_ragdoll_and_character_virtual_work() {
         let mut world = PhysicsWorld::new();
-        // Verify `JoltWorld` compatibility alias remains an identical zero-cost alias for `PhysicsWorld`.
-        let compat_ref: &JoltWorld = &world;
-        assert_eq!(compat_ref.collision_events(), []);
         // 1. Static ground in `NonMoving` BVH is built ONCE across 40 simulation steps!
         let _floor = world.add_body(RigidBodyDesc {
             position: Vec3::new(0.0, -1.0, 0.0),
@@ -3775,8 +4420,8 @@ mod tests {
 
     #[test]
     fn xpbd_100_to_1_joint_chain_and_oriented_ccd_prevent_tunneling() {
-        let mut jw = PhysicsWorld::new();
-        let ceil = jw.add_body(RigidBodyDesc {
+        let mut world = PhysicsWorld::new();
+        let ceil = world.add_body(RigidBodyDesc {
             position: Vec3::new(0.0, 10.0, 0.0),
             velocity: Vec3::ZERO,
             half_extents: Vec3::splat(0.5),
@@ -3784,7 +4429,7 @@ mod tests {
             restitution: 0.0,
             friction: 0.5,
         });
-        let light_link = jw.add_body(RigidBodyDesc {
+        let light_link = world.add_body(RigidBodyDesc {
             position: Vec3::new(0.0, 9.0, 0.0),
             velocity: Vec3::ZERO,
             half_extents: Vec3::splat(0.2),
@@ -3792,7 +4437,7 @@ mod tests {
             restitution: 0.0,
             friction: 0.5,
         });
-        let heavy_bob = jw.add_body(RigidBodyDesc {
+        let heavy_bob = world.add_body(RigidBodyDesc {
             position: Vec3::new(0.0, 7.5, 0.0),
             velocity: Vec3::new(2.0, 0.0, 0.0),
             half_extents: Vec3::splat(0.6),
@@ -3800,13 +4445,13 @@ mod tests {
             restitution: 0.0,
             friction: 0.5,
         });
-        jw.add_joint_constraint(JointConstraint::Spherical {
+        world.add_joint_constraint(JointConstraint::Spherical {
             body_a: ceil,
             body_b: light_link,
             anchor_a: Vec3::new(0.0, -0.5, 0.0),
             anchor_b: Vec3::new(0.0, 0.5, 0.0),
         });
-        jw.add_joint_constraint(JointConstraint::Distance {
+        world.add_joint_constraint(JointConstraint::Distance {
             body_a: light_link,
             body_b: heavy_bob,
             anchor_a: Vec3::ZERO,
@@ -3816,10 +4461,10 @@ mod tests {
             stiffness: 0.95,
         });
         for _ in 0..60 {
-            let _ = jw.step_deterministic(1.0 / 60.0);
+            let _ = world.step_deterministic(1.0 / 60.0);
         }
-        let bob_pos = jw.body(heavy_bob).unwrap().position;
-        let link_pos = jw.body(light_link).unwrap().position;
+        let bob_pos = world.body(heavy_bob).unwrap().position;
+        let link_pos = world.body(light_link).unwrap().position;
         assert!(bob_pos.x.is_finite() && bob_pos.y.is_finite());
         assert!((bob_pos - link_pos).length() <= 1.85);
 
@@ -4206,5 +4851,1308 @@ mod tests {
             pos.y,
             jump_mv.new_position.y
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn capsule_vs_trimesh_doorway_sweep_and_narrowphase_accuracy() {
+        let mut world = PhysicsWorld::new();
+        // Wall at x = 2.0 with a 1.0 m wide x 2.0 m tall doorway (`z in [-0.5, 0.5], y in [0, 2]`),
+        // plus a flat floor at y = 0.0 and a 0.25 m step at x = 5.0!
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        let mut push_quad = |p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3| {
+            let base = verts.len() as u32;
+            verts.extend_from_slice(&[p0, p1, p2, p3]);
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        };
+        // Left wall panel (`z in [-4.0, -0.5]`, `y in [0.0, 3.0]`)
+        push_quad(
+            Vec3::new(2.0, 0.0, -4.0),
+            Vec3::new(2.0, 0.0, -0.5),
+            Vec3::new(2.0, 3.0, -0.5),
+            Vec3::new(2.0, 3.0, -4.0),
+        );
+        // Right wall panel (`z in [0.5, 4.0]`, `y in [0.0, 3.0]`)
+        push_quad(
+            Vec3::new(2.0, 0.0, 0.5),
+            Vec3::new(2.0, 0.0, 4.0),
+            Vec3::new(2.0, 3.0, 4.0),
+            Vec3::new(2.0, 3.0, 0.5),
+        );
+        // Doorway lintel (`z in [-0.5, 0.5]`, `y in [2.0, 3.0]`)
+        push_quad(
+            Vec3::new(2.0, 2.0, -0.5),
+            Vec3::new(2.0, 2.0, 0.5),
+            Vec3::new(2.0, 3.0, 0.5),
+            Vec3::new(2.0, 3.0, -0.5),
+        );
+        // Low 0.25 m step at x = 5.0 (`z in [-1.0, 1.0]`, `y in [0.0, 0.25]`)
+        push_quad(
+            Vec3::new(5.0, 0.0, -1.0),
+            Vec3::new(5.0, 0.0, 1.0),
+            Vec3::new(5.0, 0.25, 1.0),
+            Vec3::new(5.0, 0.25, -1.0),
+        );
+        // Flat floor at y = 0.0 (`x in [-2.0, 8.0]`, `z in [-6.0, 6.0]`)
+        push_quad(
+            Vec3::new(-2.0, 0.0, -6.0),
+            Vec3::new(8.0, 0.0, -6.0),
+            Vec3::new(8.0, 0.0, 6.0),
+            Vec3::new(-2.0, 0.0, 6.0),
+        );
+
+        let mesh_shape = world.register_trimesh(verts, &indices);
+        let mesh_body = world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::ZERO,
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::ONE,
+                inv_mass: 0.0,
+                restitution: 0.0,
+                friction: 0.8,
+            },
+            mesh_shape,
+        );
+        world.rebuild_broadphase();
+
+        let player = ColliderShape::Capsule {
+            half_height: 0.55,
+            radius: 0.33,
+        };
+
+        // 1. Horizontal sweep through center of 1.0 m doorway passes cleanly past x = 2.0!
+        let thru = world.cast_shape_filtered(
+            Vec3::new(0.0, 0.90, 0.0),
+            player,
+            Vec3::X,
+            3.5,
+            SpatialQueryFilter::DEFAULT,
+        );
+        assert!(
+            thru.is_none(),
+            "capsule must sweep cleanly through 1 m TriMesh doorway, got {thru:?}"
+        );
+
+        // 2. Horizontal sweep into solid left wall stops at exact capsule radius (~1.67 m), NOT 0.88 m early (~1.12 m)!
+        let wall_hit = world
+            .cast_shape_filtered(
+                Vec3::new(0.0, 0.90, -2.0),
+                player,
+                Vec3::X,
+                3.5,
+                SpatialQueryFilter::DEFAULT,
+            )
+            .expect("must hit solid wall");
+        assert_eq!(wall_hit.body, mesh_body);
+        assert!(
+            (wall_hit.distance - 1.67).abs() < 0.03,
+            "horizontal wall stop must use capsule radius 0.33 (expected ~1.67, got {})",
+            wall_hit.distance
+        );
+
+        // 3. Lower hemisphere probe catches the 0.25 m step at x = 5.0!
+        let step_hit = world
+            .cast_shape_filtered(
+                Vec3::new(3.0, 0.88, 0.0),
+                player,
+                Vec3::X,
+                3.0,
+                SpatialQueryFilter::DEFAULT,
+            )
+            .expect("lower cap probe must detect 0.25 m step");
+        assert!(
+            step_hit.distance > 1.5 && step_hit.distance < 2.0,
+            "step hit distance expected near ~1.76 m, got {}",
+            step_hit.distance
+        );
+
+        // 4. Narrowphase TriMesh vs Capsule uses real radius (0.33 m), NOT 0.88 m bounding sphere!
+        assert!(
+            world
+                .collide_shapes_full(
+                    mesh_shape,
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    player,
+                    Vec3::new(1.50, 0.90, -2.0),
+                    Quat::IDENTITY,
+                )
+                .is_none(),
+            "capsule 0.50 m from TriMesh wall must NOT collide as 0.88 m sphere"
+        );
+        let cap_hit = world
+            .collide_shapes_full(
+                mesh_shape,
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                player,
+                Vec3::new(1.72, 0.90, -2.0),
+                Quat::IDENTITY,
+            )
+            .expect("capsule 0.28 m from wall must collide");
+        assert!((cap_hit.penetrations[0] - 0.05).abs() < 0.01);
+        assert!(cap_hit.normal.x < -0.95);
+
+        // 5. Narrowphase TriMesh vs flat Box does NOT float at bounding_radius (~2.83 m)!
+        let flat_box = ColliderShape::Box {
+            half_extents: Vec3::new(2.0, 0.15, 2.0),
+        };
+        assert!(
+            world
+                .collide_shapes_full(
+                    mesh_shape,
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    flat_box,
+                    Vec3::new(4.5, 0.50, -3.5),
+                    Quat::IDENTITY,
+                )
+                .is_none(),
+            "flat box 0.35 m above TriMesh floor must not collide"
+        );
+        let box_hit = world
+            .collide_shapes_full(
+                mesh_shape,
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                flat_box,
+                Vec3::new(4.5, 0.13, -3.5),
+                Quat::IDENTITY,
+            )
+            .expect("flat box penetrating TriMesh floor by 0.02 m must collide");
+        assert!(box_hit.point_count >= 3);
+        assert!(box_hit.normal.y > 0.95);
+        assert!((box_hit.penetrations[0] - 0.02).abs() < 0.01);
+
+        // 6. Real precomputed bounds/radius/inertia for ConvexHull and Compound (not hardcoded 0.5 m).
+        let big_hull = world.register_convex_hull(vec![
+            Vec3::new(-2.0, -0.5, -1.0),
+            Vec3::new(2.0, -0.5, -1.0),
+            Vec3::new(2.0, 0.5, 1.0),
+            Vec3::new(-2.0, 0.5, 1.0),
+        ]);
+        assert!((world.shape_half_extents(big_hull).x - 2.0).abs() < 1e-4);
+        assert!(world.shape_bounding_radius(big_hull) > 2.2);
+        let hull_inv_i = world.compute_shape_local_inv_inertia(big_hull, 1.0);
+        assert!(
+            hull_inv_i.x > hull_inv_i.y * 2.0,
+            "elongated hull must have anisotropic principal inertia: {hull_inv_i:?}"
+        );
+    }
+
+    #[test]
+    fn set_body_inv_mass_broadphase_promotion_and_sensor_raycast_exclusion() {
+        let mut world = PhysicsWorld::new();
+        let _floor = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -1.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(20.0, 1.0, 20.0),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.7,
+        });
+        let block = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 3.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 0.0,
+            restitution: 0.1,
+            friction: 0.6,
+        });
+        let _ = world.step_deterministic(1.0 / 60.0);
+        assert_eq!(world.body(block).unwrap().position.y, 3.0);
+
+        // Promote static body -> dynamic via `set_body_inv_mass`: must enter moving broadphase and fall!
+        world.set_body_inv_mass(block, 1.0);
+        assert_ne!(world.body(block).unwrap().inv_inertia_local, Vec3::ZERO);
+        for _ in 0..20 {
+            let _ = world.step_deterministic(1.0 / 60.0);
+        }
+        assert!(world.body(block).unwrap().position.y < 2.6);
+
+        // Demote back to static: must re-enter non-moving broadphase and remain raycastable!
+        let cur_y = world.body(block).unwrap().position.y;
+        world.set_body_inv_mass(block, 0.0);
+        world.rebuild_broadphase();
+        let hit = world
+            .cast_ray(Vec3::new(0.0, cur_y + 3.0, 0.0), Vec3::NEG_Y, 10.0)
+            .expect("demoted static body must remain raycastable");
+        assert_eq!(hit.body, block);
+
+        // Sensor volume in front of solid wall must NOT block default raycasts or shape sweeps!
+        let sensor = world.add_body(RigidBodyDesc {
+            position: Vec3::new(10.0, 1.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(1.0),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.0,
+        });
+        world.set_body_sensor(sensor, true);
+        let wall = world.add_body(RigidBodyDesc {
+            position: Vec3::new(10.0, 1.0, -5.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(1.0),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        world.rebuild_broadphase();
+
+        let ray_default = world
+            .cast_ray(Vec3::new(10.0, 1.0, 4.0), Vec3::NEG_Z, 20.0)
+            .expect("default ray must pass through sensor to hit wall");
+        assert_eq!(ray_default.body, wall);
+
+        let sweep_default = world
+            .sweep_sphere(Vec3::new(10.0, 1.0, 4.0), 0.3, Vec3::NEG_Z, 20.0)
+            .expect("default shape sweep must pass through sensor to hit wall");
+        assert_eq!(sweep_default.body, wall);
+
+        let ray_with_sensors = world
+            .cast_ray_filtered(
+                Vec3::new(10.0, 1.0, 4.0),
+                Vec3::NEG_Z,
+                20.0,
+                SpatialQueryFilter::DEFAULT.with_sensors(true),
+            )
+            .expect("opt-in sensor query must hit sensor");
+        assert_eq!(ray_with_sensors.body, sensor);
+
+        // `remove_body` prunes stale `warm_cache` entries!
+        let crate_a = world.add_body(RigidBodyDesc {
+            position: Vec3::new(-5.0, 0.49, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 1.0,
+            restitution: 0.0,
+            friction: 0.7,
+        });
+        let _ = world.step_deterministic(1.0 / 60.0);
+        assert!(world
+            .warm_cache
+            .iter()
+            .any(|&((a, b), _)| a == crate_a || b == crate_a));
+        assert!(world.remove_body(crate_a));
+        assert!(world
+            .warm_cache
+            .iter()
+            .all(|&((a, b), _)| a != crate_a && b != crate_a));
+    }
+
+    #[test]
+    fn epa_degenerate_guard_and_active_boundary_edge_preservation() {
+        // 1. Degenerate collapsed hull (zero volume) must return `None`, never `INFINITY`/`NaN`!
+        let deg_a = |_d: Vec3| Vec3::ZERO;
+        let deg_b = |_d: Vec3| Vec3::ZERO;
+        assert!(narrowphase::collide_gjk_epa(deg_a, deg_b, Vec3::X).is_none());
+
+        // 2. Degenerate coplanar 2D shapes in y=0 plane (all EPA face cross-products zero) must return `None`!
+        let flat_quad = |d: Vec3| -> Vec3 {
+            Vec3::new(
+                if d.x >= 0.0 { 1.0 } else { -1.0 },
+                0.0,
+                if d.z >= 0.0 { 1.0 } else { -1.0 },
+            )
+        };
+        if let Some(m) = narrowphase::collide_gjk_epa(flat_quad, flat_quad, Vec3::X) {
+            assert!(m.normal.x.is_finite() && m.normal.y.is_finite() && m.normal.z.is_finite());
+            assert!(m.penetrations[0].is_finite() && m.penetrations[0] < 100.0);
+        }
+
+        // 3. Active boundary edges on a 2-triangle quad MUST keep their real outward edge normal,
+        //    while the internal coplanar diagonal edge stays suppressed to face_n (`+Y`)!
+        let quad_mesh = TriMeshCollider::build(
+            vec![
+                Vec3::new(-2.0, 0.0, -2.0),
+                Vec3::new(2.0, 0.0, -2.0),
+                Vec3::new(2.0, 0.0, 2.0),
+                Vec3::new(-2.0, 0.0, 2.0),
+            ],
+            &[0, 2, 1, 0, 3, 2],
+        );
+        // Sphere near the internal diagonal `(0, 0.25, 0)` -> pure `+Y` normal.
+        let (diag_n, _, _) = quad_mesh
+            .collide_sphere_local(Vec3::new(0.0, 0.25, 0.0), 0.35)
+            .expect("sphere on quad interior must hit");
+        assert!(
+            diag_n.y > 0.999,
+            "internal seam must use +Y face normal: {diag_n:?}"
+        );
+
+        // Sphere overhanging the ACTIVE outer boundary edge at `x = +2.0`: normal must tilt outward (`+X`)!
+        let (edge_n, _, _) = quad_mesh
+            .collide_sphere_local(Vec3::new(2.15, 0.20, 0.0), 0.35)
+            .expect("sphere on outer boundary edge must hit");
+        assert!(
+            edge_n.x > 0.5 && edge_n.y > 0.6,
+            "active outer boundary edge must preserve tilted edge normal, got {edge_n:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn swing_twist_canonical_twist_revolute_rest_prismatic_and_xpbd_compliance() {
+        // 1. Canonicalized `twist_q.w >= 0` prevents 2*pi wrap explosion on antipodal quaternions!
+        let q_pos = Quat::from_axis_angle(Vec3::Y, 0.25);
+        let q_neg = Quat::new(-q_pos.x, -q_pos.y, -q_pos.z, -q_pos.w);
+        let (_, _, _, swing_a, twist_a) = dynamics6dof::decompose_swing_twist(q_pos, Vec3::Y);
+        let (_, _, _, swing_b, twist_b) = dynamics6dof::decompose_swing_twist(q_neg, Vec3::Y);
+        assert!((twist_a - 0.25).abs() < 1e-4);
+        assert!(
+            (twist_b - 0.25).abs() < 1e-4,
+            "antipodal quaternion must NOT wrap by 2*pi (got {twist_b})"
+        );
+        assert!(swing_a.abs() < 1e-4 && swing_b.abs() < 1e-4);
+
+        // 2. `SwingTwist` NGS respects `LockedAxes::ROTATION_LOCKED` on child body!
+        let mut st_world = PhysicsWorld::new();
+        st_world.gravity = Vec3::ZERO;
+        let root = st_world.add_body(RigidBodyDesc {
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.3),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        let limb = st_world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 1.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.3),
+            inv_mass: 1.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        st_world.add_joint_constraint(JointConstraint::SwingTwist {
+            body_a: root,
+            body_b: limb,
+            anchor_a: Vec3::new(0.0, 0.5, 0.0),
+            anchor_b: Vec3::new(0.0, -0.5, 0.0),
+            twist_axis: Vec3::Y,
+            max_swing_rad: 0.2,
+            min_twist_rad: -0.2,
+            max_twist_rad: 0.2,
+        });
+        let forced_q = Quat::from_axis_angle(Vec3::Y, 1.0);
+        st_world.body_mut(limb).unwrap().orientation = forced_q;
+        st_world.set_locked_axes(limb, LockedAxes::ROTATION_LOCKED);
+        let _ = st_world.step_deterministic(1.0 / 60.0);
+        let after_q = st_world.body(limb).unwrap().orientation;
+        assert!(
+            after_q.dot(forced_q).abs() > 0.9999,
+            "rotation-locked body must not be rotated by SwingTwist NGS"
+        );
+
+        // 3. `Revolute` preserves non-identity rest orientation `q_ref`!
+        let mut rev_world = PhysicsWorld::new();
+        rev_world.gravity = Vec3::ZERO;
+        let frame = rev_world.add_body(RigidBodyDesc {
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.2),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        let leaf = rev_world.add_body(RigidBodyDesc {
+            position: Vec3::new(1.0, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.2),
+            inv_mass: 1.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        let rest_rot = Quat::from_axis_angle(Vec3::Y, 0.8);
+        rev_world.body_mut(leaf).unwrap().orientation = rest_rot;
+        rev_world.add_joint_constraint(JointConstraint::Revolute {
+            body_a: frame,
+            body_b: leaf,
+            anchor_a: Vec3::X,
+            anchor_b: Vec3::ZERO,
+            hinge_axis: Vec3::Y,
+            min_angle: -0.2,
+            max_angle: 0.2,
+            motor_target_vel: 0.0,
+            motor_strength: 0.0,
+        });
+        for _ in 0..15 {
+            let _ = rev_world.step_deterministic(1.0 / 60.0);
+        }
+        assert!(
+            rev_world
+                .body(leaf)
+                .unwrap()
+                .orientation
+                .dot(rest_rot)
+                .abs()
+                > 0.995,
+            "Revolute joint must preserve initial rest orientation q_ref"
+        );
+
+        // 4. `Prismatic` preserves perpendicular rest anchor AND locks all 3 rotations!
+        let mut pris_world = PhysicsWorld::new();
+        pris_world.gravity = Vec3::ZERO;
+        let cabinet = pris_world.add_body(RigidBodyDesc {
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        let drawer = pris_world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 0.6, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.2),
+            inv_mass: 1.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        pris_world.add_joint_constraint(JointConstraint::Prismatic {
+            body_a: cabinet,
+            body_b: drawer,
+            slider_axis: Vec3::X,
+            min_distance: -1.0,
+            max_distance: 1.0,
+        });
+        pris_world.apply_angular_impulse(drawer, Vec3::new(0.0, 5.0, 0.0));
+        for _ in 0..10 {
+            let _ = pris_world.step_deterministic(1.0 / 60.0);
+        }
+        let d_st = pris_world.body(drawer).unwrap();
+        assert!(
+            (d_st.position.y - 0.6).abs() < 0.02,
+            "drawer y={}",
+            d_st.position.y
+        );
+        assert!(
+            d_st.orientation.dot(Quat::IDENTITY).abs() > 0.99,
+            "Prismatic joint must lock rotation"
+        );
+
+        // 5. XPBD compliance lambda tracking keeps soft Distance joint stiffness invariant to solver_iterations!
+        let run_soft = |iters: usize| -> f32 {
+            let mut w = PhysicsWorld::new();
+            w.gravity = Vec3::ZERO;
+            w.solver_iterations = iters;
+            w.position_iterations = 1;
+            let a = w.add_body(RigidBodyDesc {
+                position: Vec3::ZERO,
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(0.2),
+                inv_mass: 0.0,
+                restitution: 0.0,
+                friction: 0.0,
+            });
+            let b = w.add_body(RigidBodyDesc {
+                position: Vec3::new(2.0, 0.0, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(0.2),
+                inv_mass: 1.0,
+                restitution: 0.0,
+                friction: 0.0,
+            });
+            w.add_joint_constraint(JointConstraint::Distance {
+                body_a: a,
+                body_b: b,
+                anchor_a: Vec3::ZERO,
+                anchor_b: Vec3::ZERO,
+                min_distance: 1.0,
+                max_distance: 1.0,
+                stiffness: 0.25,
+            });
+            let _ = w.step_deterministic(1.0 / 60.0);
+            w.body(b).unwrap().velocity.x
+        };
+        let v_2 = run_soft(2);
+        let v_16 = run_soft(16);
+        assert!(
+            (v_2 - v_16).abs() < 0.05 * v_16.abs().max(1.0),
+            "XPBD compliance must not get 8x stiffer with more solver iterations (v_2={v_2}, v_16={v_16})"
+        );
+    }
+
+    #[test]
+    fn character_kinematic_depenetration_and_ragdoll_adjacent_non_self_collision() {
+        // 1. Kinematic (`inv_mass = 1e-6`, `LockedAxes(0b111_111)`) obstacle pushes character 100% out without moving!
+        let mut world = PhysicsWorld::new();
+        let npc = world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(0.0, 1.0, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::new(0.4, 0.9, 0.4),
+                inv_mass: 1e-6,
+                restitution: 0.0,
+                friction: 0.5,
+            },
+            ColliderShape::Capsule {
+                half_height: 0.5,
+                radius: 0.4,
+            },
+        );
+        world.set_locked_axes(npc, LockedAxes(0b111_111));
+        world.rebuild_broadphase();
+
+        let (resolved, pushed) = world.depenetrate_character_capsule(
+            Vec3::new(0.55, 1.0, 0.0),
+            0.5,
+            0.4,
+            10.0,
+            SpatialQueryFilter::DEFAULT,
+        );
+        assert!(
+            pushed.is_none(),
+            "kinematic NPC must not be reported as pushed"
+        );
+        assert_eq!(world.body(npc).unwrap().position, Vec3::new(0.0, 1.0, 0.0));
+        assert!(
+            resolved.x >= 0.79,
+            "character must be pushed 100% clear of kinematic NPC (got x={})",
+            resolved.x
+        );
+
+        // 2. Freshly spawned Ragdoll has adjacent parent-child collision pairs disabled by default!
+        let mut rag_world = PhysicsWorld::new();
+        rag_world.gravity = Vec3::ZERO;
+        let rag = Ragdoll::spawn(
+            &mut rag_world,
+            &Ragdoll::humanoid_preset(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+        );
+        assert!(rag_world.is_collision_pair_disabled(rag.bodies[0], rag.bodies[1]));
+        let _ = rag_world.step_deterministic(1.0 / 60.0);
+        // Pelvis (0) and Torso (1) overlap at spawn in humanoid_preset, so without pair suppression they collide immediately!
+        assert!(
+            !rag_world.collision_events().iter().any(|ev| matches!(
+                *ev,
+                CollisionEvent::Started(a, b)
+                    if (a == rag.bodies[0] && b == rag.bodies[1])
+                        || (a == rag.bodies[1] && b == rag.bodies[0])
+            )),
+            "adjacent ragdoll limbs must not self-collide by default"
+        );
+    }
+
+    #[test]
+    fn adversarial_stale_and_reused_joint_handles_never_panic_or_reattach() {
+        let mut world = PhysicsWorld::new();
+        world.gravity = Vec3::ZERO;
+
+        let anchor = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 2.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 1.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        let removed_target = world.add_body(RigidBodyDesc {
+            position: Vec3::new(1.0, 2.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 1.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+
+        // Remove `removed_target` and spawn a brand-new body far away that reuses the same arena index
+        // with a bumped generation.
+        assert!(world.remove_body(removed_target));
+        let reused_slot_body = world.add_body(RigidBodyDesc {
+            position: Vec3::new(50.0, 50.0, 50.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 1.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        assert_eq!(reused_slot_body.index, removed_target.index);
+        assert_ne!(reused_slot_body.generation, removed_target.generation);
+
+        // Add joints referencing BOTH the stale reused-slot handle AND an out-of-bounds handle index.
+        let oob_handle = BodyHandle {
+            index: 9_999,
+            generation: 42,
+        };
+        world.add_joint_constraint(JointConstraint::Fixed {
+            body_a: anchor,
+            body_b: removed_target,
+            local_offset: Vec3::ZERO,
+            target_rot_offset: Quat::IDENTITY,
+        });
+        world.add_joint_constraint(JointConstraint::Distance {
+            body_a: anchor,
+            body_b: oob_handle,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            min_distance: 1.0,
+            max_distance: 1.0,
+            stiffness: 1.0,
+        });
+
+        let mut par_world = world.clone();
+        let pool = JobPool::new(2);
+        for _ in 0..5 {
+            let _ = world.step_deterministic(1.0 / 60.0);
+            let _ = par_world.step_deterministic_parallel(&pool, 1.0 / 60.0);
+        }
+
+        // Neither solver panicked, and the unrelated body occupying the reused slot was untouched!
+        assert_eq!(
+            world.body(reused_slot_body).unwrap().position,
+            Vec3::new(50.0, 50.0, 50.0)
+        );
+        assert_eq!(
+            par_world.body(reused_slot_body).unwrap().position,
+            Vec3::new(50.0, 50.0, 50.0)
+        );
+        assert_eq!(
+            world.body(anchor).unwrap().position,
+            Vec3::new(0.0, 2.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn adversarial_static_dynamic_bvh_swaps_never_oob_panic() {
+        let mut world = PhysicsWorld::new();
+        let handles: Vec<BodyHandle> = (0..6)
+            .map(|i| {
+                world.add_body(RigidBodyDesc {
+                    position: Vec3::new(i as f32 * 3.0, 1.0, 0.0),
+                    velocity: Vec3::ZERO,
+                    half_extents: Vec3::splat(0.5),
+                    inv_mass: if i < 3 { 1.0 } else { 0.0 },
+                    restitution: 0.1,
+                    friction: 0.5,
+                })
+            })
+            .collect();
+
+        world.rebuild_broadphase();
+        let _ = world.step_deterministic(1.0 / 60.0);
+
+        // Shrink dynamic tree (3 -> 1), leaving stale high leaf indices if slot_to_leaf wasn't reset.
+        world.set_body_inv_mass(handles[1], 0.0);
+        world.set_body_inv_mass(handles[2], 0.0);
+        world.rebuild_broadphase();
+
+        // Swap back so leaf count matches while reusing previously-evicted handles.
+        world.set_body_inv_mass(handles[0], 0.0);
+        world.set_body_inv_mass(handles[2], 1.0);
+        world.rebuild_broadphase();
+        let _ = world.step_deterministic(1.0 / 60.0);
+
+        // Swap everything to static then dynamic again.
+        for &h in &handles {
+            world.set_body_inv_mass(h, 0.0);
+        }
+        world.rebuild_broadphase();
+        for &h in &handles {
+            world.set_body_inv_mass(h, 1.0);
+        }
+        world.rebuild_broadphase();
+        let _ = world.step_deterministic(1.0 / 60.0);
+        assert!(world
+            .cast_ray(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 20.0)
+            .is_some());
+    }
+
+    #[test]
+    fn adversarial_heightfield_infinite_and_huge_raycast_terminates_cleanly() {
+        let mut world = PhysicsWorld::new();
+        let hf_shape = world.register_heightfield(5, 5, 2.0, &[0.0_f32; 25]);
+        let _terrain = world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::ZERO,
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(1.0),
+                inv_mass: 0.0,
+                restitution: 0.0,
+                friction: 0.8,
+            },
+            hf_shape,
+        );
+        world.rebuild_broadphase();
+
+        // Direct downward ray with infinite max_t must terminate immediately and hit at y = 0.
+        let hit_inf = world
+            .cast_ray(Vec3::new(0.0, 12.0, 0.0), Vec3::NEG_Y, f32::INFINITY)
+            .expect("infinite downward ray should hit flat heightfield");
+        assert!((hit_inf.distance - 12.0).abs() < 0.6);
+
+        // Ray starting at y = 1e8 with max_t = 2e8 must not stall on f32 ulp addition.
+        let hit_far = world
+            .cast_ray(Vec3::new(0.0, 1.0e8, 0.0), Vec3::NEG_Y, 2.0e8)
+            .expect("far downward ray should hit heightfield");
+        assert!(hit_far.distance.is_finite());
+
+        // Missing infinite ray must return None cleanly.
+        assert!(world
+            .cast_ray(Vec3::new(100.0, 5.0, 0.0), Vec3::X, f32::INFINITY)
+            .is_none());
+
+        // Non-finite sample coordinates must return None.
+        let hf = HeightFieldCollider::new(4, 4, 1.0, &[0.0_f32; 16]);
+        assert!(hf.sample_height_and_normal(f32::NAN, 0.0).is_none());
+        assert!(hf.sample_height_and_normal(0.0, f32::INFINITY).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn adversarial_inverted_nan_joint_clamps_and_negative_shape_extents() {
+        assert_eq!(safe_clamp(5.0, 2.0, -2.0), 2.0);
+        assert_eq!(safe_clamp(f32::NAN, -1.0, 1.0), 0.0);
+        assert!(safe_clamp(1.0, f32::NAN, f32::NAN).is_finite());
+
+        let mut world = PhysicsWorld::new();
+        let a = world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(0.0, 2.0, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::new(-0.5, f32::NAN, -1.0),
+                inv_mass: 1.0,
+                restitution: f32::NAN,
+                friction: -0.5,
+            },
+            ColliderShape::Box {
+                half_extents: Vec3::new(-0.5, f32::NAN, -1.0),
+            },
+        );
+        let b = world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::new(1.5, 2.0, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(0.5),
+                inv_mass: 1.0,
+                restitution: 0.2,
+                friction: 0.5,
+            },
+            ColliderShape::Capsule {
+                half_height: -0.6,
+                radius: -0.3,
+            },
+        );
+
+        let st_a = world.body(a).unwrap();
+        assert_eq!(
+            st_a.shape,
+            ColliderShape::Box {
+                half_extents: Vec3::new(0.5, 0.0, 1.0)
+            }
+        );
+        assert!(st_a.restitution.is_finite() && st_a.friction.is_finite());
+        assert_eq!(
+            world.body(b).unwrap().shape,
+            ColliderShape::Capsule {
+                half_height: 0.6,
+                radius: 0.3
+            }
+        );
+
+        // Inverted & NaN joint bounds across Revolute, Prismatic, SwingTwist, and Distance joints.
+        world.add_joint_constraint(JointConstraint::Revolute {
+            body_a: a,
+            body_b: b,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            hinge_axis: Vec3::Y,
+            min_angle: 1.0,
+            max_angle: -1.0,
+            motor_target_vel: 0.0,
+            motor_strength: 0.0,
+        });
+        world.add_joint_constraint(JointConstraint::Prismatic {
+            body_a: a,
+            body_b: b,
+            slider_axis: Vec3::X,
+            min_distance: f32::NAN,
+            max_distance: -2.0,
+        });
+        world.add_joint_constraint(JointConstraint::SwingTwist {
+            body_a: a,
+            body_b: b,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            twist_axis: Vec3::X,
+            max_swing_rad: f32::NAN,
+            min_twist_rad: 2.0,
+            max_twist_rad: -2.0,
+        });
+        world.add_joint_constraint(JointConstraint::Distance {
+            body_a: a,
+            body_b: b,
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            min_distance: 3.0,
+            max_distance: 1.0,
+            stiffness: f32::NAN,
+        });
+
+        for _ in 0..4 {
+            let _ = world.step_deterministic(1.0 / 60.0);
+        }
+        assert!(vec3_is_finite(world.body(a).unwrap().position));
+        assert!(vec3_is_finite(world.body(b).unwrap().position));
+
+        // Also check zero-point manifold NGS guard.
+        let mut ba = *world.body(a).unwrap();
+        let mut bb = *world.body(b).unwrap();
+        let empty_manifold = ContactManifold {
+            body_a: a,
+            body_b: b,
+            normal: Vec3::Y,
+            penetration: 0.0,
+            contact_point: Vec3::ZERO,
+            points: [Vec3::ZERO; 4],
+            penetrations: [0.0; 4],
+            local_anchors_a: [Vec3::ZERO; 4],
+            local_anchors_b: [Vec3::ZERO; 4],
+            normal_impulses: [0.0; 4],
+            tangent_impulses: [Vec2::ZERO; 4],
+            restitution_bias: [0.0; 4],
+            point_count: 0,
+        };
+        solve_6dof_position_ngs(&empty_manifold, &mut ba, &mut bb, 0.5);
+        assert_eq!(ba.position, world.body(a).unwrap().position);
+    }
+
+    #[test]
+    fn adversarial_nan_raycast_obb_and_invalid_step_dt_guards() {
+        let aabb = Aabb::from_center_extents(Vec3::ZERO, Vec3::ONE);
+        assert!(aabb
+            .cast_ray(Vec3::splat(f32::NAN), Vec3::NEG_Y, 10.0)
+            .is_none());
+        assert!(aabb
+            .cast_ray(Vec3::ZERO, Vec3::splat(f32::NAN), 10.0)
+            .is_none());
+        assert!(aabb.cast_ray(Vec3::ZERO, Vec3::NEG_Y, f32::NAN).is_none());
+        assert!(aabb.cast_ray(Vec3::ZERO, Vec3::NEG_Y, -1.0).is_none());
+
+        // Non-finite OBB inputs must never report infinite penetration.
+        let obb_hit = collide_oriented_shapes(
+            ColliderShape::Box {
+                half_extents: Vec3::ONE,
+            },
+            Vec3::splat(f32::NAN),
+            Quat::IDENTITY,
+            ColliderShape::Box {
+                half_extents: Vec3::ONE,
+            },
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            &[],
+            &[],
+            &[],
+        );
+        assert!(obb_hit.is_none());
+
+        // Non-finite or non-positive step dt must leave world state untouched.
+        let mut world = PhysicsWorld::new();
+        let body = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 4.0, 0.0),
+            velocity: Vec3::new(1.0, 0.0, 0.0),
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 1.0,
+            restitution: 0.2,
+            friction: 0.5,
+        });
+        let before = *world.body(body).unwrap();
+        let t_nan = world.step_deterministic(f32::NAN);
+        let t_neg = world.step_deterministic(-1.0);
+        let t_zero = world.step_deterministic(0.0);
+        assert_eq!(t_nan.frame, 0);
+        assert_eq!(t_neg.frame, 0);
+        assert_eq!(t_zero.frame, 0);
+        assert_eq!(*world.body(body).unwrap(), before);
+
+        // Non-finite velocity body must NEVER be put to sleep by `evaluate_island_sleep`.
+        let mut nan_body = before;
+        nan_body.velocity = Vec3::new(f32::NAN, 0.0, 0.0);
+        nan_body.sleep_frames = 100;
+        let isl = SimulationIsland {
+            dynamic_bodies: vec![body],
+            manifold_indices: Vec::new(),
+            constraint_indices: Vec::new(),
+        };
+        assert_eq!(
+            evaluate_island_sleep(&isl, 0.004, 30, |_| Some(nan_body)),
+            IslandSleepAction::WakeAll
+        );
+
+        // Negative pressure_pa in ballistics, negative max_angular_speed in spaceflight,
+        // NaN in supersonic_crack, negative compliance/zero plane normal in softbody_fracture.
+        let atm = BallisticAtmosphere {
+            pressure_pa: -100.0,
+            ..BallisticAtmosphere::default()
+        };
+        assert!(atm.air_density_kg_m3().is_finite());
+
+        let mut ship = SpaceflightState6Dof::default();
+        let cfg = SpaceflightConfig6Dof {
+            max_angular_speed_rad_s: -2.0,
+            ..SpaceflightConfig6Dof::default()
+        };
+        ship.step(&cfg, &SpaceflightInput::default(), 1.0 / 60.0);
+        assert!(vec3_is_finite(ship.local_angular_velocity));
+
+        let crack = SupersonicCrackBoomWavefront::default().evaluate_shot_at_listener(
+            Vec3::splat(f32::NAN),
+            Vec3::new(0.0, 0.0, -900.0),
+            500.0,
+            Vec3::ZERO,
+        );
+        assert!(!crack.heard_supersonic_crack);
+
+        let mut cloth = ClothPatch::new_grid(Vec3::ZERO, Vec3::X, Vec3::Z, 3, 3, 1.0, 1e-4, 1e-4);
+        cloth.constraints[0].compliance = -10.0;
+        let bad_plane = [SoftBodyObstacle::Plane {
+            normal: Vec3::ZERO,
+            offset: 0.0,
+            friction: 0.5,
+        }];
+        cloth.step(
+            1.0 / 60.0,
+            2,
+            Vec3::new(0.0, -9.81, 0.0),
+            Vec3::ZERO,
+            &bad_plane,
+        );
+        assert!(cloth.positions.iter().all(|&p| vec3_is_finite(p)));
+    }
+
+    #[test]
+    fn adversarial_warmstart_does_not_double_apply_single_cached_contact_point() {
+        let mut world = PhysicsWorld::new();
+        let floor = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -0.5, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(5.0, 0.5, 5.0),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+        let box_b = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 0.5, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 1.0,
+            restitution: 0.0,
+            friction: 0.5,
+        });
+
+        let cached_pt = CachedContactPoint {
+            point: Vec3::ZERO,
+            local_a: Vec3::new(0.0, 0.5, 0.0),
+            local_b: Vec3::new(0.0, -0.5, 0.0),
+            normal_impulse: 10.0,
+            tangent_impulse: Vec2::ZERO,
+        };
+        world.warm_cache.push((
+            (floor, box_b),
+            CachedManifold {
+                normal: Vec3::Y,
+                points: [
+                    cached_pt,
+                    CachedContactPoint {
+                        point: Vec3::ZERO,
+                        local_a: Vec3::ZERO,
+                        local_b: Vec3::ZERO,
+                        normal_impulse: 0.0,
+                        tangent_impulse: Vec2::ZERO,
+                    },
+                    CachedContactPoint {
+                        point: Vec3::ZERO,
+                        local_a: Vec3::ZERO,
+                        local_b: Vec3::ZERO,
+                        normal_impulse: 0.0,
+                        tangent_impulse: Vec2::ZERO,
+                    },
+                    CachedContactPoint {
+                        point: Vec3::ZERO,
+                        local_a: Vec3::ZERO,
+                        local_b: Vec3::ZERO,
+                        normal_impulse: 0.0,
+                        tangent_impulse: Vec2::ZERO,
+                    },
+                ],
+                count: 1,
+            },
+        ));
+        world.rebuild_warm_hash_index();
+
+        // Two close contact points both within match threshold of cached_pt[0].
+        let np = NarrowphaseManifold {
+            normal: Vec3::Y,
+            points: [
+                Vec3::new(0.01, 0.0, 0.0),
+                Vec3::new(-0.01, 0.0, 0.0),
+                Vec3::ZERO,
+                Vec3::ZERO,
+            ],
+            penetrations: [0.01, 0.01, 0.0, 0.0],
+            point_count: 2,
+        };
+        world.commit_narrowphase_hit(floor, box_b, np);
+        assert_eq!(world.manifolds_scratch.len(), 1);
+        let m = &world.manifolds_scratch[0];
+        assert!(
+            (m.normal_impulses[0] - 8.5).abs() < 1e-4,
+            "first point should receive warmstart impulse 8.5, got {}",
+            m.normal_impulses[0]
+        );
+        assert_eq!(
+            m.normal_impulses[1], 0.0,
+            "second close point must NOT double-apply the already-matched cached impulse"
+        );
+    }
+
+    #[test]
+    fn adversarial_ecs_despawn_removes_ghost_collider_and_kinematic_velocity_is_finite() {
+        use monorok_ecs::{PhysicsBody, RigidBodyMode, Transform, World};
+
+        let mut ecs = World::new();
+        let mut physics = PhysicsWorld::new();
+
+        // 1. Static entity spawned, synced, then despawned -> ghost collider must disappear!
+        let wall = ecs.spawn();
+        ecs.transforms
+            .insert(wall, Transform::from_xyz(0.0, 0.0, 0.0));
+        ecs.physics_bodies.insert(
+            wall,
+            PhysicsBody {
+                mode: RigidBodyMode::Static,
+                mass: 0.0,
+                restitution: 0.0,
+                grounded: false,
+                sleeping: true,
+            },
+        );
+
+        // 2. Kinematic entity moved between steps -> finite non-zero velocity computed!
+        let plat = ecs.spawn();
+        ecs.transforms
+            .insert(plat, Transform::from_xyz(10.0, 0.0, 0.0));
+        ecs.physics_bodies.insert(
+            plat,
+            PhysicsBody {
+                mode: RigidBodyMode::Kinematic,
+                mass: 0.0,
+                restitution: 0.0,
+                grounded: false,
+                sleeping: true,
+            },
+        );
+
+        let dt = 1.0 / 60.0;
+        sync_physics_world_step(&mut physics, &mut ecs, dt);
+        assert!(
+            physics
+                .cast_ray(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 10.0)
+                .is_some(),
+            "wall should exist before despawn"
+        );
+
+        // Despawn wall and move kinematic platform +1.0 m along X over 1/60 s -> vx = 60 m/s.
+        assert!(ecs.despawn(wall));
+        ecs.transforms
+            .insert(plat, Transform::from_xyz(11.0, 0.0, 0.0));
+        sync_physics_world_step(&mut physics, &mut ecs, dt);
+
+        assert!(
+            physics
+                .cast_ray(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 10.0)
+                .is_none(),
+            "despawned ECS entity must not leave a ghost collider in PhysicsWorld"
+        );
+        let plat_link = ecs.get_custom::<PhysicsBodyLink>(plat).copied().unwrap();
+        let plat_state = physics.body(plat_link.0).unwrap();
+        assert!(vec3_is_finite(plat_state.velocity));
+        assert!(
+            (plat_state.velocity.x - 60.0).abs() < 1e-2,
+            "expected kinematic velocity ~60 m/s, got {:?}",
+            plat_state.velocity
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn adversarial_causal_subgraph_vehicle_motor_cortex_and_job_pool_determinism() {
+        // 1. Causal subgraph live-pose shell membership & prev_contacts splicing.
+        let mut world = PhysicsWorld::new();
+        let floor = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -0.5, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(50.0, 0.5, 50.0),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.7,
+        });
+        let active = world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, 0.5, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 1.0,
+            restitution: 0.0,
+            friction: 0.7,
+        });
+        let shell_mover = world.add_body(RigidBodyDesc {
+            position: Vec3::new(20.0, 0.5, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 1.0,
+            restitution: 0.0,
+            friction: 0.7,
+        });
+        let _ = world.step_deterministic(1.0 / 60.0);
+        let snap = world.capture_compact_snapshot();
+        // Move `shell_mover` INTO the boundary shell [4.0, 8.0] after snapshot.
+        world.body_mut(shell_mover).unwrap().position = Vec3::new(6.0, 0.5, 0.0);
+
+        let (mut sub, active_handles) =
+            world.fork_causal_subgraph(&snap, &[Vec3::ZERO], 4.0, 4.0, &[active]);
+        assert!(active_handles.contains(&active));
+        let shell_b = sub
+            .body(shell_mover)
+            .expect("body moved into live shell must be retained as frozen boundary");
+        assert_eq!(shell_b.inv_mass, 0.0);
+        assert!(shell_b.sleeping);
+        assert_eq!(shell_b.position, Vec3::new(6.0, 0.5, 0.0));
+        let _ = sub.step_deterministic(1.0 / 60.0);
+        world.splice_causal_subgraph(&sub, &active_handles);
+        assert!(
+            world
+                .prev_contacts
+                .iter()
+                .any(|&(a, b)| { (a == active && b == floor) || (a == floor && b == active) }),
+            "spliced subgraph must retain active contact lifecycle pairs"
+        );
+
+        // 2. VehicleConstraint guards mismatched `wheel_states` and wires `turn_torque_scale`.
+        let mut veh_world = PhysicsWorld::new();
+        let _g = veh_world.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -0.5, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(30.0, 0.5, 30.0),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.8,
+        });
+        let chassis_a = veh_world.add_body(RigidBodyDesc {
+            position: Vec3::new(-5.0, 0.7, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(1.0, 0.35, 1.6),
+            inv_mass: 1.0 / 500.0,
+            restitution: 0.0,
+            friction: 0.6,
+        });
+        let chassis_b = veh_world.add_body(RigidBodyDesc {
+            position: Vec3::new(5.0, 0.7, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(1.0, 0.35, 1.6),
+            inv_mass: 1.0 / 500.0,
+            restitution: 0.0,
+            friction: 0.6,
+        });
+        let wheels = vec![
+            WheelSettings::standard_corner(Vec3::new(-0.9, -0.1, -1.2), false, true),
+            WheelSettings::standard_corner(Vec3::new(0.9, -0.1, -1.2), false, true),
+            WheelSettings::standard_corner(Vec3::new(-0.9, -0.1, 1.2), false, true),
+            WheelSettings::standard_corner(Vec3::new(0.9, -0.1, 1.2), false, true),
+        ];
+        let mut tank_zero = VehicleConstraint::new(
+            chassis_a,
+            VehicleDriveMode::TrackedTank {
+                turn_torque_scale: 0.0,
+            },
+            15_000.0,
+            10_000.0,
+            wheels.clone(),
+        );
+        tank_zero.wheel_states.clear(); // Deliberate mismatch with `wheels.len()`.
+        let mut tank_high = VehicleConstraint::new(
+            chassis_b,
+            VehicleDriveMode::TrackedTank {
+                turn_torque_scale: 2.0,
+            },
+            15_000.0,
+            10_000.0,
+            wheels,
+        );
+        let steer_only = VehicleControlInput {
+            forward_input: 0.0,
+            right_input: 1.0,
+            brake_input: 0.0,
+        };
+        veh_world.rebuild_broadphase();
+        tank_zero.step(&mut veh_world, &steer_only, 1.0 / 60.0);
+        tank_high.step(&mut veh_world, &steer_only, 1.0 / 60.0);
+        assert_eq!(tank_zero.wheel_states.len(), 4);
+        assert!(
+            veh_world.body(chassis_b).unwrap().angular_velocity.y.abs()
+                > veh_world.body(chassis_a).unwrap().angular_velocity.y.abs() + 0.01,
+            "TrackedTank turn_torque_scale must scale steering yaw torque"
+        );
+
+        // 3. PredictiveMotorCortex handles negative gait_phase cleanly via rem_euclid(1.0).
+        let rig = MotorRigConfig::default();
+        let state = BipedMotorState {
+            gait_phase: -0.35,
+            ..BipedMotorState::default()
+        };
+        let cmd = PredictiveMotorCortex::default().solve_mpc_step(
+            &rig,
+            &state,
+            Vec3::new(0.0, 0.0, -2.0),
+            &JobPool::new(1),
+        );
+        assert!(cmd.predicted_cost.is_finite());
+
+        // 4. Parallel JobPool (4 workers) matches single-threaded & JobPool(1) bit-identically
+        //    across >= 128 broadphase pairs and >= 4 simulation islands!
+        let mut w_seq = PhysicsWorld::new();
+        let _big_floor = w_seq.add_body(RigidBodyDesc {
+            position: Vec3::new(0.0, -0.5, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(200.0, 0.5, 200.0),
+            inv_mass: 0.0,
+            restitution: 0.1,
+            friction: 0.6,
+        });
+        // 8 separated islands of 20 touching crates each (>= 128 pairs, >= 64 manifolds).
+        for island in 0..8 {
+            let base_x = island as f32 * 20.0;
+            for col in 0..10 {
+                for row in 0..2 {
+                    let _ = w_seq.add_body(RigidBodyDesc {
+                        position: Vec3::new(
+                            base_x + col as f32 * 0.95,
+                            0.45 + row as f32 * 0.92,
+                            0.0,
+                        ),
+                        velocity: Vec3::ZERO,
+                        half_extents: Vec3::splat(0.5),
+                        inv_mass: 1.0,
+                        restitution: 0.1,
+                        friction: 0.6,
+                    });
+                }
+            }
+        }
+        let mut w_pool1 = w_seq.clone();
+        let mut w_pool4 = w_seq.clone();
+        let pool1 = JobPool::new(1);
+        let pool4 = JobPool::new(4);
+        for _ in 0..4 {
+            let t_seq = w_seq.step_deterministic(1.0 / 60.0);
+            let t_p1 = w_pool1.step_deterministic_parallel(&pool1, 1.0 / 60.0);
+            let t_p4 = w_pool4.step_deterministic_parallel(&pool4, 1.0 / 60.0);
+            assert_eq!(t_seq.state_hash, t_p1.state_hash);
+            assert_eq!(t_seq.state_hash, t_p4.state_hash);
+        }
+        assert!(w_pool4.last_island_count() >= 4);
     }
 }

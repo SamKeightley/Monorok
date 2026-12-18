@@ -92,85 +92,81 @@ impl CharacterController {
             radius: (self.radius - self.skin_width).max(0.05),
         };
 
-        // 1. Horizontal capsule sweep, stair step-up (`step_offset`), and wall slide.
-        let horiz = Vec3::new(desired_delta.x, 0.0, desired_delta.z);
-        let horiz_len = horiz.length();
-        if horiz_len > 1e-5 {
-            let dir = horiz / horiz_len;
+        // 1. Horizontal capsule sweep, stair step-up (`step_offset`), and multi-pass wall slide (up to 3 passes).
+        let mut remaining = Vec3::new(desired_delta.x, 0.0, desired_delta.z);
+        let mut prev_wall_normal: Option<Vec3> = None;
+        for pass in 0..3 {
+            let rem_len = remaining.length();
+            if rem_len <= 1e-5 {
+                break;
+            }
+            let dir = remaining / rem_len;
             // Extend probe by `skin_width * 1.5` to compensate for `sweep_capsule` radial shrink,
             // ensuring stair step-up triggers even on high-FPS (`> 240 Hz`) sub-skin micro-steps!
-            let probe_horiz = horiz_len + self.skin_width * 1.5;
-            if let Some(hit) =
-                world.cast_shape_filtered(pos, sweep_capsule, dir, probe_horiz, filter)
+            let probe_horiz = rem_len + self.skin_width * 1.5;
+            let Some(hit) = world.cast_shape_filtered(pos, sweep_capsule, dir, probe_horiz, filter)
+            else {
+                pos += remaining;
+                break;
+            };
+            if hit.distance > rem_len + self.skin_width * 1.05 || hit.normal.y >= self.max_slope_cos
             {
-                if hit.distance <= horiz_len + self.skin_width * 1.05
-                    && hit.normal.y < self.max_slope_cos
-                {
-                    // Attempt stair step-up if `step_offset > 0` and ceiling above is clear!
-                    let mut climbed = false;
-                    let ceil_clear = world
-                        .cast_shape_filtered(pos, sweep_capsule, Vec3::Y, self.step_offset, filter)
-                        .is_none_or(|ch| ch.normal.y >= -0.1);
-                    if self.step_offset > 1e-3 && ceil_clear {
-                        let raised = pos + Vec3::Y * self.step_offset;
-                        let step_fwd_len =
-                            (horiz_len + self.skin_width * 2.5).max(self.skin_width * 4.0);
-                        if world
-                            .cast_shape_filtered(raised, sweep_capsule, dir, step_fwd_len, filter)
-                            .is_none()
-                        {
-                            let over_step = raised + dir * step_fwd_len;
-                            if let Some(down_hit) = world.cast_shape_filtered(
-                                over_step,
-                                sweep_capsule,
-                                Vec3::NEG_Y,
-                                self.step_offset + self.skin_width * 3.0,
-                                filter,
-                            ) {
-                                // Only count as a real step-up if the landed surface is HIGHER than our current floor!
-                                let landed_y =
-                                    over_step.y - down_hit.distance + self.skin_width * 2.0;
-                                if down_hit.normal.y >= self.max_slope_cos
-                                    && landed_y > pos.y + 0.02
-                                {
-                                    pos = Vec3::new(over_step.x, landed_y, over_step.z);
-                                    stepped_up = true;
-                                    climbed = true;
-                                }
-                            }
-                        }
-                    }
-
-                    if !climbed {
-                        hit_wall = true;
-                        let safe_travel = (hit.distance - self.skin_width).clamp(0.0, horiz_len);
-                        let remainder = horiz - dir * safe_travel;
-                        let slide_raw = remainder - hit.normal * remainder.dot(hit.normal);
-                        let slide_h = Vec3::new(slide_raw.x, 0.0, slide_raw.z);
-                        pos += dir * safe_travel;
-                        let slide_len = slide_h.length();
-                        if slide_len > 1e-5 {
-                            let s_dir = slide_h / slide_len;
-                            if let Some(s_hit) = world.cast_shape_filtered(
-                                pos,
-                                sweep_capsule,
-                                s_dir,
-                                slide_len + self.skin_width,
-                                filter,
-                            ) {
-                                pos += s_dir
-                                    * (s_hit.distance - self.skin_width).clamp(0.0, slide_len);
-                            } else {
-                                pos += slide_h;
-                            }
-                        }
-                    }
-                } else {
-                    pos += horiz;
-                }
-            } else {
-                pos += horiz;
+                pos += remaining;
+                break;
             }
+
+            // Pass 0: attempt stair step-up if `step_offset > 0` and ceiling above is clear!
+            if pass == 0 && self.step_offset > 1e-3 {
+                let ceil_clear = world
+                    .cast_shape_filtered(pos, sweep_capsule, Vec3::Y, self.step_offset, filter)
+                    .is_none();
+                if ceil_clear {
+                    let raised = pos + Vec3::Y * self.step_offset;
+                    let step_fwd_len = (rem_len + self.skin_width * 2.5).max(self.skin_width * 4.0);
+                    if world
+                        .cast_shape_filtered(raised, sweep_capsule, dir, step_fwd_len, filter)
+                        .is_none()
+                    {
+                        let over_step = raised + dir * step_fwd_len;
+                        if let Some(down_hit) = world.cast_shape_filtered(
+                            over_step,
+                            sweep_capsule,
+                            Vec3::NEG_Y,
+                            self.step_offset + self.skin_width * 3.0,
+                            filter,
+                        ) {
+                            // Only count as a real step-up if the landed surface is HIGHER than our current floor!
+                            let landed_y = over_step.y - down_hit.distance + self.skin_width * 2.0;
+                            if down_hit.normal.y >= self.max_slope_cos && landed_y > pos.y + 0.02 {
+                                pos = Vec3::new(over_step.x, landed_y, over_step.z);
+                                stepped_up = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            hit_wall = true;
+            let safe_travel = crate::safe_clamp(hit.distance - self.skin_width, 0.0, rem_len);
+            pos += dir * safe_travel;
+            let leftover = remaining - dir * safe_travel;
+            let wall_n_h = Vec3::new(hit.normal.x, 0.0, hit.normal.z).normalize_or_zero();
+            let slide_n = if wall_n_h == Vec3::ZERO {
+                hit.normal
+            } else {
+                wall_n_h
+            };
+            let mut slide = leftover - slide_n * leftover.dot(slide_n);
+            slide.y = 0.0;
+            // Corner crease guard: stop cleanly instead of oscillating back into a previous wall.
+            if let Some(prev_n) = prev_wall_normal {
+                if slide.dot(prev_n) < 0.0 {
+                    break;
+                }
+            }
+            prev_wall_normal = Some(slide_n);
+            remaining = slide;
         }
 
         // 2. Vertical motion & swept downward ground probe + moving platform velocity lookup.
@@ -183,11 +179,7 @@ impl CharacterController {
             if let Some(ceil_hit) =
                 world.cast_shape_filtered(pos, sweep_capsule, Vec3::Y, desired_delta.y, filter)
             {
-                if ceil_hit.normal.y < -0.1 {
-                    pos.y += (ceil_hit.distance - self.skin_width).max(0.0);
-                } else {
-                    pos.y += desired_delta.y;
-                }
+                pos.y += (ceil_hit.distance - self.skin_width).max(0.0);
             } else {
                 pos.y += desired_delta.y;
             }
@@ -270,7 +262,7 @@ impl CharacterController {
     }
 }
 
-/// Jolt Physics `CharacterVirtual` extended controller (`PHY-001`, `PHY-004`):
+/// Virtual character controller (`PHY-001`, `PHY-004`):
 /// - Downward stair/ramp `stick_to_floor_step_down` preventing airborne micro-bounces on slopes.
 /// - Full **rotating + moving platform** point velocity (`v + ω × r`) and yaw rotation delta.
 /// - **Dynamic body pushing** (`max_push_force_newtons`) when walking into crates, barrels, or doors.
@@ -364,9 +356,11 @@ impl CharacterVirtual {
                 world.cast_shape_filtered(current_pos, probe, dir, horiz_len + 0.04, filter)
             {
                 if hit.normal.y < self.base.max_slope_cos {
-                    let is_pushable = world
-                        .body(hit.body)
-                        .is_some_and(|b| b.inv_mass > 0.0 && !b.is_sensor);
+                    let is_pushable = world.body(hit.body).is_some_and(|b| {
+                        b.inv_mass > 1e-5
+                            && !b.is_sensor
+                            && (b.locked_axes.0 & 0b111_111) != 0b111_111
+                    });
                     if is_pushable {
                         let push_dir =
                             Vec3::new(-hit.normal.x, 0.0, -hit.normal.z).normalize_or_zero();

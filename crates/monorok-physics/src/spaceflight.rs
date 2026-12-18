@@ -87,19 +87,22 @@ impl SpaceflightState6Dof {
 
     /// Integrates 6-DOF rotational and linear thrusters over `dt` with zero Euler gimbal lock.
     pub fn step(&mut self, cfg: &SpaceflightConfig6Dof, input: &SpaceflightInput, dt: f32) {
-        if dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
             return;
         }
         let stick = Vec3::new(
-            input.pitch_yaw_roll.x.clamp(-1.0, 1.0),
-            input.pitch_yaw_roll.y.clamp(-1.0, 1.0),
-            input.pitch_yaw_roll.z.clamp(-1.0, 1.0),
+            crate::safe_clamp(input.pitch_yaw_roll.x, -1.0, 1.0),
+            crate::safe_clamp(input.pitch_yaw_roll.y, -1.0, 1.0),
+            crate::safe_clamp(input.pitch_yaw_roll.z, -1.0, 1.0),
         );
         let ang_damp = (-cfg.angular_assist_damping.max(0.0) * dt).exp();
         self.local_angular_velocity = self.local_angular_velocity * ang_damp
             + stick.component_mul(cfg.angular_thrust_rad_s2) * dt;
         let ang_mag = self.local_angular_velocity.length();
-        if ang_mag > cfg.max_angular_speed_rad_s {
+        if cfg.max_angular_speed_rad_s >= 0.0
+            && ang_mag > 1e-6
+            && ang_mag > cfg.max_angular_speed_rad_s
+        {
             self.local_angular_velocity *= cfg.max_angular_speed_rad_s / ang_mag;
         }
 
@@ -136,7 +139,7 @@ impl SpaceflightState6Dof {
         self.linear_velocity += world_accel * dt;
         let max_spd = cfg.max_cruise_speed * boost;
         let spd = self.linear_velocity.length();
-        if spd > max_spd && max_spd > 0.0 {
+        if max_spd > 0.0 && spd > 1e-6 && spd > max_spd {
             self.linear_velocity *= max_spd / spd;
         }
         self.position += self.linear_velocity * dt;

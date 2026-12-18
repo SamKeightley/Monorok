@@ -1,4 +1,4 @@
-//! Jolt Physics `Ragdoll` articulated multi-body rig (`PHY-001`, `PHY-007`) built from
+//! Articulated multi-body ragdoll (`PHY-001`, `PHY-007`) built from
 //! capsule/box limb segments connected by conical [`JointConstraint::SwingTwist`] constraints.
 
 use monorok_core::{Quat, Vec3};
@@ -71,6 +71,7 @@ impl Ragdoll {
         for (idx, part) in parts.iter().enumerate() {
             if let Some(p_idx) = part.parent_index {
                 if let (Some(&parent_h), Some(&child_h)) = (bodies.get(p_idx), bodies.get(idx)) {
+                    world.disable_collision_pair(parent_h, child_h);
                     world.add_joint_constraint(JointConstraint::SwingTwist {
                         body_a: parent_h,
                         body_b: child_h,

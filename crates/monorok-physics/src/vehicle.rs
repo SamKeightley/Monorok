@@ -1,4 +1,4 @@
-//! Jolt Physics `VehicleConstraint` (`WheeledVehicleController` & `TrackedVehicleController`)
+//! Raycast and sweep suspension vehicles (`WheeledVehicleController` and `TrackedVehicleController`).
 //! for 4-wheel cars/jeeps (`Cannon Fodder`) and differential-steered tracked tanks/APCs (`C&C`).
 //! Models Hooke spring-damper raycast/spherecast suspension, longitudinal drive & brake forces,
 //! lateral Pacejka-lite tire anti-slip impulses, and axle anti-roll bars (`PHY-001`, `PHY-004`).
@@ -7,7 +7,7 @@ use monorok_core::Vec3;
 
 use crate::{BodyHandle, PhysicsWorld, SpatialQueryFilter};
 
-/// Drivetrain and steering topology matching Jolt's `WheeledVehicleController` vs `TrackedVehicleController`.
+/// Drivetrain and steering topology: wheeled Ackermann versus tracked differential.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VehicleDriveMode {
     /// Ackermann front-wheel steering (`max_steer_angle_rad`) + rear/all-wheel drive.
@@ -16,7 +16,7 @@ pub enum VehicleDriveMode {
     TrackedTank { turn_torque_scale: f32 },
 }
 
-/// Per-wheel suspension, geometry, and tire grip configuration matching Jolt's `WheelSettings`.
+/// Per-wheel suspension, geometry, and tire grip.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WheelSettings {
     /// Attachment point in chassis local space (top of suspension strut).
@@ -59,7 +59,7 @@ impl WheelSettings {
     }
 }
 
-/// Live telemetry and visual wheel spin/compression state per wheel (`Wheel` in Jolt).
+/// Live telemetry and visual wheel spin and compression per wheel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WheelState {
     pub in_contact: bool,
@@ -82,7 +82,7 @@ pub struct VehicleControlInput {
     pub brake_input: f32,
 }
 
-/// Complete Jolt-style raycast/sweep suspension vehicle controller attached to a `chassis` rigid body.
+/// Raycast and sweep suspension vehicle controller attached to a chassis rigid body.
 #[derive(Clone, Debug)]
 pub struct VehicleConstraint {
     pub chassis: BodyHandle,
@@ -136,7 +136,7 @@ impl VehicleConstraint {
     /// against `world` over fixed timestep `dt`.
     #[allow(clippy::too_many_lines)]
     pub fn step(&mut self, world: &mut PhysicsWorld, control: &VehicleControlInput, dt: f32) {
-        if dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 || self.wheels.is_empty() {
             return;
         }
         let Some(&chassis_body) = world.body(self.chassis) else {
@@ -145,11 +145,26 @@ impl VehicleConstraint {
         if chassis_body.inv_mass <= 0.0 {
             return;
         }
+        if self.wheel_states.len() < self.wheels.len() {
+            for w in &self.wheels[self.wheel_states.len()..] {
+                self.wheel_states.push(WheelState {
+                    in_contact: false,
+                    suspension_length: w.suspension_max_length,
+                    contact_point: Vec3::ZERO,
+                    contact_normal: Vec3::Y,
+                    ground_body: None,
+                    spin_angle_rad: 0.0,
+                    steer_angle_rad: 0.0,
+                });
+            }
+        } else if self.wheel_states.len() > self.wheels.len() {
+            self.wheel_states.truncate(self.wheels.len());
+        }
         let chassis_mass = 1.0 / chassis_body.inv_mass;
         let filter = SpatialQueryFilter::DEFAULT.without_body(self.chassis);
-        let fwd_in = control.forward_input.clamp(-1.0, 1.0);
-        let steer_in = control.right_input.clamp(-1.0, 1.0);
-        let brake_in = control.brake_input.clamp(0.0, 1.0);
+        let fwd_in = crate::safe_clamp(control.forward_input, -1.0, 1.0);
+        let steer_in = crate::safe_clamp(control.right_input, -1.0, 1.0);
+        let brake_in = crate::safe_clamp(control.brake_input, 0.0, 1.0);
         let driven_count = self.wheels.iter().filter(|w| w.driven).count().max(1) as f32;
 
         for (i, w) in self.wheels.iter().enumerate() {
@@ -174,8 +189,11 @@ impl VehicleConstraint {
                 continue;
             };
 
-            let new_len = (hit.distance - w.wheel_radius)
-                .clamp(w.suspension_min_length, w.suspension_max_length);
+            let new_len = crate::safe_clamp(
+                hit.distance - w.wheel_radius,
+                w.suspension_min_length,
+                w.suspension_max_length,
+            );
             let compression = w.suspension_max_length - new_len;
             let comp_vel = (self.wheel_states[i].suspension_length - new_len) / dt;
 
@@ -213,10 +231,16 @@ impl VehicleConstraint {
                         0.0
                     }
                 }
-                VehicleDriveMode::TrackedTank { .. } => {
+                VehicleDriveMode::TrackedTank { turn_torque_scale } => {
                     let side = f32::from(w.side_sign);
-                    // Left track = `fwd + steer`, Right track = `fwd - steer` (right turn slows right track!).
-                    (fwd_in - side * steer_in).clamp(-1.25, 1.25)
+                    let scale = if turn_torque_scale.is_finite() {
+                        turn_torque_scale.max(0.0)
+                    } else {
+                        1.0
+                    };
+                    let limit = 1.25 * scale.max(1.0);
+                    // Left track = `fwd + steer * scale`, Right track = `fwd - steer * scale`.
+                    crate::safe_clamp(fwd_in - side * steer_in * scale, -limit, limit)
                 }
             };
             let drive_f = (track_drive * self.engine_force_newtons) / driven_count;
@@ -230,11 +254,18 @@ impl VehicleConstraint {
             let long_impulse = wheel_fwd * ((drive_f + brake_f) * dt);
 
             // 4. Lateral tire grip impulse opposing sideways skid.
-            let max_lat_imp = (normal_force * dt * 1.15).max(chassis_mass * 0.25);
-            let desired_lat_imp = (-lat_speed
-                * (chassis_mass / (self.wheels.len() as f32))
-                * (w.lateral_grip * dt).clamp(0.0, 0.85))
-            .clamp(-max_lat_imp, max_lat_imp);
+            let max_lat_imp = if normal_force.is_finite() {
+                (normal_force * dt * 1.15).max(chassis_mass * 0.25)
+            } else {
+                chassis_mass * 0.25
+            };
+            let desired_lat_imp = crate::safe_clamp(
+                -lat_speed
+                    * (chassis_mass / (self.wheels.len() as f32))
+                    * crate::safe_clamp(w.lateral_grip * dt, 0.0, 0.85),
+                -max_lat_imp,
+                max_lat_imp,
+            );
             let lat_impulse = wheel_right * desired_lat_imp;
 
             world.apply_impulse_at_point(
@@ -245,10 +276,11 @@ impl VehicleConstraint {
         }
 
         // 5. Axle anti-roll bar stabilization across paired left/right wheels `(0,1)`, `(2,3)`.
+        let chassis_up = (chassis_body.orientation * Vec3::Y).normalize_or_zero();
         for pair in self.wheel_states.chunks_exact(2) {
             if pair[0].in_contact && pair[1].in_contact && self.anti_roll_stiffness > 0.0 {
                 let diff = pair[0].suspension_length - pair[1].suspension_length;
-                let anti_imp = Vec3::Y * (diff * self.anti_roll_stiffness * dt);
+                let anti_imp = chassis_up * (diff * self.anti_roll_stiffness * dt);
                 world.apply_impulse_at_point(self.chassis, -anti_imp, pair[0].contact_point);
                 world.apply_impulse_at_point(self.chassis, anti_imp, pair[1].contact_point);
             }
