@@ -28,6 +28,9 @@ struct GpuFrameUniforms
     float4 ppeColorAddDualityV;   // xyz = colorAdd, w = dualityV
     float4 ppeNoiseBlur;          // x = noiseIntensity, y = noiseGrainPx, z = noiseFps, w = blur01
     uint4 countsAndFlags;         // x = width, y = height, z = lightCount10 | (stampCount6 << 10) | (frameIdx << 16), w = flags16 | (atlasTilePx15 << 16) | (atrousActive1 << 31)
+    float4 weatherSkyParams0;     // x = cloudCoverage, y = cloudDensity, z = proceduralSkyBlend, w = windGustStrength
+    float4 lightningParams;       // xyz = lightningBoltDir, w = lightningFlashIntensity
+    float4 emissionParams;        // x = emissionMode, y = emissionIntensity, z = emissionWavePhase, w = lightningBoltSeed
 };
 
 struct GpuRtInstanceMeta

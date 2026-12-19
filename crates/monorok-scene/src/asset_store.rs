@@ -67,6 +67,16 @@ pub struct SceneEnvironment {
     pub ppe_duality: [f32; 2],
     pub ppe_noise: [f32; 3],
     pub ppe_blur: f32,
+    pub cloud_coverage: f32,
+    pub cloud_density: f32,
+    pub procedural_sky_blend: f32,
+    pub wind_gust_strength: f32,
+    pub lightning_flash_intensity: f32,
+    pub lightning_bolt_dir: Vec3,
+    pub lightning_bolt_seed: f32,
+    pub emission_mode: u32,
+    pub emission_intensity: f32,
+    pub emission_wave_phase: f32,
 }
 
 impl Default for SceneEnvironment {
@@ -119,6 +129,16 @@ impl Default for SceneEnvironment {
             ppe_duality: [0.0, 0.0],
             ppe_noise: [0.0, 1.0, 30.0],
             ppe_blur: 0.0,
+            cloud_coverage: 0.25,
+            cloud_density: 0.55,
+            procedural_sky_blend: 0.0,
+            wind_gust_strength: 0.0,
+            lightning_flash_intensity: 0.0,
+            lightning_bolt_dir: Vec3::ZERO,
+            lightning_bolt_seed: 0.0,
+            emission_mode: 0,
+            emission_intensity: 0.0,
+            emission_wave_phase: 0.0,
         }
     }
 }
