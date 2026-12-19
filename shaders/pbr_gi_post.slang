@@ -2894,19 +2894,43 @@ void csPrimaryReStirGiVolumetrics(
             if (rqWetRoof.CommittedStatus() == COMMITTED_NOTHING)
             {
             float wetness = weatherInt * clamp(nGeom.y * 0.8 + 0.35, 0.0, 1.0);
-            albedo *= lerp(1.0, isFoliage ? 0.78 : 0.58, wetness * (1.0 - metallic));
-            clearcoat = max(clearcoat, wetness * (isFoliage ? 0.55 : 0.94));
-            clearcoatRough = min(clearcoatRough, lerp(0.18, isFoliage ? 0.12 : 0.035, wetness));
-            roughness = lerp(roughness, isFoliage ? 0.22 : 0.08, wetness * 0.72);
-            if (nGeom.y > 0.82 && !isFoliage)
+            if (isFoliage)
             {
-                float2 pCell = floor(hitPos.xz * 2.5);
-                float2 pLocal = hitPos.xz * 2.5 - pCell - float2(0.5, 0.5);
-                float phase = hash2d(pCell) * 6.28318;
-                float rDist = length(pLocal);
-                float wave = sin(rDist * 34.0 - timeSec * 14.0 + phase) * exp(-rDist * 5.0) * weatherInt * 0.14;
-                float2 rGrad = (rDist > 1e-3) ? (pLocal / rDist) * wave : float2(0.0, 0.0);
-                nWorld = normalize(float3(nWorld.x + rGrad.x, nWorld.y, nWorld.z + rGrad.y));
+                // Wet leaves and grass darken with absorbed water and gain a gentle damp wax sheen
+                // without turning mirror-silvery against overcast skies.
+                albedo *= lerp(1.0, 0.56, wetness * (1.0 - metallic));
+                clearcoat = max(clearcoat, wetness * 0.16);
+                clearcoatRough = min(clearcoatRough, lerp(0.36, 0.26, wetness));
+                roughness = lerp(roughness, 0.44, wetness * 0.55);
+            }
+            else
+            {
+                // Smooth world-space puddle mask on flat ground (`nGeom.y > 0.84`) so standing
+                // puddles reflect mirror-like with ripples while damp mud/bark stays rich dark earth.
+                float2 pUv = hitPos.xz * 0.16;
+                float2 pI = floor(pUv);
+                float2 pF = frac(pUv);
+                pF = pF * pF * (3.0 - 2.0 * pF);
+                float pNoise = lerp(
+                    lerp(hash2d(pI), hash2d(pI + float2(1.0, 0.0)), pF.x),
+                    lerp(hash2d(pI + float2(0.0, 1.0)), hash2d(pI + float2(1.0, 1.0)), pF.x),
+                    pF.y
+                );
+                float puddleMask = smoothstep(0.42, 0.72, pNoise) * smoothstep(0.82, 0.95, nGeom.y) * wetness;
+                albedo *= lerp(1.0, 0.52, wetness * (1.0 - metallic));
+                clearcoat = max(clearcoat, lerp(wetness * 0.28, 0.92, puddleMask));
+                clearcoatRough = min(clearcoatRough, lerp(0.28, 0.035, puddleMask));
+                roughness = lerp(roughness, lerp(0.34, 0.06, puddleMask), wetness * 0.72);
+                if (puddleMask > 0.15)
+                {
+                    float2 pCell = floor(hitPos.xz * 2.5);
+                    float2 pLocal = hitPos.xz * 2.5 - pCell - float2(0.5, 0.5);
+                    float phase = hash2d(pCell) * 6.28318;
+                    float rDist = length(pLocal);
+                    float wave = sin(rDist * 34.0 - timeSec * 14.0 + phase) * exp(-rDist * 5.0) * puddleMask * 0.15;
+                    float2 rGrad = (rDist > 1e-3) ? (pLocal / rDist) * wave : float2(0.0, 0.0);
+                    nWorld = normalize(float3(nWorld.x + rGrad.x, nWorld.y, nWorld.z + rGrad.y));
+                }
             }
             }
         }
