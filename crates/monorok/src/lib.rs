@@ -1992,7 +1992,7 @@ impl Engine {
 
             let now_nanos = hw_clock.elapsed_nanos();
             let frame_nanos = if visible {
-                now_nanos.saturating_sub(last_nanos).max(1_000_000)
+                now_nanos.saturating_sub(last_nanos).max(10_000)
             } else {
                 self.fixed_dt_nanos
             };

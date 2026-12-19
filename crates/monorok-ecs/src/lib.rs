@@ -608,6 +608,48 @@ pub struct Renderable {
     pub culled: bool,
 }
 
+/// Ground-anchored horizontal wind shear applied to a rendered instance's world `3×4` affine
+/// matrix (`x' = x + shear_x * (y - base_y)`, `z' = z + shear_z * (y - base_y)`, `y' = y`).
+///
+/// Keeps roots and ground-touching foliage strictly planted at `y = base_y` with zero vertical
+/// lift or sinking while swaying freely in 360° with live wind gusts and direction, at zero
+/// `BLAS` refit cost and with exact motion vectors via `prev_shear_xz`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindShear {
+    pub shear_xz: [f32; 2],
+    pub prev_shear_xz: [f32; 2],
+    pub base_y: f32,
+}
+
+impl WindShear {
+    /// Applies horizontal wind shear `(sx, sz)` anchored at world height `self.base_y` on the
+    /// left of row-major `3×4` affine world matrix `mat`.
+    ///
+    /// For any world point `(x, y, z) = mat * v`:
+    /// - `x' = x + sx * (y - base_y)`
+    /// - `y' = y` (strictly zero vertical displacement)
+    /// - `z' = z + sz * (y - base_y)`
+    #[inline]
+    #[must_use]
+    pub fn apply_to_3x4(&self, mut mat: [[f32; 4]; 3], shear_xz: [f32; 2]) -> [[f32; 4]; 3] {
+        let sx = shear_xz[0];
+        let sz = shear_xz[1];
+        if sx == 0.0 && sz == 0.0 {
+            return mat;
+        }
+        let r1 = mat[1];
+        mat[0][0] += sx * r1[0];
+        mat[0][1] += sx * r1[1];
+        mat[0][2] += sx * r1[2];
+        mat[0][3] += sx * (r1[3] - self.base_y);
+        mat[2][0] += sz * r1[0];
+        mat[2][1] += sz * r1[1];
+        mat[2][2] += sz * r1[2];
+        mat[2][3] += sz * (r1[3] - self.base_y);
+        mat
+    }
+}
+
 /// Spatial audio emitter synchronized with `monorok-audio`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioEmitter {
@@ -2446,5 +2488,47 @@ mod tests {
         world.restore_snapshot(snap);
         assert_eq!(world.resource::<Ammo>(), Some(&Ammo(4)));
         assert_eq!(world.state_hash(), hash_a);
+    }
+
+    #[test]
+    fn wind_shear_anchors_roots_and_preserves_y_for_all_vertices() {
+        let tr = Transform {
+            position: Vec3::new(12.0, 4.5, -7.0),
+            rotation: Quat::from_rotation_y(0.85),
+            scale: Vec3::new(1.2, 1.1, 0.9),
+        };
+        let m = tr.to_matrix();
+        let base_3x4 = [
+            [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
+            [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
+            [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
+        ];
+        let ws = WindShear {
+            shear_xz: [0.14, -0.09],
+            prev_shear_xz: [0.0, 0.0],
+            base_y: 4.5,
+        };
+        let sheared = ws.apply_to_3x4(base_3x4, ws.shear_xz);
+        let eval = |mat: [[f32; 4]; 3], v: [f32; 3]| -> [f32; 3] {
+            [
+                mat[0][0] * v[0] + mat[0][1] * v[1] + mat[0][2] * v[2] + mat[0][3],
+                mat[1][0] * v[0] + mat[1][1] * v[1] + mat[1][2] * v[2] + mat[1][3],
+                mat[2][0] * v[0] + mat[2][1] * v[1] + mat[2][2] * v[2] + mat[2][3],
+            ]
+        };
+        // Wide ground-level bush edge at local (3.0, 0.0, -2.5): stays 100% locked to soil!
+        let root_base = eval(base_3x4, [3.0, 0.0, -2.5]);
+        let root_sheared = eval(sheared, [3.0, 0.0, -2.5]);
+        assert!((root_sheared[0] - root_base[0]).abs() < 1e-5);
+        assert!((root_sheared[1] - root_base[1]).abs() < 1e-5);
+        assert!((root_sheared[2] - root_base[2]).abs() < 1e-5);
+
+        // Canopy vertex 6.0 m above ground: pure horizontal shift, EXACT zero vertical change!
+        let top_base = eval(base_3x4, [-2.5, 6.0, 1.5]);
+        let top_sheared = eval(sheared, [-2.5, 6.0, 1.5]);
+        let h = top_base[1] - ws.base_y;
+        assert!((top_sheared[1] - top_base[1]).abs() < 1e-5);
+        assert!((top_sheared[0] - (top_base[0] + ws.shear_xz[0] * h)).abs() < 1e-4);
+        assert!((top_sheared[2] - (top_base[2] + ws.shear_xz[1] * h)).abs() < 1e-4);
     }
 }

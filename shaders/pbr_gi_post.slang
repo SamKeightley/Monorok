@@ -775,7 +775,7 @@ float3 applyAtmosphericEmission(
             float3 auroraCol = lerp(float3(0.08, 0.95, 1.15), float3(0.72, 0.18, 1.35), clamp(warp * 1.25, 0.0, 1.0));
             sky += auroraCol * (curtain * shimmer * domeMask * 2.1 * emInt);
 
-            float arcField = skyValueNoise2d(dir.xz * 9.5 + float2(floor(timeSec * 9.0) * 3.7, emPhase * 5.1));
+            float arcField = skyValueNoise2d(dir.xz * 9.5 + float2(floor(timeSec * 2.5) * 3.7, emPhase * 5.1));
             float sheetArc = smoothstep(0.78, 0.96, arcField) * (0.35 + 0.65 * cloudAlpha1) * smoothstep(0.0, 0.25, dir.y);
             sky += float3(0.65, 0.92, 1.65) * (sheetArc * 1.85 * emInt);
         }
@@ -933,7 +933,7 @@ float3 evalAtmosphericSky(
         float yPos = max(dir.y, 0.004);
         float horizonFade = smoothstep(0.005, 0.14, dir.y);
         float2 windVel = u.cloudsOffsetPad.zw;
-        float2 windDrift = windVel * (timeSec * 0.012) + float2(timeSec * 0.014, timeSec * 0.006) + u.cloudsOffsetPad.xy * 2.0;
+        float2 windDrift = windVel * (timeSec * 0.0014) + float2(timeSec * 0.0018, timeSec * 0.0008) + u.cloudsOffsetPad.xy * 0.65;
 
         // Layer 1: Puffy cumulus / stratocumulus / brooding storm deck
         if (effCoverage > 0.015)
@@ -942,7 +942,7 @@ float3 evalAtmosphericSky(
             float tShell = sqrt(R_EARTH * R_EARTH * yPos * yPos + 2.0 * R_EARTH * H_CUMULUS + H_CUMULUS * H_CUMULUS) - R_EARTH * yPos;
             float2 cUv1 = (dir.xz * tShell) * 0.24 + windDrift;
             float baseShape = skyFbm4(cUv1);
-            float billow = skyFbm3(cUv1 * 2.65 + float2(4.2, -3.1) + windDrift * 0.35);
+            float billow = skyFbm3(cUv1 * 2.65 + float2(4.2, -3.1) + windDrift * 0.18);
             float rawCloud = baseShape * 0.74 + billow * 0.26;
             float covThreshold = lerp(0.84, 0.22, effCoverage);
             float covSoft = lerp(0.14, 0.28, effCoverage);
@@ -1190,16 +1190,18 @@ float2 evalFoliageWindUvOffset(GpuMaterial mat, float3 worldPos, float2 baseUv, 
     float windGust = clamp(gUniforms[0].weatherSkyParams0.w, 0.0, 2.5);
     float windMag = length(windVel);
     float2 windDir = (windMag > 1e-3) ? (windVel / windMag) : float2(0.82, 0.57);
-    float effWind = clamp(0.20 + windMag * 0.14 + windGust * 0.42, 0.20, 2.35);
-    float freq = 1.65 + min(windMag * 0.22 + windGust * 0.95, 4.10);
-    float phase = dot(worldPos.xz, windDir * 0.85) + worldPos.y * 0.55;
-    float gustWaveA = 0.5 + 0.5 * sin(dot(worldPos.xz, windDir) * 0.12 - timeSec * (1.8 + windMag * 0.45));
-    float gustWaveB = 0.5 + 0.5 * sin(dot(worldPos.xz, float2(-windDir.y, windDir.x)) * 0.09 - timeSec * (1.1 + windMag * 0.28) + 1.7);
-    float gust = (0.58 + 0.42 * gustWaveA * (0.70 + 0.30 * gustWaveB)) * (1.0 + windGust * 0.62);
-    float s1 = sin(timeSec * freq + phase) * gust;
-    float s2 = cos(timeSec * (freq * 1.73) + phase * 1.9 + worldPos.x * 1.3) * (0.45 + 0.20 * windGust);
-    float maxAmp = clamp(0.015 * effWind, 0.003, 0.036);
-    return clamp(float2(s1, s2) * (maxAmp * edgeFade), float2(-0.042, -0.042), float2(0.042, 0.042));
+    float effWind = clamp(0.15 + windMag * 0.11 + windGust * 0.30, 0.15, 1.85);
+    float freq = 0.85 + min(windMag * 0.11 + windGust * 0.42, 1.85);
+    float phase = dot(worldPos.xz, windDir * 0.65) + worldPos.y * 0.45;
+    float gustWaveA = 0.5 + 0.5 * sin(dot(worldPos.xz, windDir) * 0.10 - timeSec * (0.65 + windMag * 0.16));
+    float gustWaveB = 0.5 + 0.5 * sin(dot(worldPos.xz, float2(-windDir.y, windDir.x)) * 0.08 - timeSec * (0.45 + windMag * 0.11) + 1.7);
+    float gust = (0.58 + 0.42 * gustWaveA * (0.70 + 0.30 * gustWaveB)) * (1.0 + windGust * 0.48);
+    // Purely horizontal U leaf rustle (`v = 0.0`) so foliage textures never slide vertically!
+    float s1 = sin(timeSec * freq + phase) * gust
+        + 0.30 * cos(timeSec * (freq * 1.47) + phase * 1.6 + worldPos.x * 0.9) * (0.35 + 0.20 * windGust);
+    float maxAmp = clamp(0.0085 * effWind, 0.0015, 0.016);
+    float uOff = clamp(s1 * (maxAmp * edgeFade), -0.018, 0.018);
+    return float2(uOff, 0.0);
 }
 
 // 8-wave golden-angle deep-water dispersion slope (`M_NoolithWater` / `water.wesl` parity)
@@ -1207,7 +1209,7 @@ float2 evalFoliageWindUvOffset(GpuMaterial mat, float3 worldPos, float2 baseUv, 
 float2 evalWaterWaveSlope(float2 p, float timeSec, float away, float2 windVel)
 {
     float windSpeed = length(windVel);
-    float waveSpeed = clamp(0.85 + windSpeed * 0.08, 0.75, 1.85);
+    float waveSpeed = clamp(0.55 + windSpeed * 0.04, 0.50, 1.05);
     float rippleAmp = clamp(0.85 + windSpeed * 0.07, 0.75, 1.65);
     float2 windBias = (windSpeed > 0.05) ? (windVel / windSpeed) : float2(0.9, 0.35);
     float t = timeSec * waveSpeed;
@@ -2283,7 +2285,7 @@ float evalPrecipitationCascade(
             // never crosses cell walls (100% seamless single-cell DDA without neighbor checks!).
             float2 baseDropUV = (float2(cell) + float2(0.16 + 0.68 * jx, 0.16 + 0.68 * jy)) * cellSize;
             float vPeriod = isSnow ? (1.35 + 0.55 * cellSize) : (1.55 + 0.95 * cellSize);
-            float fallSpeed = isSnow ? (1.55 + 0.75 * hVar) : (11.2 + 3.8 * hVar);
+            float fallSpeed = isSnow ? (0.95 + 0.45 * hVar) : (7.2 + 2.4 * hVar);
             float phaseW = float((hCell >> 16u) & 0xFFFFu) / 65535.0 * vPeriod;
 
             for (uint vs = 0u; vs < verticalSlices; ++vs)
@@ -2927,7 +2929,7 @@ void csPrimaryReStirGiVolumetrics(
                     float2 pLocal = hitPos.xz * 2.5 - pCell - float2(0.5, 0.5);
                     float phase = hash2d(pCell) * 6.28318;
                     float rDist = length(pLocal);
-                    float wave = sin(rDist * 34.0 - timeSec * 14.0 + phase) * exp(-rDist * 5.0) * puddleMask * 0.15;
+                    float wave = sin(rDist * 34.0 - timeSec * 6.5 + phase) * exp(-rDist * 5.0) * puddleMask * 0.15;
                     float2 rGrad = (rDist > 1e-3) ? (pLocal / rDist) * wave : float2(0.0, 0.0);
                     nWorld = normalize(float3(nWorld.x + rGrad.x, nWorld.y, nWorld.z + rGrad.y));
                 }
@@ -4307,7 +4309,7 @@ void csResolveLuminanceHistogram(uint groupIndex : SV_GroupIndex)
         float4 expState = gExposureState[0];
         float curTime = u.cameraUpTime.w;
         float dt = (expState.z > 0.5 && curTime > expState.y)
-            ? clamp(curTime - expState.y, 1.0 / 240.0, 0.10)
+            ? clamp(curTime - expState.y, 1.0e-4, 0.10)
             : (1.0 / 60.0);
         float prevEv = (expState.z > 0.5 && (flags & 1u) == 0u) ? expState.x : targetEv;
         float speed = (targetEv >= prevEv) ? 3.5 : 1.65;
