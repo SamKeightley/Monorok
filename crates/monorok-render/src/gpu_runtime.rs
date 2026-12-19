@@ -2036,6 +2036,7 @@ impl WindowedPersistentGpuCache {
         let mut culled_cnt = 0u32;
         let mut lod_switches = 0u32;
         let slot_vec = &self.mesh_slot_vec;
+        let wind_shears = world.custom_column::<monorok_ecs::WindShear>();
         for (cand_idx, &(e, ref r)) in self.cand_renderables_scratch.iter().enumerate() {
             let in_frustum = self.cull_vis_scratch.get(cand_idx).copied().unwrap_or(true);
             let sph = self.cull_spheres_scratch[cand_idx];
@@ -2048,7 +2049,8 @@ impl WindowedPersistentGpuCache {
                 continue;
             }
 
-            let (transform_3x4, prev_transform_3x4) = if interp_tr
+            let wind_shear = wind_shears.and_then(|col| col.get(e)).copied();
+            let (mut transform_3x4, mut prev_transform_3x4) = if interp_tr
                 == monorok_ecs::Transform::IDENTITY
                 && prev_tr == monorok_ecs::Transform::IDENTITY
             {
@@ -2097,6 +2099,10 @@ impl WindowedPersistentGpuCache {
                 ];
                 (cur_3x4, prv_3x4)
             };
+            if let Some(ws) = wind_shear {
+                transform_3x4 = ws.apply_to_3x4(transform_3x4, ws.shear_xz);
+                prev_transform_3x4 = ws.apply_to_3x4(prev_transform_3x4, ws.prev_shear_xz);
+            }
             let resolved_mesh_id =
                 store.resolve_mesh_lod(r.meshlet_asset_id, (cam_dist - sph[3]).max(0.0));
             if resolved_mesh_id != r.meshlet_asset_id {
@@ -2930,6 +2936,7 @@ impl Dx12PersistentGpuCache {
         let alpha = interpolation_alpha.clamp(0.0, 1.0);
         let max_mat = (self.materials_scratch.len().saturating_sub(1)) as u32;
         self.instances_scratch.clear();
+        let wind_shears = world.custom_column::<monorok_ecs::WindShear>();
         for (e, r) in world.renderables.iter() {
             if r.visible && !r.culled {
                 if let Some(&curr_tr) = world.transforms.get(e) {
@@ -2954,6 +2961,20 @@ impl Dx12PersistentGpuCache {
                         store.resolve_mesh_lod(r.meshlet_asset_id, (cam_dist - world_r).max(0.0));
                     let m = interp.to_matrix();
                     let pm = prev_tr.to_matrix();
+                    let mut transform_3x4 = [
+                        [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
+                        [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
+                        [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
+                    ];
+                    let mut prev_transform_3x4 = [
+                        [pm.cols[0][0], pm.cols[1][0], pm.cols[2][0], pm.cols[3][0]],
+                        [pm.cols[0][1], pm.cols[1][1], pm.cols[2][1], pm.cols[3][1]],
+                        [pm.cols[0][2], pm.cols[1][2], pm.cols[2][2], pm.cols[3][2]],
+                    ];
+                    if let Some(&ws) = wind_shears.and_then(|col| col.get(e)) {
+                        transform_3x4 = ws.apply_to_3x4(transform_3x4, ws.shear_xz);
+                        prev_transform_3x4 = ws.apply_to_3x4(prev_transform_3x4, ws.prev_shear_xz);
+                    }
                     let slot = self
                         .mesh_id_to_slot
                         .get(&resolved_id)
@@ -2967,16 +2988,8 @@ impl Dx12PersistentGpuCache {
                             custom_id: e.index.saturating_add(1),
                             cast_shadows: r.cast_shadows,
                             force_opaque: true,
-                            transform_3x4: [
-                                [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
-                                [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
-                                [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
-                            ],
-                            prev_transform_3x4: [
-                                [pm.cols[0][0], pm.cols[1][0], pm.cols[2][0], pm.cols[3][0]],
-                                [pm.cols[0][1], pm.cols[1][1], pm.cols[2][1], pm.cols[3][1]],
-                                [pm.cols[0][2], pm.cols[1][2], pm.cols[2][2], pm.cols[3][2]],
-                            ],
+                            transform_3x4,
+                            prev_transform_3x4,
                         });
                 }
             }
