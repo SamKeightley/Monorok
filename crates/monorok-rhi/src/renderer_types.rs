@@ -6,7 +6,7 @@ use std::mem::size_of;
 use monorok_core::Vec3;
 pub use monorok_core::{ArtStyleMode, DisplayTonemap, WeatherMode};
 
-/// 448-byte `#[repr(C, align(16))]` frame uniform block matching `GpuFrameUniforms` in
+/// 496-byte `#[repr(C, align(16))]` frame uniform block matching `GpuFrameUniforms` in
 /// `shaders/pbr_gi_post.slang` (`SHD-004`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,9 +33,12 @@ pub struct GpuFrameUniforms {
     pub ppe_color_add_duality_v: [f32; 4],
     pub ppe_noise_blur: [f32; 4],
     pub counts_and_flags: [u32; 4],
+    pub weather_sky_params0: [f32; 4],
+    pub lightning_params: [f32; 4],
+    pub emission_params: [f32; 4],
 }
 
-const _: () = assert!(size_of::<GpuFrameUniforms>() == 448);
+const _: () = assert!(size_of::<GpuFrameUniforms>() == 496);
 
 impl Default for GpuFrameUniforms {
     fn default() -> Self {
@@ -68,6 +71,9 @@ impl Default for GpuFrameUniforms {
             ppe_color_add_duality_v: [0.0; 4],
             ppe_noise_blur: [0.0, 1.0, 30.0, 0.0],
             counts_and_flags: [0; 4],
+            weather_sky_params0: [0.25, 0.55, 0.0, 0.0],
+            lightning_params: [0.0; 4],
+            emission_params: [0.0; 4],
         }
     }
 }

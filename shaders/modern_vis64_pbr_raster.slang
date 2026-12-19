@@ -40,6 +40,9 @@ struct GpuFrameUniforms
     float4 ppeColorAddDualityV;
     float4 ppeNoiseBlur;
     uint4 countsAndFlags;         // x = width, y = height, z = lightCount10 | (stampCount6 << 10) | (frameIdx << 16), w = flags16 | (atlasTilePx15 << 16)
+    float4 weatherSkyParams0;     // x = cloudCoverage, y = cloudDensity, z = proceduralSkyBlend, w = windGustStrength
+    float4 lightningParams;       // xyz = lightningBoltDir, w = lightningFlashIntensity
+    float4 emissionParams;        // x = emissionMode, y = emissionIntensity, z = emissionWavePhase, w = lightningBoltSeed
 };
 
 struct ModernGpuUniforms

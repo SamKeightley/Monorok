@@ -277,5 +277,23 @@ pub fn pack_frame_uniforms(
             env.ppe_blur.clamp(0.0, 1.0),
         ],
         counts_and_flags,
+        weather_sky_params0: [
+            env.cloud_coverage.clamp(0.0, 1.0),
+            env.cloud_density.clamp(0.0, 1.6),
+            env.procedural_sky_blend.clamp(0.0, 1.0),
+            env.wind_gust_strength.clamp(0.0, 2.5),
+        ],
+        lightning_params: [
+            env.lightning_bolt_dir.x,
+            env.lightning_bolt_dir.y,
+            env.lightning_bolt_dir.z,
+            env.lightning_flash_intensity.clamp(-1.0, 12.0),
+        ],
+        emission_params: [
+            env.emission_mode as f32,
+            env.emission_intensity.clamp(0.0, 1.0),
+            env.emission_wave_phase,
+            env.lightning_bolt_seed,
+        ],
     }
 }
