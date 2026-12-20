@@ -1119,8 +1119,10 @@ impl WindowedPersistentGpuCache {
             self.pipeline.is_none() || mode_changed
         };
         if want_modern && !need_full_rebuild && topology_changed {
+            let new_mesh_count = store.meshes().len().saturating_sub(self.mesh_id_meta.len());
             let can_append = if let Some(ref mpipe) = self.modern_pipeline {
-                store.textures().len() >= self.tex_slot_to_tile.len()
+                new_mesh_count <= 64
+                    && store.textures().len() >= self.tex_slot_to_tile.len()
                     && (7 + store.textures().len() as u32) <= mpipe.pbr_tile_capacity()
                     && store.materials().len().max(1) <= mpipe.material_capacity()
                     && self.mesh_id_meta.iter().all(|(&id, &(vc, ic, def))| {
@@ -1205,8 +1207,10 @@ impl WindowedPersistentGpuCache {
                 need_full_rebuild = true;
             }
         } else if !want_modern && !need_full_rebuild && topology_changed {
+            let new_mesh_count = store.meshes().len().saturating_sub(self.mesh_id_meta.len());
             let can_append = if let Some(ref pipe) = self.pipeline {
-                store.textures().len() >= self.tex_slot_to_tile.len()
+                new_mesh_count <= 64
+                    && store.textures().len() >= self.tex_slot_to_tile.len()
                     && (7 + store.textures().len() as u32) <= pipe.pbr_tile_capacity()
                     && self.mesh_id_meta.iter().all(|(&id, &(vc, ic, def))| {
                         store.meshes().get(&id).is_some_and(|m| {
@@ -1550,6 +1554,19 @@ impl WindowedPersistentGpuCache {
                         ];
                         let _ = pipe.enable_xray_gpu_particles(&refs);
                     }
+                    let mut initial_ui_uploaded = 0usize;
+                    let ui_cap = pipe.ui_tile_capacity() as usize;
+                    if !store.ui_textures().is_empty() && ui_cap > 0 {
+                        let ui_batch: Vec<(u32, u32, &[u8])> = store
+                            .ui_textures()
+                            .iter()
+                            .take(ui_cap)
+                            .map(|t| (t.width, t.height, t.rgba8.as_slice()))
+                            .collect();
+                        if pipe.upload_ui_tiles_batch(&ui_batch).is_ok() {
+                            initial_ui_uploaded = ui_batch.len();
+                        }
+                    }
                     let hr_cap = pipe.hires_3d_layer_capacity() as usize;
                     if !store.hires_3d_textures().is_empty() {
                         let batch: Vec<(u32, u32, &[u8])> = store
@@ -1575,6 +1592,7 @@ impl WindowedPersistentGpuCache {
                     if let Some(ct) = store.sky_clouds_texture() {
                         let _ = pipe.update_sky_clouds_image(ct.width, ct.height, &ct.rgba8);
                     }
+                    self.ui_tex_uploaded_count = initial_ui_uploaded;
                 }
                 self.pipeline = created;
             }
@@ -1589,7 +1607,11 @@ impl WindowedPersistentGpuCache {
             self.mesh_id_to_slot = id_map;
             self.mesh_id_meta = meta_map;
             self.tex_slot_to_tile = tex_slot_to_tile;
-            self.ui_tex_uploaded_count = 0;
+            if want_modern || self.pipeline.is_none() {
+                self.ui_tex_uploaded_count = 0;
+            } else {
+                store.drain_dirty_ui_textures_into(&mut self.dirty_ids_scratch);
+            }
             self.hires_tex_uploaded_count = store.hires_3d_texture_count();
             self.compressed_tex_uploaded_count = store
                 .compressed_texture_count()
