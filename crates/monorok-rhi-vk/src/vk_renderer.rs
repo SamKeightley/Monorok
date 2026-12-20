@@ -3400,6 +3400,149 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    /// Uploads a batch of initial `1024×1024` 2D UI sprite/font sheets `(w, h, rgba8)` into
+    /// `self.ui_atlas_img` in bounded `<= 32 MiB` staging chunks during pipeline initialization so
+    /// live gameplay frames do not incur multi-frame UI atlas upload hitches.
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] on staging or transfer failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn upload_ui_tiles_batch(&mut self, tiles: &[(u32, u32, &[u8])]) -> Result<(), RhiError> {
+        const MAX_BATCH: usize = 32 * 1024 * 1024;
+        if tiles.is_empty() || self.ui_atlas_img == 0 {
+            return Ok(());
+        }
+        let guard = self.hw.lock().map_err(|_| RhiError::BackendInitFailed)?;
+        let safe_tile = self.ui_atlas_tile_px.max(16);
+        let max_tiles = self.ui_tile_capacity() as usize;
+        let capped = &tiles[..tiles.len().min(max_tiles)];
+
+        let range = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let to_dst = VkImageMemoryBarrier {
+            s_type: STYPE_IMAGE_MEMORY_BARRIER,
+            p_next: null(),
+            src_access_mask: VK_ACCESS_SHADER_READ_BIT,
+            dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            src_queue_family_index: u32::MAX,
+            dst_queue_family_index: u32::MAX,
+            image: self.ui_atlas_img,
+            subresource_range: range,
+        };
+        let to_shader = VkImageMemoryBarrier {
+            s_type: STYPE_IMAGE_MEMORY_BARRIER,
+            p_next: null(),
+            src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+            old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            src_queue_family_index: u32::MAX,
+            dst_queue_family_index: u32::MAX,
+            image: self.ui_atlas_img,
+            subresource_range: range,
+        };
+
+        let mut cursor = 0usize;
+        while cursor < capped.len() {
+            let mut stage_bytes: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
+            let mut regions: Vec<VkBufferImageCopy> = Vec::with_capacity(64);
+            while cursor < capped.len() {
+                let aligned = (stage_bytes.len() + 15) & !15;
+                let (sw, sh, sbytes) = capped[cursor];
+                let (packed, regs) = pack_mipmapped_atlas_tile_stage(
+                    self.ui_atlas_w,
+                    self.ui_atlas_h,
+                    safe_tile,
+                    1,
+                    cursor as u32,
+                    sw,
+                    sh,
+                    sbytes,
+                    aligned as u64,
+                )?;
+                if !regions.is_empty() && aligned + packed.len() > MAX_BATCH {
+                    break;
+                }
+                stage_bytes.resize(aligned, 0);
+                stage_bytes.extend_from_slice(&packed);
+                regions.extend(regs);
+                cursor += 1;
+            }
+            let (stage_buf, stage_mem) = guard.create_host_buffer(
+                stage_bytes.len().max(16) as u64,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                Some(&stage_bytes),
+            )?;
+            // SAFETY: Submits bounded staging copy into `self.ui_atlas_img` and waits on transfer completion.
+            unsafe {
+                let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+                let begin = VkCommandBufferBeginInfo {
+                    s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    p_inheritance_info: null(),
+                };
+                let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    guard.command_buffer,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_dst),
+                );
+                (guard.dev_fns.cmd_copy_buffer_to_image)(
+                    guard.command_buffer,
+                    stage_buf,
+                    self.ui_atlas_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    regions.len() as u32,
+                    regions.as_ptr(),
+                );
+                (guard.dev_fns.cmd_pipeline_barrier)(
+                    guard.command_buffer,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_shader),
+                );
+                let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+                let submit = VkSubmitInfo {
+                    s_type: STYPE_SUBMIT_INFO,
+                    p_next: null(),
+                    wait_semaphore_count: 0,
+                    p_wait_semaphores: null(),
+                    p_wait_dst_stage_mask: null(),
+                    command_buffer_count: 1,
+                    p_command_buffers: addr_of!(guard.command_buffer),
+                    signal_semaphore_count: 0,
+                    p_signal_semaphores: null(),
+                };
+                let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+                let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+                (guard.dev_fns.destroy_buffer)(guard.device, stage_buf, null());
+                (guard.dev_fns.free_memory)(guard.device, stage_mem, null());
+            }
+        }
+        Ok(())
+    }
+
     /// Queues a `1024×1024` high-resolution 2D UI sprite/font tile update to execute inline inside
     /// the next [`Self::render_frame`] command buffer (`0` pipeline rebuilds, `0` `vkDeviceWaitIdle`!).
     ///
