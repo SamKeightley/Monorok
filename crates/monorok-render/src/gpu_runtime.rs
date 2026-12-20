@@ -22,6 +22,78 @@ pub fn engine_shaders_dir() -> std::path::PathBuf {
         .map_or_else(|| local.to_path_buf(), |root| root.join("shaders"))
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "backend-vulkan",
+        feature = "shaders",
+        any(target_os = "windows", target_os = "linux")
+    )
+))]
+type Static3x4CacheEntry = (u32, u64, monorok_ecs::Transform, [[f32; 4]; 3]);
+
+#[cfg(any(
+    test,
+    all(
+        feature = "backend-vulkan",
+        feature = "shaders",
+        any(target_os = "windows", target_os = "linux")
+    )
+))]
+const STATIC_IDENTITY_3X4: [[f32; 4]; 3] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+];
+
+#[cfg(any(
+    test,
+    all(
+        feature = "backend-vulkan",
+        feature = "shaders",
+        any(target_os = "windows", target_os = "linux")
+    )
+))]
+#[inline]
+fn resolve_static_3x4_cached(
+    cache: &mut Vec<Static3x4CacheEntry>,
+    entity: monorok_ecs::Entity,
+    chg_tick: u64,
+    interp_tr: monorok_ecs::Transform,
+) -> [[f32; 4]; 3] {
+    let ent_slot = entity.index as usize;
+    let cached_hit = cache
+        .get(ent_slot)
+        .filter(|&&(cached_gen, tk, cached_tr, _)| {
+            cached_gen == entity.generation && tk == chg_tick && cached_tr == interp_tr
+        })
+        .map(|&(_, _, _, mat)| mat);
+    if let Some(mat) = cached_hit {
+        return mat;
+    }
+    let m = interp_tr.to_matrix();
+    let mat = [
+        [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
+        [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
+        [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
+    ];
+    if ent_slot != usize::MAX {
+        if ent_slot >= cache.len() {
+            cache.resize(
+                ent_slot + 1,
+                (
+                    u32::MAX,
+                    0,
+                    monorok_ecs::Transform::IDENTITY,
+                    STATIC_IDENTITY_3X4,
+                ),
+            );
+        }
+        cache[ent_slot] = (entity.generation, chg_tick, interp_tr, mat);
+    }
+    mat
+}
+
 #[cfg(all(
     feature = "shaders",
     any(
@@ -456,7 +528,7 @@ pub struct WindowedPersistentGpuCache {
     cull_vis_scratch: Vec<bool>,
     interp_transforms_scratch: Vec<(monorok_ecs::Transform, monorok_ecs::Transform)>,
     cand_renderables_scratch: Vec<(monorok_ecs::Entity, monorok_ecs::Renderable)>,
-    static_3x4_cache: Vec<(u32, u64, [[f32; 4]; 3])>,
+    static_3x4_cache: Vec<Static3x4CacheEntry>,
     async_bc7_tx: std::sync::mpsc::Sender<AsyncBc7LayerResult>,
     async_bc7_rx: std::sync::mpsc::Receiver<AsyncBc7LayerResult>,
     bc7_queued_count: usize,
@@ -1875,6 +1947,7 @@ impl WindowedPersistentGpuCache {
 
         store.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
         for &dirty_id in &self.dirty_ids_scratch {
+            let needs_full_rebuild = store.take_deformable_full_rebuild(dirty_id);
             if let (Some(&slot), Some(m)) = (
                 self.mesh_slot_vec
                     .get(dirty_id as usize)
@@ -1960,13 +2033,14 @@ impl WindowedPersistentGpuCache {
                 }
                 if !refitted_on_gpu {
                     if let Some(ref mut pipe) = self.pipeline {
-                        let _ = pipe.refit_deformable_blas_with_attributes(
+                        let _ = pipe.refit_deformable_blas_with_attributes_ex(
                             slot as usize,
                             &m.positions,
                             prev_pos,
                             &m.normals,
                             Some(&m.uvs),
                             store.deformable_vertex_colors(dirty_id),
+                            needs_full_rebuild,
                         );
                     }
                     if let Some(ref mut mpipe) = self.modern_pipeline {
@@ -2056,33 +2130,12 @@ impl WindowedPersistentGpuCache {
             {
                 (IDENTITY_3X4, IDENTITY_3X4)
             } else if prev_tr == interp_tr {
-                // Static entity fast-path: cache `3x4` matrix by `(entity.generation, changed_tick)`
-                // so stationary architecture never recomputes `Transform::to_matrix()`!
-                let ent_slot = e.index as usize;
+                // Static entity fast-path: cache `3x4` matrix by `(entity.generation, changed_tick, Transform)`
+                // so stationary architecture never recomputes `Transform::to_matrix()`, while entities
+                // mutated at the same `world.tick` (e.g. `steps == 0` frames) invalidate cleanly!
                 let chg_tick = world.transforms.changed_tick(e).unwrap_or(u64::MAX);
-                let cached_hit = self
-                    .static_3x4_cache
-                    .get(ent_slot)
-                    .filter(|&&(gen, tk, _)| gen == e.generation && tk == chg_tick)
-                    .map(|&(_, _, mat)| mat);
-                let cur_3x4 = if let Some(mat) = cached_hit {
-                    mat
-                } else {
-                    let m = interp_tr.to_matrix();
-                    let mat = [
-                        [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
-                        [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
-                        [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
-                    ];
-                    if ent_slot != usize::MAX {
-                        if ent_slot >= self.static_3x4_cache.len() {
-                            self.static_3x4_cache
-                                .resize(ent_slot + 1, (u32::MAX, 0, IDENTITY_3X4));
-                        }
-                        self.static_3x4_cache[ent_slot] = (e.generation, chg_tick, mat);
-                    }
-                    mat
-                };
+                let cur_3x4 =
+                    resolve_static_3x4_cached(&mut self.static_3x4_cache, e, chg_tick, interp_tr);
                 (cur_3x4, cur_3x4)
             } else {
                 let m = interp_tr.to_matrix();
@@ -3247,5 +3300,46 @@ mod tests {
         );
         assert_eq!(c4, c8);
         assert_eq!(vis4, vis8);
+    }
+
+    #[test]
+    fn static_3x4_cache_invalidates_same_tick_transform_mutation() {
+        let mut world = monorok_ecs::World::new();
+        let tr_a = monorok_ecs::Transform::from_position(Vec3::new(1.0, 2.0, 3.0));
+        let e = world.spawn();
+        // Simulate `prev_tr == curr_tr` on a `steps == 0` frame where `world.tick` did not advance.
+        world.transforms.insert_tracked(e, tr_a, world.tick);
+        world.previous_transforms.insert_tracked(
+            e,
+            monorok_ecs::PreviousTransform(tr_a),
+            world.tick,
+        );
+
+        let mut cache: Vec<Static3x4CacheEntry> = Vec::new();
+        let tick_before = world.transforms.changed_tick(e).unwrap_or(u64::MAX);
+        let mat_a = resolve_static_3x4_cached(&mut cache, e, tick_before, tr_a);
+        assert!((mat_a[0][3] - 1.0).abs() < 1e-6);
+        assert!((mat_a[1][3] - 2.0).abs() < 1e-6);
+        assert!((mat_a[2][3] - 3.0).abs() < 1e-6);
+
+        // Mutate the entity's transform at the SAME `world.tick` (no `world.advance_tick()`),
+        // keeping `prev_tr == curr_tr` (first-person weapon camera-tracking on a `steps == 0` frame).
+        let tr_b = monorok_ecs::Transform::from_position(Vec3::new(4.5, -1.25, 9.75));
+        world.transforms.insert_tracked(e, tr_b, world.tick);
+        world.previous_transforms.insert_tracked(
+            e,
+            monorok_ecs::PreviousTransform(tr_b),
+            world.tick,
+        );
+        let tick_after = world.transforms.changed_tick(e).unwrap_or(u64::MAX);
+        assert_eq!(
+            tick_before, tick_after,
+            "same-tick mutation preserves changed_tick"
+        );
+
+        let mat_b = resolve_static_3x4_cached(&mut cache, e, tick_after, tr_b);
+        assert!((mat_b[0][3] - 4.5).abs() < 1e-6);
+        assert!((mat_b[1][3] - (-1.25)).abs() < 1e-6);
+        assert!((mat_b[2][3] - 9.75).abs() < 1e-6);
     }
 }

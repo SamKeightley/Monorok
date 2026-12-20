@@ -126,7 +126,7 @@ pub(crate) mod imp {
     pub(crate) const STYPE_SUBMIT_INFO: u32 = 4;
     pub(crate) const STYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
     const STYPE_FENCE_CREATE_INFO: u32 = 8;
-    const STYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
+    pub(crate) const STYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
     pub(crate) const STYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
     pub(crate) const STYPE_BUFFER_CREATE_INFO: u32 = 12;
     pub(crate) const STYPE_IMAGE_CREATE_INFO: u32 = 14;
@@ -448,10 +448,10 @@ pub(crate) mod imp {
     }
 
     #[repr(C)]
-    struct VkSemaphoreCreateInfo {
-        s_type: u32,
-        p_next: *const c_void,
-        flags: u32,
+    pub(crate) struct VkSemaphoreCreateInfo {
+        pub(crate) s_type: u32,
+        pub(crate) p_next: *const c_void,
+        pub(crate) flags: u32,
     }
 
     #[repr(C)]
@@ -934,13 +934,14 @@ pub(crate) mod imp {
         pub(crate) destroy_device: unsafe extern "system" fn(VkDevice, *const c_void),
         get_device_queue: unsafe extern "system" fn(VkDevice, u32, u32, *mut VkQueue),
         pub(crate) device_wait_idle: unsafe extern "system" fn(VkDevice) -> VkResult,
-        create_semaphore: unsafe extern "system" fn(
+        pub(crate) create_semaphore: unsafe extern "system" fn(
             VkDevice,
             *const VkSemaphoreCreateInfo,
             *const c_void,
             *mut VkSemaphore,
         ) -> VkResult,
-        destroy_semaphore: unsafe extern "system" fn(VkDevice, VkSemaphore, *const c_void),
+        pub(crate) destroy_semaphore:
+            unsafe extern "system" fn(VkDevice, VkSemaphore, *const c_void),
         pub(crate) wait_semaphores:
             unsafe extern "system" fn(VkDevice, *const VkSemaphoreWaitInfo, u64) -> VkResult,
         create_fence: unsafe extern "system" fn(
