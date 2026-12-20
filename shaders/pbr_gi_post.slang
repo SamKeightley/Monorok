@@ -326,7 +326,7 @@ static const uint MAX_BINDLESS_3D_TEXTURES = 2048u;
 static const uint CLUSTER_GRID_X = 16u;
 static const uint CLUSTER_GRID_Y = 9u;
 static const uint CLUSTER_GRID_Z = 24u;
-static const uint CLUSTER_STRIDE_UINTS = 16u; // [count_or_16_overflow, idx0..idx14]
+static const uint CLUSTER_STRIDE_UINTS = 32u; // [count_or_32_overflow, idx0..idx30]
 static const float CLUSTER_Z_NEAR = 0.20;
 static const float CLUSTER_Z_FAR = 250.0;
 
@@ -1132,6 +1132,77 @@ float3 evalPhysicalSky(
     return cubeSky;
 }
 
+// Fast zero-FBM analytic zenith/horizon gradient using uniform sky/sun/fog colors
+// for GI indoor bounce tint, distance fog horizon, and particle fog (avoids per-pixel cloud FBM!).
+float3 evalFastAnalyticSky(
+    float3 dir,
+    float3 toSun,
+    float3 sunColor,
+    float skyIntensity,
+    uint weatherMode,
+    float weatherInt
+)
+{
+    GpuFrameUniforms su = gUniforms[0];
+    float sunY = clamp(toSun.y, -1.0, 1.0);
+    float muView = max(dir.y, 0.0);
+    float dayFactor = smoothstep(-0.04, 0.26, sunY);
+    float sunsetBell = smoothstep(-0.14, 0.03, sunY) * smoothstep(0.34, 0.04, sunY);
+    if (weatherMode == 1u)
+    {
+        sunsetBell = max(sunsetBell, 0.78 * weatherInt);
+    }
+    float twilightBell = smoothstep(-0.22, -0.04, sunY) * smoothstep(0.10, -0.04, sunY);
+
+    float opticalDepth = 1.0 / (muView + 0.085);
+    float horizGrad = clamp(1.0 - exp(-0.24 * opticalDepth), 0.0, 1.0);
+
+    float3 zenithCol = lerp(float3(0.004, 0.008, 0.022), float3(0.042, 0.145, 0.46), dayFactor);
+    zenithCol = lerp(zenithCol, float3(0.055, 0.095, 0.28), sunsetBell * 0.78);
+    zenithCol = lerp(zenithCol, float3(0.014, 0.026, 0.088), twilightBell * 0.65);
+
+    float3 horizonCol = lerp(float3(0.015, 0.024, 0.048), float3(0.36, 0.56, 0.84), dayFactor);
+    horizonCol = lerp(horizonCol, float3(0.74, 0.34, 0.17), sunsetBell * 0.82);
+    horizonCol = lerp(horizonCol, float3(0.18, 0.10, 0.18), twilightBell * 0.70);
+
+    float3 sky = lerp(zenithCol, horizonCol, horizGrad);
+
+    float cloudCoverage = clamp(su.weatherSkyParams0.x, 0.0, 1.0);
+    float cloudDensity = clamp(su.weatherSkyParams0.y, 0.0, 1.6);
+    float effCoverage = max(cloudCoverage, (weatherMode >= 2u) ? clamp(weatherInt * 0.85, 0.0, 0.96) : 0.0);
+    float effDensity = max(cloudDensity, (weatherMode == 4u) ? (0.85 + 0.55 * weatherInt) : 0.0);
+    float skyOvercast = smoothstep(0.60, 0.98, effCoverage) * clamp(0.45 + 0.40 * effDensity, 0.0, 0.92);
+    float3 overcastBase = (weatherMode == 5u)
+        ? lerp(float3(0.04, 0.05, 0.07), float3(0.46, 0.52, 0.60), dayFactor)
+        : lerp(float3(0.014, 0.018, 0.028), float3(0.18, 0.22, 0.28), dayFactor);
+    sky = lerp(sky, overcastBase * (0.68 + 0.32 * muView), skyOvercast * 0.65);
+
+    float sunWarm = pow(max(0.0, dot(dir, toSun)), 4.0) * smoothstep(-0.04, 0.12, sunY) * (1.0 - skyOvercast * 0.8);
+    sky += sunColor * (sunWarm * 0.10);
+
+    bool hasSkyCube = (uint(round(max(0.0, su.skyParams0.w))) & 1u) != 0u;
+    float procBlend = clamp(su.weatherSkyParams0.z, 0.0, 1.0);
+    if (hasSkyCube && procBlend < 0.999)
+    {
+        float3 uniformTint = max(su.skyTintCloudsRot.xyz, float3(0.02, 0.02, 0.02));
+        float3 tintedGrad = (su.fogColorStart.x >= 0.0)
+            ? lerp(uniformTint * 0.45, su.fogColorStart.xyz / max(skyIntensity, 0.05), horizGrad * 0.65)
+            : (sky * uniformTint);
+        sky = lerp(tintedGrad, sky, procBlend);
+    }
+
+    uint emMode = uint(round(max(0.0, su.emissionParams.x)));
+    float emInt = clamp(su.emissionParams.y, 0.0, 1.0);
+    if (emMode > 0u && emInt > 0.002)
+    {
+        float3 emCol = (emMode == 1u)
+            ? float3(0.42, 0.045, 0.020)
+            : ((emMode == 2u) ? float3(0.06, 0.22, 0.34) : float3(0.32, 0.11, 0.022));
+        sky = lerp(sky, emCol, emInt * 0.72);
+    }
+    return max(sky * skyIntensity, float3(0.0, 0.0, 0.0));
+}
+
 bool isDielectricGlass(GpuMaterial mat)
 {
     return (mat.baseColor.w < 0.98) && (mat.roughUvCutoffCoat.z <= 0.0);
@@ -1196,8 +1267,13 @@ float2 evalFoliageWindUvOffset(GpuMaterial mat, float3 worldPos, float2 baseUv, 
     float windGust = clamp(gUniforms[0].weatherSkyParams0.w, 0.0, 2.5);
     float windMag = length(windVel);
     float2 windDir = (windMag > 1e-3) ? (windVel / windMag) : float2(0.82, 0.57);
-    float effWind = clamp(0.15 + windMag * 0.11 + windGust * 0.30, 0.15, 1.85);
-    float freq = 0.85 + min(windMag * 0.11 + windGust * 0.42, 1.85);
+    float windDrive = saturate((windMag * 0.11 + windGust * 0.30) / 1.15);
+    float effWind = pow(windDrive, 1.6) * 1.4;
+    if (effWind <= 1e-4)
+    {
+        return float2(0.0, 0.0);
+    }
+    float freq = 0.28 + windDrive * 1.35;
     float phase = dot(worldPos.xz, windDir * 0.65) + worldPos.y * 0.45;
     float gustWaveA = 0.5 + 0.5 * sin(dot(worldPos.xz, windDir) * 0.10 - timeSec * (0.65 + windMag * 0.16));
     float gustWaveB = 0.5 + 0.5 * sin(dot(worldPos.xz, float2(-windDir.y, windDir.x)) * 0.08 - timeSec * (0.45 + windMag * 0.11) + 1.7);
@@ -1205,7 +1281,7 @@ float2 evalFoliageWindUvOffset(GpuMaterial mat, float3 worldPos, float2 baseUv, 
     // Purely horizontal U leaf rustle (`v = 0.0`) so foliage textures never slide vertically!
     float s1 = sin(timeSec * freq + phase) * gust
         + 0.30 * cos(timeSec * (freq * 1.47) + phase * 1.6 + worldPos.x * 0.9) * (0.35 + 0.20 * windGust);
-    float maxAmp = clamp(0.0085 * effWind, 0.0015, 0.016);
+    float maxAmp = clamp(0.0085 * effWind, 0.0, 0.016);
     float uOff = clamp(s1 * (maxAmp * edgeFade), -0.018, 0.018);
     return float2(uOff, 0.0);
 }
@@ -1939,7 +2015,8 @@ float3 shadeSecondaryHit(
     uint lightCount,
     uint texW,
     uint tilePx,
-    float mipLod
+    float mipLod,
+    bool tracePunctualShadows
 )
 {
     GpuRtInstanceMeta meta = gInstances[instIdx];
@@ -2086,7 +2163,7 @@ float3 shadeSecondaryHit(
         float3 liRad = evaluateLightAttenuation(lt, hitPos, lDir, lDist);
         if (dot(liRad, float3(1.0, 1.0, 1.0)) > 1e-4)
         {
-            float3 lTr = (lt.outerRadiusShadowVol.z > 0.5 && lDist > 0.05)
+            float3 lTr = (tracePunctualShadows && lt.outerRadiusShadowVol.z > 0.5 && lDist > 0.05)
                 ? traceShadowTransmittance(biasPos, lDir, lDist - 0.03, texW, tilePx)
                 : float3(1.0, 1.0, 1.0);
             float3 bsdf = evalDisneyMultiLobeBsdf(nWorld, -inRayDir, lDir, albedo, metal, rough, 0.0, 0.2, 0.0, 0.5, 0.0, irid, filmNm);
@@ -2199,7 +2276,8 @@ float3 shadeSecondaryOrGlassHit(
     uint lightCount,
     uint texW,
     uint tilePx,
-    float mipLod
+    float mipLod,
+    bool tracePunctualShadows
 )
 {
     GpuRtInstanceMeta meta = gInstances[instIdx];
@@ -2208,7 +2286,7 @@ float3 shadeSecondaryOrGlassHit(
     {
         return shadeSecondaryHit(
             hitPos, inRayDir, instIdx, primIdx, bary,
-            camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, mipLod
+            camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, mipLod, tracePunctualShadows
         );
     }
 
@@ -2261,7 +2339,7 @@ float3 shadeSecondaryOrGlassHit(
         ? shadeSecondaryHit(
             rRay.Origin + rDir * rqR.CommittedRayT(), rDir,
             rqR.CommittedInstanceID(), rqR.CommittedPrimitiveIndex(), rqR.CommittedTriangleBarycentrics(),
-            camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, mipLod + 0.5
+            camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, mipLod + 0.5, false
         )
         : evalPhysicalSky(rDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
 
@@ -2386,7 +2464,7 @@ float3 shadeSecondaryOrGlassHit(
     float3 transCol = tHit
         ? shadeSecondaryHit(
             tHitPos, curDir, tHitInst, tHitPrim, tHitBary,
-            camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, mipLod + 0.5
+            camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, mipLod + 0.5, false
         )
         : evalPhysicalSky(curDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
 
@@ -2818,10 +2896,12 @@ void csPrimaryReStirGiVolumetrics(
     if (inBounds)
     {
         rqPrimary.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x01u, primaryRay);
+        uint candChecksPrimary = 0u;
         while (rqPrimary.Proceed())
         {
-            if (rqPrimary.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            if (rqPrimary.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecksPrimary < 16u)
             {
+                candChecksPrimary += 1u;
                 if (evalAlphaCutoutPasses(
                         rqPrimary.CandidateInstanceID(),
                         rqPrimary.CandidatePrimitiveIndex(),
@@ -3261,7 +3341,7 @@ void csPrimaryReStirGiVolumetrics(
                     rqGRefl.CommittedInstanceID(),
                     rqGRefl.CommittedPrimitiveIndex(),
                     rqGRefl.CommittedTriangleBarycentrics(),
-                    camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 1.0
+                    camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 1.0, false
                 )
                 : evalPhysicalSky(reflDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
             if (u.colorGradeParams.x > 0.0)
@@ -3270,7 +3350,7 @@ void csPrimaryReStirGiVolumetrics(
                 float rFogSpan = max(u.colorGradeParams.x - rFogStart, 1.0);
                 float rTFog = clamp(((hitDist + reflDist) - rFogStart) / rFogSpan, 0.0, 1.0);
                 float rFogAmt = clamp(1.0 - exp(-2.5 * rTFog * (0.45 + 0.55 * rTFog)), 0.0, 0.97);
-                float3 rHoriz = evalPhysicalSky(normalize(float3(reflDir.x, max(0.03, reflDir.y * 0.25 + 0.04), reflDir.z)), toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+                float3 rHoriz = evalFastAnalyticSky(normalize(float3(reflDir.x, max(0.03, reflDir.y * 0.25 + 0.04), reflDir.z)), toSun, sunColor, skyIntensity, weatherMode, weatherInt);
                 float3 rFogCol = (u.fogColorStart.x >= 0.0) ? lerp(u.fogColorStart.xyz, rHoriz, 0.28) : rHoriz;
                 reflRadiance = lerp(reflRadiance, rFogCol, rFogAmt);
             }
@@ -3434,7 +3514,7 @@ void csPrimaryReStirGiVolumetrics(
                     transHitInst,
                     transHitPrim,
                     transHitBary,
-                    camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 0.5
+                    camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 0.5, true
                 )
                 : evalPhysicalSky(exitDirG, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
 
@@ -3469,7 +3549,7 @@ void csPrimaryReStirGiVolumetrics(
                     ? shadeSecondaryHit(
                         exitOrigin + exitDirR * rqR.CommittedRayT(), exitDirR,
                         rqR.CommittedInstanceID(), rqR.CommittedPrimitiveIndex(), rqR.CommittedTriangleBarycentrics(),
-                        camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 0.5
+                        camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 0.5, false
                     )
                     : evalPhysicalSky(exitDirR, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
 
@@ -3502,7 +3582,7 @@ void csPrimaryReStirGiVolumetrics(
                     ? shadeSecondaryHit(
                         exitOrigin + exitDirB * rqB.CommittedRayT(), exitDirB,
                         rqB.CommittedInstanceID(), rqB.CommittedPrimitiveIndex(), rqB.CommittedTriangleBarycentrics(),
-                        camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 0.5
+                        camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 0.5, false
                     )
                     : evalPhysicalSky(exitDirB, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
 
@@ -3924,14 +4004,13 @@ void csPrimaryReStirGiVolumetrics(
                 {
                     float3 skyBounceTint = lerp(
                         float3(0.26, 0.28, 0.33),
-                        evalPhysicalSky(
+                        evalFastAnalyticSky(
                             normalize(float3(giDir.x, max(0.25, abs(giDir.y)), giDir.z)),
                             toSun,
                             sunColor,
                             skyIntensity,
                             weatherMode,
-                            weatherInt,
-                            timeSec
+                            weatherInt
                         ),
                         0.35
                     );
@@ -4085,7 +4164,7 @@ void csPrimaryReStirGiVolumetrics(
                                 {
                                     mirrorAccum += mirrorThroughput * shadeSecondaryOrGlassHit(
                                         nextPos, nextDir, nextInst, nextPrim, nextBary,
-                                        camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 1.0
+                                        camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 1.0, false
                                     );
                                     break;
                                 }
@@ -4096,7 +4175,7 @@ void csPrimaryReStirGiVolumetrics(
                         {
                             reflLi = shadeSecondaryOrGlassHit(
                                 rPos, reflDir, rInst, rPrim, rBary,
-                                camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 1.0
+                                camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 1.0, true
                             );
                         }
                     }
@@ -4251,7 +4330,7 @@ void csPrimaryReStirGiVolumetrics(
         float fogAmount = clamp(1.0 - exp(-2.5 * tFog * (0.45 + 0.55 * tFog)), 0.0, 0.97);
         aerialFogAmount = fogAmount;
         float3 horizonDir = normalize(float3(rayDir.x, max(0.03, rayDir.y * 0.25 + 0.04), rayDir.z));
-        float3 skyHorizon = evalPhysicalSky(horizonDir, toSun, sunSkyColor, skyIntensity, weatherMode, weatherInt, timeSec);
+        float3 skyHorizon = evalFastAnalyticSky(horizonDir, toSun, sunSkyColor, skyIntensity, weatherMode, weatherInt);
         float horizSkyBlend = lerp(0.28, 0.62, max(clamp(u.weatherSkyParams0.z, 0.0, 1.0), clamp(u.emissionParams.y, 0.0, 1.0)));
         float3 baseFogCol = (u.fogColorStart.x >= 0.0)
             ? lerp(u.fogColorStart.xyz, skyHorizon, horizSkyBlend)
@@ -4260,16 +4339,20 @@ void csPrimaryReStirGiVolumetrics(
         finalRadiance = lerp(finalRadiance, baseFogCol + sunColor * sunForward, fogAmount);
     }
 
-    float3 overheadSky = evalPhysicalSky(
-        normalize(float3(rayDir.x * 0.25, 0.68, rayDir.z * 0.25)),
-        toSun, sunSkyColor, skyIntensity, weatherMode, weatherInt, timeSec
-    );
-    float3 weatherLightTint = max(float3(0.38, 0.44, 0.52) * max(skyIntensity * 1.9, 0.32), overheadSky * 0.90)
-        + sunColor * (sunScale * (0.18 + 0.28 * pow(max(0.0, dot(rayDir, toSun)), 4.0)));
-    float3 weatherVfxRgb = evalWeatherParticles(
-        camEye, rayDir, hitDist, fovTan, float(height), timeSec, weatherMode, weatherInt, lightCount, weatherLightTint
-    );
-    finalRadiance += weatherVfxRgb;
+    float3 weatherVfxRgb = float3(0.0, 0.0, 0.0);
+    if ((weatherMode == 3u || weatherMode == 4u || weatherMode == 5u) && weatherInt > 0.01 && hitDist > 0.40)
+    {
+        float3 overheadSky = evalPhysicalSky(
+            normalize(float3(rayDir.x * 0.25, 0.68, rayDir.z * 0.25)),
+            toSun, sunSkyColor, skyIntensity, weatherMode, weatherInt, timeSec
+        );
+        float3 weatherLightTint = max(float3(0.38, 0.44, 0.52) * max(skyIntensity * 1.9, 0.32), overheadSky * 0.90)
+            + sunColor * (sunScale * (0.18 + 0.28 * pow(max(0.0, dot(rayDir, toSun)), 4.0)));
+        weatherVfxRgb = evalWeatherParticles(
+            camEye, rayDir, hitDist, fovTan, float(height), timeSec, weatherMode, weatherInt, lightCount, weatherLightTint
+        );
+        finalRadiance += weatherVfxRgb;
+    }
 
     // Multi-Layer Depth-Sorted Volumetric Particle, Tracer & Soft Decal Ray-Through Pass (`vis_mask = 0x04u`)!
     // Visits overlapping flame tongues, muzzle flashes, sparks, smoke clouds, anomalies, bullet tracers,
@@ -4399,7 +4482,7 @@ void csPrimaryReStirGiVolumetrics(
                             {
                                 float3 pWorld = camEye + rayDir * tCand;
                                 incidentLight = float3(1.0, 1.0, 1.0) * clamp(skyIntensity * 0.85 + sunScale * 0.24, 0.10, 1.35);
-                                uint dLightCap = min(lightCount, 12u);
+                                uint dLightCap = min(lightCount, 4u);
                                 for (uint dli = 0u; dli < dLightCap; ++dli)
                                 {
                                     GpuPunctualLight dlt = gLights[dli];
@@ -4423,7 +4506,7 @@ void csPrimaryReStirGiVolumetrics(
                             }
                             if (pfAmt > 0.001)
                             {
-                                float3 pHoriz = evalPhysicalSky(normalize(float3(rayDir.x, max(0.03, rayDir.y * 0.25 + 0.04), rayDir.z)), toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+                                float3 pHoriz = evalFastAnalyticSky(normalize(float3(rayDir.x, max(0.03, rayDir.y * 0.25 + 0.04), rayDir.z)), toSun, sunColor, skyIntensity, weatherMode, weatherInt);
                                 float3 pFogCol = (u.fogColorStart.x >= 0.0) ? lerp(u.fogColorStart.xyz, pHoriz, 0.28) : pHoriz;
                                 decalLit = lerp(decalLit, pFogCol, pfAmt);
                             }
@@ -4441,7 +4524,7 @@ void csPrimaryReStirGiVolumetrics(
                     {
                         float3 pWorld = camEye + rayDir * tCand;
                         float3 smokeLight = float3(1.0, 1.0, 1.0) * clamp(skyIntensity * 0.85 + sunScale * 0.24, 0.14, 1.25);
-                        uint smokeLightCap = min(lightCount, 12u);
+                        uint smokeLightCap = min(lightCount, 4u);
                         for (uint sli = 0u; sli < smokeLightCap; ++sli)
                         {
                             GpuPunctualLight slt = gLights[sli];
@@ -4457,7 +4540,7 @@ void csPrimaryReStirGiVolumetrics(
                         layerAdd = pTex.xyz * vertCol.xyz * pMat.baseColor.xyz * smokeLight * (a * pScale);
                         if (pfAmt > 0.001)
                         {
-                            float3 pHoriz = evalPhysicalSky(normalize(float3(rayDir.x, max(0.03, rayDir.y * 0.25 + 0.04), rayDir.z)), toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
+                            float3 pHoriz = evalFastAnalyticSky(normalize(float3(rayDir.x, max(0.03, rayDir.y * 0.25 + 0.04), rayDir.z)), toSun, sunColor, skyIntensity, weatherMode, weatherInt);
                             float3 pFogCol = (u.fogColorStart.x >= 0.0) ? lerp(u.fogColorStart.xyz, pHoriz, 0.28) : pHoriz;
                             layerAdd = lerp(layerAdd, pFogCol * a, pfAmt);
                         }

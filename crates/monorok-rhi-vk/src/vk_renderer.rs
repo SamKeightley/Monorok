@@ -85,7 +85,7 @@ const VK_ACCESS_AS_WRITE_BIT_KHR: u32 = 0x0040_0000;
 const VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR: u32 = 0x0200_0000;
 const VK_SUBOPTIMAL_KHR: i32 = 1_000_001_003;
 const FLAG_ATROUS_WAVELET_ACTIVE: u32 = 1 << 31;
-const CLUSTERED_LIGHT_GRID_UINTS: usize = 16 * 9 * 24 * 16;
+const CLUSTERED_LIGHT_GRID_UINTS: usize = 16 * 9 * 24 * 32;
 const CLUSTERED_LIGHT_GRID_BYTES: u64 = (CLUSTERED_LIGHT_GRID_UINTS * 4) as u64;
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -737,9 +737,15 @@ impl std::fmt::Debug for VulkanRenderer {
 }
 
 fn is_caustic_material(m: &GpuMaterial) -> bool {
-    let has_dispersion = (m.tiles[3] >> 24) > 0;
-    (m.base_color[3] < 0.98 && m.rough_uv_cutoff_coat[2] <= 0.0 && has_dispersion)
-        || (m.emissive_metallic[3] > 0.78 && m.rough_uv_cutoff_coat[0] < 0.22)
+    if m.rough_uv_cutoff_coat[2] > 0.0 || m.splat_params[3] > 0.5 {
+        return false;
+    }
+    let spectral_dispersion = f32::from(((m.tiles[3] >> 24) & 0xFF) as u8) / 255.0;
+    let alpha = m.base_color[3];
+    let roughness = m.rough_uv_cutoff_coat[0];
+    let ior = m.coat_rough_sheen_subsurf[3];
+    (alpha < 0.98 && spectral_dispersion > 0.02)
+        || (alpha < 0.85 && roughness < 0.25 && ior > 1.2)
 }
 
 fn sbo_binding(binding: u32) -> VkDescriptorSetLayoutBinding {
@@ -1106,7 +1112,7 @@ impl VulkanRenderer {
             None,
             true,
         )?;
-        let cluster_sentinel_words = vec![16u32; CLUSTERED_LIGHT_GRID_UINTS];
+        let cluster_sentinel_words = vec![32u32; CLUSTERED_LIGHT_GRID_UINTS];
         // SAFETY: `cluster_sentinel_words` is a contiguous `u32` Vec of `CLUSTERED_LIGHT_GRID_BYTES` bytes.
         let cluster_sentinel_bytes = unsafe {
             std::slice::from_raw_parts(
@@ -2452,28 +2458,39 @@ impl VulkanRenderer {
             self.deform_scratch_cap = cap;
         }
 
+        let init_emitters_bytes: u64 = 64 * 1024;
+        let init_action_states_bytes: u64 = 128 * 1024;
+        let init_particles_bytes: u64 = 512 * 1024;
+        let init_players_bytes: u64 = 32 * 1024;
+        let init_items_bytes: u64 = 64 * 1024;
+        let init_pools_bytes: u64 = 16 * 1024;
+        let init_status_bytes: u64 = 16 * 1024;
+        let init_render_data_bytes: u64 = 512 * 1024;
+
         let sbo_rw = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         let (static_buf, static_mem) = guard.create_device_local_buffer(64, sbo_rw, None, true)?;
         let (collision_buf, collision_mem) =
             guard.create_device_local_buffer(64, sbo_rw, None, true)?;
         let (emitters_buf, emitters_mem) =
-            guard.create_device_local_buffer(4_096, sbo_rw, None, true)?;
+            guard.create_device_local_buffer(init_emitters_bytes, sbo_rw, None, true)?;
         let (action_states_buf, action_states_mem) =
-            guard.create_device_local_buffer(4_096, sbo_rw, None, true)?;
+            guard.create_device_local_buffer(init_action_states_bytes, sbo_rw, None, true)?;
         let (particles_buf, particles_mem) =
-            guard.create_device_local_buffer(16_384, sbo_rw, None, true)?;
+            guard.create_device_local_buffer(init_particles_bytes, sbo_rw, None, true)?;
         let (players_buf, players_mem) =
-            guard.create_device_local_buffer(4_096, sbo_rw, None, true)?;
-        let (items_buf, items_mem) = guard.create_device_local_buffer(4_096, sbo_rw, None, true)?;
-        let (pools_buf, pools_mem) = guard.create_device_local_buffer(4_096, sbo_rw, None, true)?;
+            guard.create_device_local_buffer(init_players_bytes, sbo_rw, None, true)?;
+        let (items_buf, items_mem) =
+            guard.create_device_local_buffer(init_items_bytes, sbo_rw, None, true)?;
+        let (pools_buf, pools_mem) =
+            guard.create_device_local_buffer(init_pools_bytes, sbo_rw, None, true)?;
         let (status_buf, status_mem) = guard.create_device_local_buffer(
-            4_096,
+            init_status_bytes,
             sbo_rw | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             None,
             true,
         )?;
         let (render_data_buf, render_data_mem) =
-            guard.create_device_local_buffer(16_384, sbo_rw, None, true)?;
+            guard.create_device_local_buffer(init_render_data_bytes, sbo_rw, None, true)?;
 
         for slot in &mut self.ring_slots {
             if slot.xray_uni_upload.is_none() {
@@ -2552,28 +2569,28 @@ impl VulkanRenderer {
             collision_size: 64,
             emitters_buf,
             emitters_mem,
-            emitters_size: 4_096,
+            emitters_size: init_emitters_bytes,
             action_states_buf,
             action_states_mem,
-            action_states_size: 4_096,
+            action_states_size: init_action_states_bytes,
             particles_buf,
             particles_mem,
-            particles_size: 16_384,
+            particles_size: init_particles_bytes,
             players_buf,
             players_mem,
-            players_size: 4_096,
+            players_size: init_players_bytes,
             items_buf,
             items_mem,
-            items_size: 4_096,
+            items_size: init_items_bytes,
             pools_buf,
             pools_mem,
-            pools_size: 4_096,
+            pools_size: init_pools_bytes,
             status_buf,
             status_mem,
-            status_size: 4_096,
+            status_size: init_status_bytes,
             render_data_buf,
             render_data_mem,
-            render_data_size: 16_384,
+            render_data_size: init_render_data_bytes,
         });
         Ok(())
     }

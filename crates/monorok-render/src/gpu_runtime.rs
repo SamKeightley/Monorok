@@ -2134,12 +2134,19 @@ impl WindowedPersistentGpuCache {
         let slot_vec = &self.mesh_slot_vec;
         let wind_shears = world.custom_column::<monorok_ecs::WindShear>();
         for (cand_idx, &(e, ref r)) in self.cand_renderables_scratch.iter().enumerate() {
-            let in_frustum = self.cull_vis_scratch.get(cand_idx).copied().unwrap_or(true);
+            let mat_idx = r.material_slot.min(max_mat);
+            let is_particle_pool = mats_slice
+                .get(mat_idx as usize)
+                .is_some_and(|mat| mat.particle_blend_mode != 0);
+            // Never CPU frustum-cull GPU-expanded particle pools (`particle_blend_mode != 0`),
+            // whose zero-readback vertices keep a static `(Vec3::ZERO, 0.01)` CPU bounding sphere.
+            let in_frustum =
+                is_particle_pool || self.cull_vis_scratch.get(cand_idx).copied().unwrap_or(true);
             let sph = self.cull_spheres_scratch[cand_idx];
             let (interp_tr, prev_tr) = self.interp_transforms_scratch[cand_idx];
             let cam_dist =
                 (monorok_math::Vec3::new(sph[0], sph[1], sph[2]) - env.camera_eye).length();
-            let keep_rt_shadow = !want_modern && r.cast_shadows && cam_dist <= 130.0 + sph[3];
+            let keep_rt_shadow = !want_modern && r.cast_shadows && cam_dist <= 55.0 + sph[3];
             if !in_frustum && !keep_rt_shadow {
                 culled_cnt += 1;
                 continue;
@@ -2194,7 +2201,6 @@ impl WindowedPersistentGpuCache {
                         .filter(|&s| s != u32::MAX)
                 })
                 .unwrap_or(0);
-            let mat_idx = r.material_slot.min(max_mat);
             let force_opaque = mats_slice
                 .get(mat_idx as usize)
                 .is_none_or(|mat| mat.alpha_cutoff <= 0.0 && mat.particle_blend_mode == 0);
