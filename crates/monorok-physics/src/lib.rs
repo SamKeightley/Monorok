@@ -2395,9 +2395,31 @@ impl PhysicsWorld {
     /// returning `(resolved_pos, maybe_pushed_dynamic_body)` with zero force when separated (`PHY-001`, `PHY-004`).
     pub fn depenetrate_character_capsule(
         &mut self,
+        pos: Vec3,
+        half_height: f32,
+        radius: f32,
+        max_push_impulse: f32,
+        filter: SpatialQueryFilter,
+    ) -> (Vec3, Option<BodyHandle>) {
+        self.depenetrate_character_capsule_with_slope(
+            pos,
+            half_height,
+            radius,
+            0.707_106_77,
+            max_push_impulse,
+            filter,
+        )
+    }
+
+    /// Resolves any residual overlap between a vertical character capsule and nearby solid colliders,
+    /// lifting purely vertically (`+Y`) out of walkable immovable slopes (`floor_n.y >= max_slope_cos`)
+    /// so uneven ground never causes involuntary downhill horizontal sliding (`PHY-001`, `PHY-004`).
+    pub fn depenetrate_character_capsule_with_slope(
+        &mut self,
         mut pos: Vec3,
         half_height: f32,
         radius: f32,
+        max_slope_cos: f32,
         max_push_impulse: f32,
         filter: SpatialQueryFilter,
     ) -> (Vec3, Option<BodyHandle>) {
@@ -2411,6 +2433,7 @@ impl PhysicsWorld {
         self.visit_aabb_intersections(Aabb::from_center_extents(pos, query_ext), filter, |h| {
             candidates.push(h);
         });
+        let slope_cos = max_slope_cos.clamp(0.1, 1.0);
         let mut pushed = None;
         for _iter in 0..3 {
             let mut any_hit = false;
@@ -2441,7 +2464,16 @@ impl PhysicsWorld {
                         || (b.locked_axes.0 & 0b111_111) == 0b111_111
                         || (b.locked_axes.0 & 0b000_111) == 0b000_111;
                     if immovable {
-                        pos -= m.normal * max_p;
+                        // `m.normal` points from `capsule -> surface`, so `-m.normal` is the surface
+                        // outward normal. On walkable floors (`floor_n.y >= slope_cos`), separate
+                        // purely vertically (`dy = max_p / floor_n.y`) so uneven terrain never pushes
+                        // the character sideways/downhill!
+                        let floor_ny = -m.normal.y;
+                        if floor_ny >= slope_cos {
+                            pos.y += max_p / floor_ny;
+                        } else {
+                            pos -= m.normal * max_p;
+                        }
                     } else {
                         // Split separation: push dynamic crate along `+m.normal` (`capsule -> crate`)
                         // and push character back along `-m.normal` so neither ever intersects!
@@ -6154,5 +6186,70 @@ mod tests {
             assert_eq!(t_seq.state_hash, t_p4.state_hash);
         }
         assert!(w_pool4.last_island_count() >= 4);
+    }
+
+    #[test]
+    fn character_standing_on_walkable_trimesh_slope_has_zero_horizontal_drift() {
+        let mut world = PhysicsWorld::new();
+        // 30-degree walkable hillside ramp (`cos(30 deg) = 0.866 > 0.707`).
+        let slope_y = 10.0 * (30.0_f32.to_radians()).tan();
+        let verts = vec![
+            Vec3::new(-10.0, 0.0, -10.0),
+            Vec3::new(10.0, 0.0, -10.0),
+            Vec3::new(10.0, slope_y, 10.0),
+            Vec3::new(-10.0, slope_y, 10.0),
+        ];
+        let tris = [0u32, 2, 1, 0, 3, 2];
+        let shape = world.register_trimesh(verts, &tris);
+        world.add_shaped_body(
+            RigidBodyDesc {
+                position: Vec3::ZERO,
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::new(10.0, slope_y.max(1.0), 10.0),
+                inv_mass: 0.0,
+                restitution: 0.0,
+                friction: 0.8,
+            },
+            shape,
+        );
+        world.rebuild_broadphase();
+
+        let cv = CharacterVirtual {
+            base: CharacterController {
+                radius: 0.35,
+                half_height: 0.55,
+                max_slope_cos: 0.71,
+                step_offset: 0.45,
+                skin_width: 0.02,
+            },
+            stick_to_floor_step_down: 0.40,
+            max_push_force_newtons: 0.0,
+            character_mass_kg: 80.0,
+        };
+        let mut pos = Vec3::new(0.0, slope_y * 0.5 + 1.05, 0.0);
+        let dt = 1.0 / 60.0;
+        let mut grounded = false;
+        for _ in 0..120 {
+            let delta = if grounded {
+                Vec3::ZERO
+            } else {
+                Vec3::new(0.0, -9.8 * dt * dt, 0.0)
+            };
+            let res = cv.extended_update(
+                &mut world,
+                pos,
+                delta,
+                grounded,
+                dt,
+                SpatialQueryFilter::DEFAULT,
+            );
+            pos = res.new_position;
+            grounded = res.grounded;
+        }
+        assert!(grounded, "character should stand grounded on 30-deg slope");
+        assert!(
+            pos.x.abs() < 1e-4 && pos.z.abs() < 1e-4,
+            "character must not slide horizontally on walkable 30-deg slope, pos={pos:?}"
+        );
     }
 }

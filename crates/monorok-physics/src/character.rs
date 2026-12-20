@@ -136,7 +136,9 @@ impl CharacterController {
                             filter,
                         ) {
                             // Only count as a real step-up if the landed surface is HIGHER than our current floor!
-                            let landed_y = over_step.y - down_hit.distance + self.skin_width * 2.0;
+                            let slope_lift = self.skin_width
+                                * (1.0 + 1.0 / down_hit.normal.y.max(self.max_slope_cos));
+                            let landed_y = over_step.y - down_hit.distance + slope_lift;
                             if down_hit.normal.y >= self.max_slope_cos && landed_y > pos.y + 0.02 {
                                 pos = Vec3::new(over_step.x, landed_y, over_step.z);
                                 stepped_up = true;
@@ -210,7 +212,9 @@ impl CharacterController {
                 filter,
             ) {
                 if ground_hit.normal.y >= self.max_slope_cos {
-                    let candidate_y = probe_origin.y - ground_hit.distance + self.skin_width * 2.0;
+                    let slope_lift =
+                        self.skin_width * (1.0 + 1.0 / ground_hit.normal.y.max(self.max_slope_cos));
+                    let candidate_y = probe_origin.y - ground_hit.distance + slope_lift;
                     if pos.y + desired_delta.y <= candidate_y + 0.08 {
                         pos.y = candidate_y;
                         grounded = true;
@@ -375,10 +379,11 @@ impl CharacterVirtual {
         let mv = self
             .base
             .move_and_slide_filtered(world, current_pos, desired_delta, filter);
-        let (mut final_pos, depen_pushed) = world.depenetrate_character_capsule(
+        let (mut final_pos, depen_pushed) = world.depenetrate_character_capsule_with_slope(
             mv.new_position,
             self.base.half_height,
             self.base.radius,
+            self.base.max_slope_cos,
             self.max_push_force_newtons * dt.max(0.0),
             filter,
         );
