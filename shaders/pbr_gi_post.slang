@@ -85,6 +85,12 @@ bool hasGbufferVfx(float packedW)
     return (tag == 1u) || (tag >= 4u);
 }
 
+bool isGbufferDemod(float packedW)
+{
+    uint tag = asuint(packedW) >> 28u;
+    return (tag == 2u) || (tag == 4u);
+}
+
 float3 unpackGbufferDemodFactor(float packedW)
 {
     uint bits = asuint(packedW);
@@ -1943,8 +1949,14 @@ float3 shadeSecondaryHit(
     GpuRtPackedVertex v0 = gVertices[tri.x];
     GpuRtPackedVertex v1 = gVertices[tri.y];
     GpuRtPackedVertex v2 = gVertices[tri.z];
+    bool secIsFoliage = isFoliageMaterial(mat);
     float2 uv = (float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * bary.x + float2(v2.u, v2.v) * bary.y) * max(0.05, mat.roughUvCutoffCoat.y);
-    float3 albedo = mat.baseColor.xyz * sampleMaterialTex(mat.tiles.x, uv, texW, tilePx, mipLod).xyz;
+    if (secIsFoliage)
+    {
+        uv += evalFoliageWindUvOffset(mat, hitPos, uv, gUniforms[0].cameraUpTime.w);
+    }
+    float secAlbedoLod = secIsFoliage ? 0.0 : mipLod;
+    float3 albedo = mat.baseColor.xyz * sampleMaterialTex(mat.tiles.x, uv, texW, tilePx, secAlbedoLod).xyz;
 
     float3 secObjN = cross(v1.position - v0.position, v2.position - v0.position);
     float3 secFaceN = float3(
@@ -1952,7 +1964,6 @@ float3 shadeSecondaryHit(
         dot(meta.normalRow1.xyz, secObjN),
         dot(meta.normalRow2.xyz, secObjN)
     );
-    bool secIsFoliage = isFoliageMaterial(mat);
     float3 nWorld = interpolateWorldNormal(instIdx, primIdx, bary);
     secFaceN = (dot(secFaceN, secFaceN) > 1e-12) ? normalize(secFaceN) : nWorld;
     if (dot(secFaceN, -inRayDir) < 0.0)
@@ -1989,6 +2000,69 @@ float3 shadeSecondaryHit(
     unpackMaterialOptics(mat, irid, filmNm, disp);
     float3 biasPos = hitPos + normalize(secFaceN * 0.78 + nWorld * 0.22) * 0.028;
 
+    GpuFrameUniforms secU = gUniforms[0];
+    uint secFlags = secU.countsAndFlags.w & 0xFFFFu;
+    uint secWeatherMode = (secFlags >> 6u) & 7u;
+    float secWeatherInt = float((secFlags >> 9u) & 0x7Fu) / 127.0;
+    float secTimeSec = secU.cameraUpTime.w;
+    float secSkyInt = max(0.05, secU.fogParams.w);
+
+    // Single sky/roof/canopy visibility probe (respecting alpha-cutout reeds & foliage!)
+    // so submerged shallow mud beneath reeds matches Branch B's sky occlusion seamlessly.
+    float3 secSkyDir = normalize(float3(nWorld.x * 0.35, max(0.55, nWorld.y * 0.75 + 0.45), nWorld.z * 0.35));
+    if (dot(secSkyDir, toSun) > 0.94)
+    {
+        secSkyDir = normalize(float3(secSkyDir.x - toSun.x * 0.35, max(0.35, secSkyDir.y), secSkyDir.z - toSun.z * 0.35));
+    }
+    RayDesc secSkyRay;
+    secSkyRay.Origin = hitPos + secFaceN * 0.05;
+    secSkyRay.Direction = secSkyDir;
+    secSkyRay.TMin = 0.06;
+    secSkyRay.TMax = 28.0;
+    RayQuery<RAY_FLAG_NONE> rqSecSky;
+    rqSecSky.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x02u, secSkyRay);
+    uint candChecksSecSky = 0u;
+    while (rqSecSky.Proceed())
+    {
+        if (rqSecSky.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecksSecSky < 8u)
+        {
+            candChecksSecSky += 1u;
+            if (evalAlphaCutoutPasses(
+                    rqSecSky.CandidateInstanceID(),
+                    rqSecSky.CandidatePrimitiveIndex(),
+                    rqSecSky.CandidateTriangleBarycentrics(),
+                    texW,
+                    tilePx
+                ))
+            {
+                rqSecSky.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+    bool secOpenSky = (rqSecSky.CommittedStatus() == COMMITTED_NOTHING);
+
+    if ((secWeatherMode == 3u || secWeatherMode == 4u) && secWeatherInt > 0.01 && !isDielectricGlass(mat) && secOpenSky)
+    {
+        float secWetness = secWeatherInt * clamp(nWorld.y * 0.8 + 0.35, 0.0, 1.0);
+        if (secIsFoliage)
+        {
+            albedo *= lerp(1.0, 0.56, secWetness * (1.0 - metal));
+            rough = lerp(rough, 0.44, secWetness * 0.55);
+        }
+        else
+        {
+            albedo *= lerp(1.0, 0.52, secWetness * (1.0 - metal));
+            rough = lerp(rough, 0.34, secWetness * 0.72);
+        }
+    }
+    else if (secWeatherMode == 5u && secWeatherInt > 0.01 && !isDielectricGlass(mat))
+    {
+        float secSnow = smoothstep(0.38, 0.82, nWorld.y) * secWeatherInt;
+        albedo = lerp(albedo, float3(0.93, 0.96, 1.0), secSnow);
+        metal = lerp(metal, 0.0, secSnow);
+        rough = lerp(rough, 0.58, secSnow);
+    }
+
     float3 hdr = mat.emissiveMetallic.xyz;
     if (sunScale > 0.001)
     {
@@ -1996,22 +2070,8 @@ float3 shadeSecondaryHit(
         float secTermFade = (secIsFoliage || secSubsurf > 0.05) ? 1.0 : smoothstep(-0.02, 0.06, secFaceSun);
         if (secTermFade > 0.001)
         {
-            RayDesc secSunRay;
-            secSunRay.Origin = secIsFoliage ? (hitPos + toSun * 0.14) : biasPos;
-            secSunRay.Direction = toSun;
-            secSunRay.TMin = 0.02;
-            secSunRay.TMax = 120.0;
-            RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rqSecSun;
-            rqSecSun.TraceRayInline(
-                gSceneTlas,
-                RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
-                0x02u,
-                secSunRay
-            );
-            while (rqSecSun.Proceed()) {}
-            float3 sunTr = (rqSecSun.CommittedStatus() == COMMITTED_NOTHING)
-                ? float3(1.0, 1.0, 1.0)
-                : float3(0.0, 0.0, 0.0);
+            float3 secSunOrigin = secIsFoliage ? (hitPos + toSun * 0.14) : biasPos;
+            float3 sunTr = traceShadowTransmittanceEx(secSunOrigin, toSun, 120.0, texW, tilePx, secIsFoliage);
             float3 bsdf = evalDisneyMultiLobeBsdf(nWorld, -inRayDir, toSun, albedo, metal, rough, 0.0, 0.2, 0.0, 0.5, secSubsurf, irid, filmNm);
             hdr += bsdf * sunColor * sunScale * sunTr * secTermFade;
         }
@@ -2034,27 +2094,87 @@ float3 shadeSecondaryHit(
         }
     }
 
-    // Smooth analytical sky/ground hemisphere bounce + bilinear photon caustics (zero extra texture fetches in secondary hits!).
-    float secSkyInt = clamp(gUniforms[0].fogParams.w, 0.02, 1.35);
-    float secHemiBoost = gUniforms[0].colorGradeParams.w;
-    float hemiUp = clamp(nWorld.y * 0.5 + 0.5, 0.0, 1.0);
-    float3 skyHemi = lerp(float3(0.024, 0.022, 0.020), float3(0.068, 0.085, 0.120), hemiUp) * secSkyInt;
-    if (secHemiBoost > 0.001)
+    // Lightweight Branch-B-matched hemisphere sky ambient (zero 400-line cloud/star/lightning inlining!)
+    // so shallow water shorelines (`shoreFade -> 0`) blend seamlessly into dry terrain!
+    float secHemiBoost = secU.colorGradeParams.w;
+    float secHemiUp = 0.42 + 0.58 * clamp(nWorld.y * 0.5 + 0.5, 0.0, 1.0);
+    bool secHasSkyCube = (uint(round(max(0.0, secU.skyParams0.w))) & 1u) != 0u;
+    float secProcBlend = clamp(secU.weatherSkyParams0.z, 0.0, 1.0);
+    float secCubeWeight = secHasSkyCube ? (1.0 - smoothstep(0.35, 0.65, secProcBlend)) : 0.0;
+    float secBaseGiScale = lerp(0.88, clamp(secSkyInt * 0.52, 0.20, 0.52), secCubeWeight);
+    float secBoostGiScale = lerp(0.55, 0.28, secCubeWeight);
+    float secOpenSkyScale = secBaseGiScale + max(0.0, secHemiBoost) * secBoostGiScale * secHemiUp;
+
+    float3 skyHemi;
+    float3 sunBounce = float3(0.0, 0.0, 0.0);
+    if (secOpenSky)
     {
-        float3 weatherSky = max(gUniforms[0].skyTintCloudsRot.xyz * (secSkyInt * 0.22), float3(0.04, 0.045, 0.055));
-        skyHemi = weatherSky * (0.45 + 0.55 * hemiUp) * (1.0 + min(secHemiBoost, 1.0) * 0.65);
+        // Fast analytical Rayleigh/overcast zenith + optional cubemap top-face hemisphere tint (matches Branch B `giSampleIrr`!).
+        float sunY = toSun.y;
+        float dayFac = smoothstep(-0.08, 0.28, sunY);
+        float nightFac = smoothstep(0.04, -0.14, sunY);
+        float sunsetBell = exp(-pow((sunY - 0.05) / 0.14, 2.0));
+        float3 zenDay = float3(0.11, 0.28, 0.68);
+        float3 zenDusk = float3(0.06, 0.09, 0.22);
+        float3 zenNight = float3(0.008, 0.014, 0.032);
+        float3 zenCol = lerp(lerp(zenNight, zenDusk, smoothstep(-0.14, 0.04, sunY)), zenDay, dayFac);
+        float3 horDay = float3(0.52, 0.68, 0.88);
+        float3 horDusk = float3(1.10, 0.42, 0.16);
+        float3 horNight = float3(0.018, 0.028, 0.052);
+        float3 horCol = lerp(lerp(horNight, horDusk, sunsetBell), horDay, dayFac * (1.0 - 0.45 * sunsetBell));
+        float3 procSky = lerp(horCol, zenCol, 0.52);
+        float skyOvercast = (secWeatherMode >= 2u) ? clamp(secWeatherInt * 0.85, 0.0, 0.92) : 0.0;
+        float3 overcastCol = (secWeatherMode == 5u)
+            ? lerp(float3(0.04, 0.05, 0.07), float3(0.46, 0.52, 0.60), dayFac)
+            : lerp(float3(0.014, 0.018, 0.028), float3(0.18, 0.22, 0.28), dayFac);
+        procSky = lerp(procSky, overcastCol * 0.84, skyOvercast * 0.65) * secSkyInt;
+        if (secHasSkyCube && secProcBlend < 0.999)
+        {
+            float3 boxDir = normalize(float3(secSkyDir.x, max(secSkyDir.y, 0.25) * 1.45, secSkyDir.z));
+            float3 colA = sampleCubemapStrip(gSkyCubemapStripA, rotateAroundY(boxDir, secU.skyParams0.y));
+            float3 colB = sampleCubemapStrip(gSkyCubemapStripB, rotateAroundY(boxDir, secU.skyParams0.z));
+            float3 cubeSky = max(lerp(colA, colB, clamp(secU.skyParams0.x, 0.0, 1.0)) * secU.skyTintCloudsRot.xyz * secSkyInt, float3(0.0, 0.0, 0.0));
+            procSky = lerp(cubeSky, procSky, secProcBlend);
+        }
+        uint secEmMode = uint(round(max(0.0, secU.emissionParams.x)));
+        float secEmInt = clamp(secU.emissionParams.y, 0.0, 1.0);
+        if (secEmMode > 0u && secEmInt > 0.002)
+        {
+            float3 emHemi = (secEmMode == 1u)
+                ? float3(0.42, 0.045, 0.020)
+                : ((secEmMode == 2u) ? float3(0.06, 0.22, 0.34) : float3(0.32, 0.11, 0.022));
+            procSky = lerp(procSky, emHemi * max(secSkyInt, 0.45), secEmInt * 0.72);
+        }
+        skyHemi = procSky * (secOpenSkyScale * 0.56);
+        float shLuma = dot(skyHemi, float3(0.2126, 0.7152, 0.0722));
+        if (shLuma > 0.85)
+        {
+            float compLuma = 0.85 + (shLuma - 0.85) / (1.0 + (shLuma - 0.85) * 0.95);
+            skyHemi *= compLuma / shLuma;
+        }
+        skyHemi = min(skyHemi, float3(2.4, 2.4, 2.4));
     }
-    uint secEmMode = uint(round(max(0.0, gUniforms[0].emissionParams.x)));
-    float secEmInt = clamp(gUniforms[0].emissionParams.y, 0.0, 1.0);
-    if (secEmMode > 0u && secEmInt > 0.002)
+    else
     {
-        float3 emHemi = (secEmMode == 1u)
-            ? float3(0.42, 0.045, 0.020)
-            : ((secEmMode == 2u) ? float3(0.06, 0.22, 0.34) : float3(0.32, 0.11, 0.022));
-        skyHemi = lerp(skyHemi, emHemi * (0.55 + 0.45 * hemiUp) * max(secSkyInt, 0.45), secEmInt * 0.72);
+        float hemiUp01 = clamp(nWorld.y * 0.5 + 0.5, 0.0, 1.0);
+        skyHemi = lerp(float3(0.024, 0.022, 0.020), float3(0.068, 0.085, 0.120), hemiUp01) * clamp(secSkyInt, 0.02, 1.35);
+        if (secHemiBoost > 0.001)
+        {
+            float3 weatherSky = max(secU.skyTintCloudsRot.xyz * (clamp(secSkyInt, 0.02, 1.35) * 0.22), float3(0.04, 0.045, 0.055));
+            skyHemi = weatherSky * (0.45 + 0.55 * hemiUp01) * (1.0 + min(secHemiBoost, 1.0) * 0.65);
+        }
+        uint secEmMode = uint(round(max(0.0, secU.emissionParams.x)));
+        float secEmInt = clamp(secU.emissionParams.y, 0.0, 1.0);
+        if (secEmMode > 0u && secEmInt > 0.002)
+        {
+            float3 emHemi = (secEmMode == 1u)
+                ? float3(0.42, 0.045, 0.020)
+                : ((secEmMode == 2u) ? float3(0.06, 0.22, 0.34) : float3(0.32, 0.11, 0.022));
+            skyHemi = lerp(skyHemi, emHemi * (0.55 + 0.45 * hemiUp01) * max(secSkyInt, 0.45), secEmInt * 0.72);
+        }
+        sunBounce = sunColor * (sunScale * 0.06) * max(0.0, dot(nWorld, float3(-toSun.x, abs(toSun.y) * 0.35, -toSun.z)));
     }
-    float3 sunBounce = sunColor * (sunScale * 0.06) * max(0.0, dot(nWorld, float3(-toSun.x, abs(toSun.y) * 0.35, -toSun.z)));
-    bool secHasCaustics = (uint(round(max(0.0, gUniforms[0].skyParams0.w))) & 4u) != 0u;
+    bool secHasCaustics = (uint(round(max(0.0, secU.skyParams0.w))) & 4u) != 0u;
     float3 secCaustics = secHasCaustics ? queryCausticPhotonGrid(hitPos) : float3(0.0, 0.0, 0.0);
     hdr += albedo * (1.0 - metal) * (skyHemi + sunBounce + secCaustics / PI);
     hdr += evalAcousticWavefrontGlow(hitPos);
@@ -2108,14 +2228,35 @@ float3 shadeSecondaryOrGlassHit(
     float fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - cosI, 5.0), 0.02, 1.0);
 
     float3 rDir = reflect(inRayDir, nEntry);
+    if (ior < 1.38 && nEntry.y > 0.65 && rDir.y < 0.01)
+    {
+        rDir = normalize(float3(rDir.x, 0.01, rDir.z));
+    }
     RayDesc rRay;
     rRay.Origin = hitPos + nEntry * 0.025;
     rRay.Direction = rDir;
     rRay.TMin = 0.02;
     rRay.TMax = 100.0;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> rqR;
-    rqR.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, rRay);
-    while (rqR.Proceed()) {}
+    RayQuery<RAY_FLAG_NONE> rqR;
+    rqR.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x03u, rRay);
+    uint candChecksR = 0u;
+    while (rqR.Proceed())
+    {
+        if (rqR.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecksR < 16u)
+        {
+            candChecksR += 1u;
+            if (evalAlphaCutoutPasses(
+                    rqR.CandidateInstanceID(),
+                    rqR.CandidatePrimitiveIndex(),
+                    rqR.CandidateTriangleBarycentrics(),
+                    texW,
+                    tilePx
+                ))
+            {
+                rqR.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
     float3 reflCol = (rqR.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         ? shadeSecondaryHit(
             rRay.Origin + rDir * rqR.CommittedRayT(), rDir,
@@ -2132,9 +2273,26 @@ float3 shadeSecondaryOrGlassHit(
     inRay.Direction = refrIn;
     inRay.TMin = 0.015;
     inRay.TMax = 24.0;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> rqIn;
-    rqIn.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, inRay);
-    while (rqIn.Proceed()) {}
+    RayQuery<RAY_FLAG_NONE> rqIn;
+    rqIn.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x03u, inRay);
+    uint candChecksIn = 0u;
+    while (rqIn.Proceed())
+    {
+        if (rqIn.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecksIn < 16u)
+        {
+            candChecksIn += 1u;
+            if (evalAlphaCutoutPasses(
+                    rqIn.CandidateInstanceID(),
+                    rqIn.CandidatePrimitiveIndex(),
+                    rqIn.CandidateTriangleBarycentrics(),
+                    texW,
+                    tilePx
+                ))
+            {
+                rqIn.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
 
     float3 outOrig = inRay.Origin;
     float3 outDir = refrIn;
@@ -2168,10 +2326,14 @@ float3 shadeSecondaryOrGlassHit(
     }
 
     // Trace transmitted ray (and pass cleanly through a 2nd glass wall if e.g. candle inside hollow glass box!)
-    float3 transCol = evalPhysicalSky(outDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
     float3 curOrig = outOrig;
     float3 curDir = outDir;
-    [unroll]
+    bool tHit = false;
+    float3 tHitPos = curOrig;
+    uint tHitInst = 0u;
+    uint tHitPrim = 0u;
+    float2 tHitBary = float2(0.0, 0.0);
+    [loop]
     for (int gp = 0; gp < 2; ++gp)
     {
         RayDesc tRay;
@@ -2179,12 +2341,28 @@ float3 shadeSecondaryOrGlassHit(
         tRay.Direction = curDir;
         tRay.TMin = 0.015;
         tRay.TMax = 140.0;
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> rqT;
-        rqT.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, tRay);
-        while (rqT.Proceed()) {}
+        RayQuery<RAY_FLAG_NONE> rqT;
+        rqT.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x03u, tRay);
+        uint candChecksT = 0u;
+        while (rqT.Proceed())
+        {
+            if (rqT.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecksT < 16u)
+            {
+                candChecksT += 1u;
+                if (evalAlphaCutoutPasses(
+                        rqT.CandidateInstanceID(),
+                        rqT.CandidatePrimitiveIndex(),
+                        rqT.CandidateTriangleBarycentrics(),
+                        texW,
+                        tilePx
+                    ))
+                {
+                    rqT.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
         if (rqT.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         {
-            transCol = evalPhysicalSky(curDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
             break;
         }
         uint tInst = rqT.CommittedInstanceID();
@@ -2197,13 +2375,20 @@ float3 shadeSecondaryOrGlassHit(
         }
         else
         {
-            transCol = shadeSecondaryHit(
-                tPos, curDir, tInst, rqT.CommittedPrimitiveIndex(), rqT.CommittedTriangleBarycentrics(),
-                camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, mipLod + 0.5
-            );
+            tHit = true;
+            tHitPos = tPos;
+            tHitInst = tInst;
+            tHitPrim = rqT.CommittedPrimitiveIndex();
+            tHitBary = rqT.CommittedTriangleBarycentrics();
             break;
         }
     }
+    float3 transCol = tHit
+        ? shadeSecondaryHit(
+            tHitPos, curDir, tHitInst, tHitPrim, tHitBary,
+            camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, mipLod + 0.5
+        )
+        : evalPhysicalSky(curDir, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
 
     float irid;
     float filmNm;
@@ -2972,25 +3157,105 @@ void csPrimaryReStirGiVolumetrics(
         if ((tileBranchFlags & 2u) != 0u && isGlassOrWater)
         {
             float ior = resolveMaterialIor(mat);
+            uint transMask = isWaterSurface ? 0x02u : 0x03u;
+            float backOff = max(0.015, hitDist * 0.0015);
+            float shoreFade = 1.0;
+            float3 beerAbsorption = float3(1.0, 1.0, 1.0);
+            bool waterProbeHit = false;
+            float3 waterProbePos = hitPos;
+            uint waterProbeInst = 0u;
+            uint waterProbePrim = 0u;
+            float2 waterProbeBary = float2(0.0, 0.0);
+
             if (isWaterSurface)
             {
-                float2 wSlope = evalWaterWaveSlope(hitPos.xz, timeSec, hitDist, u.cloudsOffsetPad.zw);
-                nWorld = normalize(float3(nWorld.x - wSlope.x, nWorld.y, nWorld.z - wSlope.y));
+                // Wave-free depth probe stepped backward along `-rayDir` (`transMask = 0x02u` excludes water)
+                // so FP32 rounding never starts underneath shallow shoreline terrain!
+                RayDesc waterDepthRay;
+                waterDepthRay.Origin = hitPos - rayDir * backOff;
+                waterDepthRay.Direction = rayDir;
+                waterDepthRay.TMin = 0.0;
+                waterDepthRay.TMax = 30.0 + backOff;
+                RayQuery<RAY_FLAG_NONE> rqWaterDepth;
+                rqWaterDepth.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, transMask, waterDepthRay);
+                uint candChecksDepth = 0u;
+                while (rqWaterDepth.Proceed())
+                {
+                    if (rqWaterDepth.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecksDepth < 16u)
+                    {
+                        candChecksDepth += 1u;
+                        if (evalAlphaCutoutPasses(
+                                rqWaterDepth.CandidateInstanceID(),
+                                rqWaterDepth.CandidatePrimitiveIndex(),
+                                rqWaterDepth.CandidateTriangleBarycentrics(),
+                                texW,
+                                tilePx
+                            ))
+                        {
+                            rqWaterDepth.CommitNonOpaqueTriangleHit();
+                        }
+                    }
+                }
+                if (rqWaterDepth.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                {
+                    waterProbeHit = true;
+                    float tBed = max(0.0, rqWaterDepth.CommittedRayT() - backOff);
+                    waterProbePos = hitPos + rayDir * tBed;
+                    waterProbeInst = rqWaterDepth.CommittedInstanceID();
+                    waterProbePrim = rqWaterDepth.CommittedPrimitiveIndex();
+                    waterProbeBary = rqWaterDepth.CommittedTriangleBarycentrics();
+                    float waterDepth = max(0.0, hitPos.y - waterProbePos.y);
+                    shoreFade = smoothstep(0.0, 0.38, waterDepth);
+                    float3 sigmaWater = (float3(1.0, 1.0, 1.0) - clamp(albedo, float3(0.01, 0.01, 0.01), float3(1.0, 1.0, 1.0))) * 0.65;
+                    beerAbsorption = lerp(float3(1.0, 1.0, 1.0), exp(-sigmaWater * min(tBed, 8.0)), shoreFade);
+                }
+
+                // Damp static normal map & animated wave slope smoothly to flat right at the shoreline.
+                float3 nWater = normalize(lerp(nGeom, nWorld, shoreFade));
+                float2 wSlope = evalWaterWaveSlope(hitPos.xz, timeSec, hitDist, u.cloudsOffsetPad.zw) * shoreFade;
+                nWorld = normalize(float3(nWater.x - wSlope.x, nWater.y, nWater.z - wSlope.y));
+                float waterViewDot = dot(nWorld, -rayDir);
+                if (waterViewDot < 0.04)
+                {
+                    nWorld = normalize(nWorld + (-rayDir) * (0.04 - waterViewDot));
+                }
             }
+
             float f0Scalar = pow((ior - 1.0) / (ior + 1.0), 2.0);
             float cosI = max(0.0, dot(nWorld, -rayDir));
             float fresnel = clamp(f0Scalar + (1.0 - f0Scalar) * pow(1.0 - cosI, 5.0), 0.02, 1.0);
             float3 thinFilmTint = evalThinFilmIridescence(cosI, iridescenceInt, filmThickNm);
 
             float3 reflDir = reflect(rayDir, nWorld);
+            if (isWaterSurface && reflDir.y < 0.01)
+            {
+                reflDir = normalize(float3(reflDir.x, 0.01, reflDir.z));
+            }
             RayDesc gReflRay;
             gReflRay.Origin = rayOriginBias;
             gReflRay.Direction = reflDir;
             gReflRay.TMin = 0.02;
             gReflRay.TMax = 450.0;
-            RayQuery<RAY_FLAG_FORCE_OPAQUE> rqGRefl;
-            rqGRefl.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, gReflRay);
-            while (rqGRefl.Proceed()) {}
+            RayQuery<RAY_FLAG_NONE> rqGRefl;
+            rqGRefl.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x03u, gReflRay);
+            uint candChecksRefl = 0u;
+            while (rqGRefl.Proceed())
+            {
+                if (rqGRefl.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecksRefl < 16u)
+                {
+                    candChecksRefl += 1u;
+                    if (evalAlphaCutoutPasses(
+                            rqGRefl.CandidateInstanceID(),
+                            rqGRefl.CandidatePrimitiveIndex(),
+                            rqGRefl.CandidateTriangleBarycentrics(),
+                            texW,
+                            tilePx
+                        ))
+                    {
+                        rqGRefl.CommitNonOpaqueTriangleHit();
+                    }
+                }
+            }
             float reflDist = (rqGRefl.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? rqGRefl.CommittedRayT() : 450.0;
             float3 reflRadiance = (rqGRefl.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                 ? shadeSecondaryOrGlassHit(
@@ -3020,92 +3285,158 @@ void csPrimaryReStirGiVolumetrics(
             float3 refrDir1 = refract(rayDir, nMicro, 1.0 / ior);
             refrDir1 = (dot(refrDir1, refrDir1) < 1e-4) ? reflDir : normalize(refrDir1);
 
-            uint transMask = isWaterSurface ? 0x02u : 0x03u;
-            RayDesc insideRay;
-            insideRay.Origin = isWaterSurface ? (hitPos + nGeom * 0.004) : (hitPos - nGeom * 0.018);
-            insideRay.Direction = refrDir1;
-            insideRay.TMin = isWaterSurface ? 0.0005 : 0.015;
-            insideRay.TMax = 30.0;
-            RayQuery<RAY_FLAG_FORCE_OPAQUE> rqInside;
-            rqInside.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, transMask, insideRay);
-            while (rqInside.Proceed()) {}
-
-            float3 exitOrigin = insideRay.Origin;
+            float3 exitOrigin = hitPos - nGeom * 0.018;
             float3 exitDirG = refrDir1;
             float3 exitDirR = refrDir1;
             float3 exitDirB = refrDir1;
-            float3 beerAbsorption = float3(1.0, 1.0, 1.0);
             bool hitClosedGlassExit = false;
-            float shoreFade = 1.0;
 
-            if (rqInside.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            if (isWaterSurface)
             {
-                float tInside = rqInside.CommittedRayT();
-                float3 exitPos = insideRay.Origin + refrDir1 * tInside;
-                uint exitInst = rqInside.CommittedInstanceID();
-                GpuMaterial exitMat = gMaterials[gInstances[exitInst].materialIndex];
-                if (isDielectricGlass(exitMat))
-                {
-                    hitClosedGlassExit = true;
-                    float3 sigmaA = (float3(1.0, 1.0, 1.0) - clamp(albedo, float3(0.02, 0.02, 0.02), float3(1.0, 1.0, 1.0))) * 1.65;
-                    beerAbsorption = exp(-sigmaA * min(tInside, 6.0));
-                    float3 nExit = interpolateWorldNormal(exitInst, rqInside.CommittedPrimitiveIndex(), rqInside.CommittedTriangleBarycentrics());
-                    if (dot(nExit, refrDir1) < 0.0)
-                    {
-                        nExit = -nExit;
-                    }
-                    float3 candG = refract(refrDir1, -nExit, ior);
-                    exitDirG = (dot(candG, candG) < 1e-4) ? reflect(refrDir1, -nExit) : normalize(candG);
-                    float dShift = dispersionStr * 0.065;
-                    float3 candR = refract(refrDir1, -nExit, max(1.01, ior - dShift));
-                    float3 candB = refract(refrDir1, -nExit, min(2.75, ior + dShift));
-                    exitDirR = (dot(candR, candR) < 1e-4) ? exitDirG : normalize(candR);
-                    exitDirB = (dot(candB, candB) < 1e-4) ? exitDirG : normalize(candB);
-                    exitOrigin = exitPos + exitDirG * 0.025;
-                }
-                else if (isWaterSurface)
-                {
-                    // Single-surface water plane (`IOR ~ 1.33`): Beer-Lambert underwater murk + smooth shoreline fade!
-                    float waterDepth = max(0.0, hitPos.y - exitPos.y);
-                    shoreFade = smoothstep(0.0, 0.38, waterDepth);
-                    float waterTravel = max(0.0, tInside - 0.004 / max(0.25, -refrDir1.y));
-                    float3 sigmaWater = (float3(1.0, 1.0, 1.0) - clamp(albedo, float3(0.01, 0.01, 0.01), float3(1.0, 1.0, 1.0))) * 0.65;
-                    beerAbsorption = lerp(float3(1.0, 1.0, 1.0), exp(-sigmaWater * min(waterTravel, 8.0)), shoreFade);
-                    exitDirG = normalize(lerp(rayDir, refrDir1, shoreFade));
-                    exitDirR = exitDirG;
-                    exitDirB = exitDirG;
-                }
-            }
-
-            if (!hitClosedGlassExit && ior >= 1.38)
-            {
-                // Thin single-sheet architectural window pane: parallel front/back Snell faces cancel
-                // angular ray bending (`exitDir == rayDir`), preventing prism distortion through windows!
-                float3 panePerturb = (nMicro - nGeom) * 0.05;
-                exitOrigin = hitPos + rayDir * 0.025;
-                exitDirG = normalize(rayDir + panePerturb);
+                exitOrigin = (shoreFade < 0.25)
+                    ? (hitPos - rayDir * backOff)
+                    : lerp(hitPos - rayDir * backOff, hitPos + nGeom * 0.002, shoreFade);
+                exitDirG = normalize(lerp(rayDir, refrDir1, shoreFade));
                 exitDirR = exitDirG;
                 exitDirB = exitDirG;
-                beerAbsorption = lerp(float3(1.0, 1.0, 1.0), clamp(albedo, float3(0.05, 0.05, 0.05), float3(1.0, 1.0, 1.0)), 0.35);
+            }
+            else
+            {
+                RayDesc insideRay;
+                insideRay.Origin = hitPos - nGeom * 0.018;
+                insideRay.Direction = refrDir1;
+                insideRay.TMin = 0.015;
+                insideRay.TMax = 30.0;
+                RayQuery<RAY_FLAG_NONE> rqInside;
+                rqInside.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, transMask, insideRay);
+                uint candChecksInside = 0u;
+                while (rqInside.Proceed())
+                {
+                    if (rqInside.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecksInside < 16u)
+                    {
+                        candChecksInside += 1u;
+                        if (evalAlphaCutoutPasses(
+                                rqInside.CandidateInstanceID(),
+                                rqInside.CandidatePrimitiveIndex(),
+                                rqInside.CandidateTriangleBarycentrics(),
+                                texW,
+                                tilePx
+                            ))
+                        {
+                            rqInside.CommitNonOpaqueTriangleHit();
+                        }
+                    }
+                }
+
+                if (rqInside.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                {
+                    float tInside = rqInside.CommittedRayT();
+                    float3 exitPos = insideRay.Origin + refrDir1 * tInside;
+                    uint exitInst = rqInside.CommittedInstanceID();
+                    GpuMaterial exitMat = gMaterials[gInstances[exitInst].materialIndex];
+                    if (isDielectricGlass(exitMat))
+                    {
+                        hitClosedGlassExit = true;
+                        float3 sigmaA = (float3(1.0, 1.0, 1.0) - clamp(albedo, float3(0.02, 0.02, 0.02), float3(1.0, 1.0, 1.0))) * 1.65;
+                        beerAbsorption = exp(-sigmaA * min(tInside, 6.0));
+                        float3 nExit = interpolateWorldNormal(exitInst, rqInside.CommittedPrimitiveIndex(), rqInside.CommittedTriangleBarycentrics());
+                        if (dot(nExit, refrDir1) < 0.0)
+                        {
+                            nExit = -nExit;
+                        }
+                        float3 candG = refract(refrDir1, -nExit, ior);
+                        exitDirG = (dot(candG, candG) < 1e-4) ? reflect(refrDir1, -nExit) : normalize(candG);
+                        float dShift = dispersionStr * 0.065;
+                        float3 candR = refract(refrDir1, -nExit, max(1.01, ior - dShift));
+                        float3 candB = refract(refrDir1, -nExit, min(2.75, ior + dShift));
+                        exitDirR = (dot(candR, candR) < 1e-4) ? exitDirG : normalize(candR);
+                        exitDirB = (dot(candB, candB) < 1e-4) ? exitDirG : normalize(candB);
+                        exitOrigin = exitPos + exitDirG * 0.025;
+                    }
+                }
+
+                if (!hitClosedGlassExit && ior >= 1.38)
+                {
+                    // Thin single-sheet architectural window pane: parallel front/back Snell faces cancel
+                    // angular ray bending (`exitDir == rayDir`), preventing prism distortion through windows!
+                    float3 panePerturb = (nMicro - nGeom) * 0.05;
+                    exitOrigin = hitPos + rayDir * 0.025;
+                    exitDirG = normalize(rayDir + panePerturb);
+                    exitDirR = exitDirG;
+                    exitDirB = exitDirG;
+                    beerAbsorption = lerp(float3(1.0, 1.0, 1.0), clamp(albedo, float3(0.05, 0.05, 0.05), float3(1.0, 1.0, 1.0)), 0.35);
+                }
             }
 
             // Trace central Green channel (with nested 2nd-glass support) + simultaneous Red/Blue Cauchy channels (zero temporal flicker!)
-            float3 transRadiance = float3(0.0, 0.0, 0.0);
-            RayDesc transRay;
-            transRay.Origin = exitOrigin;
-            transRay.Direction = exitDirG;
-            transRay.TMin = isWaterSurface ? 0.0005 : 0.015;
-            transRay.TMax = 450.0;
-            RayQuery<RAY_FLAG_FORCE_OPAQUE> rqTrans;
-            rqTrans.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, transMask, transRay);
-            while (rqTrans.Proceed()) {}
-            transRadiance = (rqTrans.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            bool transHit = false;
+            float3 transHitPos = hitPos;
+            float3 transHitDir = exitDirG;
+            uint transHitInst = 0u;
+            uint transHitPrim = 0u;
+            float2 transHitBary = float2(0.0, 0.0);
+            if (isWaterSurface && shoreFade < 0.01 && waterProbeHit)
+            {
+                transHit = true;
+                transHitPos = waterProbePos;
+                transHitDir = rayDir;
+                transHitInst = waterProbeInst;
+                transHitPrim = waterProbePrim;
+                transHitBary = waterProbeBary;
+            }
+            else
+            {
+                RayDesc transRay;
+                transRay.Origin = exitOrigin;
+                transRay.Direction = exitDirG;
+                transRay.TMin = isWaterSurface ? 0.0 : 0.015;
+                transRay.TMax = 450.0;
+                RayQuery<RAY_FLAG_NONE> rqTrans;
+                rqTrans.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, transMask, transRay);
+                uint candChecksTrans = 0u;
+                while (rqTrans.Proceed())
+                {
+                    if (rqTrans.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecksTrans < 16u)
+                    {
+                        candChecksTrans += 1u;
+                        if (evalAlphaCutoutPasses(
+                                rqTrans.CandidateInstanceID(),
+                                rqTrans.CandidatePrimitiveIndex(),
+                                rqTrans.CandidateTriangleBarycentrics(),
+                                texW,
+                                tilePx
+                            ))
+                        {
+                            rqTrans.CommitNonOpaqueTriangleHit();
+                        }
+                    }
+                }
+                if (rqTrans.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                {
+                    transHit = true;
+                    transHitPos = exitOrigin + exitDirG * rqTrans.CommittedRayT();
+                    transHitDir = exitDirG;
+                    transHitInst = rqTrans.CommittedInstanceID();
+                    transHitPrim = rqTrans.CommittedPrimitiveIndex();
+                    transHitBary = rqTrans.CommittedTriangleBarycentrics();
+                }
+                else if (isWaterSurface && waterProbeHit)
+                {
+                    transHit = true;
+                    transHitPos = waterProbePos;
+                    transHitDir = rayDir;
+                    transHitInst = waterProbeInst;
+                    transHitPrim = waterProbePrim;
+                    transHitBary = waterProbeBary;
+                }
+            }
+            float3 transRadiance = transHit
                 ? shadeSecondaryOrGlassHit(
-                    exitOrigin + exitDirG * rqTrans.CommittedRayT(),
-                    exitDirG,
-                    rqTrans.CommittedInstanceID(),
-                    rqTrans.CommittedPrimitiveIndex(),
-                    rqTrans.CommittedTriangleBarycentrics(),
+                    transHitPos,
+                    transHitDir,
+                    transHitInst,
+                    transHitPrim,
+                    transHitBary,
                     camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 0.5
                 )
                 : evalPhysicalSky(exitDirG, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
@@ -3117,14 +3448,31 @@ void csPrimaryReStirGiVolumetrics(
                 rayR.Direction = exitDirR;
                 rayR.TMin = 0.015;
                 rayR.TMax = 220.0;
-                RayQuery<RAY_FLAG_FORCE_OPAQUE> rqR;
-                rqR.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, rayR);
-                while (rqR.Proceed()) {}
+                RayQuery<RAY_FLAG_NONE> rqR;
+                rqR.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x03u, rayR);
+                uint candChecksR = 0u;
+                while (rqR.Proceed())
+                {
+                    if (rqR.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecksR < 16u)
+                    {
+                        candChecksR += 1u;
+                        if (evalAlphaCutoutPasses(
+                                rqR.CandidateInstanceID(),
+                                rqR.CandidatePrimitiveIndex(),
+                                rqR.CandidateTriangleBarycentrics(),
+                                texW,
+                                tilePx
+                            ))
+                        {
+                            rqR.CommitNonOpaqueTriangleHit();
+                        }
+                    }
+                }
                 float3 radR = (rqR.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                    ? shadeSecondaryOrGlassHit(
+                    ? shadeSecondaryHit(
                         exitOrigin + exitDirR * rqR.CommittedRayT(), exitDirR,
                         rqR.CommittedInstanceID(), rqR.CommittedPrimitiveIndex(), rqR.CommittedTriangleBarycentrics(),
-                        camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 0.5
+                        camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 0.5
                     )
                     : evalPhysicalSky(exitDirR, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
 
@@ -3133,14 +3481,31 @@ void csPrimaryReStirGiVolumetrics(
                 rayB.Direction = exitDirB;
                 rayB.TMin = 0.015;
                 rayB.TMax = 220.0;
-                RayQuery<RAY_FLAG_FORCE_OPAQUE> rqB;
-                rqB.TraceRayInline(gSceneTlas, RAY_FLAG_FORCE_OPAQUE, 0x03u, rayB);
-                while (rqB.Proceed()) {}
+                RayQuery<RAY_FLAG_NONE> rqB;
+                rqB.TraceRayInline(gSceneTlas, RAY_FLAG_NONE, 0x03u, rayB);
+                uint candChecksB = 0u;
+                while (rqB.Proceed())
+                {
+                    if (rqB.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && candChecksB < 16u)
+                    {
+                        candChecksB += 1u;
+                        if (evalAlphaCutoutPasses(
+                                rqB.CandidateInstanceID(),
+                                rqB.CandidatePrimitiveIndex(),
+                                rqB.CandidateTriangleBarycentrics(),
+                                texW,
+                                tilePx
+                            ))
+                        {
+                            rqB.CommitNonOpaqueTriangleHit();
+                        }
+                    }
+                }
                 float3 radB = (rqB.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                    ? shadeSecondaryOrGlassHit(
+                    ? shadeSecondaryHit(
                         exitOrigin + exitDirB * rqB.CommittedRayT(), exitDirB,
                         rqB.CommittedInstanceID(), rqB.CommittedPrimitiveIndex(), rqB.CommittedTriangleBarycentrics(),
-                        camEye, toSun, sunColor, sunScale, skyIntensity, weatherMode, weatherInt, timeSec, lightCount, texW, tilePx, rayMipLod + 0.5
+                        camEye, toSun, sunColor, sunScale, lightCount, texW, tilePx, rayMipLod + 0.5
                     )
                     : evalPhysicalSky(exitDirB, toSun, sunColor, skyIntensity, weatherMode, weatherInt, timeSec);
 
@@ -3154,9 +3519,17 @@ void csPrimaryReStirGiVolumetrics(
 
             float effFresnel = fresnel * shoreFade;
             float transmissionWeight = lerp(1.0, clamp(1.0 - mat.baseColor.w, 0.0, 1.0), shoreFade);
+            // Physically saturated wet-bed darkening under shallow water prevents a bright
+            // dry-looking rim right along the water-terrain intersection line.
+            float wetBedTint = isWaterSurface ? lerp(0.68, 0.88, shoreFade) : 1.0;
+            float3 scatterSky = lerp(float3(0.04, 0.05, 0.07), float3(0.16, 0.20, 0.26), clamp(toSun.y * 2.0 + 0.35, 0.0, 1.0))
+                * clamp(u.fogParams.w, 0.02, 1.35)
+                * (1.0 + clamp(u.colorGradeParams.w, 0.0, 1.0) * 0.45);
+            float3 scatterSun = sunColor * (sunScale * max(0.0, dot(nGeom, toDirLight)) * (1.0 / PI));
+            float3 waterScatterLight = scatterSky + scatterSun;
             finalRadiance = reflRadiance * effFresnel * thinFilmTint
-                + transRadiance * beerAbsorption * (1.0 - effFresnel) * transmissionWeight
-                + albedo * (1.0 - transmissionWeight) * (0.25 * shoreFade)
+                + transRadiance * (beerAbsorption * wetBedTint) * (1.0 - effFresnel) * transmissionWeight
+                + albedo * waterScatterLight * (1.0 - transmissionWeight) * (0.25 * shoreFade)
                 + glassSpec * shoreFade
                 + mat.emissiveMetallic.xyz;
             outRough = max(0.03, roughness * 0.5);
@@ -4361,7 +4734,7 @@ float3 evalDisplayTonemap(float3 linearHdr, float mode)
     return agx;
 }
 
-float4 sampleHistoryBilinear(float2 prevPx, uint width, uint height, float centerDepth, out bool outValid)
+float4 sampleHistoryBilinear(float2 prevPx, uint width, uint height, float centerDepth, bool centerIsDemod, out bool outValid)
 {
     if (prevPx.x < 0.0 || prevPx.y < 0.0 || prevPx.x > float(width - 1u) || prevPx.y > float(height - 1u))
     {
@@ -4380,14 +4753,32 @@ float4 sampleHistoryBilinear(float2 prevPx, uint width, uint height, float cente
     float4 s01 = gHistoryIn[uint(y1) * width + uint(x0)];
     float4 s11 = gHistoryIn[uint(y1) * width + uint(x1)];
 
-    float bilDepth = lerp(lerp(s00.w, s10.w, fx), lerp(s01.w, s11.w, fx), fy);
-    if (bilDepth <= 0.001 || abs(bilDepth - centerDepth) > max(0.16 * centerDepth, 0.40))
+    float w00 = (1.0 - fx) * (1.0 - fy);
+    float w10 = fx * (1.0 - fy);
+    float w01 = (1.0 - fx) * fy;
+    float w11 = fx * fy;
+    float depthTol = max(0.16 * centerDepth, 0.40);
+
+    float d00 = abs(s00.w);
+    float d10 = abs(s10.w);
+    float d01 = abs(s01.w);
+    float d11 = abs(s11.w);
+
+    if (d00 <= 0.001 || (s00.w > 0.0) != centerIsDemod || abs(d00 - centerDepth) > depthTol) { w00 = 0.0; }
+    if (d10 <= 0.001 || (s10.w > 0.0) != centerIsDemod || abs(d10 - centerDepth) > depthTol) { w10 = 0.0; }
+    if (d01 <= 0.001 || (s01.w > 0.0) != centerIsDemod || abs(d01 - centerDepth) > depthTol) { w01 = 0.0; }
+    if (d11 <= 0.001 || (s11.w > 0.0) != centerIsDemod || abs(d11 - centerDepth) > depthTol) { w11 = 0.0; }
+
+    float wSum = w00 + w10 + w01 + w11;
+    if (wSum <= 1e-4)
     {
         outValid = false;
         return float4(0.0, 0.0, 0.0, 0.0);
     }
+    float invW = 1.0 / wSum;
     outValid = true;
-    float3 bilRgb = lerp(lerp(s00.xyz, s10.xyz, fx), lerp(s01.xyz, s11.xyz, fx), fy);
+    float3 bilRgb = (s00.xyz * w00 + s10.xyz * w10 + s01.xyz * w01 + s11.xyz * w11) * invW;
+    float bilDepth = (d00 * w00 + d10 * w10 + d01 * w01 + d11 * w11) * invW;
     return float4(bilRgb, bilDepth);
 }
 
@@ -4457,9 +4848,11 @@ void csSvgfAtrousWavelet(
 
         float3 rawRad = sAtrousRadDepth[loadIdx].xyz;
         float4 worldHit = sAtrousWorldHit[loadIdx];
+        bool sampleIsDemod = isGbufferDemod(worldHit.w);
 
         float3 m1Ycc = float3(0.0, 0.0, 0.0);
         float3 m2Ycc = float3(0.0, 0.0, 0.0);
+        float mCnt = 0.0;
         [unroll]
         for (int wy = -1; wy <= 1; ++wy)
         {
@@ -4468,13 +4861,19 @@ void csSvgfAtrousWavelet(
             for (int wx = -1; wx <= 1; ++wx)
             {
                 int sx = clamp(lx + wx, 0, 15);
-                float3 nYcc = rgbToYCoCgPost(sAtrousRadDepth[uint(sy * 16 + sx)].xyz);
-                m1Ycc += nYcc;
-                m2Ycc += nYcc * nYcc;
+                uint sIdx = uint(sy * 16 + sx);
+                if (isGbufferDemod(sAtrousWorldHit[sIdx].w) == sampleIsDemod)
+                {
+                    float3 nYcc = rgbToYCoCgPost(sAtrousRadDepth[sIdx].xyz);
+                    m1Ycc += nYcc;
+                    m2Ycc += nYcc * nYcc;
+                    mCnt += 1.0;
+                }
             }
         }
-        float3 mu = m1Ycc * (1.0 / 9.0);
-        float3 var = max(float3(0.0, 0.0, 0.0), m2Ycc * (1.0 / 9.0) - mu * mu);
+        float invMCnt = 1.0 / max(mCnt, 1.0);
+        float3 mu = m1Ycc * invMCnt;
+        float3 var = max(float3(0.0, 0.0, 0.0), m2Ycc * invMCnt - mu * mu);
         float lumaStd = sqrt(max(1e-6, var.x));
 
         float3 tempHdr = rawRad;
@@ -4490,7 +4889,7 @@ void csSvgfAtrousWavelet(
                 float2 motionPx = float2(float(clampedGx), float(clampedGy)) - prevPx;
 
                 bool histValid = false;
-                float4 prevSample = sampleHistoryBilinear(prevPx, width, height, reprojDepth, histValid);
+                float4 prevSample = sampleHistoryBilinear(prevPx, width, height, reprojDepth, sampleIsDemod, histValid);
                 if (histValid)
                 {
                     float motionLen = length(motionPx);
@@ -4511,7 +4910,8 @@ void csSvgfAtrousWavelet(
         sTempRadStd[loadIdx] = float4(tempHdr, lumaStd);
         if (lx >= 4 && lx < 12 && ly >= 4 && ly < 12 && gx >= 0 && gy >= 0 && uint(gx) < width && uint(gy) < height)
         {
-            gHistoryOut[uint(gy) * width + uint(gx)] = float4(tempHdr, reprojDepth);
+            float signedDepth = sampleIsDemod ? reprojDepth : -reprojDepth;
+            gHistoryOut[uint(gy) * width + uint(gx)] = float4(tempHdr, signedDepth);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -4533,6 +4933,7 @@ void csSvgfAtrousWavelet(
     float4 centerNR = sAtrousNormRough[cLds];
     bool hit = isGbufferHit(sAtrousWorldHit[cLds].w);
     bool centerVfx = hasGbufferVfx(sAtrousWorldHit[cLds].w);
+    bool centerIsDemod = isGbufferDemod(sAtrousWorldHit[cLds].w);
 
     float3 centerRad = centerTS.xyz;
     float centerStd = centerTS.w;
@@ -4557,6 +4958,10 @@ void csSvgfAtrousWavelet(
             float wx = b3SplineWeight(kx);
             int sx = cx + kx * 2;
             uint qLds = uint(sy * 16 + sx);
+            if (isGbufferDemod(sAtrousWorldHit[qLds].w) != centerIsDemod)
+            {
+                continue;
+            }
             float4 qTS = sTempRadStd[qLds];
             float qDepth = sAtrousRadDepth[qLds].w;
             float3 qNorm = sAtrousNormRough[qLds].xyz;
@@ -4583,7 +4988,7 @@ void csSvgfAtrousWavelet(
 // `12×12` `groupshared` LDS tile preload (`8×8` threads + `2`-pixel halo on all 4 sides = `144` samples!)
 groupshared float4 sTileRadDepth[144];
 groupshared float4 sTileNormRough[144];
-groupshared float3 sTileDemod[144];
+groupshared float4 sTileDemod[144];
 
 float3 fetchModulatedPostRad(uint pIdx, bool atrousActive)
 {
@@ -4620,7 +5025,10 @@ void csSvgfTemporalAndCinematicPost(
         float3 srcRad = atrousActive ? gAtrousBuffer[gIdx].xyz : s.radianceAndDepth.xyz;
         sTileRadDepth[loadIdx] = float4(srcRad, s.radianceAndDepth.w);
         sTileNormRough[loadIdx] = s.normalAndRoughness;
-        sTileDemod[loadIdx] = unpackGbufferDemodFactor(s.worldPosAndHit.w);
+        sTileDemod[loadIdx] = float4(
+            unpackGbufferDemodFactor(s.worldPosAndHit.w),
+            isGbufferDemod(s.worldPosAndHit.w) ? 1.0 : 0.0
+        );
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -4640,7 +5048,8 @@ void csSvgfTemporalAndCinematicPost(
 
     float4 centerRD = sTileRadDepth[cLds];
     float4 centerNR = sTileNormRough[cLds];
-    float3 centerDemod = sTileDemod[cLds];
+    float3 centerDemod = sTileDemod[cLds].xyz;
+    bool centerIsDemod = (sTileDemod[cLds].w > 0.5);
     GpuGbufferSample centerFull = gGbufferIn[idx];
     bool centerHit = isGbufferHit(centerFull.worldPosAndHit.w);
 
@@ -4658,6 +5067,7 @@ void csSvgfTemporalAndCinematicPost(
     float3 sumHdr = float3(0.0, 0.0, 0.0);
     float3 m1Ycc = float3(0.0, 0.0, 0.0);
     float3 m2Ycc = float3(0.0, 0.0, 0.0);
+    float mCnt = 0.0;
     float3 bloomAccum = float3(0.0, 0.0, 0.0);
     float3 dofAccum = float3(0.0, 0.0, 0.0);
     float dofWeightSum = 0.0;
@@ -4682,15 +5092,18 @@ void csSvgfTemporalAndCinematicPost(
             uint qLds = uint((cy + dy) * 12 + (cx + dx));
             float4 qRD = sTileRadDepth[qLds];
             float4 qNR = sTileNormRough[qLds];
+            float4 qDemodPack = sTileDemod[qLds];
+            bool qIsDemod = (qDemodPack.w > 0.5);
             float3 qIrr = qRD.xyz;
-            float3 qFullRad = qIrr * sTileDemod[qLds];
+            float3 qFullRad = qIrr * qDemodPack.xyz;
             float qDepth = qRD.w;
 
-            if (!atrousActive && abs(dx) <= 1 && abs(dy) <= 1)
+            if (!atrousActive && qIsDemod == centerIsDemod && abs(dx) <= 1 && abs(dy) <= 1)
             {
                 float3 qYcc = rgbToYCoCgPost(qIrr);
                 m1Ycc += qYcc;
                 m2Ycc += qYcc * qYcc;
+                mCnt += 1.0;
             }
 
             // Accumulate overlapping `3×3` Kuwahara painterly quadrants on modulated HDR!
@@ -4714,15 +5127,18 @@ void csSvgfTemporalAndCinematicPost(
                 dofWeightSum += 1.0;
             }
 
-            float qIrrLuma = dot(qIrr, float3(0.2126, 0.7152, 0.0722));
-            float kSpatial = (dx == 0 && dy == 0) ? (wx * wy) : (wx * wy * sharpMirrorSuppress);
-            float wN = centerHit ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 24.0) : 1.0;
-            float wZ = exp(-abs(centerDepth - qDepth) / max(0.07 * centerDepth, 0.04));
-            float lumaPhi = max(0.18, centerLuma * lerp(0.55, 2.4, centerRough) + lerp(0.05, 0.26, centerRough));
-            float wL = exp(-abs(centerLuma - qIrrLuma) / lumaPhi);
-            float w = kSpatial * wN * wZ * wL;
-            sumW += w;
-            sumHdr += qIrr * w;
+            if (qIsDemod == centerIsDemod)
+            {
+                float qIrrLuma = dot(qIrr, float3(0.2126, 0.7152, 0.0722));
+                float kSpatial = (dx == 0 && dy == 0) ? (wx * wy) : (wx * wy * sharpMirrorSuppress);
+                float wN = centerHit ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 24.0) : 1.0;
+                float wZ = exp(-abs(centerDepth - qDepth) / max(0.07 * centerDepth, 0.04));
+                float lumaPhi = max(0.18, centerLuma * lerp(0.55, 2.4, centerRough) + lerp(0.05, 0.26, centerRough));
+                float wL = exp(-abs(centerLuma - qIrrLuma) / lumaPhi);
+                float w = kSpatial * wN * wZ * wL;
+                sumW += w;
+                sumHdr += qIrr * w;
+            }
         }
     }
 
@@ -4745,11 +5161,12 @@ void csSvgfTemporalAndCinematicPost(
             if (!atrousActive)
             {
                 bool histValid = false;
-                float4 prevSample = sampleHistoryBilinear(prevPx, width, height, reprojectedDepth, histValid);
+                float4 prevSample = sampleHistoryBilinear(prevPx, width, height, reprojectedDepth, centerIsDemod, histValid);
                 if (histValid)
                 {
-                    float3 mu = m1Ycc / 9.0;
-                    float3 var = max(float3(0.0, 0.0, 0.0), m2Ycc / 9.0 - mu * mu);
+                    float invMCnt = 1.0 / max(mCnt, 1.0);
+                    float3 mu = m1Ycc * invMCnt;
+                    float3 var = max(float3(0.0, 0.0, 0.0), m2Ycc * invMCnt - mu * mu);
                     float motionLen = length(motionPx);
                     float gamma = lerp(1.55, 1.00, clamp(motionLen * 0.12, 0.0, 1.0));
                     float3 sigma = sqrt(var) * gamma + float3(0.015, 0.015, 0.015);
@@ -4762,18 +5179,23 @@ void csSvgfTemporalAndCinematicPost(
     }
     if (!atrousActive)
     {
-        gHistoryOut[idx] = float4(resolvedIrr, reprojectedDepth);
+        float signedDepth = centerIsDemod ? reprojectedDepth : -reprojectedDepth;
+        gHistoryOut[idx] = float4(resolvedIrr, signedDepth);
     }
 
     // Remodulate denoised lighting/GI irradiance with contrast-adaptive sharpened (CAS) primary-hit
     // surface albedo from LDS (`0` extra barriers, `0` GI/reflection noise amplification)!
     float3 effectiveDemod = centerDemod;
-    if (centerHit && centerRough > 0.08 && centerCoc < 0.15)
+    if (centerHit && centerIsDemod && centerRough > 0.08 && centerCoc < 0.15)
     {
         uint uLds = uint((cy - 1) * 12 + cx);
         uint dLds = uint((cy + 1) * 12 + cx);
         uint lLds = uint(cy * 12 + (cx - 1));
         uint rLds = uint(cy * 12 + (cx + 1));
+        bool allNeighborsDemod = (sTileDemod[uLds].w > 0.5)
+            && (sTileDemod[dLds].w > 0.5)
+            && (sTileDemod[lLds].w > 0.5)
+            && (sTileDemod[rLds].w > 0.5);
         float maxRelDz = max(
             max(abs(sTileRadDepth[uLds].w - centerDepth), abs(sTileRadDepth[dLds].w - centerDepth)),
             max(abs(sTileRadDepth[lLds].w - centerDepth), abs(sTileRadDepth[rLds].w - centerDepth))
@@ -4782,13 +5204,15 @@ void csSvgfTemporalAndCinematicPost(
             min(dot(centerNorm, sTileNormRough[uLds].xyz), dot(centerNorm, sTileNormRough[dLds].xyz)),
             min(dot(centerNorm, sTileNormRough[lLds].xyz), dot(centerNorm, sTileNormRough[rLds].xyz))
         );
-        float edgeGate = (1.0 - smoothstep(0.03, 0.09, maxRelDz)) * smoothstep(0.75, 0.94, minNormDot);
+        float edgeGate = allNeighborsDemod
+            ? ((1.0 - smoothstep(0.03, 0.09, maxRelDz)) * smoothstep(0.75, 0.94, minNormDot))
+            : 0.0;
         if (edgeGate > 0.01)
         {
-            float3 dU = sTileDemod[uLds];
-            float3 dD = sTileDemod[dLds];
-            float3 dL = sTileDemod[lLds];
-            float3 dR = sTileDemod[rLds];
+            float3 dU = sTileDemod[uLds].xyz;
+            float3 dD = sTileDemod[dLds].xyz;
+            float3 dL = sTileDemod[lLds].xyz;
+            float3 dR = sTileDemod[rLds].xyz;
             float3 mn = min(centerDemod, min(min(dU, dD), min(dL, dR)));
             float3 mx = max(centerDemod, max(max(dU, dD), max(dL, dR)));
             float3 amp = clamp(

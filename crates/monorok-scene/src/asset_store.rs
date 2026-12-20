@@ -1428,6 +1428,7 @@ pub struct EngineAssetStore {
     #[cfg(feature = "animation")]
     skin_palette_scratch: Vec<monorok_math::Mat4>,
     dirty_deformable_meshes: Vec<u32>,
+    dirty_deformable_full_rebuild: Vec<u32>,
     dirty_textures: Vec<u32>,
     dirty_ui_textures: Vec<u32>,
     dirty_hires_3d_textures: Vec<u32>,
@@ -1507,6 +1508,7 @@ impl Default for EngineAssetStore {
             #[cfg(feature = "animation")]
             skin_palette_scratch: Vec::new(),
             dirty_deformable_meshes: Vec::new(),
+            dirty_deformable_full_rebuild: Vec::new(),
             dirty_textures: Vec::new(),
             dirty_ui_textures: Vec::new(),
             dirty_hires_3d_textures: Vec::new(),
@@ -1788,6 +1790,8 @@ impl EngineAssetStore {
         self.mesh_lod_chains.remove(&mesh_asset_id);
         self.dirty_deformable_meshes
             .retain(|&id| id != mesh_asset_id);
+        self.dirty_deformable_full_rebuild
+            .retain(|&id| id != mesh_asset_id);
         let existed = self.meshes.remove(&mesh_asset_id).is_some();
         if existed {
             self.topology_generation = self.topology_generation.wrapping_add(1);
@@ -1874,7 +1878,26 @@ impl EngineAssetStore {
         if !self.dirty_deformable_meshes.contains(&mesh_asset_id) {
             self.dirty_deformable_meshes.push(mesh_asset_id);
         }
+        if !self.dirty_deformable_full_rebuild.contains(&mesh_asset_id) {
+            self.dirty_deformable_full_rebuild.push(mesh_asset_id);
+        }
         true
+    }
+
+    /// Consumes whether `mesh_asset_id` requires a full `BLAS` rebuild (`BUILD`) due to UV/color/cell
+    /// repacking, returning `false` when an in-place position/normal refit (`UPDATE`) suffices.
+    #[must_use]
+    pub fn take_deformable_full_rebuild(&mut self, mesh_asset_id: u32) -> bool {
+        if let Some(pos) = self
+            .dirty_deformable_full_rebuild
+            .iter()
+            .position(|&id| id == mesh_asset_id)
+        {
+            self.dirty_deformable_full_rebuild.swap_remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     #[must_use]

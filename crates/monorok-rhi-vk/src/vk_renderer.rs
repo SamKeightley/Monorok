@@ -36,16 +36,16 @@ use crate::vk_hal::imp::{
     VkDescriptorSetLayoutCreateInfo, VkDeviceMemory, VkExtent3D, VkImage, VkImageBlit,
     VkImageCreateInfo, VkImageMemoryBarrier, VkImageSubresourceRange, VkImageView,
     VkMemoryAllocateInfo, VkMemoryBarrier, VkMemoryRequirements, VkPresentInfoKHR, VkQueryPool,
-    VkQueryPoolCreateInfo, VkSampler, VkSemaphoreWaitInfo, VkSubmitInfo,
-    VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet, VulkanHardwareRuntime,
+    VkQueryPoolCreateInfo, VkSampler, VkSemaphore, VkSemaphoreCreateInfo, VkSemaphoreWaitInfo,
+    VkSubmitInfo, VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet, VulkanHardwareRuntime,
     STYPE_COMMAND_BUFFER_ALLOCATE_INFO, STYPE_COMMAND_BUFFER_BEGIN_INFO,
     STYPE_COMMAND_POOL_CREATE_INFO, STYPE_DESCRIPTOR_POOL_CREATE_INFO,
     STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
     STYPE_IMAGE_CREATE_INFO, STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_ALLOCATE_INFO,
     STYPE_MEMORY_BARRIER, STYPE_PRESENT_INFO_KHR, STYPE_QUERY_POOL_CREATE_INFO,
-    STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO, STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-    STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-    VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    STYPE_SEMAPHORE_CREATE_INFO, STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO,
+    STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, STYPE_WRITE_DESCRIPTOR_SET, VK_ACCESS_SHADER_READ_BIT,
+    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
     VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
@@ -70,9 +70,10 @@ use crate::vk_rt::{
     VK_AS_TYPE_BOTTOM_LEVEL_KHR, VK_AS_TYPE_TOP_LEVEL_KHR,
     VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR, VK_BUFFER_USAGE_AS_STORAGE_BIT_KHR,
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR, VK_BUILD_AS_MODE_BUILD_KHR,
-    VK_BUILD_AS_MODE_UPDATE_KHR, VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR,
-    VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_FORMAT_R32G32B32_SFLOAT,
-    VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR, VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR,
+    VK_BUILD_AS_MODE_UPDATE_KHR, VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
+    VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+    VK_FORMAT_R32G32B32_SFLOAT, VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR,
+    VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR,
     VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR, VK_GEOMETRY_OPAQUE_BIT_KHR,
     VK_GEOMETRY_TYPE_INSTANCES_KHR, VK_GEOMETRY_TYPE_TRIANGLES_KHR, VK_INDEX_TYPE_UINT32,
 };
@@ -185,7 +186,7 @@ unsafe fn emit_batched_blas_refits(
                 s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
                 p_next: null(),
                 ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
-                flags: VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR,
+                flags: VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
                 mode: if can_rebuild {
                     VK_BUILD_AS_MODE_BUILD_KHR
                 } else {
@@ -361,6 +362,7 @@ struct XrayGpuParticleSimState {
     finish_pso: CachedComputePso,
     expand_pso: CachedComputePso,
     clear_tail_pso: CachedComputePso,
+    buf_generation: u64,
     static_epoch: u64,
     static_actions_off: u32,
     static_perm_off: u32,
@@ -564,6 +566,9 @@ struct FrameInFlightSlot {
     retired_stream_buffers: Vec<(VkBuffer, VkDeviceMemory)>,
     cached_desc_key: Option<(u64, usize, bool, bool)>,
     skin_desc_bound: bool,
+    xray_sim_desc_key: Option<(u64, VkBuffer, VkBuffer)>,
+    xray_exp_desc_key: Option<(u64, VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer)>,
+    image_available_sem: VkSemaphore,
     query_pool: VkQueryPool,
     query_ready: bool,
     in_flight_timeline: u64,
@@ -632,7 +637,7 @@ pub struct VulkanRenderer {
     queued_mesh_streams: Vec<QueuedMeshStream>,
     pending_deform_pos_bytes: Vec<u8>,
     pending_deform_ssbo_bytes: Vec<u8>,
-    pending_blas_refits: Vec<usize>,
+    pending_blas_refits: Vec<(usize, bool)>,
     vk_instances_scratch: Vec<VkAsInstanceKHR>,
     instance_metas_scratch: Vec<RendererInstance>,
     total_packed_verts: u32,
@@ -732,7 +737,8 @@ impl std::fmt::Debug for VulkanRenderer {
 }
 
 fn is_caustic_material(m: &GpuMaterial) -> bool {
-    (m.base_color[3] < 0.98 && m.rough_uv_cutoff_coat[2] <= 0.0)
+    let has_dispersion = (m.tiles[3] >> 24) > 0;
+    (m.base_color[3] < 0.98 && m.rough_uv_cutoff_coat[2] <= 0.0 && has_dispersion)
         || (m.emissive_metallic[3] > 0.78 && m.rough_uv_cutoff_coat[0] < 0.22)
 }
 
@@ -897,7 +903,7 @@ impl VulkanRenderer {
                 let mut range_ptrs = Vec::with_capacity(batch.len());
                 for (i, b) in batch.iter().enumerate() {
                     let flags = if b.deformable {
-                        VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
+                        VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR
                     } else {
                         VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
                     };
@@ -1618,7 +1624,7 @@ impl VulkanRenderer {
                 s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
                 p_next: null(),
                 ty: VK_AS_TYPE_TOP_LEVEL_KHR,
-                flags: VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR,
+                flags: VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
                 mode: VK_BUILD_AS_MODE_BUILD_KHR,
                 src_as: 0,
                 dst_as: 0,
@@ -1663,9 +1669,21 @@ impl VulkanRenderer {
             let mut desc_sets = [0u64; 7];
             let mut tlas: VkAccelerationStructureKHR = 0;
             let mut query_pool: VkQueryPool = 0;
+            let mut image_available_sem: VkSemaphore = 0;
 
-            // SAFETY: Creates dedicated per-slot command pool, command buffer, `TLAS` handle, timestamp pool, and descriptor sets.
+            // SAFETY: Creates dedicated per-slot command pool, command buffer, `TLAS` handle, acquire semaphore, timestamp pool, and descriptor sets.
             unsafe {
+                let sem_ci = VkSemaphoreCreateInfo {
+                    s_type: STYPE_SEMAPHORE_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                };
+                let _ = (guard.dev_fns.create_semaphore)(
+                    guard.device,
+                    addr_of!(sem_ci),
+                    null(),
+                    addr_of_mut!(image_available_sem),
+                );
                 if guard.capabilities.timestamp_queries {
                     let qp_ci = VkQueryPoolCreateInfo {
                         s_type: STYPE_QUERY_POOL_CREATE_INFO,
@@ -1891,6 +1909,9 @@ impl VulkanRenderer {
                 retired_stream_buffers: Vec::new(),
                 cached_desc_key: None,
                 skin_desc_bound: false,
+                xray_sim_desc_key: None,
+                xray_exp_desc_key: None,
+                image_available_sem,
                 query_pool,
                 query_ready: false,
                 in_flight_timeline: 0,
@@ -2514,6 +2535,7 @@ impl VulkanRenderer {
             finish_pso,
             expand_pso,
             clear_tail_pso,
+            buf_generation: 1,
             static_epoch: 0,
             static_actions_off: 0,
             static_perm_off: 0,
@@ -3775,18 +3797,19 @@ impl VulkanRenderer {
         prev_positions: &[[f32; 3]],
         new_normals: &[[f32; 3]],
     ) -> Result<u64, RhiError> {
-        self.refit_deformable_blas_with_attributes(
+        self.refit_deformable_blas_with_attributes_ex(
             mesh_index,
             new_positions,
             prev_positions,
             new_normals,
             None,
             None,
+            false,
         )
     }
 
-    /// Stages an in-place hardware `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` refit on a
-    /// deformable/sprite `BLAS` with optional per-vertex flipbook `new_uvs` and `packed_colors`.
+    /// Stages a deformable/sprite `BLAS` update with optional per-vertex flipbook `new_uvs` and
+    /// `packed_colors`, using `BUILD` when UVs/colors are provided and in-place `UPDATE` otherwise.
     ///
     /// # Errors
     /// Returns [`RhiError`] if `mesh_index` is invalid, static, or vertex count mismatches.
@@ -3798,6 +3821,34 @@ impl VulkanRenderer {
         new_normals: &[[f32; 3]],
         new_uvs: Option<&[[f32; 2]]>,
         packed_colors: Option<&[u32]>,
+    ) -> Result<u64, RhiError> {
+        self.refit_deformable_blas_with_attributes_ex(
+            mesh_index,
+            new_positions,
+            prev_positions,
+            new_normals,
+            new_uvs,
+            packed_colors,
+            new_uvs.is_some() || packed_colors.is_some(),
+        )
+    }
+
+    /// Stages a deformable/sprite `BLAS` update with explicit `full_rebuild` control:
+    /// - `full_rebuild = false`: in-place `VK_BUILD_AS_MODE_UPDATE_KHR` refit (fast for grass sway / skinning)
+    /// - `full_rebuild = true`: full `VK_BUILD_AS_MODE_BUILD_KHR` rebuild (for cell repacking / teleporting quads).
+    ///
+    /// # Errors
+    /// Returns [`RhiError`] if `mesh_index` is invalid, static, or vertex count mismatches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refit_deformable_blas_with_attributes_ex(
+        &mut self,
+        mesh_index: usize,
+        new_positions: &[[f32; 3]],
+        prev_positions: &[[f32; 3]],
+        new_normals: &[[f32; 3]],
+        new_uvs: Option<&[[f32; 2]]>,
+        packed_colors: Option<&[u32]>,
+        full_rebuild: bool,
     ) -> Result<u64, RhiError> {
         let Some(entry) = self.blas_entries.get(mesh_index) else {
             return Err(RhiError::InvalidDescriptorSlot);
@@ -3848,8 +3899,14 @@ impl VulkanRenderer {
             }
         }
 
-        if !self.pending_blas_refits.contains(&mesh_index) {
-            self.pending_blas_refits.push(mesh_index);
+        if let Some(existing) = self
+            .pending_blas_refits
+            .iter_mut()
+            .find(|(mi, _)| *mi == mesh_index)
+        {
+            existing.1 |= full_rebuild;
+        } else {
+            self.pending_blas_refits.push((mesh_index, full_rebuild));
         }
         self.blas_refits_executed += 1;
         Ok(self.blas_refits_executed)
@@ -3907,6 +3964,7 @@ impl VulkanRenderer {
                 has_particle_caster = true;
             }
             if !is_particle
+                && inst.cast_shadows
                 && self
                     .mat_is_caustic
                     .get(inst.material_index as usize)
@@ -4400,6 +4458,7 @@ impl VulkanRenderer {
                             req_rend,
                             0,
                         )?;
+                        sim.buf_generation = sim.buf_generation.wrapping_add(1);
                     }
                     pending_xray_opt = Some((last_disp, any_reset));
                 }
@@ -5313,7 +5372,7 @@ impl VulkanRenderer {
                             },
                         };
                         let flags = if b.deformable {
-                            VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
+                            VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR
                         } else {
                             VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
                         };
@@ -5881,99 +5940,101 @@ impl VulkanRenderer {
                             part_uni_words.as_ptr().cast::<u8>(),
                             64,
                         ));
-                        let inp_bytes_len = if disp.frame_input_words.is_empty() {
+                        if disp.frame_input_words.is_empty() {
                             inp_up.write_bytes(&[0u8; 16]);
-                            16u64
                         } else {
                             let bytes = std::slice::from_raw_parts(
                                 disp.frame_input_words.as_ptr().cast::<u8>(),
                                 disp.frame_input_words.len() * 4,
                             );
                             inp_up.write_bytes(bytes);
-                            bytes.len() as u64
-                        };
+                        }
 
-                        let puni_bi = VkDescriptorBufferInfo {
-                            buffer: uni_up.buf,
-                            offset: 0,
-                            range: 64,
-                        };
-                        let pstat_bi = VkDescriptorBufferInfo {
-                            buffer: sim.static_buf,
-                            offset: 0,
-                            range: sim.static_size,
-                        };
-                        let pcoll_bi = VkDescriptorBufferInfo {
-                            buffer: sim.collision_buf,
-                            offset: 0,
-                            range: sim.collision_size,
-                        };
-                        let pinp_bi = VkDescriptorBufferInfo {
-                            buffer: inp_up.buf,
-                            offset: 0,
-                            range: inp_bytes_len.min(inp_up.cap_bytes as u64),
-                        };
-                        let pemit_bi = VkDescriptorBufferInfo {
-                            buffer: sim.emitters_buf,
-                            offset: 0,
-                            range: sim.emitters_size,
-                        };
-                        let pact_bi = VkDescriptorBufferInfo {
-                            buffer: sim.action_states_buf,
-                            offset: 0,
-                            range: sim.action_states_size,
-                        };
-                        let ppart_bi = VkDescriptorBufferInfo {
-                            buffer: sim.particles_buf,
-                            offset: 0,
-                            range: sim.particles_size,
-                        };
-                        let pplay_bi = VkDescriptorBufferInfo {
-                            buffer: sim.players_buf,
-                            offset: 0,
-                            range: sim.players_size,
-                        };
-                        let pitem_bi = VkDescriptorBufferInfo {
-                            buffer: sim.items_buf,
-                            offset: 0,
-                            range: sim.items_size,
-                        };
-                        let ppool_bi = VkDescriptorBufferInfo {
-                            buffer: sim.pools_buf,
-                            offset: 0,
-                            range: sim.pools_size,
-                        };
-                        let psts_bi = VkDescriptorBufferInfo {
-                            buffer: sim.status_buf,
-                            offset: 0,
-                            range: sim.status_size,
-                        };
-                        let prend_bi = VkDescriptorBufferInfo {
-                            buffer: sim.render_data_buf,
-                            offset: 0,
-                            range: sim.render_data_size,
-                        };
-                        let sim_writes = [
-                            sbo_write(slot.desc_sets[5], 0, addr_of!(puni_bi)),
-                            sbo_write(slot.desc_sets[5], 1, addr_of!(pstat_bi)),
-                            sbo_write(slot.desc_sets[5], 2, addr_of!(pcoll_bi)),
-                            sbo_write(slot.desc_sets[5], 3, addr_of!(pinp_bi)),
-                            sbo_write(slot.desc_sets[5], 4, addr_of!(pemit_bi)),
-                            sbo_write(slot.desc_sets[5], 5, addr_of!(pact_bi)),
-                            sbo_write(slot.desc_sets[5], 6, addr_of!(ppart_bi)),
-                            sbo_write(slot.desc_sets[5], 7, addr_of!(pplay_bi)),
-                            sbo_write(slot.desc_sets[5], 8, addr_of!(pitem_bi)),
-                            sbo_write(slot.desc_sets[5], 9, addr_of!(ppool_bi)),
-                            sbo_write(slot.desc_sets[5], 10, addr_of!(psts_bi)),
-                            sbo_write(slot.desc_sets[5], 11, addr_of!(prend_bi)),
-                        ];
-                        (guard.dev_fns.update_descriptor_sets)(
-                            guard.device,
-                            sim_writes.len() as u32,
-                            sim_writes.as_ptr(),
-                            0,
-                            null(),
-                        );
+                        let sim_desc_key = (sim.buf_generation, uni_up.buf, inp_up.buf);
+                        if slot.xray_sim_desc_key != Some(sim_desc_key) {
+                            let puni_bi = VkDescriptorBufferInfo {
+                                buffer: uni_up.buf,
+                                offset: 0,
+                                range: 64,
+                            };
+                            let pstat_bi = VkDescriptorBufferInfo {
+                                buffer: sim.static_buf,
+                                offset: 0,
+                                range: sim.static_size,
+                            };
+                            let pcoll_bi = VkDescriptorBufferInfo {
+                                buffer: sim.collision_buf,
+                                offset: 0,
+                                range: sim.collision_size,
+                            };
+                            let pinp_bi = VkDescriptorBufferInfo {
+                                buffer: inp_up.buf,
+                                offset: 0,
+                                range: inp_up.cap_bytes as u64,
+                            };
+                            let pemit_bi = VkDescriptorBufferInfo {
+                                buffer: sim.emitters_buf,
+                                offset: 0,
+                                range: sim.emitters_size,
+                            };
+                            let pact_bi = VkDescriptorBufferInfo {
+                                buffer: sim.action_states_buf,
+                                offset: 0,
+                                range: sim.action_states_size,
+                            };
+                            let ppart_bi = VkDescriptorBufferInfo {
+                                buffer: sim.particles_buf,
+                                offset: 0,
+                                range: sim.particles_size,
+                            };
+                            let pplay_bi = VkDescriptorBufferInfo {
+                                buffer: sim.players_buf,
+                                offset: 0,
+                                range: sim.players_size,
+                            };
+                            let pitem_bi = VkDescriptorBufferInfo {
+                                buffer: sim.items_buf,
+                                offset: 0,
+                                range: sim.items_size,
+                            };
+                            let ppool_bi = VkDescriptorBufferInfo {
+                                buffer: sim.pools_buf,
+                                offset: 0,
+                                range: sim.pools_size,
+                            };
+                            let psts_bi = VkDescriptorBufferInfo {
+                                buffer: sim.status_buf,
+                                offset: 0,
+                                range: sim.status_size,
+                            };
+                            let prend_bi = VkDescriptorBufferInfo {
+                                buffer: sim.render_data_buf,
+                                offset: 0,
+                                range: sim.render_data_size,
+                            };
+                            let sim_writes = [
+                                sbo_write(slot.desc_sets[5], 0, addr_of!(puni_bi)),
+                                sbo_write(slot.desc_sets[5], 1, addr_of!(pstat_bi)),
+                                sbo_write(slot.desc_sets[5], 2, addr_of!(pcoll_bi)),
+                                sbo_write(slot.desc_sets[5], 3, addr_of!(pinp_bi)),
+                                sbo_write(slot.desc_sets[5], 4, addr_of!(pemit_bi)),
+                                sbo_write(slot.desc_sets[5], 5, addr_of!(pact_bi)),
+                                sbo_write(slot.desc_sets[5], 6, addr_of!(ppart_bi)),
+                                sbo_write(slot.desc_sets[5], 7, addr_of!(pplay_bi)),
+                                sbo_write(slot.desc_sets[5], 8, addr_of!(pitem_bi)),
+                                sbo_write(slot.desc_sets[5], 9, addr_of!(ppool_bi)),
+                                sbo_write(slot.desc_sets[5], 10, addr_of!(psts_bi)),
+                                sbo_write(slot.desc_sets[5], 11, addr_of!(prend_bi)),
+                            ];
+                            (guard.dev_fns.update_descriptor_sets)(
+                                guard.device,
+                                sim_writes.len() as u32,
+                                sim_writes.as_ptr(),
+                                0,
+                                null(),
+                            );
+                            slot.xray_sim_desc_key = Some(sim_desc_key);
+                        }
 
                         let pre_part_bar = VkMemoryBarrier {
                             s_type: STYPE_MEMORY_BARRIER,
@@ -6210,64 +6271,76 @@ impl VulkanRenderer {
                                 addr_of!(exp_uni).cast::<u8>(),
                                 size_of::<GpuXrayParticleExpandUniforms>(),
                             ));
-                            let spn_range = if gpu_spans.is_empty() {
+                            if gpu_spans.is_empty() {
                                 spn_up.write_bytes(&[0u8; 32]);
-                                32u64
                             } else {
                                 let b = std::slice::from_raw_parts(
                                     gpu_spans.as_ptr().cast::<u8>(),
                                     gpu_spans.len() * size_of::<GpuXrayParticleSpanGpu>(),
                                 );
                                 spn_up.write_bytes(b);
-                                b.len() as u64
-                            };
-                            let clr_range = if gpu_clears.is_empty() {
+                            }
+                            if gpu_clears.is_empty() {
                                 clr_up.write_bytes(&[0u8; 32]);
-                                32u64
                             } else {
                                 let b = std::slice::from_raw_parts(
                                     gpu_clears.as_ptr().cast::<u8>(),
                                     gpu_clears.len() * size_of::<GpuXrayParticleSpanGpu>(),
                                 );
                                 clr_up.write_bytes(b);
-                                b.len() as u64
-                            };
+                            }
 
-                            let euni_bi = VkDescriptorBufferInfo {
-                                buffer: exp_uni_up.buf,
-                                offset: 0,
-                                range: size_of::<GpuXrayParticleExpandUniforms>() as u64,
-                            };
-                            let espn_bi = VkDescriptorBufferInfo {
-                                buffer: spn_up.buf,
-                                offset: 0,
-                                range: spn_range.min(spn_up.cap_bytes as u64),
-                            };
-                            let eclr_bi = VkDescriptorBufferInfo {
-                                buffer: clr_up.buf,
-                                offset: 0,
-                                range: clr_range.min(clr_up.cap_bytes as u64),
-                            };
-                            let egpu_pos_bi = VkDescriptorBufferInfo {
-                                buffer: self.deform_gpu_pos_buf,
-                                offset: 0,
-                                range: self.deform_gpu_pos_cap,
-                            };
-                            let exp_writes = [
-                                sbo_write(slot.desc_sets[6], 0, addr_of!(euni_bi)),
-                                sbo_write(slot.desc_sets[6], 1, addr_of!(espn_bi)),
-                                sbo_write(slot.desc_sets[6], 2, addr_of!(eclr_bi)),
-                                sbo_write(slot.desc_sets[6], 3, addr_of!(prend_bi)),
-                                sbo_write(slot.desc_sets[6], 4, addr_of!(verts_bi)),
-                                sbo_write(slot.desc_sets[6], 5, addr_of!(egpu_pos_bi)),
-                            ];
-                            (guard.dev_fns.update_descriptor_sets)(
-                                guard.device,
-                                exp_writes.len() as u32,
-                                exp_writes.as_ptr(),
-                                0,
-                                null(),
+                            let exp_desc_key = (
+                                sim.buf_generation,
+                                exp_uni_up.buf,
+                                spn_up.buf,
+                                clr_up.buf,
+                                self.verts_buf,
+                                self.deform_gpu_pos_buf,
                             );
+                            if slot.xray_exp_desc_key != Some(exp_desc_key) {
+                                let euni_bi = VkDescriptorBufferInfo {
+                                    buffer: exp_uni_up.buf,
+                                    offset: 0,
+                                    range: size_of::<GpuXrayParticleExpandUniforms>() as u64,
+                                };
+                                let espn_bi = VkDescriptorBufferInfo {
+                                    buffer: spn_up.buf,
+                                    offset: 0,
+                                    range: spn_up.cap_bytes as u64,
+                                };
+                                let eclr_bi = VkDescriptorBufferInfo {
+                                    buffer: clr_up.buf,
+                                    offset: 0,
+                                    range: clr_up.cap_bytes as u64,
+                                };
+                                let erend_bi = VkDescriptorBufferInfo {
+                                    buffer: sim.render_data_buf,
+                                    offset: 0,
+                                    range: sim.render_data_size,
+                                };
+                                let egpu_pos_bi = VkDescriptorBufferInfo {
+                                    buffer: self.deform_gpu_pos_buf,
+                                    offset: 0,
+                                    range: self.deform_gpu_pos_cap,
+                                };
+                                let exp_writes = [
+                                    sbo_write(slot.desc_sets[6], 0, addr_of!(euni_bi)),
+                                    sbo_write(slot.desc_sets[6], 1, addr_of!(espn_bi)),
+                                    sbo_write(slot.desc_sets[6], 2, addr_of!(eclr_bi)),
+                                    sbo_write(slot.desc_sets[6], 3, addr_of!(erend_bi)),
+                                    sbo_write(slot.desc_sets[6], 4, addr_of!(verts_bi)),
+                                    sbo_write(slot.desc_sets[6], 5, addr_of!(egpu_pos_bi)),
+                                ];
+                                (guard.dev_fns.update_descriptor_sets)(
+                                    guard.device,
+                                    exp_writes.len() as u32,
+                                    exp_writes.as_ptr(),
+                                    0,
+                                    null(),
+                                );
+                                slot.xray_exp_desc_key = Some(exp_desc_key);
+                            }
 
                             let ran_expand = !gpu_spans.is_empty() && max_span_slots > 0;
                             if ran_expand {
@@ -6410,7 +6483,7 @@ impl VulkanRenderer {
                     if let (Some(ref pos_up), Some(ref ssbo_up)) =
                         (&slot.deform_pos_upload, &slot.deform_ssbo_upload)
                     {
-                        for &mi in &self.pending_blas_refits {
+                        for &(mi, _) in &self.pending_blas_refits {
                             let entry = &self.blas_entries[mi];
                             let (pos_off, ssbo_off) = self.blas_deform_offsets[mi];
                             let pos_len = (entry.vertex_count as usize) * 12;
@@ -6446,7 +6519,7 @@ impl VulkanRenderer {
                             null(),
                         );
 
-                        for &mi in &self.pending_blas_refits {
+                        for &(mi, _) in &self.pending_blas_refits {
                             let entry = &self.blas_entries[mi];
                             let (pos_off, ssbo_off) = self.blas_deform_offsets[mi];
                             let pos_copy = VkBufferCopy {
@@ -6481,7 +6554,7 @@ impl VulkanRenderer {
                             s_type: STYPE_MEMORY_BARRIER,
                             p_next: null(),
                             src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                            dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                            dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_AS_READ_BIT_KHR,
                         };
                         (guard.dev_fns.cmd_pipeline_barrier)(
                             slot.cmd_buf,
@@ -6497,18 +6570,43 @@ impl VulkanRenderer {
                             null(),
                         );
 
-                        self.blas_refits_executed += emit_batched_blas_refits(
-                            &guard,
-                            &rt,
-                            slot.cmd_buf,
-                            &self.pending_blas_refits,
-                            &self.blas_entries,
-                            &self.blas_opaque_flags,
-                            true,
-                            true,
-                            self.deform_scratch_addr,
-                            self.deform_scratch_cap,
-                        );
+                        let mut update_meshes: Vec<usize> = Vec::new();
+                        let mut rebuild_meshes: Vec<usize> = Vec::new();
+                        for &(mi, full_rebuild) in &self.pending_blas_refits {
+                            if full_rebuild {
+                                rebuild_meshes.push(mi);
+                            } else {
+                                update_meshes.push(mi);
+                            }
+                        }
+                        if !update_meshes.is_empty() {
+                            self.blas_refits_executed += emit_batched_blas_refits(
+                                &guard,
+                                &rt,
+                                slot.cmd_buf,
+                                &update_meshes,
+                                &self.blas_entries,
+                                &self.blas_opaque_flags,
+                                true,
+                                false,
+                                self.deform_scratch_addr,
+                                self.deform_scratch_cap,
+                            );
+                        }
+                        if !rebuild_meshes.is_empty() {
+                            self.blas_refits_executed += emit_batched_blas_refits(
+                                &guard,
+                                &rt,
+                                slot.cmd_buf,
+                                &rebuild_meshes,
+                                &self.blas_entries,
+                                &self.blas_opaque_flags,
+                                true,
+                                true,
+                                self.deform_scratch_addr,
+                                self.deform_scratch_cap,
+                            );
+                        }
                     }
                     self.pending_blas_refits.clear();
                 }
@@ -6532,7 +6630,7 @@ impl VulkanRenderer {
                     s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
                     p_next: null(),
                     ty: VK_AS_TYPE_TOP_LEVEL_KHR,
-                    flags: VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR,
+                    flags: VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR,
                     mode: VK_BUILD_AS_MODE_BUILD_KHR,
                     src_as: 0,
                     dst_as: slot.tlas,
@@ -6976,24 +7074,11 @@ impl VulkanRenderer {
                         guard.device,
                         sc.swapchain,
                         1_000_000_000,
+                        slot.image_available_sem,
                         0,
-                        sc.acquire_fence,
                         addr_of_mut!(img_idx),
                     );
                     if acq_res == VK_SUCCESS || acq_res == VK_SUBOPTIMAL_KHR {
-                        let _ = (guard.dev_fns.wait_for_fences)(
-                            guard.device,
-                            1,
-                            addr_of!(sc.acquire_fence),
-                            1,
-                            1_000_000_000,
-                        );
-                        let _ = (guard.dev_fns.reset_fences)(
-                            guard.device,
-                            1,
-                            addr_of!(sc.acquire_fence),
-                        );
-
                         let sc_img = sc.images[img_idx as usize];
                         let sc_w = sc.extent.width;
                         let sc_h = sc.extent.height;
@@ -7212,12 +7297,24 @@ impl VulkanRenderer {
             let _ = (guard.dev_fns.end_command_buffer)(slot.cmd_buf);
 
             let prev_submit_tl = self.last_submitted_timeline;
-            let wait_stage_mask: u32 = VK_PIPELINE_STAGE_TRANSFER_BIT
-                | VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR
-                | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-            let wait_sems = [guard.timeline_semaphore];
-            let wait_vals = [prev_submit_tl];
-            let wait_count = u32::from(prev_submit_tl > 0);
+            let mut wait_sems = [0u64; 2];
+            let mut wait_vals = [0u64; 2];
+            let mut wait_stages = [0u32; 2];
+            let mut wait_count = 0u32;
+            if prev_submit_tl > 0 {
+                wait_sems[wait_count as usize] = guard.timeline_semaphore;
+                wait_vals[wait_count as usize] = prev_submit_tl;
+                wait_stages[wait_count as usize] = VK_PIPELINE_STAGE_TRANSFER_BIT
+                    | VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR
+                    | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                wait_count += 1;
+            }
+            if acquired_idx.is_some() && slot.image_available_sem != 0 {
+                wait_sems[wait_count as usize] = slot.image_available_sem;
+                wait_vals[wait_count as usize] = 0;
+                wait_stages[wait_count as usize] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                wait_count += 1;
+            }
             let sig_sems = [guard.timeline_semaphore, present_sem];
             let sig_vals = [sig_val, 0u64];
             let sig_count = if acquired_idx.is_some() { 2u32 } else { 1u32 };
@@ -7243,7 +7340,7 @@ impl VulkanRenderer {
                     null()
                 },
                 p_wait_dst_stage_mask: if wait_count > 0 {
-                    addr_of!(wait_stage_mask)
+                    wait_stages.as_ptr()
                 } else {
                     null()
                 },
@@ -7421,6 +7518,13 @@ impl Drop for VulkanRenderer {
                 }
                 if slot.cmd_pool != 0 {
                     (guard.dev_fns.destroy_command_pool)(guard.device, slot.cmd_pool, null());
+                }
+                if slot.image_available_sem != 0 {
+                    (guard.dev_fns.destroy_semaphore)(
+                        guard.device,
+                        slot.image_available_sem,
+                        null(),
+                    );
                 }
                 for &(rb, rm) in &slot.retired_stream_buffers {
                     if rb != 0 {

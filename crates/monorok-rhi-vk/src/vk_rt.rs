@@ -62,7 +62,6 @@ pub(crate) const VK_AS_TYPE_TOP_LEVEL_KHR: u32 = 0;
 pub(crate) const VK_AS_TYPE_BOTTOM_LEVEL_KHR: u32 = 1;
 pub(crate) const VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR: u32 = 0x0000_0001;
 pub(crate) const VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR: u32 = 0x0000_0004;
-#[allow(dead_code)]
 pub(crate) const VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR: u32 = 0x0000_0008;
 pub(crate) const VK_BUILD_AS_MODE_BUILD_KHR: u32 = 0;
 pub(crate) const VK_BUILD_AS_MODE_UPDATE_KHR: u32 = 1;
@@ -244,10 +243,29 @@ pub(crate) struct GpuRtInstanceMeta {
     pub(crate) pad0: u32,
 }
 
+#[inline]
+#[allow(clippy::float_cmp)]
 pub(crate) fn inverse_transpose_3x3_rows(tr: [[f32; 4]; 3]) -> ([f32; 4], [f32; 4], [f32; 4]) {
     let (a, b, c) = (tr[0][0], tr[0][1], tr[0][2]);
     let (d, e, f) = (tr[1][0], tr[1][1], tr[1][2]);
     let (g, h, i) = (tr[2][0], tr[2][1], tr[2][2]);
+    // Fast-path identity & pure-translation 3x4 matrices (`3x3 == I`, skipping 18 muls + div).
+    if a == 1.0
+        && b == 0.0
+        && c == 0.0
+        && d == 0.0
+        && e == 1.0
+        && f == 0.0
+        && g == 0.0
+        && h == 0.0
+        && i == 1.0
+    {
+        return (
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        );
+    }
     let c00 = e * i - f * h;
     let c01 = -(d * i - f * g);
     let c02 = d * h - e * g;
