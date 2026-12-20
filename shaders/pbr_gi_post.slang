@@ -2933,37 +2933,9 @@ void csPrimaryReStirGiVolumetrics(
         uv += foliageWindUv;
         primaryHitGeomN = nGeom;
 
-        float3 refUp = (abs(nGeom.y) < 0.98) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
-        float3 tangent = normalize(cross(refUp, nGeom));
-        float3 bitangent = cross(nGeom, tangent);
-        float2 duv1 = float2(v1.u - v0.u, v1.v - v0.v);
-        float2 duv2 = float2(v2.u - v0.u, v2.v - v0.v);
-        float uvDet = duv1.x * duv2.y - duv1.y * duv2.x;
-        if (abs(uvDet) > 1e-8)
-        {
-            float invSign = (uvDet >= 0.0) ? 1.0 : -1.0;
-            float3 tLocal = (dp1 * duv2.y - dp2 * duv1.y) * invSign;
-            float3 bLocal = (dp2 * duv1.x - dp1 * duv2.x) * invSign;
-            float3 tWorld = float3(
-                dot(meta.normalRow0.xyz, tLocal),
-                dot(meta.normalRow1.xyz, tLocal),
-                dot(meta.normalRow2.xyz, tLocal)
-            );
-            float3 bWorld = float3(
-                dot(meta.normalRow0.xyz, bLocal),
-                dot(meta.normalRow1.xyz, bLocal),
-                dot(meta.normalRow2.xyz, bLocal)
-            );
-            float3 tOrtho = tWorld - nGeom * dot(nGeom, tWorld);
-            if (dot(tOrtho, tOrtho) > 1e-8)
-            {
-                tangent = normalize(tOrtho);
-                float handedness = (dot(cross(nGeom, tangent), bWorld) < 0.0) ? -1.0 : 1.0;
-                bitangent = cross(nGeom, tangent) * handedness;
-            }
-        }
-
-        // Exact analytical ray-differential UV gradients (`Igehy 1999`) for `16×` hardware anisotropic `SampleGrad`!
+        // Exact world-space triangle edges (`M * dp`) reconstructed from inverse-transpose `normalRow`,
+        // ensuring both tangent/bitangent normal-mapping and analytical ray-differential UV gradients
+        // (`Igehy 1999`) stay 100% distortion-free even under non-uniform `Transform.scale` (e.g. HUD FOV)!
         float nScale0 = max(dot(meta.normalRow0.xyz, meta.normalRow0.xyz), 1e-8);
         float nScale1 = max(dot(meta.normalRow1.xyz, meta.normalRow1.xyz), 1e-8);
         float nScale2 = max(dot(meta.normalRow2.xyz, meta.normalRow2.xyz), 1e-8);
@@ -2977,6 +2949,27 @@ void csPrimaryReStirGiVolumetrics(
             dot(meta.normalRow1.xyz / nScale1, dp2),
             dot(meta.normalRow2.xyz / nScale2, dp2)
         );
+
+        float3 refUp = (abs(nGeom.y) < 0.98) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+        float3 tangent = normalize(cross(refUp, nGeom));
+        float3 bitangent = cross(nGeom, tangent);
+        float2 duv1 = float2(v1.u - v0.u, v1.v - v0.v);
+        float2 duv2 = float2(v2.u - v0.u, v2.v - v0.v);
+        float uvDet = duv1.x * duv2.y - duv1.y * duv2.x;
+        if (abs(uvDet) > 1e-8)
+        {
+            float invSign = (uvDet >= 0.0) ? 1.0 : -1.0;
+            float3 tWorld = (e1 * duv2.y - e2 * duv1.y) * invSign;
+            float3 bWorld = (e2 * duv1.x - e1 * duv2.x) * invSign;
+            float3 tOrtho = tWorld - nGeom * dot(nGeom, tWorld);
+            if (dot(tOrtho, tOrtho) > 1e-10)
+            {
+                tangent = normalize(tOrtho);
+                float handedness = (dot(cross(nGeom, tangent), bWorld) < 0.0) ? -1.0 : 1.0;
+                bitangent = cross(nGeom, tangent) * handedness;
+            }
+        }
+
         float pxStepX = (2.0 * fovTan * aspect) / max(float(width), 64.0);
         float pxStepY = (2.0 * fovTan) / max(float(height), 64.0);
         float3 rxVec = u.cameraRightExposure.xyz * (hitDist * pxStepX);
@@ -3146,8 +3139,12 @@ void csPrimaryReStirGiVolumetrics(
         outRough = roughness;
         // Offset secondary/shadow/GI rays along the true geometric triangle plane (`nFace`) scaled
         // by hit distance (`Ray Tracing Gems` Ch. 6) so grazing low-poly terrain & curved meshes
-        // never self-occlude into shadow-terminator stripes!
-        float rayBiasDist = max(0.016, hitDist * 0.0016);
+        // never self-occlude, while close-up near-scaled first-person viewmodels (`hitDist < 0.40 m`)
+        // use millimeter-scale bias so thin fingers and weapon receivers never punch through themselves!
+        bool isNearViewmodel = hitDist < 0.40;
+        float rayBiasDist = isNearViewmodel
+            ? max(0.0012, hitDist * 0.004)
+            : max(0.016, hitDist * 0.0016);
         float3 rayOriginBias = hitPos + normalize(nFace * 0.78 + nGeom * 0.22) * rayBiasDist;
 
         // ====================================================================
@@ -3540,9 +3537,14 @@ void csPrimaryReStirGiVolumetrics(
             // Branch B: Opaque + Thin-Film + Photon Caustics + ReSTIR GI + ReBLUR
             // ================================================================
             surfaceAlbedo = albedo;
+            float effSpecRough = (clearcoat > 0.25) ? min(roughness, clearcoatRough) : roughness;
             if (dot(mat.emissiveMetallic.xyz, float3(1.0, 1.0, 1.0)) < 0.05 && (mat.tiles.w & 1u) == 0u)
             {
-                opaqueRoughMod = smoothstep(0.16, 0.34, roughness) * (1.0 - smoothstep(0.15, 0.55, metallic));
+                // Demodulate all rough/satin surfaces (including rough/painted/gunmetal metals above the
+                // `0.24` mirror-reflection gate) so SVGF never blurs crisp weapon/prop albedo textures!
+                float roughDemod = smoothstep(0.16, 0.34, roughness);
+                float nonMirrorMetal = smoothstep(0.24, 0.42, effSpecRough);
+                opaqueRoughMod = roughDemod * max(1.0 - smoothstep(0.15, 0.55, metallic), nonMirrorMetal);
             }
             float3 directHdr = float3(0.0, 0.0, 0.0);
             if (sunScale > 0.001)
@@ -3739,7 +3741,7 @@ void csPrimaryReStirGiVolumetrics(
             RayDesc giRay;
             giRay.Origin = isFoliage ? (hitPos + giDir * max(0.045, hitDist * 0.0025)) : rayOriginBias;
             giRay.Direction = giDir;
-            giRay.TMin = 0.02;
+            giRay.TMin = isNearViewmodel ? 0.0015 : 0.02;
             giRay.TMax = 32.0;
             // Hardware `RAY_FLAG_CULL_NON_OPAQUE` lets indirect GI rays pass cleanly through empty
             // bush/tree card borders without black `alpha=0` AO blotches or per-candidate texture stalls!
@@ -3762,7 +3764,9 @@ void csPrimaryReStirGiVolumetrics(
                 bool bIsFoliage = isFoliageMaterial(bMat);
                 giAo = bIsFoliage
                     ? clamp(0.74 + 0.26 * smoothstep(0.0, 1.8, giHitT), 0.74, 1.0)
-                    : clamp(0.32 + 0.68 * smoothstep(0.0, 2.8, giHitT), 0.32, 1.0);
+                    : (isNearViewmodel
+                        ? clamp(0.60 + 0.40 * smoothstep(0.0, 0.55, giHitT), 0.60, 1.0)
+                        : clamp(0.32 + 0.68 * smoothstep(0.0, 2.8, giHitT), 0.32, 1.0));
                 uint4 bTri = gTriangles[bMeta.firstTriangle + bPrim];
                 float bb0 = 1.0 - bBary.x - bBary.y;
                 float2 bUv = (float2(gVertices[bTri.x].u, gVertices[bTri.x].v) * bb0
@@ -4000,7 +4004,6 @@ void csPrimaryReStirGiVolumetrics(
             // Restricted to genuinely glossy/metallic/coated surfaces (`effSpecRough < 0.28 || metallic > 0.28`)
             // so matte concrete/wood/plaster never wastes millions of rays or injects 1-SPP reflection speckle!
             float3 indirectSpec = float3(0.0, 0.0, 0.0);
-            float effSpecRough = (clearcoat > 0.25) ? min(roughness, clearcoatRough) : roughness;
             if ((flags & 4u) != 0u && effSpecRough < 0.24)
             {
                 float2 specBlue = ignBlue2d(px + 37u, py + 53u, frameIdx);
@@ -4757,7 +4760,7 @@ float4 sampleHistoryBilinear(float2 prevPx, uint width, uint height, float cente
     float w10 = fx * (1.0 - fy);
     float w01 = (1.0 - fx) * fy;
     float w11 = fx * fy;
-    float depthTol = max(0.16 * centerDepth, 0.40);
+    float depthTol = max(0.16 * centerDepth, min(0.40, centerDepth * 0.28 + 0.015));
 
     float d00 = abs(s00.w);
     float d10 = abs(s10.w);
@@ -4969,7 +4972,7 @@ void csSvgfAtrousWavelet(
 
             float kSpatial = (kx == 0 && ky == 0) ? (wx * wy) : (wx * wy * sharpMirrorSuppress);
             float wN = hit ? pow(max(0.0, dot(centerNorm, qNorm)), 32.0) : 1.0;
-            float wZ = exp(-abs(centerDepth - qDepth) / max(0.06 * centerDepth, 0.04));
+            float wZ = exp(-abs(centerDepth - qDepth) / max(0.06 * centerDepth, min(0.04, centerDepth * 0.12 + 0.004)));
             float wL = exp(-abs(centerLuma - qLuma) / phiL);
             float w = kSpatial * wN * wZ * wL;
 
@@ -5132,7 +5135,7 @@ void csSvgfTemporalAndCinematicPost(
                 float qIrrLuma = dot(qIrr, float3(0.2126, 0.7152, 0.0722));
                 float kSpatial = (dx == 0 && dy == 0) ? (wx * wy) : (wx * wy * sharpMirrorSuppress);
                 float wN = centerHit ? pow(max(0.0, dot(centerNorm, qNR.xyz)), 24.0) : 1.0;
-                float wZ = exp(-abs(centerDepth - qDepth) / max(0.07 * centerDepth, 0.04));
+                float wZ = exp(-abs(centerDepth - qDepth) / max(0.07 * centerDepth, min(0.04, centerDepth * 0.12 + 0.004)));
                 float lumaPhi = max(0.18, centerLuma * lerp(0.55, 2.4, centerRough) + lerp(0.05, 0.26, centerRough));
                 float wL = exp(-abs(centerLuma - qIrrLuma) / lumaPhi);
                 float w = kSpatial * wN * wZ * wL;
@@ -5275,9 +5278,9 @@ void csSvgfTemporalAndCinematicPost(
         postHdr = lerp(postHdr, dofAccum / dofWeightSum, clamp(centerCoc * 0.25, 0.0, 0.85));
     }
 
-    // 5-Tap Denoised Object/Skeletal/Camera Velocity-Line Motion Blur!
+    // 5-Tap Denoised Object/Skeletal/Camera Velocity-Line Motion Blur (skip camera-locked near viewmodels)!
     float motionBlurStr = u.postParams1.z;
-    if (motionBlurStr > 0.01 && dot(motionPx, motionPx) > 0.25)
+    if (motionBlurStr > 0.01 && centerDepth >= 0.40 && dot(motionPx, motionPx) > 0.25)
     {
         float2 mbDir = clamp(motionPx * motionBlurStr, float2(-12.0, -12.0), float2(12.0, 12.0));
         float3 mbSum = postHdr;
