@@ -140,7 +140,12 @@ impl CharacterController {
                                 * (1.0 + 1.0 / down_hit.normal.y.max(self.max_slope_cos));
                             let landed_y = over_step.y - down_hit.distance + slope_lift;
                             if down_hit.normal.y >= self.max_slope_cos && landed_y > pos.y + 0.02 {
-                                pos = Vec3::new(over_step.x, landed_y, over_step.z);
+                                let step_advance = rem_len.min(step_fwd_len);
+                                pos = Vec3::new(
+                                    pos.x + dir.x * step_advance,
+                                    landed_y,
+                                    pos.z + dir.z * step_advance,
+                                );
                                 stepped_up = true;
                                 break;
                             }
@@ -230,12 +235,17 @@ impl CharacterController {
                 }
             } else {
                 // Fallback centerline ray for TriMesh/HeightField slopes where needed:
-                let ray_dist = 0.25 + down_step + foot_distance + self.skin_width + 0.08;
+                let max_slope_extra =
+                    self.radius * (1.0 / self.max_slope_cos.max(0.5) - 1.0);
+                let ray_dist =
+                    0.25 + down_step + foot_distance + max_slope_extra + self.skin_width + 0.08;
                 if let Some(ray_hit) =
                     world.cast_ray_filtered(probe_origin, Vec3::NEG_Y, ray_dist, filter)
                 {
                     if ray_hit.normal.y >= self.max_slope_cos {
-                        let candidate_y = ray_hit.point.y + foot_distance;
+                        let slope_ny = ray_hit.normal.y.max(self.max_slope_cos.max(0.5));
+                        let slope_foot_dist = self.half_height + self.radius / slope_ny;
+                        let candidate_y = ray_hit.point.y + slope_foot_dist;
                         if pos.y + desired_delta.y <= candidate_y + 0.08 {
                             pos.y = candidate_y;
                             grounded = true;
@@ -401,15 +411,22 @@ impl CharacterVirtual {
             && self.stick_to_floor_step_down > 1e-3
         {
             let foot_dist = self.base.half_height + self.base.radius;
-            let max_probe = foot_dist + self.stick_to_floor_step_down;
+            let max_slope_extra =
+                self.base.radius * (1.0 / self.base.max_slope_cos.max(0.5) - 1.0);
+            let max_probe = foot_dist + max_slope_extra + self.stick_to_floor_step_down;
             if let Some(down_hit) =
                 world.cast_ray_filtered(final_pos, Vec3::NEG_Y, max_probe, filter)
             {
                 if down_hit.normal.y >= self.base.max_slope_cos {
-                    final_pos.y = down_hit.point.y + foot_dist;
-                    grounded = true;
-                    stuck_to_floor = true;
-                    ground_body = Some(down_hit.body);
+                    let slope_ny = down_hit.normal.y.max(self.base.max_slope_cos.max(0.5));
+                    let slope_foot_dist = self.base.half_height + self.base.radius / slope_ny;
+                    let target_y = down_hit.point.y + slope_foot_dist;
+                    if target_y <= final_pos.y + self.base.skin_width {
+                        final_pos.y = target_y;
+                        grounded = true;
+                        stuck_to_floor = true;
+                        ground_body = Some(down_hit.body);
+                    }
                 }
             }
         }
