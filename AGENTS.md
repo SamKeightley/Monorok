@@ -43,7 +43,7 @@
 | Audited Unsafe HAL Boundary | [`crates/monorok-platform/src/lib.rs`](./crates/monorok-platform/src/lib.rs) |
 | Web Portal Component (React/TS) | [`src/App.tsx`](./src/App.tsx) |
 
-- **Legacy Quarantine (Do Not Imitate):** `monorok::runtime_store` shim (use `monorok-scene`/`monorok-render`); `crates/monorok-codecs/src/texture_cook.rs` `.mrk` wrapper (use `monorok-assets`); `game-bastion --bastion-window` (use `--showcase`); `.aistudio/`, empty `bun.lock`, `metadata.json`, `.env.example`, orphaned `src/components/HeroSection.tsx`, and stale 28-crate `src/engine/rustRepo.test.ts`.
+- **Legacy Quarantine (Do Not Imitate):** `monorok::runtime_store` shim (use `monorok-scene`/`monorok-render`); `crates/monorok-codecs/src/texture_cook.rs` `.mrk` wrapper (use `monorok-assets`); `game-bastion --bastion-window` (use `--showcase`).
 
 ## Known Landmines & Non-Obvious Rules
 

@@ -69,6 +69,22 @@ pub struct FixedClock {
 }`,
   },
   {
+    name: 'monorok-sim',
+    layer: 'safe_core',
+    safetyPolicy: '#![forbid(unsafe_code)]',
+    estimatedLoc: 14200,
+    unsafeLines: 0,
+    deps: ['monorok-math', 'monorok-core'],
+    responsibility:
+      'Deterministic domain simulators: EntropySharcGrid thermal continuum, Kirchhoff power grids, phase change, galvanic corrosion, orbital propagation, radiators, and photon sails.',
+    invariantNote: '100% Safe Rust. Canonical Q16.16 and f64 deterministic physical simulators with zero external dependencies.',
+    sampleCode: `#![forbid(unsafe_code)]
+
+pub struct EntropySharcGrid {
+    pub cells: Vec<GpuEntropySharcCell>,
+}`,
+  },
+  {
     name: 'monorok-2d',
     layer: 'safe_core',
     safetyPolicy: '#![forbid(unsafe_code)]',
@@ -599,6 +615,7 @@ export function generateCargoWorkspaceToml(config: WorkspaceConfig): string {
   const engineMembers: string[] = [
     'crates/monorok-math',
     'crates/monorok-core',
+    'crates/monorok-sim',
     'crates/monorok-2d',
     'crates/monorok-codecs',
     'crates/monorok-ecs',
@@ -631,7 +648,7 @@ export function generateCargoWorkspaceToml(config: WorkspaceConfig): string {
   const membersBlock = allMembers.map((m) => `  "${m}",`).join('\n');
 
   return `# Monorok Engine Workspace Manifest (v0.20.0)
-# Repository: https://github.com/OctoKeights/Monorok
+# Repository: https://github.com/monorok-org/Monorok
 
 [workspace]
 resolver = "2"
@@ -644,7 +661,7 @@ version = "0.20.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/OctoKeights/Monorok"
+repository = "https://github.com/monorok-org/Monorok"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"          # Overridden strictly in monorok-rhi-* & monorok-platform
@@ -654,6 +671,7 @@ missing_debug_implementations = "warn"
 [workspace.dependencies]
 monorok-math = { path = "crates/monorok-math" }
 monorok-core = { path = "crates/monorok-core" }
+monorok-sim = { path = "crates/monorok-sim" }
 monorok-2d = { path = "crates/monorok-2d" }
 monorok-codecs = { path = "crates/monorok-codecs" }
 monorok-ecs = { path = "crates/monorok-ecs" }

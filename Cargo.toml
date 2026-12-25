@@ -37,7 +37,7 @@ version = "0.20.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/OctoKeights/Monorok"
+repository = "https://github.com/monorok-org/Monorok"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1,6 +1,6 @@
 # Monorok Examples Suite (`2D` & `3D`)
 
-Fourteen idiomatic, `#![forbid(unsafe_code)]`, zero-external-dependency Safe Rust examples inspired by [raylib/examples](https://github.com/raysan5/raylib/tree/master/examples)—pairing **every 2D example with its direct 3D counterpart** so you can compare 2D and 3D workflows side by side.
+Fifteen idiomatic, `#![forbid(unsafe_code)]`, zero-external-dependency Safe Rust examples inspired by [raylib/examples](https://github.com/raysan5/raylib/tree/master/examples)—pairing **7 2D examples with their direct 3D counterparts** plus the interactive **`monorok_ui_game_editor`** showcase so you can compare 2D, 3D, and immediate-mode UI workflows side by side.
 
 ## Quick Start
 
@@ -28,6 +28,7 @@ cargo run -p monorok-examples --example collision_arena_2d -- --frames 5
 | **5. Procedural Textures & Terrain** | `textures_and_particles_2d` | `textures_and_terrain_3d` | `ProceduralImage` (`checkerboard`, `voronoi_cellular`, `radial_gradient`, `box_blurred`) + `heightmap` |
 | **6. Palettes, PBR Optics & Post** | `palettes_and_postfx_2d` | `shaders_pbr_and_optics_3d` | `Color::from_hsv`, Cauchy dispersive glass, Airy thin-film iridescence, `ArtStyleMode` |
 | **7. Synth & Spatial Audio** | `audio_synth_and_panning_2d` | `audio_spatial_doppler_3d` | Kirchhoff resonant modal synthesis, 3D Doppler, `AcousticPortalGraph`, GPU sonar wavefronts |
+| **8. Immediate-Mode UI & Editor** | — | `monorok_ui_game_editor` | `ImmediateUi`, `AreaSplitLayout`, `CreatorEditor`, modal `G/R/S` gizmos, `F5` Play-in-Editor |
 
 ---
 

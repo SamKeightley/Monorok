@@ -121,7 +121,7 @@ edition = "2021"
 
 [dependencies]
 # Engine v20.0 == crate version 0.20.0 (zero external crate dependencies)
-monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.20.0" }`,
+monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.20.0" }`,
   },
 };
 
@@ -203,10 +203,10 @@ const CORE_PILLARS = [
     icon: ShieldCheck,
     tag: 'GEN-002 · Zero External Crates',
     title: 'Strict Memory Safety & Zero Supply-Chain Bloat',
-    body: 'All 24 engine, physics, audio, AI, codec, scripting, UI, and studio crates enforce #![forbid(unsafe_code)] using only the Rust standard library. Audited unsafe FFI is isolated to 4 thin OS/GPU HAL crates.',
+    body: 'All 25 engine, simulation, physics, audio, AI, codec, scripting, UI, and studio crates enforce #![forbid(unsafe_code)] using only the Rust standard library. Audited unsafe FFI is isolated to 4 thin OS/GPU HAL crates.',
     linkPage: 'labs' as SitePageId,
     linkSub: 'workspace',
-    linkLabel: 'Audit all 28 crates',
+    linkLabel: 'Audit all 29 crates',
   },
   {
     icon: Cpu,
@@ -305,7 +305,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                 style={{ color: 'var(--mrk-ink-secondary)' }}
               >
                 Monorok is a deterministic desktop game engine built from first principles in{' '}
-                <strong>28 workspace crates with zero external Rust dependencies</strong>. Start in
+                <strong>29 workspace crates with zero external Rust dependencies</strong>. Start in
                 12 lines of Rust, Luau, or C#, and scale seamlessly to hardware ray-traced global
                 illumination, 6-DOF physics, spatial acoustics, and rollback multiplayer inside a{' '}
                 <strong className="font-mono text-[0.95em]">1.88 MiB</strong> executable.
@@ -402,7 +402,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
               {
                 label: 'Release Binary (BUD-001)',
                 value: '1,884.5 KiB',
-                sub: 'All 28 crates + LTO (target ≤ 2 MiB)',
+                sub: 'All 29 crates + LTO (target ≤ 2 MiB)',
               },
               {
                 label: 'External Dependencies',
@@ -411,7 +411,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
               },
               {
                 label: 'Memory Safety (GEN-002)',
-                value: '24 / 28 Crates',
+                value: '25 / 29 Crates',
                 sub: '#![forbid(unsafe_code)] + 4 HALs',
               },
               {

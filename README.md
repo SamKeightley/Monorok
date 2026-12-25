@@ -1,6 +1,6 @@
 # Monorok Engine
 
-**Official Website & Developer Manual:** [https://octokeights.github.io/Monorok/](https://octokeights.github.io/Monorok/) · **Rustdoc API:** [https://octokeights.github.io/Monorok/rustdoc/monorok/index.html](https://octokeights.github.io/Monorok/rustdoc/monorok/index.html) · **Specification:** [SPEC.md](SPEC.md) · **Design Rationale:** [DESIGN.md](DESIGN.md)
+**Official Website & Developer Manual:** [https://monorok-org.github.io/Monorok/](https://monorok-org.github.io/Monorok/) · **Rustdoc API:** [https://monorok-org.github.io/Monorok/rustdoc/monorok/index.html](https://monorok-org.github.io/Monorok/rustdoc/monorok/index.html) · **Specification:** [SPEC.md](SPEC.md) · **Design Rationale:** [DESIGN.md](DESIGN.md)
 
 Monorok is a deterministic, desktop-first game engine written in **Safe Rust** directly above **Vulkan 1.3**, **DirectX 12 Ultimate**, and **Apple Metal 3**. It is engineered from first principles to be small, fast, polite to learn, and built to last—scaling from a 12-line 2D or 3D prototype up to large open-world RPGs, rollback multiplayer, and ray-traced global illumination with **zero external Rust crate dependencies (`std`-only)**.
 
@@ -44,10 +44,10 @@ fn main() { Engine::default().run_windowed::<CubeGame>("Monorok", 1600, 900); }
 ```toml
 [dependencies]
 # Engine release v20.0 corresponds to crate version 0.20.0
-monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.20.0" }
+monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.20.0" }
 
 # Optional: include the embeddable 3D Studio scene editor
-# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.20.0", features = ["studio"] }
+# monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.20.0", features = ["studio"] }
 ```
 
 Built-in `.slang` shaders resolve automatically from the Cargo checkout via `monorok::engine_shaders_dir()`. Select a graphics backend in code via `WindowBackendPreference` or at launch via `MONOROK_BACKEND=vulkan|dx12|auto`.
@@ -73,7 +73,7 @@ Built-in `.slang` shaders resolve automatically from the Cargo checkout via `mon
 
 ## 65 First-Principles Engine Primitives (`v14.0` – `v20.0`)
 
-Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI material constants enables **65 built-in primitives** across seven domains (documented interactively on the [Official Website](https://octokeights.github.io/Monorok/#/primitives), paired with [15 Flagship Game & Psychology Specifications](docs/FLAGSHIP_GAMES_AND_DESIGN_PSYCHOLOGY.md), and accompanied by **65 standalone walkable examples** in [`OctoKeights/monorok-primitive-examples`](https://github.com/OctoKeights/monorok-primitive-examples)):
+Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI material constants enables **65 built-in primitives** across seven domains (documented interactively on the [Official Website](https://monorok-org.github.io/Monorok/#/primitives), paired with [15 Flagship Game & Psychology Specifications](docs/FLAGSHIP_GAMES_AND_DESIGN_PSYCHOLOGY.md), and accompanied by **65 standalone walkable examples** in [`OctoKeights/monorok-primitive-examples`](https://github.com/OctoKeights/monorok-primitive-examples)):
 
 1. **Causal Time, Relativity, Debugging & Balance Proofs (`10`)**: `MultiverseEngine`, `< 512 KiB` `HolographicFlightRecorder`, `TemporalHotReloadSession`, `InverseTimelineSolver`, `CounterfactualMinimizer` (`ddmin`), `InvariantSwarmProver`, `TransactionalTickSandbox`, `CausalLightconeRelativity` (retarded lightcones & Doppler), `SymplecticContractSynthesizer` (multi-archetype sequence-break prover), and `FeistelStarField` (guaranteed-solvable procedural seed oracle).
 2. **SI Matter, Electromagnetism, Phase Change & Morphogenesis (`15`)**: `PhysicalSubstance`, `EntropySharcGrid`, `PhaseChangeContinuum` (Stefan ice/liquid/steam transitions), `GalvanicCorrosionCell` (seawater rust & sacrificial Zn anodes), `TriboelectricChargeField` (ash static & Paschen arcs), `StructuralEquilibriumGraph`, `ChronoSurfaceHistory`, `SparseBrickCsgVolume`, `KirchhoffGridSolver`, `GeomorphicErosionField` (live storm gullies & talus), `PhototropicBiomeField` (`SHARC` flora & Rothermel wildfire), `LorentzEddyBrakeField` (non-contact eddy braking & Joule heat), `PiezoMechanoElectricCoupler` (impact voltage harvesting & acoustic traps), `GranularJammingVault` (vacuum-jammed morphing cover), and `TuringMorphogenesisShader` (Gray-Scott reaction-diffusion growth).

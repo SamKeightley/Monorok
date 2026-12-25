@@ -1,6 +1,0 @@
-{
-  "name": "Monorok",
-  "description": "Deterministic Safe Rust desktop game engine above DirectX 12, Vulkan, and Metal with an in-house Jolt Physics port and spatial audio engine.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

@@ -43,7 +43,7 @@ jobs:
           path: dist
 
   build-rustdoc:
-    name: Generate 28-Crate Rustdoc API Reference
+    name: Generate 29-Crate Rustdoc API Reference
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

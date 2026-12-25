@@ -8,7 +8,7 @@ interface ComparePageProps {
 const COMPARISON_ROWS = [
   {
     dimension: 'Minimal Shipping Executable',
-    monorok: '1.88 MiB (all 28 crates + LTO)',
+    monorok: '1.80 MiB (all 29 crates + LTO)',
     unreal: '150+ MB',
     unity: '35–80 MB',
     godot: '35–45 MB',

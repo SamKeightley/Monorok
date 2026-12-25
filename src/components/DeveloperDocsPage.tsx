@@ -365,7 +365,7 @@ export function DeveloperDocsPage({ activeSlug, onNavigate }: DeveloperDocsPageP
                 Full Type-Level API Reference
               </h3>
               <p className="mt-1.5 text-xs leading-relaxed" style={{ color: 'var(--mrk-muted)' }}>
-                Browse generated Rustdoc signatures, struct layouts, and doctests across all 28
+                Browse generated Rustdoc signatures, struct layouts, and doctests across all 29
                 Monorok crates.
               </p>
               <a

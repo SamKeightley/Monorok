@@ -15,10 +15,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use monorok::prelude::*;
+use monorok_assets::texture_cook::{cook_jpeg_to_mipmapped_bc7_mrk, cook_png_to_mipmapped_bc7_mrk};
 use monorok_assets::{build_meshlets, pack_mrk_container, AssetKind, CookManifest, MrkPackBuilder};
 use monorok_codecs::{
-    cook_jpeg_to_mipmapped_bc7_mrk, cook_png_to_mipmapped_bc7_mrk, decode_ogg_audio,
-    decode_wav_pcm16, extract_glb_mesh, pack_meshlet_set_binary,
+    decode_ogg_audio, decode_wav_pcm16, extract_glb_mesh, pack_meshlet_set_binary,
 };
 use monorok_input::{
     ActionId, ActionKind, ActionMap, InputSource, KeyCode, MouseButton, RawInputState,
@@ -1540,6 +1540,8 @@ pub fn compile_encounter_to_file(out_mrks: Option<&Path>, seed: u32) -> Result<S
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
     use super::*;
 
     #[test]
@@ -1619,106 +1621,307 @@ mod tests {
         let _ = fs::remove_dir_all(&bevy_tmp);
     }
 
-    fn assert_only_workspace_deps(member: &str, cargo_toml: &str) {
-        let mut in_deps = false;
+    fn collect_quoted_strings(s: &str, out: &mut Vec<String>) {
+        let mut rest = s;
+        while let Some((_, after_open)) = rest.split_once('"') {
+            let Some((quoted, after_close)) = after_open.split_once('"') else {
+                break;
+            };
+            out.push(quoted.to_owned());
+            rest = after_close;
+        }
+    }
+
+    fn parse_workspace_members(root_toml: &str) -> Vec<String> {
+        let mut in_workspace = false;
+        let mut in_members = false;
+        let mut members = Vec::new();
+        for raw in root_toml.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.starts_with('[') {
+                in_workspace = line == "[workspace]";
+                in_members = false;
+                continue;
+            }
+            if !in_workspace {
+                continue;
+            }
+            if in_members {
+                collect_quoted_strings(line, &mut members);
+                if line.contains(']') {
+                    in_members = false;
+                }
+            } else if let Some((lhs, rhs)) = line.split_once('=') {
+                if lhs.trim() == "members" && rhs.contains('[') {
+                    in_members = true;
+                    collect_quoted_strings(rhs, &mut members);
+                    if rhs.contains(']') {
+                        in_members = false;
+                    }
+                }
+            }
+        }
+        members
+    }
+
+    fn parse_package_name(member: &str, cargo_toml: &str) -> String {
+        let mut in_package = false;
         for raw in cargo_toml.lines() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.starts_with('[') {
-                in_deps = line.ends_with("dependencies]");
+                in_package = line == "[package]";
                 continue;
             }
-            if in_deps && line.contains('=') {
+            if !in_package {
+                continue;
+            }
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                if lhs.trim() == "name" {
+                    let name = rhs.trim().trim_matches('"');
+                    if !name.is_empty() {
+                        return name.to_owned();
+                    }
+                }
+            }
+        }
+        panic!("Missing [package] name in {member}/Cargo.toml");
+    }
+
+    fn parse_and_check_member_deps(member: &str, cargo_toml: &str) -> Vec<String> {
+        let mut section = "";
+        let mut runtime_deps = Vec::new();
+        for raw in cargo_toml.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = header.trim();
+                continue;
+            }
+            let is_dev_dep =
+                section == "dev-dependencies" || section.ends_with(".dev-dependencies");
+            let is_runtime_dep = section == "dependencies"
+                || section.ends_with(".dependencies")
+                || section == "build-dependencies"
+                || section.ends_with(".build-dependencies");
+            if !(is_dev_dep || is_runtime_dep) {
+                continue;
+            }
+            if let Some((lhs, _)) = line.split_once('=') {
                 assert!(
                     line.contains("workspace = true") || line.contains("path ="),
                     "External dependency in {member}/Cargo.toml: {line}"
                 );
+                if is_runtime_dep {
+                    let dep_name = lhs.split('.').next().unwrap_or("").trim().trim_matches('"');
+                    if !dep_name.is_empty() {
+                        runtime_deps.push(dep_name.to_owned());
+                    }
+                }
             }
+        }
+        runtime_deps
+    }
+
+    fn assert_cargo_lock_workspace_only(cargo_lock: &str, workspace_pkgs: &BTreeSet<String>) {
+        let mut in_pkg = false;
+        let mut lock_pkgs = BTreeSet::new();
+        for raw in cargo_lock.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line == "[[package]]" {
+                in_pkg = true;
+                continue;
+            }
+            if line.starts_with('[') {
+                in_pkg = false;
+                continue;
+            }
+            if !in_pkg {
+                continue;
+            }
+            assert!(
+                !line.starts_with("source =") && !line.starts_with("source="),
+                "External crate source detected in Cargo.lock: {line}"
+            );
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                if lhs.trim() == "name" {
+                    let pkg = rhs.trim().trim_matches('"').to_owned();
+                    assert!(
+                        workspace_pkgs.contains(&pkg),
+                        "Non-workspace package '{pkg}' detected in Cargo.lock"
+                    );
+                    lock_pkgs.insert(pkg);
+                }
+            }
+        }
+        assert_eq!(
+            lock_pkgs.len(),
+            workspace_pkgs.len(),
+            "Cargo.lock package set must match the 29 workspace crates"
+        );
+    }
+
+    fn crate_layer(pkg: &str) -> u8 {
+        match pkg {
+            // Layer 0: Foundation (math, core, backend-agnostic RHI contracts)
+            "monorok-math" | "monorok-core" | "monorok-rhi" => 0,
+            // Layer 1: Core Sim, ECS, Input, and 2D primitives
+            "monorok-sim" | "monorok-ecs" | "monorok-input" | "monorok-2d" => 1,
+            // Layer 2: Audited OS/GPU HAL boundaries
+            "monorok-platform" | "monorok-rhi-vk" | "monorok-rhi-dx12" | "monorok-rhi-metal" => 2,
+            // Layer 3: IO, Codecs, Assets, Shader compiler, and deterministic Replay
+            "monorok-codecs" | "monorok-assets" | "monorok-shader" | "monorok-replay" => 3,
+            // Layer 4: Scene & Engine Subsystems
+            "monorok-scene" | "monorok-physics" | "monorok-ai" | "monorok-audio"
+            | "monorok-anim" | "monorok-ui" | "monorok-net" | "monorok-render" => 4,
+            // Layer 5: Studio, Scripting, and Public Facade
+            "monorok-studio" | "monorok-script" | "monorok" => 5,
+            // Layer 6: CLI, Examples, and Vertical-Slice Games
+            "monorok-cli" | "monorok-examples" | "game-bastion" => 6,
+            other => panic!("Unclassified workspace crate in Layer-DAG fitness check: {other}"),
         }
     }
 
+    fn assert_layer_dag_and_acyclic(graph: &BTreeMap<String, Vec<String>>) {
+        // 1. Enforce strict downward-only layer edges (no lower-layer crate depends on higher).
+        for (pkg, deps) in graph {
+            let pkg_layer = crate_layer(pkg);
+            for dep in deps {
+                assert!(
+                    graph.contains_key(dep),
+                    "Unknown workspace dependency '{dep}' referenced by '{pkg}'"
+                );
+                let dep_layer = crate_layer(dep);
+                assert!(
+                    dep_layer <= pkg_layer,
+                    "Layer-DAG violation: {pkg} (L{pkg_layer}) depends upward on {dep} (L{dep_layer})"
+                );
+            }
+        }
+
+        // 2. Enforce strict acyclicity across all crates (including intra-layer edges).
+        let mut indegree: BTreeMap<&str, usize> =
+            graph.keys().map(|k| (k.as_str(), 0usize)).collect();
+        let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (pkg, deps) in graph {
+            for dep in deps {
+                dependents
+                    .entry(dep.as_str())
+                    .or_default()
+                    .push(pkg.as_str());
+                if let Some(deg) = indegree.get_mut(pkg.as_str()) {
+                    *deg += 1;
+                }
+            }
+        }
+
+        let mut queue: VecDeque<&str> = indegree
+            .iter()
+            .filter_map(|(&node, &deg)| (deg == 0).then_some(node))
+            .collect();
+        let mut visited = 0usize;
+        while let Some(node) = queue.pop_front() {
+            visited += 1;
+            if let Some(next_nodes) = dependents.get(node) {
+                for &next in next_nodes {
+                    if let Some(deg) = indegree.get_mut(next) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+        }
+        let total = graph.len();
+        assert_eq!(
+            visited, total,
+            "Dependency cycle detected in workspace graph (visited {visited} of {total})"
+        );
+    }
+
     #[test]
-    fn workspace_enforces_28_crates_safety_boundaries_zero_external_deps_and_ts_sync() {
+    fn workspace_enforces_29_crates_safety_boundaries_layer_dag_zero_external_deps_and_ts_sync() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
             .expect("workspace root");
         let root_toml = fs::read_to_string(repo_root.join("Cargo.toml")).unwrap();
+        let members = parse_workspace_members(&root_toml);
+        assert_eq!(
+            members.len(),
+            29,
+            "Root Cargo.toml must declare exactly 29 workspace members"
+        );
+        assert!(
+            members.iter().any(|m| m == "crates/monorok-sim"),
+            "Root Cargo.toml must include crates/monorok-sim"
+        );
+        let unique_members: BTreeSet<&str> = members.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique_members.len(),
+            members.len(),
+            "Duplicate workspace member in root Cargo.toml"
+        );
 
-        let safe_crates = [
-            "crates/monorok-math",
-            "crates/monorok-core",
-            "crates/monorok-2d",
-            "crates/monorok-codecs",
-            "crates/monorok-ecs",
-            "crates/monorok-scene",
-            "crates/monorok-input",
-            "crates/monorok-physics",
-            "crates/monorok-ai",
-            "crates/monorok-audio",
-            "crates/monorok-assets",
-            "crates/monorok-shader",
-            "crates/monorok-anim",
-            "crates/monorok-ui",
-            "crates/monorok-script",
-            "crates/monorok-rhi",
-            "crates/monorok-render",
-            "crates/monorok-replay",
-            "crates/monorok-net",
-            "crates/monorok",
-            "crates/monorok-studio",
-            "crates/monorok-cli",
-            "examples",
-            "games/game-bastion",
-        ];
-        let hal_crates = [
+        let hal_set: BTreeSet<&str> = [
             "crates/monorok-rhi-dx12",
             "crates/monorok-rhi-vk",
             "crates/monorok-rhi-metal",
             "crates/monorok-platform",
-        ];
-        assert_eq!(safe_crates.len() + hal_crates.len(), 28);
+        ]
+        .into_iter()
+        .collect();
 
-        for member in safe_crates.iter().chain(hal_crates.iter()) {
-            assert!(
-                root_toml.contains(&format!("\"{member}\"")),
-                "Missing {member} in root Cargo.toml"
-            );
+        let mut safe_count = 0usize;
+        let mut hal_count = 0usize;
+        let mut dep_graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut workspace_pkgs: BTreeSet<String> = BTreeSet::new();
+
+        for member in &members {
             let cargo_toml = fs::read_to_string(repo_root.join(member).join("Cargo.toml")).unwrap();
-            assert_only_workspace_deps(member, &cargo_toml);
-        }
+            let pkg_name = parse_package_name(member, &cargo_toml);
+            let runtime_deps = parse_and_check_member_deps(member, &cargo_toml);
+            workspace_pkgs.insert(pkg_name.clone());
+            dep_graph.insert(pkg_name, runtime_deps);
 
-        for member in safe_crates {
-            let entry = if member.starts_with("games/") {
-                repo_root.join(member).join("src/main.rs")
+            if hal_set.contains(member.as_str()) {
+                hal_count += 1;
+                let entry = repo_root.join(member).join("src/lib.rs");
+                let src = fs::read_to_string(&entry).unwrap();
+                assert_eq!(
+                    src.lines().next().map(str::trim),
+                    Some("#![deny(unsafe_op_in_unsafe_fn)]"),
+                    "{member} must start with #![deny(unsafe_op_in_unsafe_fn)]"
+                );
+                assert!(
+                    src.contains("// SAFETY:"),
+                    "{member} must document // SAFETY:"
+                );
             } else {
-                repo_root.join(member).join("src/lib.rs")
-            };
-            let src = fs::read_to_string(&entry).unwrap();
-            assert_eq!(
-                src.lines().next().map(str::trim),
-                Some("#![forbid(unsafe_code)]"),
-                "{member} must start with #![forbid(unsafe_code)]"
-            );
+                safe_count += 1;
+                let entry = if member.starts_with("games/") {
+                    repo_root.join(member).join("src/main.rs")
+                } else {
+                    repo_root.join(member).join("src/lib.rs")
+                };
+                let src = fs::read_to_string(&entry).unwrap();
+                assert_eq!(
+                    src.lines().next().map(str::trim),
+                    Some("#![forbid(unsafe_code)]"),
+                    "{member} must start with #![forbid(unsafe_code)]"
+                );
+            }
         }
+        assert_eq!(safe_count, 25, "Expected 25 safe crates");
+        assert_eq!(hal_count, 4, "Expected 4 audited HAL crates");
 
-        for member in hal_crates {
-            let entry = repo_root.join(member).join("src/lib.rs");
-            let src = fs::read_to_string(&entry).unwrap();
-            assert_eq!(
-                src.lines().next().map(str::trim),
-                Some("#![deny(unsafe_op_in_unsafe_fn)]"),
-                "{member} must start with #![deny(unsafe_op_in_unsafe_fn)]"
-            );
-            assert!(
-                src.contains("// SAFETY:"),
-                "{member} must document // SAFETY:"
-            );
-        }
+        let cargo_lock = fs::read_to_string(repo_root.join("Cargo.lock")).unwrap();
+        assert_cargo_lock_workspace_only(&cargo_lock, &workspace_pkgs);
+        assert_layer_dag_and_acyclic(&dep_graph);
 
         let ts_repo_test =
             fs::read_to_string(repo_root.join("src/engine/rustRepo.test.ts")).unwrap();
-        assert!(ts_repo_test.contains("assert.equal(allMembers.length, 28);"));
-        for member in safe_crates.iter().chain(hal_crates.iter()) {
+        assert!(ts_repo_test.contains("assert.equal(allMembers.length, 29);"));
+        for member in &members {
             assert!(
                 ts_repo_test.contains(&format!("'{member}'")),
                 "Missing '{member}' in src/engine/rustRepo.test.ts"
@@ -1728,6 +1931,7 @@ mod tests {
             fs::read_to_string(repo_root.join("src/engine/workspaceGenerator.ts")).unwrap();
         for crate_name in [
             "monorok-math",
+            "monorok-sim",
             "monorok-2d",
             "monorok-codecs",
             "monorok-examples",

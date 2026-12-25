@@ -17,7 +17,7 @@ const LAB_TABS: { id: LabTabId; label: string; subtitle: string }[] = [
   { id: 'runtime', label: '02. ECS, Scene & Input', subtitle: 'Archetypes & action maps' },
   { id: 'physics', label: '03. Deterministic Physics', subtitle: 'Live bodies & FNV-64 replay' },
   { id: 'audio', label: '04. Spatial Audio DSP', subtitle: 'Live Web Audio HRTF & FDN' },
-  { id: 'workspace', label: '05. 28-Crate Workspace', subtitle: 'Safety audit & source browser' },
+  { id: 'workspace', label: '05. 29-Crate Workspace', subtitle: 'Safety audit & source browser' },
 ];
 
 export function InteractiveLabsPage({ initialLab }: InteractiveLabsPageProps) {
@@ -48,7 +48,7 @@ export function InteractiveLabsPage({ initialLab }: InteractiveLabsPageProps) {
           >
             Switch between five interactive engineering sandboxes to inspect GPU frame-graph queue
             scheduling, step deterministic physics with FNV-64 replay verification, audition the
-            spatial DSP chain, or browse all 28 committed Rust crates.
+            spatial DSP chain, or browse all 29 committed Rust crates.
           </p>
         </div>
 

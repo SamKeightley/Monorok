@@ -178,7 +178,7 @@ export function TopBar({
           </a>
 
           <a
-            href="https://github.com/OctoKeights/Monorok"
+            href="https://github.com/monorok-org/Monorok"
             target="_blank"
             rel="noreferrer"
             className="hidden sm:inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors"
@@ -250,17 +250,17 @@ export function TopBar({
                 className="inline-flex items-center gap-1 font-mono font-medium"
                 style={{ color: 'var(--mrk-ink-secondary)' }}
               >
-                <span>28-Crate Rustdoc API</span>
+                <span>29-Crate Rustdoc API</span>
                 <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
               <a
-                href="https://github.com/OctoKeights/Monorok"
+                href="https://github.com/monorok-org/Monorok"
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 font-medium"
                 style={{ color: 'var(--mrk-accent)' }}
               >
-                <span>github.com/OctoKeights/Monorok</span>
+                <span>github.com/monorok-org/Monorok</span>
                 <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
             </div>

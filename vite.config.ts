@@ -7,7 +7,7 @@ import { defineConfig } from 'vite';
 export default defineConfig(() => {
   return {
     // Relative base ensures assets, chunks, and images resolve cleanly on
-    // GitHub Pages (`https://octokeights.github.io/Monorok/`), custom domains,
+    // GitHub Pages (`https://monorok-org.github.io/Monorok/`), custom domains,
     // and local `vite preview`.
     base: './',
     plugins: [

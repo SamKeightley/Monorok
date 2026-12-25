@@ -37,40 +37,6 @@ mod script_host;
 pub mod temporal_hot_reload;
 pub mod transactional_tick;
 
-/// Backwards-compatible re-export module for relocated runtime asset & GPU cache types.
-pub mod runtime_store {
-    #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-    pub use monorok_render::Dx12PersistentGpuCache;
-    #[cfg(all(
-        feature = "shaders",
-        any(
-            all(
-                feature = "backend-vulkan",
-                any(target_os = "windows", target_os = "linux")
-            ),
-            all(feature = "backend-dx12", target_os = "windows")
-        )
-    ))]
-    pub use monorok_render::FrameOutcome;
-    #[cfg(all(
-        feature = "backend-vulkan",
-        feature = "shaders",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    pub use monorok_render::WindowedPersistentGpuCache;
-    #[cfg(feature = "animation")]
-    pub use monorok_scene::RuntimeSkinnedRig;
-    pub use monorok_scene::{
-        CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip,
-        CustomGpuComputePassDesc, DirectGpuInstanceDesc, EngineAssetStore, GpuDecalCmd,
-        GpuFogVolume, GpuSkinStreamData, GpuVsmCascadeDesc, GpuXrayParticleCollisionTables,
-        GpuXrayParticleDispatch, GpuXrayParticlePoolClear, GpuXrayParticleQuadSpan,
-        GpuXrayParticleStaticTables, MeshLodStep, OverlayLayerDesc, RuntimeFoliageLayerDesc,
-        RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc, RuntimeTextureAsset,
-        RuntimeVfxEmitterDesc, SurfaceInteractionStamp, MAX_GPU_DECALS, MAX_GPU_FOG_VOLUMES,
-    };
-}
-
 /// Unified runtime `.mrk`/`.mrkpak` container and source codec re-exports (`AST-001`..`AST-009`).
 #[cfg(feature = "assets")]
 pub mod assets {
@@ -980,7 +946,7 @@ impl EngineContext {
                         .collect();
                     let vtx_count = bind_vertices.len();
                     self.assets
-                        .register_skinned_rig(runtime_store::RuntimeSkinnedRig {
+                        .register_skinned_rig(monorok_scene::RuntimeSkinnedRig {
                             mesh_asset_id: mesh_id,
                             bind_vertices,
                             bind_normals,
@@ -1900,14 +1866,14 @@ impl Engine {
             feature = "shaders",
             any(target_os = "windows", target_os = "linux")
         ))]
-        let mut gpu_cache = runtime_store::WindowedPersistentGpuCache::initialize(&vk_gpu);
+        let mut gpu_cache = monorok_render::WindowedPersistentGpuCache::initialize(&vk_gpu);
         if visible {
             window.pump_keepalive();
         }
         #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
         let mut dx12_cache = dx12_gpu
             .as_ref()
-            .map(runtime_store::Dx12PersistentGpuCache::initialize);
+            .map(monorok_render::Dx12PersistentGpuCache::initialize);
         if visible {
             window.pump_keepalive();
         }
@@ -2109,8 +2075,8 @@ impl Engine {
                 );
                 session.set_gpu_timings(d12_cache.last_gpu_timings());
                 match dx12_out {
-                    runtime_store::FrameOutcome::PresentedZeroCopy => true,
-                    runtime_store::FrameOutcome::ReadbackRgba(rgba) => {
+                    monorok_render::FrameOutcome::PresentedZeroCopy => true,
+                    monorok_render::FrameOutcome::ReadbackRgba(rgba) => {
                         #[cfg(feature = "assets")]
                         if let Some(ref shot_path) = pending_shot {
                             let _ = save_screenshot_png(shot_path, rw, rh, &rgba);
@@ -2120,7 +2086,7 @@ impl Engine {
                         }
                         true
                     }
-                    runtime_store::FrameOutcome::Unavailable => false,
+                    monorok_render::FrameOutcome::Unavailable => false,
                 }
             } else {
                 false
@@ -2166,8 +2132,8 @@ impl Engine {
 
                 #[cfg(all(feature = "shaders", any(target_os = "windows", target_os = "linux")))]
                 match outcome {
-                    runtime_store::FrameOutcome::PresentedZeroCopy => {}
-                    runtime_store::FrameOutcome::ReadbackRgba(rgba) => {
+                    monorok_render::FrameOutcome::PresentedZeroCopy => {}
+                    monorok_render::FrameOutcome::ReadbackRgba(rgba) => {
                         #[cfg(feature = "assets")]
                         if let Some(shot_path) = pending_shot {
                             let _ = save_screenshot_png(&shot_path, rw, rh, &rgba);
@@ -2176,7 +2142,7 @@ impl Engine {
                             let _ = vk_gpu.present_rgba8_frame(rw, rh, &rgba);
                         }
                     }
-                    runtime_store::FrameOutcome::Unavailable => {
+                    monorok_render::FrameOutcome::Unavailable => {
                         let fb = session.render_software_fallback(rw, rh);
                         #[cfg(feature = "assets")]
                         if let Some(shot_path) = pending_shot {
@@ -2280,19 +2246,19 @@ trait WindowedHostSession {
     #[allow(clippy::too_many_arguments)]
     fn render_frame(
         &mut self,
-        gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
+        gpu_cache: &mut monorok_render::WindowedPersistentGpuCache,
         vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
         width: u32,
         height: u32,
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::FrameOutcome;
+    ) -> monorok_render::FrameOutcome;
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
     #[allow(clippy::too_many_arguments)]
     fn render_dx12(
         &mut self,
-        gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
+        gpu_cache: &mut monorok_render::Dx12PersistentGpuCache,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
         width: u32,
         height: u32,
@@ -2300,7 +2266,7 @@ trait WindowedHostSession {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::FrameOutcome;
+    ) -> monorok_render::FrameOutcome;
     #[cfg(feature = "backend-vulkan")]
     fn render_software_fallback(&self, width: u32, height: u32) -> Vec<u8>;
     fn summary(&self, frames_rendered: u64, fixed_ticks_run: u64) -> EngineRunSummary;
@@ -2460,14 +2426,14 @@ impl WindowedHostSession for GameHostSession<'_> {
     ))]
     fn render_frame(
         &mut self,
-        gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
+        gpu_cache: &mut monorok_render::WindowedPersistentGpuCache,
         vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
         width: u32,
         height: u32,
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::FrameOutcome {
+    ) -> monorok_render::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.ctx.ui_tree),
@@ -2505,7 +2471,7 @@ impl WindowedHostSession for GameHostSession<'_> {
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
     fn render_dx12(
         &mut self,
-        gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
+        gpu_cache: &mut monorok_render::Dx12PersistentGpuCache,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
         width: u32,
         height: u32,
@@ -2513,7 +2479,7 @@ impl WindowedHostSession for GameHostSession<'_> {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::FrameOutcome {
+    ) -> monorok_render::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.ctx.ui_tree),
@@ -2722,14 +2688,14 @@ impl WindowedHostSession for AppHostSession<'_> {
     ))]
     fn render_frame(
         &mut self,
-        gpu_cache: &mut runtime_store::WindowedPersistentGpuCache,
+        gpu_cache: &mut monorok_render::WindowedPersistentGpuCache,
         vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
         width: u32,
         height: u32,
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::FrameOutcome {
+    ) -> monorok_render::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.app.ui_tree),
@@ -2774,7 +2740,7 @@ impl WindowedHostSession for AppHostSession<'_> {
     #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
     fn render_dx12(
         &mut self,
-        gpu_cache: &mut runtime_store::Dx12PersistentGpuCache,
+        gpu_cache: &mut monorok_render::Dx12PersistentGpuCache,
         dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
         width: u32,
         height: u32,
@@ -2782,7 +2748,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         elapsed_sec: f32,
         present_to_swapchain: bool,
         readback_rgba: bool,
-    ) -> runtime_store::FrameOutcome {
+    ) -> monorok_render::FrameOutcome {
         #[cfg(feature = "ui")]
         let (ui_opt, sb_opt, c2d_opt) = (
             Some(&mut self.app.ui_tree),

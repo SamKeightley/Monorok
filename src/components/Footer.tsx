@@ -135,7 +135,7 @@ export function Footer({ onNavigate }: FooterProps) {
                     }}
                     className="hover:text-[var(--mrk-ink)] transition-colors"
                   >
-                    28-Crate Safety Audit
+                    29-Crate Safety Audit
                   </a>
                 </li>
                 <li>
@@ -169,7 +169,7 @@ export function Footer({ onNavigate }: FooterProps) {
                 </li>
                 <li>
                   <a
-                    href="https://github.com/OctoKeights/Monorok/blob/main/SPEC.md"
+                    href="https://github.com/monorok-org/Monorok/blob/main/SPEC.md"
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
@@ -180,7 +180,7 @@ export function Footer({ onNavigate }: FooterProps) {
                 </li>
                 <li>
                   <a
-                    href="https://github.com/OctoKeights/Monorok/blob/main/DESIGN.md"
+                    href="https://github.com/monorok-org/Monorok/blob/main/DESIGN.md"
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
@@ -191,7 +191,7 @@ export function Footer({ onNavigate }: FooterProps) {
                 </li>
                 <li>
                   <a
-                    href="https://github.com/OctoKeights/Monorok"
+                    href="https://github.com/monorok-org/Monorok"
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
@@ -210,7 +210,7 @@ export function Footer({ onNavigate }: FooterProps) {
           style={{ borderColor: 'var(--mrk-border)', color: 'var(--mrk-muted)' }}
         >
           <p>
-            Monorok v20.0 (`0.20.0`) · 28 workspace crates · 0 external Rust dependencies · Dual
+            Monorok v20.0 (`0.20.0`) · 29 workspace crates · 0 external Rust dependencies · Dual
             licensed under MIT OR Apache-2.0.
           </p>
           <p className="font-mono tabular-nums">

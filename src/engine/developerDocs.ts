@@ -42,7 +42,7 @@ export const DEVELOPER_DOCS: DocChapter[] = [
     track: 'Getting Started',
     title: 'Introduction & Philosophy',
     subtitle:
-      'What Monorok is, how its 28-crate architecture is organized, and the design principles that keep it fast, safe, and approachable.',
+      'What Monorok is, how its 29-crate architecture is organized, and the design principles that keep it fast, safe, and approachable.',
     readingTime: '5 min read',
     cratesCovered: ['monorok', 'monorok-core', 'monorok-math', 'monorok-rhi'],
     sections: [
@@ -50,7 +50,7 @@ export const DEVELOPER_DOCS: DocChapter[] = [
         id: 'what-is-monorok',
         heading: 'What is Monorok?',
         paragraphs: [
-          'Monorok is a deterministic, desktop-first game engine written in Safe Rust directly above Vulkan 1.3, DirectX 12 Ultimate, and Apple Metal 3. Every subsystem—rendering, 6-DOF rigid-body physics, spatial acoustics, 3D navigation, UI, asset cooking, rollback networking, Luau scripting, and the visual 3D editor—lives in one cohesive 28-crate workspace with zero external Rust crate dependencies (std-only).',
+          'Monorok is a deterministic, desktop-first game engine written in Safe Rust directly above Vulkan 1.3, DirectX 12 Ultimate, and Apple Metal 3. Every subsystem—rendering, 6-DOF rigid-body physics, spatial acoustics, 3D navigation, UI, asset cooking, rollback networking, Luau scripting, and the visual 3D editor—lives in one cohesive 29-crate workspace with zero external Rust crate dependencies (std-only).',
           'Whether you are prototyping a crisp 2D arcade game in 12 lines of code or shipping a large 3D ray-traced immersive simulation, Monorok compiles cleanly into a standalone executable under 2.0 MiB (1,884.5 KiB for the full reference slice with LTO).',
         ],
         callout: {
@@ -63,7 +63,7 @@ export const DEVELOPER_DOCS: DocChapter[] = [
         id: 'safety-boundary',
         heading: 'Memory Safety & Zero-Dependency Architecture',
         paragraphs: [
-          'All 24 gameplay, math, simulation, rendering, codec, scripting, and editor crates place #![forbid(unsafe_code)] on line 1. Native OS windowing, WASAPI audio, and GPU command submission are isolated inside 4 thin Hardware Abstraction Layer (HAL) crates (monorok-platform, monorok-rhi-vk, monorok-rhi-dx12, monorok-rhi-metal), where every unsafe block carries an explicit // SAFETY: invariant proof enforced by Clippy.',
+          'All 25 gameplay, math, simulation, rendering, codec, scripting, and editor crates place #![forbid(unsafe_code)] on line 1. Native OS windowing, WASAPI audio, and GPU command submission are isolated inside 4 thin Hardware Abstraction Layer (HAL) crates (monorok-platform, monorok-rhi-vk, monorok-rhi-dx12, monorok-rhi-metal), where every unsafe block carries an explicit // SAFETY: invariant proof enforced by Clippy.',
           'Across the entire stack, you interact with engine state through lightweight 64-bit generational handles (Entity and Handle<T>). Stale handles return None cleanly rather than causing borrow-checker lifetime tangles or use-after-free bugs.',
         ],
         table: {
@@ -86,8 +86,8 @@ export const DEVELOPER_DOCS: DocChapter[] = [
             ],
             [
               '2. Deterministic Core',
-              'monorok-core, monorok-math, monorok-rhi',
-              'Vec/Quat/Mat4, SIMD4/SIMD8, Fix32, WorldPos64, JobPool, FrameArena, Safe RHI traits (#![forbid(unsafe_code)])',
+              'monorok-core, monorok-sim, monorok-math, monorok-rhi',
+              'Vec/Quat/Mat4, SIMD4/SIMD8, Fix32, WorldPos64, JobPool, FrameArena, Domain Simulators & Safe RHI traits (#![forbid(unsafe_code)])',
             ],
             [
               '1. Audited OS / GPU HAL',
@@ -141,10 +141,10 @@ edition = "2021"
 
 [dependencies]
 # Engine release v20.0 corresponds to crate version 0.20.0
-monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.20.0" }
+monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.20.0" }
 
 # Optional: include the embeddable 3D Studio editor
-# monorok = { git = "https://github.com/OctoKeights/Monorok.git", tag = "v0.20.0", features = ["studio"] }`,
+# monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.20.0", features = ["studio"] }`,
         },
       },
       {
