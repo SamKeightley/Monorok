@@ -2,7 +2,7 @@
 //!
 //! Replaces fake Euclidean hacking/radio/scanner distance spheres with physical electromagnetic
 //! propagation derived directly from [`PhysicalSubstance`] complex refractive index `n + ik` and
-//! [`PhysicalSubstance`](monorok_core::PhysicalSubstance) CSG breach apertures:
+//! [`PhysicalSubstance`] CSG breach apertures:
 //! - **Conductor Skin-Depth Faraday Cages (`extinction_k > 1.0`):** Computes Maxwell skin depth
 //!   `delta = sqrt(2 / (omega * mu_0 * sigma_eff))` so even a `6 mm` `STRUCTURAL_STEEL` bulkhead
 //!   inflicts `> 85 dB` shielding—automatically severing drone netlinks, jamming millimeter-wave

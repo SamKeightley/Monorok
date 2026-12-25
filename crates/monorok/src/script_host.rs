@@ -28,7 +28,20 @@ impl ScriptHost for MonorokScriptHost {
         direction: Vec3,
         max_distance: f32,
     ) -> Result<Option<f32>, ScriptError> {
-        physics_cast_ray(world, origin, direction, max_distance)
+        #[cfg(feature = "physics")]
+        {
+            Ok(monorok_physics::cast_ecs_ray_distance(
+                world,
+                origin,
+                direction,
+                max_distance,
+            ))
+        }
+        #[cfg(not(feature = "physics"))]
+        {
+            let _ = (world, origin, direction, max_distance);
+            Err(feature_disabled("physics.cast_ray", "physics"))
+        }
     }
 
     fn cast_sphere(
@@ -39,7 +52,21 @@ impl ScriptHost for MonorokScriptHost {
         direction: Vec3,
         max_distance: f32,
     ) -> Result<Option<f32>, ScriptError> {
-        physics_cast_sphere(world, origin, radius, direction, max_distance)
+        #[cfg(feature = "physics")]
+        {
+            Ok(monorok_physics::sweep_ecs_sphere_distance(
+                world,
+                origin,
+                radius,
+                direction,
+                max_distance,
+            ))
+        }
+        #[cfg(not(feature = "physics"))]
+        {
+            let _ = (world, origin, radius, direction, max_distance);
+            Err(feature_disabled("physics.cast_sphere", "physics"))
+        }
     }
 
     fn apply_impulse(
@@ -48,7 +75,17 @@ impl ScriptHost for MonorokScriptHost {
         entity: Entity,
         impulse: Vec3,
     ) -> Result<bool, ScriptError> {
-        physics_apply_impulse(world, entity, impulse)
+        #[cfg(feature = "physics")]
+        {
+            Ok(monorok_physics::apply_ecs_linear_impulse(
+                world, entity, impulse,
+            ))
+        }
+        #[cfg(not(feature = "physics"))]
+        {
+            let _ = (world, entity, impulse);
+            Err(feature_disabled("physics.apply_impulse", "physics"))
+        }
     }
 
     fn apply_torque_impulse(
@@ -57,7 +94,17 @@ impl ScriptHost for MonorokScriptHost {
         entity: Entity,
         torque: Vec3,
     ) -> Result<bool, ScriptError> {
-        physics_apply_torque(world, entity, torque)
+        #[cfg(feature = "physics")]
+        {
+            Ok(monorok_physics::apply_ecs_angular_impulse(
+                world, entity, torque,
+            ))
+        }
+        #[cfg(not(feature = "physics"))]
+        {
+            let _ = (world, entity, torque);
+            Err(feature_disabled("physics.apply_torque_impulse", "physics"))
+        }
     }
 
     fn find_path_next(
@@ -66,7 +113,15 @@ impl ScriptHost for MonorokScriptHost {
         start: Vec3,
         goal: Vec3,
     ) -> Result<Vec3, ScriptError> {
-        ai_find_path_next(world, start, goal)
+        #[cfg(feature = "ai")]
+        {
+            Ok(query_navmesh_next(world, start, goal))
+        }
+        #[cfg(not(feature = "ai"))]
+        {
+            let _ = (world, start, goal);
+            Err(feature_disabled("ai.find_path_next", "ai"))
+        }
     }
 
     fn debug_name(&self) -> &'static str {
@@ -76,114 +131,6 @@ impl ScriptHost for MonorokScriptHost {
     fn duplicate(&self) -> Box<dyn ScriptHost> {
         Box::new(*self)
     }
-}
-
-#[cfg(feature = "physics")]
-fn physics_cast_ray(
-    world: &World,
-    origin: Vec3,
-    direction: Vec3,
-    max_distance: f32,
-) -> Result<Option<f32>, ScriptError> {
-    Ok(monorok_physics::cast_ecs_ray_distance(
-        world,
-        origin,
-        direction,
-        max_distance,
-    ))
-}
-
-#[cfg(not(feature = "physics"))]
-fn physics_cast_ray(
-    world: &World,
-    origin: Vec3,
-    direction: Vec3,
-    max_distance: f32,
-) -> Result<Option<f32>, ScriptError> {
-    let _ = (world, origin, direction, max_distance);
-    Err(feature_disabled("physics.cast_ray", "physics"))
-}
-
-#[cfg(feature = "physics")]
-fn physics_cast_sphere(
-    world: &World,
-    origin: Vec3,
-    radius: f32,
-    direction: Vec3,
-    max_distance: f32,
-) -> Result<Option<f32>, ScriptError> {
-    Ok(monorok_physics::sweep_ecs_sphere_distance(
-        world,
-        origin,
-        radius,
-        direction,
-        max_distance,
-    ))
-}
-
-#[cfg(not(feature = "physics"))]
-fn physics_cast_sphere(
-    world: &World,
-    origin: Vec3,
-    radius: f32,
-    direction: Vec3,
-    max_distance: f32,
-) -> Result<Option<f32>, ScriptError> {
-    let _ = (world, origin, radius, direction, max_distance);
-    Err(feature_disabled("physics.cast_sphere", "physics"))
-}
-
-#[cfg(feature = "physics")]
-fn physics_apply_impulse(
-    world: &mut World,
-    entity: Entity,
-    impulse: Vec3,
-) -> Result<bool, ScriptError> {
-    Ok(monorok_physics::apply_ecs_linear_impulse(
-        world, entity, impulse,
-    ))
-}
-
-#[cfg(not(feature = "physics"))]
-fn physics_apply_impulse(
-    world: &mut World,
-    entity: Entity,
-    impulse: Vec3,
-) -> Result<bool, ScriptError> {
-    let _ = (world, entity, impulse);
-    Err(feature_disabled("physics.apply_impulse", "physics"))
-}
-
-#[cfg(feature = "physics")]
-fn physics_apply_torque(
-    world: &mut World,
-    entity: Entity,
-    torque: Vec3,
-) -> Result<bool, ScriptError> {
-    Ok(monorok_physics::apply_ecs_angular_impulse(
-        world, entity, torque,
-    ))
-}
-
-#[cfg(not(feature = "physics"))]
-fn physics_apply_torque(
-    world: &mut World,
-    entity: Entity,
-    torque: Vec3,
-) -> Result<bool, ScriptError> {
-    let _ = (world, entity, torque);
-    Err(feature_disabled("physics.apply_torque_impulse", "physics"))
-}
-
-#[cfg(feature = "ai")]
-fn ai_find_path_next(world: &World, start: Vec3, goal: Vec3) -> Result<Vec3, ScriptError> {
-    Ok(query_navmesh_next(world, start, goal))
-}
-
-#[cfg(not(feature = "ai"))]
-fn ai_find_path_next(world: &World, start: Vec3, goal: Vec3) -> Result<Vec3, ScriptError> {
-    let _ = (world, start, goal);
-    Err(feature_disabled("ai.find_path_next", "ai"))
 }
 
 #[cfg(feature = "ai")]
