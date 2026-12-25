@@ -1417,7 +1417,10 @@ mod tests {
             );
         }
         assert_eq!(bridge.active_loop_stream_count(), 1);
+        verify_stereo_loop_and_mono_replacement(&mut world, &ring);
+    }
 
+    fn verify_stereo_loop_and_mono_replacement(world: &mut World, ring: &SpscSampleRing) {
         // Verify stereo 2D loop registration and in-place mono replacement via AudioHostQueue.
         let mut fresh_bridge = LiveAudioBridge::default();
         let mut queue = AudioHostQueue::new();
@@ -1428,14 +1431,14 @@ mod tests {
         queue.play_voice_2d(mono_id, -6.0);
         queue.play_music_loop(stereo_id, -3.0, 0.0);
         queue.flush_into(&mut fresh_bridge);
-        let mut drain_buf = [0.0_f32; 8192];
+        let mut drain_buf = vec![0.0_f32; 8192];
         let _ = ring.pop_samples_or_silence(&mut drain_buf);
         let _ = fresh_bridge.step_and_push_to_ring(
-            &mut world,
+            world,
             Vec3::new(0.0, 1.5, 5.0),
             Vec3::ZERO,
             1.0 / 60.0,
-            &ring,
+            ring,
         );
         assert!(fresh_bridge
             .active_stereo_loops

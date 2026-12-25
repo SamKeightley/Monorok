@@ -386,6 +386,7 @@ pub fn query_join_3<'a, A, B, C>(
 trait ErasedColumn: fmt::Debug + Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn type_name(&self) -> &'static str;
     fn remove_entity(&mut self, entity: Entity);
     fn contains_entity(&self, entity: Entity) -> bool;
     fn clone_box(&self) -> Box<dyn ErasedColumn>;
@@ -407,6 +408,10 @@ impl<T: Component> ErasedColumn for SparseSet<T> {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn type_name(&self) -> &'static str {
+        std::any::type_name::<T>()
     }
 
     fn remove_entity(&mut self, entity: Entity) {
@@ -1579,7 +1584,13 @@ impl World {
             }
         }
         hasher.write_u64(self.custom_columns.len() as u64);
+        let mut ordered_cols = Vec::with_capacity(self.custom_columns.len());
         for col in self.custom_columns.values() {
+            ordered_cols.push(col.as_ref());
+        }
+        ordered_cols.sort_unstable_by_key(|col| col.type_name());
+        for col in ordered_cols {
+            hasher.write_str(col.type_name());
             col.contribute_state_hash(&mut hasher);
         }
         hasher.finish()
@@ -2530,5 +2541,30 @@ mod tests {
         assert!((top_sheared[1] - top_base[1]).abs() < 1e-5);
         assert!((top_sheared[0] - (top_base[0] + ws.shear_xz[0] * h)).abs() < 1e-4);
         assert!((top_sheared[2] - (top_base[2] + ws.shear_xz[1] * h)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn state_hash_orders_custom_columns_deterministically_by_type_name() {
+        #[derive(Clone, Debug)]
+        #[allow(dead_code)]
+        struct Zeta(u32);
+        #[derive(Clone, Debug)]
+        #[allow(dead_code)]
+        struct Alpha(u32);
+
+        let mut world_a = World::new();
+        let ea = world_a.spawn();
+        world_a.insert_custom(ea, Zeta(7));
+        world_a.insert_custom(ea, Alpha(3));
+
+        let mut world_b = World::new();
+        let eb = world_b.spawn();
+        world_b.insert_custom(eb, Alpha(3));
+        world_b.insert_custom(eb, Zeta(7));
+
+        let hash_a = world_a.state_hash();
+        assert_eq!(hash_a, world_b.state_hash());
+        world_b.insert_custom(eb, Alpha(4));
+        assert_ne!(hash_a, world_b.state_hash());
     }
 }

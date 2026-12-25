@@ -12,7 +12,8 @@ pub use counterfactual::{
 pub use flight_recorder::{
     encode_mrkflight_slice, CompactEntityPose, FlightAnchorKeyframe, FlightBreadcrumb,
     FlightDecodeError, FlightInspectionSummary, FlightScrubber, FlightTickRecord,
-    HolographicFlightRecorder, MAX_MRKFLIGHT_BYTES, MRKFLIGHT_MAGIC, MRKFLIGHT_VERSION,
+    HolographicFlightRecorder, MAX_MRKFLIGHT_BYTES, MAX_MRKFLIGHT_UNCOMPRESSED_BYTES,
+    MAX_RECONSTRUCTED_AXIS_ENTRIES, MRKFLIGHT_MAGIC, MRKFLIGHT_VERSION,
 };
 
 use std::error::Error;
@@ -164,5 +165,36 @@ mod tests {
                 actual: 0xDEAD_BEEF,
             })
         );
+    }
+
+    #[test]
+    fn session_digest_changes_when_seed_or_world_state_hash_changes() {
+        let make_frame = || {
+            let mut values = BTreeMap::new();
+            values.insert(ActionId(1), 1000);
+            DeterministicInputFrame {
+                tick: 0,
+                values_milli: values,
+                just_pressed_actions: BTreeSet::new(),
+                just_released_actions: BTreeSet::new(),
+            }
+        };
+
+        let mut base = ReplayLog::new(0x4D4F_4E4F);
+        base.record_frame(make_frame(), 0xABCD_1234_5678_90EF);
+
+        let mut same = ReplayLog::new(0x4D4F_4E4F);
+        same.record_frame(make_frame(), 0xABCD_1234_5678_90EF);
+        assert_eq!(base.session_digest(), same.session_digest());
+
+        // Kills M19: mutating `seed` must alter `session_digest()`.
+        let mut diff_seed = ReplayLog::new(0x4D4F_4E50);
+        diff_seed.record_frame(make_frame(), 0xABCD_1234_5678_90EF);
+        assert_ne!(base.session_digest(), diff_seed.session_digest());
+
+        // Kills M20: mutating `world_state_hash` must alter `session_digest()`.
+        let mut diff_hash = ReplayLog::new(0x4D4F_4E4F);
+        diff_hash.record_frame(make_frame(), 0xABCD_1234_5678_90EE);
+        assert_ne!(base.session_digest(), diff_hash.session_digest());
     }
 }

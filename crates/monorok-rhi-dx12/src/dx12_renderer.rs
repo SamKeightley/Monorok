@@ -1945,12 +1945,27 @@ impl Dx12Renderer {
                 for obj in slot.retired_objs.drain(..) {
                     com_release(obj as *mut ComObj);
                 }
+                slot.in_flight_fence = 0;
+                slot.query_ready = false;
             }
             com_release(self.scaled_uav_res as *mut ComObj);
+            self.scaled_uav_res = 0;
+            self.scaled_uav_va = 0;
+            self.scaled_uav_state = D3D12_RESOURCE_STATE_COMMON;
             com_release(self.out_uav_res as *mut ComObj);
+            self.out_uav_res = 0;
+            self.out_uav_va = 0;
             com_release(self.out_rb_res as *mut ComObj);
+            self.out_rb_res = 0;
+            self.out_in_copy_source = false;
             com_release(self.history_bufs[0].0 as *mut ComObj);
+            self.history_bufs[0] = (0, 0);
             com_release(self.history_bufs[1].0 as *mut ComObj);
+            self.history_bufs[1] = (0, 0);
+            self.history_states = [D3D12_RESOURCE_STATE_COMMON; 2];
+            self.history_parity = 0;
+            self.width = 0;
+            self.height = 0;
         }
         let out_bytes = u64::from(new_width) * u64::from(new_height) * 4;
         let hist_bytes = (u64::from(new_width) * u64::from(new_height) * 16).max(64);
@@ -1961,6 +1976,8 @@ impl Dx12Renderer {
             D3D12_RESOURCE_STATE_COMMON,
             None,
         )?;
+        self.scaled_uav_res = scaled_uav_res as usize;
+        self.scaled_uav_va = scaled_uav_va;
         let (out_uav_res, out_uav_va) = guard.create_dxr_buffer(
             D3D12_HEAP_TYPE_DEFAULT,
             out_bytes,
@@ -1968,6 +1985,8 @@ impl Dx12Renderer {
             D3D12_RESOURCE_STATE_COMMON,
             None,
         )?;
+        self.out_uav_res = out_uav_res as usize;
+        self.out_uav_va = out_uav_va;
         let (out_rb_res, _) = guard.create_dxr_buffer(
             D3D12_HEAP_TYPE_READBACK,
             out_bytes,
@@ -1975,6 +1994,7 @@ impl Dx12Renderer {
             D3D12_RESOURCE_STATE_COPY_DEST,
             None,
         )?;
+        self.out_rb_res = out_rb_res as usize;
         let (hist_a_res, hist_a_va) = guard.create_dxr_buffer(
             D3D12_HEAP_TYPE_DEFAULT,
             hist_bytes,
@@ -1982,6 +2002,7 @@ impl Dx12Renderer {
             D3D12_RESOURCE_STATE_COMMON,
             None,
         )?;
+        self.history_bufs[0] = (hist_a_res as usize, hist_a_va);
         let (hist_b_res, hist_b_va) = guard.create_dxr_buffer(
             D3D12_HEAP_TYPE_DEFAULT,
             hist_bytes,
@@ -1989,23 +2010,7 @@ impl Dx12Renderer {
             D3D12_RESOURCE_STATE_COMMON,
             None,
         )?;
-        for slot in &mut self.ring_slots {
-            slot.in_flight_fence = 0;
-            slot.query_ready = false;
-        }
-        self.scaled_uav_res = scaled_uav_res as usize;
-        self.scaled_uav_va = scaled_uav_va;
-        self.scaled_uav_state = D3D12_RESOURCE_STATE_COMMON;
-        self.out_uav_res = out_uav_res as usize;
-        self.out_uav_va = out_uav_va;
-        self.out_rb_res = out_rb_res as usize;
-        self.out_in_copy_source = false;
-        self.history_bufs = [
-            (hist_a_res as usize, hist_a_va),
-            (hist_b_res as usize, hist_b_va),
-        ];
-        self.history_states = [D3D12_RESOURCE_STATE_COMMON; 2];
-        self.history_parity = 0;
+        self.history_bufs[1] = (hist_b_res as usize, hist_b_va);
         self.width = new_width;
         self.height = new_height;
         self.resizes_executed += 1;
