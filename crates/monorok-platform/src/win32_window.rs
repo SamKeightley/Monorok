@@ -6,6 +6,124 @@ use monorok_input::{GamepadAxis, GamepadButton, KeyCode, MouseButton, RawInputSt
 
 use crate::WindowConfig;
 
+/// Real OS desktop window handle (`PLAT-001`..`PLAT-003`) wrapping Win32 `HWND`, Per-Monitor V2
+/// DPI scaling, `WM_INPUT` raw mouse deltas, and `XInput1_4` gamepad state.
+pub struct Win32Window {
+    inner: imp::PlatformWindowInner,
+}
+
+impl std::fmt::Debug for Win32Window {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Win32Window")
+            .field("hwnd", &self.hwnd())
+            .field("client_size", &self.client_size())
+            .field("dpi_scale_percent", &self.dpi_scale_percent())
+            .finish()
+    }
+}
+
+impl Win32Window {
+    /// Creates a real OS window (`visible = false` keeps automated CI tests off-screen).
+    ///
+    /// # Errors
+    /// Returns an actionable error string if the OS refuses window creation.
+    pub fn create(config: &WindowConfig, visible: bool) -> Result<Self, String> {
+        Ok(Self {
+            inner: imp::PlatformWindowInner::create(config, visible)?,
+        })
+    }
+
+    #[must_use]
+    pub fn hinstance(&self) -> usize {
+        self.inner.hinstance()
+    }
+
+    #[must_use]
+    pub fn hwnd(&self) -> usize {
+        self.inner.hwnd()
+    }
+
+    #[must_use]
+    pub fn client_size(&self) -> (u32, u32) {
+        self.inner.client_size()
+    }
+
+    #[must_use]
+    pub fn dpi_scale_percent(&self) -> u16 {
+        self.inner.dpi_scale_percent()
+    }
+
+    pub fn request_close(&mut self) {
+        self.inner.request_close();
+    }
+
+    /// Locks/confines and hides the OS cursor inside the window client area (`FPS` / `6-DOF` flight).
+    pub fn set_cursor_locked(&mut self, locked: bool) {
+        self.inner.set_cursor_locked(locked);
+    }
+
+    #[must_use]
+    pub fn is_cursor_locked(&self) -> bool {
+        self.inner.is_cursor_locked()
+    }
+
+    /// Hides or shows the OS cursor inside the client area without locking mouse movement (for RTS/custom cursors).
+    pub fn set_cursor_visible(&mut self, visible: bool) {
+        self.inner.set_cursor_visible(visible);
+    }
+
+    #[must_use]
+    pub fn is_cursor_visible(&self) -> bool {
+        self.inner.is_cursor_visible()
+    }
+
+    /// Toggles borderless fullscreen mode (`Alt+Enter`) at runtime.
+    pub fn set_borderless_fullscreen(&mut self, fullscreen: bool) {
+        self.inner.set_borderless_fullscreen(fullscreen);
+    }
+
+    #[must_use]
+    pub fn is_borderless_fullscreen(&self) -> bool {
+        self.inner.is_borderless_fullscreen()
+    }
+
+    /// Updates the OS window title bar text dynamically at runtime.
+    pub fn set_title(&self, title: &str) {
+        self.inner.set_title(title);
+    }
+
+    /// Raises and focuses the OS window when visible.
+    pub fn focus_window(&self) {
+        self.inner.focus_window();
+    }
+
+    /// Pumps OS keepalive/paint messages during heavy synchronous loading without losing input events.
+    pub fn pump_keepalive(&mut self) {
+        self.inner.pump_keepalive();
+    }
+
+    /// Enqueues a synthetic virtual-key press (`WM_KEYDOWN` on Windows) for deterministic testing.
+    pub fn post_synthetic_key_down(&mut self, vk_code: u16) {
+        self.inner.post_synthetic_key_down(vk_code);
+    }
+
+    /// Enqueues a synthetic character input (`WM_CHAR` on Windows) for deterministic testing.
+    pub fn post_synthetic_char(&mut self, ch: char) {
+        self.inner.post_synthetic_char(ch);
+    }
+
+    /// Enqueues a synthetic left-click at client coordinates `(x, y)` (`WM_MOUSEMOVE` + `WM_LBUTTONDOWN`).
+    pub fn post_synthetic_mouse_click(&mut self, x: i16, y: i16) {
+        self.inner.post_synthetic_mouse_click(x, y);
+    }
+
+    /// Pumps the OS window message loop + `XInput` state into `out_input`.
+    /// Returns `false` once the window has been closed.
+    pub fn pump_messages(&mut self, out_input: &mut RawInputState) -> bool {
+        self.inner.pump_messages(out_input)
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::ffi::c_void;
@@ -1976,123 +2094,5 @@ mod imp {
             }
             !self.close_requested
         }
-    }
-}
-
-/// Real OS desktop window handle (`PLAT-001`..`PLAT-003`) wrapping Win32 `HWND`, Per-Monitor V2
-/// DPI scaling, `WM_INPUT` raw mouse deltas, and `XInput1_4` gamepad state.
-pub struct Win32Window {
-    inner: imp::PlatformWindowInner,
-}
-
-impl std::fmt::Debug for Win32Window {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Win32Window")
-            .field("hwnd", &self.hwnd())
-            .field("client_size", &self.client_size())
-            .field("dpi_scale_percent", &self.dpi_scale_percent())
-            .finish()
-    }
-}
-
-impl Win32Window {
-    /// Creates a real OS window (`visible = false` keeps automated CI tests off-screen).
-    ///
-    /// # Errors
-    /// Returns an actionable error string if the OS refuses window creation.
-    pub fn create(config: &WindowConfig, visible: bool) -> Result<Self, String> {
-        Ok(Self {
-            inner: imp::PlatformWindowInner::create(config, visible)?,
-        })
-    }
-
-    #[must_use]
-    pub fn hinstance(&self) -> usize {
-        self.inner.hinstance()
-    }
-
-    #[must_use]
-    pub fn hwnd(&self) -> usize {
-        self.inner.hwnd()
-    }
-
-    #[must_use]
-    pub fn client_size(&self) -> (u32, u32) {
-        self.inner.client_size()
-    }
-
-    #[must_use]
-    pub fn dpi_scale_percent(&self) -> u16 {
-        self.inner.dpi_scale_percent()
-    }
-
-    pub fn request_close(&mut self) {
-        self.inner.request_close();
-    }
-
-    /// Locks/confines and hides the OS cursor inside the window client area (`FPS` / `6-DOF` flight).
-    pub fn set_cursor_locked(&mut self, locked: bool) {
-        self.inner.set_cursor_locked(locked);
-    }
-
-    #[must_use]
-    pub fn is_cursor_locked(&self) -> bool {
-        self.inner.is_cursor_locked()
-    }
-
-    /// Hides or shows the OS cursor inside the client area without locking mouse movement (for RTS/custom cursors).
-    pub fn set_cursor_visible(&mut self, visible: bool) {
-        self.inner.set_cursor_visible(visible);
-    }
-
-    #[must_use]
-    pub fn is_cursor_visible(&self) -> bool {
-        self.inner.is_cursor_visible()
-    }
-
-    /// Toggles borderless fullscreen mode (`Alt+Enter`) at runtime.
-    pub fn set_borderless_fullscreen(&mut self, fullscreen: bool) {
-        self.inner.set_borderless_fullscreen(fullscreen);
-    }
-
-    #[must_use]
-    pub fn is_borderless_fullscreen(&self) -> bool {
-        self.inner.is_borderless_fullscreen()
-    }
-
-    /// Updates the OS window title bar text dynamically at runtime.
-    pub fn set_title(&self, title: &str) {
-        self.inner.set_title(title);
-    }
-
-    /// Raises and focuses the OS window when visible.
-    pub fn focus_window(&self) {
-        self.inner.focus_window();
-    }
-
-    /// Pumps OS keepalive/paint messages during heavy synchronous loading without losing input events.
-    pub fn pump_keepalive(&mut self) {
-        self.inner.pump_keepalive();
-    }
-
-    /// Enqueues a synthetic virtual-key press (`WM_KEYDOWN` on Windows) for deterministic testing.
-    pub fn post_synthetic_key_down(&mut self, vk_code: u16) {
-        self.inner.post_synthetic_key_down(vk_code);
-    }
-
-    /// Enqueues a synthetic character input (`WM_CHAR` on Windows) for deterministic testing.
-    pub fn post_synthetic_char(&mut self, ch: char) {
-        self.inner.post_synthetic_char(ch);
-    }
-
-    /// Enqueues a synthetic left-click at client coordinates `(x, y)` (`WM_MOUSEMOVE` + `WM_LBUTTONDOWN`).
-    pub fn post_synthetic_mouse_click(&mut self, x: i16, y: i16) {
-        self.inner.post_synthetic_mouse_click(x, y);
-    }
-
-    /// Pumps the OS window message loop + `XInput` state into `out_input`.
-    /// Returns `false` once the window has been closed.
-    pub fn pump_messages(&mut self, out_input: &mut RawInputState) -> bool {
-        self.inner.pump_messages(out_input)
     }
 }
