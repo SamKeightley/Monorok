@@ -1597,7 +1597,7 @@ impl Engine {
     /// kinematic integrator is skipped, but hierarchy propagation and render cull still run.
     fn run_fixed_simulation_tick(
         world: &mut World,
-        pool: &monorok_core::JobPool,
+        pool: monorok_core::JobPool,
         schedule: &mut ParallelWaveSchedule,
         dt: f32,
         full_physics: bool,
@@ -1611,7 +1611,7 @@ impl Engine {
             cull.run(world, dt);
             world.tick += 1;
         } else {
-            schedule.step_parallel(world, pool, dt);
+            schedule.step_parallel(world, &pool, dt);
         }
     }
 
@@ -1651,7 +1651,7 @@ impl Engine {
                 let full_physics = false;
                 Self::run_fixed_simulation_tick(
                     &mut ctx.world,
-                    &ctx.job_pool,
+                    ctx.job_pool,
                     &mut core_schedule,
                     fixed_dt,
                     full_physics,
@@ -2387,7 +2387,7 @@ impl WindowedHostSession for GameHostSession<'_> {
                 let full_physics = false;
                 Engine::run_fixed_simulation_tick(
                     &mut self.ctx.world,
-                    &self.ctx.job_pool,
+                    self.ctx.job_pool,
                     &mut self.core_schedule,
                     fixed_dt,
                     full_physics,
@@ -2627,7 +2627,7 @@ impl WindowedHostSession for AppHostSession<'_> {
         raw_input: &RawInputState,
         window_extent: (u32, u32),
         frames_rendered: u64,
-        _frame_nanos: u64,
+        frame_nanos: u64,
         frame_dt: f32,
         visible: bool,
         fixed_ticks_run: &mut u64,
@@ -2648,9 +2648,9 @@ impl WindowedHostSession for AppHostSession<'_> {
         if !pie_paused {
             // Same fixed-step accumulator as headless and `Game` hosts. Each tick is `fixed_dt`.
             let accum_nanos = if visible {
-                _frame_nanos.min(100_000_000)
+                frame_nanos.min(100_000_000)
             } else {
-                _frame_nanos
+                frame_nanos
             };
             let steps = self.clock.accumulate(accum_nanos, 4);
             let fixed_dt = self.clock.dt_seconds();

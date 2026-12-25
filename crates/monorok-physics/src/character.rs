@@ -235,8 +235,7 @@ impl CharacterController {
                 }
             } else {
                 // Fallback centerline ray for TriMesh/HeightField slopes where needed:
-                let max_slope_extra =
-                    self.radius * (1.0 / self.max_slope_cos.max(0.5) - 1.0);
+                let max_slope_extra = self.radius * (1.0 / self.max_slope_cos.max(0.5) - 1.0);
                 let ray_dist =
                     0.25 + down_step + foot_distance + max_slope_extra + self.skin_width + 0.08;
                 if let Some(ray_hit) =
@@ -411,8 +410,7 @@ impl CharacterVirtual {
             && self.stick_to_floor_step_down > 1e-3
         {
             let foot_dist = self.base.half_height + self.base.radius;
-            let max_slope_extra =
-                self.base.radius * (1.0 / self.base.max_slope_cos.max(0.5) - 1.0);
+            let max_slope_extra = self.base.radius * (1.0 / self.base.max_slope_cos.max(0.5) - 1.0);
             let max_probe = foot_dist + max_slope_extra + self.stick_to_floor_step_down;
             if let Some(down_hit) =
                 world.cast_ray_filtered(final_pos, Vec3::NEG_Y, max_probe, filter)

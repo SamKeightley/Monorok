@@ -18,6 +18,11 @@ pub struct Sensor;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysicsBodyLink(pub BodyHandle);
 
+/// Private marker distinguishing entities auto-registered from `World::physics_bodies`
+/// from entities manually bound via [`PhysicsBodyLink`] (e.g., `EngineContext::bind_physics_body`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EcsManagedPhysicsBody;
+
 /// Deterministic ECS system synchronizing `World` (`Transform`, `Velocity`, `PhysicsBody`,
 /// optional `ColliderShape`, `CollisionLayers`, `LockedAxes`, `Sensor`) with [`PhysicsWorld`]
 /// and forwarding [`crate::CollisionEvent`]s into `world.events` (`D-014`).
@@ -53,12 +58,14 @@ pub fn sync_physics_world_step_parallel(
 }
 
 fn reconcile_despawned_entities_in(physics: &mut PhysicsWorld, world: &mut World) {
-    // 1. Track any externally-linked entities still present in `world`, and strip links from live
-    //    entities whose `PhysicsBody` component was removed.
+    // 1. Track any externally-linked entities still present in `world`, and strip links from
+    //    dead entities or ECS-managed entities whose `PhysicsBody` component was removed.
     let mut orphaned_entities: Vec<(Entity, BodyHandle)> = Vec::new();
     if let Some(col) = world.custom_column::<PhysicsBodyLink>() {
         for (entity, &PhysicsBodyLink(handle)) in col.iter() {
-            if !world.is_alive(entity) || world.physics_bodies.get(entity).is_none() {
+            let missing_managed_pb = world.contains_custom::<EcsManagedPhysicsBody>(entity)
+                && world.physics_bodies.get(entity).is_none();
+            if !world.is_alive(entity) || missing_managed_pb {
                 orphaned_entities.push((entity, handle));
             } else if physics.body(handle).is_some()
                 && !physics
@@ -74,6 +81,7 @@ fn reconcile_despawned_entities_in(physics: &mut PhysicsWorld, world: &mut World
         let _ = physics.remove_body(handle);
         if world.is_alive(entity) {
             let _ = world.remove_custom::<PhysicsBodyLink>(entity);
+            let _ = world.remove_custom::<EcsManagedPhysicsBody>(entity);
         }
     }
 
@@ -83,12 +91,13 @@ fn reconcile_despawned_entities_in(physics: &mut PhysicsWorld, world: &mut World
     let mut unlink_entities: Vec<Entity> = Vec::new();
     for &(entity, handle) in &physics.ecs_entity_links {
         let alive = world.is_alive(entity);
-        let has_pb = alive && world.physics_bodies.get(entity).is_some();
+        let is_managed = alive && world.contains_custom::<EcsManagedPhysicsBody>(entity);
+        let pb_ok = !is_managed || world.physics_bodies.get(entity).is_some();
         let linked_same =
             alive && world.get_custom::<PhysicsBodyLink>(entity) == Some(&PhysicsBodyLink(handle));
-        if !alive || !has_pb || !linked_same {
+        if !alive || !pb_ok || !linked_same {
             stale_handles.push(handle);
-            if alive && !has_pb && linked_same {
+            if alive && !pb_ok && linked_same {
                 unlink_entities.push(entity);
             }
         }
@@ -98,11 +107,15 @@ fn reconcile_despawned_entities_in(physics: &mut PhysicsWorld, world: &mut World
     }
     for entity in unlink_entities {
         let _ = world.remove_custom::<PhysicsBodyLink>(entity);
+        let _ = world.remove_custom::<EcsManagedPhysicsBody>(entity);
     }
     let mut links = std::mem::take(&mut physics.ecs_entity_links);
     links.retain(|&(entity, handle)| {
-        world.is_alive(entity)
-            && world.physics_bodies.get(entity).is_some()
+        let alive = world.is_alive(entity);
+        let is_managed = alive && world.contains_custom::<EcsManagedPhysicsBody>(entity);
+        let pb_ok = !is_managed || world.physics_bodies.get(entity).is_some();
+        alive
+            && pb_ok
             && world.get_custom::<PhysicsBodyLink>(entity) == Some(&PhysicsBodyLink(handle))
             && physics.body(handle).is_some()
     });
@@ -162,6 +175,7 @@ fn ensure_bodies_registered_in(physics: &mut PhysicsWorld, world: &mut World) {
             physics.set_body_sensor(handle, true);
         }
         world.insert_custom(entity, PhysicsBodyLink(handle));
+        world.insert_custom(entity, EcsManagedPhysicsBody);
         physics.ecs_entity_links.push((entity, handle));
     }
 }
