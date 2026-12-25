@@ -182,12 +182,18 @@ impl EngineApiSchema {
 /// `allow_filesystem`, `allow_network`, and `allow_os_env` default to deny. The VM has no
 /// filesystem, network, or environment builtins today. Host calls must go through
 /// [`SandboxPolicy::host_capability_allowed`] so a future builtin cannot skip the check.
+/// Execution resource caps (`max_ops_per_tick`, `max_call_depth`, `max_string_bytes`,
+/// `max_table_nodes`, `max_value_depth`) bound runaway loops, recursion, and memory bombs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SandboxPolicy {
     pub allow_filesystem: bool,
     pub allow_network: bool,
     pub allow_os_env: bool,
     pub max_ops_per_tick: u32,
+    pub max_call_depth: u32,
+    pub max_string_bytes: usize,
+    pub max_table_nodes: usize,
+    pub max_value_depth: usize,
 }
 
 impl SandboxPolicy {
@@ -217,6 +223,10 @@ impl Default for SandboxPolicy {
             allow_network: false,
             allow_os_env: false,
             max_ops_per_tick: 100_000,
+            max_call_depth: 64,
+            max_string_bytes: 1_048_576,
+            max_table_nodes: 16_384,
+            max_value_depth: 32,
         }
     }
 }
@@ -911,5 +921,163 @@ end";
         assert!(err.message.contains("physics.cast_ray"));
         assert!(err.message.contains("UnavailableScriptHost"));
         assert!(err.line > 0);
+    }
+
+    #[test]
+    fn script_a4_recursion_and_deep_parse_nesting_fail_cleanly() {
+        use monorok_input::{ActionMap, RawInputState};
+
+        // Deeply nested expressions and blocks must fail at parse time without overflowing stack.
+        let deep_parens = "(".repeat(200);
+        let parse_err = compile_luau_script("deep_parens.luau", &deep_parens).unwrap_err();
+        assert!(parse_err.message.contains("parse nesting depth"));
+
+        let deep_blocks = format!(
+            "function deep() {} return 1 {} end",
+            "if true then ".repeat(100),
+            "end ".repeat(100)
+        );
+        let block_err = compile_luau_script("deep_blocks.luau", &deep_blocks).unwrap_err();
+        assert!(block_err.message.contains("parse nesting depth"));
+
+        // Infinite script recursion must hit `max_call_depth` cleanly in both bytecode and AST VMs.
+        let mut world = World::new();
+        let input = ActionMap::new().sample_frame(&RawInputState::new(), 0);
+        let mut vm = LuauVm::new(SandboxPolicy::default());
+        vm.load_or_reload(
+            "recurse.luau",
+            "function f() return f() end",
+            &mut world,
+            &input,
+        )
+        .unwrap();
+
+        let bc_err = vm.call("f", &[], &mut world, &input).unwrap_err();
+        assert!(bc_err.message.contains("max_call_depth"));
+
+        let ast_err = vm
+            .call_with_debugger("f", &[], &mut world, &input, None)
+            .unwrap_err();
+        assert!(ast_err.message.contains("max_call_depth"));
+    }
+
+    #[test]
+    fn script_a5_exponential_string_and_table_bombs_fail_cleanly() {
+        use monorok_input::{ActionMap, RawInputState};
+
+        let mut world = World::new();
+        let input = ActionMap::new().sample_frame(&RawInputState::new(), 0);
+        let mut vm = LuauVm::new(SandboxPolicy::default());
+
+        let src = r"
+            function string_bomb()
+                local s = 'abcd'
+                for i = 1, 28 do
+                    s = s .. s
+                end
+                return #s
+            end
+
+            function table_bomb()
+                local t = { 1, 2, 3, 4 }
+                for i = 1, 28 do
+                    t = { t, t }
+                end
+                return #t
+            end
+
+            function table_assign_bomb()
+                local t = { 1, 2, 3, 4 }
+                for i = 1, 28 do
+                    local u = {}
+                    u[1] = t
+                    u[2] = t
+                    t = u
+                end
+                return #t
+            end
+        ";
+        vm.load_or_reload("bombs.luau", src, &mut world, &input)
+            .unwrap();
+
+        let str_bc_err = vm.call("string_bomb", &[], &mut world, &input).unwrap_err();
+        assert!(str_bc_err.message.contains("max_string_bytes"));
+        let str_ast_err = vm
+            .call_with_debugger("string_bomb", &[], &mut world, &input, None)
+            .unwrap_err();
+        assert!(str_ast_err.message.contains("max_string_bytes"));
+
+        let tbl_bc_err = vm.call("table_bomb", &[], &mut world, &input).unwrap_err();
+        assert!(
+            tbl_bc_err.message.contains("max_table_nodes")
+                || tbl_bc_err.message.contains("max_value_depth")
+        );
+        let tbl_ast_err = vm
+            .call_with_debugger("table_bomb", &[], &mut world, &input, None)
+            .unwrap_err();
+        assert!(
+            tbl_ast_err.message.contains("max_table_nodes")
+                || tbl_ast_err.message.contains("max_value_depth")
+        );
+
+        let assign_err = vm
+            .call("table_assign_bomb", &[], &mut world, &input)
+            .unwrap_err();
+        assert!(
+            assign_err.message.contains("max_table_nodes")
+                || assign_err.message.contains("max_value_depth")
+        );
+    }
+
+    #[test]
+    fn script_b1_dead_branch_forward_ref_does_not_alias_local_registers() {
+        use monorok_input::{ActionMap, RawInputState};
+
+        let mut world = World::new();
+        let input = ActionMap::new().sample_frame(&RawInputState::new(), 0);
+        let mut vm = LuauVm::new(SandboxPolicy::default());
+
+        let src = r"
+            function silent_miscompile()
+                if false then
+                    state.foo = z
+                end
+                local k = 10
+                local z = 99
+                return k
+            end
+
+            function silent_miscompile_call()
+                if false then
+                    tostring(z)
+                end
+                local k = 10
+                local z = 99
+                return k
+            end
+        ";
+        vm.load_or_reload("reg_alias.luau", src, &mut world, &input)
+            .unwrap();
+
+        assert_eq!(
+            vm.call("silent_miscompile", &[], &mut world, &input)
+                .unwrap(),
+            LuauValue::Number(10.0)
+        );
+        assert_eq!(
+            vm.call_with_debugger("silent_miscompile", &[], &mut world, &input, None)
+                .unwrap(),
+            LuauValue::Number(10.0)
+        );
+        assert_eq!(
+            vm.call("silent_miscompile_call", &[], &mut world, &input)
+                .unwrap(),
+            LuauValue::Number(10.0)
+        );
+        assert_eq!(
+            vm.call_with_debugger("silent_miscompile_call", &[], &mut world, &input, None)
+                .unwrap(),
+            LuauValue::Number(10.0)
+        );
     }
 }
