@@ -14,7 +14,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use monorok_assets::{lz4_compress, lz4_decompress};
+use monorok_assets::lz4_compress;
+use monorok_assets::pack_archive::lz4_decompress_capped;
 use monorok_core::{Fnv64Hasher, Quat, Vec3};
 use monorok_ecs::{Entity, Transform, Velocity, World};
 use monorok_input::{ActionId, DeterministicInputFrame};
@@ -25,6 +26,10 @@ pub const MRKFLIGHT_MAGIC: [u8; 4] = *b"MRKF";
 pub const MRKFLIGHT_VERSION: u16 = 1;
 /// Hard `512 KiB` ceiling enforced on every exported `.mrkflight` crash/time-travel capsule (`DET-006`).
 pub const MAX_MRKFLIGHT_BYTES: usize = 524_288;
+/// Tight uncompressed payload cap (`8 MiB`) enforced when opening `.mrkflight` capsules.
+pub const MAX_MRKFLIGHT_UNCOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
+/// Hard ceiling on total reconstructed axis entries across all ticks to prevent quadratic OOM bombs.
+pub const MAX_RECONSTRUCTED_AXIS_ENTRIES: usize = 1_000_000;
 
 /// Compact `26`-byte quantized entity state stored inside [`FlightAnchorKeyframe`]s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,8 +437,11 @@ pub fn encode_mrkflight_slice(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlightDecodeError {
     TruncatedContainer,
+    ContainerTooLarge { actual: usize, max: usize },
     InvalidMagic([u8; 4]),
     UnsupportedVersion(u16),
+    MalformedContainer(&'static str),
+    ResourceLimitExceeded(&'static str),
     SealIntegrityMismatch { expected: u64, actual: u64 },
     ReplayDivergence(ReplayError),
 }
@@ -444,10 +452,20 @@ impl std::fmt::Display for FlightDecodeError {
             Self::TruncatedContainer => {
                 write!(f, "corrupt or truncated .mrkflight time-travel capsule")
             }
+            Self::ContainerTooLarge { actual, max } => write!(
+                f,
+                ".mrkflight capsule size {actual} bytes exceeds maximum {max} bytes"
+            ),
             Self::InvalidMagic(m) => {
                 write!(f, "invalid .mrkflight magic {m:?} (expected b\"MRKF\")")
             }
             Self::UnsupportedVersion(v) => write!(f, "unsupported .mrkflight version {v}"),
+            Self::MalformedContainer(reason) => {
+                write!(f, "malformed .mrkflight capsule: {reason}")
+            }
+            Self::ResourceLimitExceeded(reason) => {
+                write!(f, ".mrkflight decode resource limit exceeded: {reason}")
+            }
             Self::SealIntegrityMismatch { expected, actual } => write!(
                 f,
                 ".mrkflight FNV-64 seal mismatch: expected 0x{expected:016X}, got 0x{actual:016X}"
@@ -475,11 +493,18 @@ impl FlightScrubber {
     /// random-access [`DeterministicInputFrame`]s across the entire window.
     ///
     /// # Errors
-    /// Returns [`FlightDecodeError`] if magic, version, LZ4 stream, or FNV-64 integrity seal fails.
+    /// Returns [`FlightDecodeError`] if container size, magic, version, flags, LZ4 stream,
+    /// FNV-64 integrity seal, schema invariants, or resource limits fail validation.
     #[allow(clippy::too_many_lines)]
     pub fn open(bytes: &[u8]) -> Result<Self, FlightDecodeError> {
         if bytes.len() < 24 {
             return Err(FlightDecodeError::TruncatedContainer);
+        }
+        if bytes.len() > MAX_MRKFLIGHT_BYTES {
+            return Err(FlightDecodeError::ContainerTooLarge {
+                actual: bytes.len(),
+                max: MAX_MRKFLIGHT_BYTES,
+            });
         }
         let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
         if magic != MRKFLIGHT_MAGIC {
@@ -489,16 +514,41 @@ impl FlightScrubber {
         if ver != MRKFLIGHT_VERSION {
             return Err(FlightDecodeError::UnsupportedVersion(ver));
         }
+        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+        if flags != 0 {
+            return Err(FlightDecodeError::MalformedContainer(
+                "non-zero .mrkflight header flags",
+            ));
+        }
         let header_seed = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         let expected_seal = u64::from_le_bytes([
             bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],
         ]);
         let comp_len = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
-        if bytes.len() < 24 + comp_len {
+        let Some(expected_total) = 24usize.checked_add(comp_len) else {
+            return Err(FlightDecodeError::TruncatedContainer);
+        };
+        if bytes.len() < expected_total {
             return Err(FlightDecodeError::TruncatedContainer);
         }
+        if bytes.len() != expected_total {
+            return Err(FlightDecodeError::MalformedContainer(
+                "trailing bytes after compressed .mrkflight payload",
+            ));
+        }
 
-        let raw = lz4_decompress(&bytes[24..(24 + comp_len)])
+        let comp_slice = &bytes[24..expected_total];
+        if comp_slice.len() >= 4 {
+            let claimed_raw =
+                u32::from_le_bytes([comp_slice[0], comp_slice[1], comp_slice[2], comp_slice[3]])
+                    as usize;
+            if claimed_raw > MAX_MRKFLIGHT_UNCOMPRESSED_BYTES {
+                return Err(FlightDecodeError::ResourceLimitExceeded(
+                    "uncompressed .mrkflight payload exceeds cap",
+                ));
+            }
+        }
+        let raw = lz4_decompress_capped(comp_slice, MAX_MRKFLIGHT_UNCOMPRESSED_BYTES, None)
             .map_err(|_| FlightDecodeError::TruncatedContainer)?;
         let mut h = Fnv64Hasher::new();
         h.write_u32(header_seed);
@@ -515,11 +565,14 @@ impl FlightScrubber {
 
         let mut cur = 0usize;
         let take = |cur: &mut usize, n: usize| -> Result<&[u8], FlightDecodeError> {
-            if *cur + n > raw.len() {
+            let end = cur
+                .checked_add(n)
+                .ok_or(FlightDecodeError::TruncatedContainer)?;
+            if end > raw.len() {
                 return Err(FlightDecodeError::TruncatedContainer);
             }
-            let s = &raw[*cur..(*cur + n)];
-            *cur += n;
+            let s = &raw[*cur..end];
+            *cur = end;
             Ok(s)
         };
         let rd_u16 = |cur: &mut usize| -> Result<u16, FlightDecodeError> {
@@ -546,13 +599,25 @@ impl FlightScrubber {
         };
 
         let seed = rd_u32(&mut cur)?;
+        if seed != header_seed {
+            return Err(FlightDecodeError::MalformedContainer(
+                "payload seed does not match header seed",
+            ));
+        }
         let anchor_cnt = rd_u32(&mut cur)? as usize;
         let tick_cnt = rd_u32(&mut cur)? as usize;
         let bc_cnt = rd_u32(&mut cur)? as usize;
 
         let mut anchors = Vec::with_capacity(anchor_cnt.min(4096));
+        let mut prev_anchor_tick: Option<u64> = None;
         for _ in 0..anchor_cnt {
             let tick = rd_u64(&mut cur)?;
+            if prev_anchor_tick.is_some_and(|prev| tick <= prev) {
+                return Err(FlightDecodeError::MalformedContainer(
+                    "anchor ticks must be strictly monotonic",
+                ));
+            }
+            prev_anchor_tick = Some(tick);
             let world_state_hash = rd_u64(&mut cur)?;
             let luau_vm_digest = rd_u64(&mut cur)?;
             let ent_cnt = rd_u32(&mut cur)? as usize;
@@ -560,6 +625,11 @@ impl FlightScrubber {
             for _ in 0..ent_cnt {
                 let index = rd_u32(&mut cur)?;
                 let generation = rd_u32(&mut cur)?;
+                if generation == 0 {
+                    return Err(FlightDecodeError::MalformedContainer(
+                        "entity handle has zero generation",
+                    ));
+                }
                 let pos_mm = [rd_i32(&mut cur)?, rd_i32(&mut cur)?, rd_i32(&mut cur)?];
                 let rot_snorm16 = [
                     rd_i16(&mut cur)?,
@@ -586,9 +656,17 @@ impl FlightScrubber {
         let mut ticks = Vec::with_capacity(tick_cnt.min(16_384));
         let mut running_axes: BTreeMap<ActionId, i16> = BTreeMap::new();
         let mut reconstructed_inputs = Vec::with_capacity(tick_cnt.min(16_384));
+        let mut prev_tick: Option<u64> = None;
+        let mut total_reconstructed_entries = 0usize;
 
         for _ in 0..tick_cnt {
             let tick = rd_u64(&mut cur)?;
+            if prev_tick.is_some_and(|prev| tick <= prev) {
+                return Err(FlightDecodeError::MalformedContainer(
+                    "tick records must be strictly monotonic",
+                ));
+            }
+            prev_tick = Some(tick);
             let world_state_hash = rd_u64(&mut cur)?;
             let luau_vm_digest = rd_u64(&mut cur)?;
             let frame_cpu_us = rd_u16(&mut cur)?;
@@ -621,6 +699,13 @@ impl FlightScrubber {
                 jr_set.insert(act);
             }
 
+            total_reconstructed_entries =
+                total_reconstructed_entries.saturating_add(running_axes.len());
+            if total_reconstructed_entries > MAX_RECONSTRUCTED_AXIS_ENTRIES {
+                return Err(FlightDecodeError::ResourceLimitExceeded(
+                    "reconstructed axis entries exceed cap",
+                ));
+            }
             reconstructed_inputs.push(DeterministicInputFrame {
                 tick,
                 values_milli: running_axes.clone(),
@@ -647,6 +732,12 @@ impl FlightScrubber {
                 tick,
                 tag: String::from_utf8_lossy(tag_bytes).into_owned(),
             });
+        }
+
+        if cur != raw.len() {
+            return Err(FlightDecodeError::MalformedContainer(
+                "trailing bytes inside uncompressed .mrkflight payload",
+            ));
         }
 
         Ok(Self {
@@ -923,5 +1014,181 @@ mod tests {
             .unwrap();
         assert_eq!(playback_world.tick, 412);
         assert_eq!(playback_world.state_hash(), h_412);
+    }
+
+    fn seal_raw_mrkflight(header_seed: u32, flags: u16, raw: &[u8]) -> Vec<u8> {
+        let compressed = lz4_compress(raw);
+        let mut h = Fnv64Hasher::new();
+        h.write_u32(header_seed);
+        for &b in raw {
+            h.write_u32(u32::from(b));
+        }
+        let seal = h.finish();
+        let mut out = Vec::with_capacity(24 + compressed.len());
+        out.extend_from_slice(&MRKFLIGHT_MAGIC);
+        out.extend_from_slice(&MRKFLIGHT_VERSION.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&header_seed.to_le_bytes());
+        out.extend_from_slice(&seal.to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&compressed);
+        out
+    }
+
+    #[test]
+    fn flight_scrubber_rejects_quadratic_axis_amplification_bomb() {
+        // Tick 0 installs 4,000 non-zero axes; ticks 1..=300 emit 0 deltas each.
+        // Total reconstructed map entries = 4,000 * 301 = 1,204,000 > MAX_RECONSTRUCTED_AXIS_ENTRIES,
+        // while the compressed capsule stays well under 512 KiB.
+        let initial_deltas: Vec<(ActionId, i16)> =
+            (0..4_000u16).map(|id| (ActionId(id), 500)).collect();
+        let mut ticks = Vec::with_capacity(301);
+        ticks.push(FlightTickRecord {
+            tick: 0,
+            world_state_hash: 1,
+            luau_vm_digest: 1,
+            frame_cpu_us: 100,
+            axis_deltas: initial_deltas,
+            just_pressed: Vec::new(),
+            just_released: Vec::new(),
+        });
+        for t in 1..=300u64 {
+            ticks.push(FlightTickRecord {
+                tick: t,
+                world_state_hash: t + 1,
+                luau_vm_digest: 1,
+                frame_cpu_us: 100,
+                axis_deltas: Vec::new(),
+                just_pressed: Vec::new(),
+                just_released: Vec::new(),
+            });
+        }
+        let bomb = encode_mrkflight_slice(0xBEEF_0001, &[], &ticks, &[]);
+        assert!(bomb.len() <= MAX_MRKFLIGHT_BYTES);
+        assert!(matches!(
+            FlightScrubber::open(&bomb),
+            Err(FlightDecodeError::ResourceLimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn flight_scrubber_rejects_trailing_bytes_bad_flags_seed_zero_gen_and_non_monotonic_ticks() {
+        let base_ticks = vec![
+            FlightTickRecord {
+                tick: 1,
+                world_state_hash: 10,
+                luau_vm_digest: 20,
+                frame_cpu_us: 50,
+                axis_deltas: Vec::new(),
+                just_pressed: Vec::new(),
+                just_released: Vec::new(),
+            },
+            FlightTickRecord {
+                tick: 2,
+                world_state_hash: 11,
+                luau_vm_digest: 21,
+                frame_cpu_us: 55,
+                axis_deltas: Vec::new(),
+                just_pressed: Vec::new(),
+                just_released: Vec::new(),
+            },
+        ];
+        let valid = encode_mrkflight_slice(0x1234_5678, &[], &base_ticks, &[]);
+        assert!(FlightScrubber::open(&valid).is_ok());
+
+        // 1. Trailing byte after compressed payload.
+        let mut with_outer_trailing = valid.clone();
+        with_outer_trailing.push(0xAA);
+        assert!(matches!(
+            FlightScrubber::open(&with_outer_trailing),
+            Err(FlightDecodeError::MalformedContainer(_))
+        ));
+
+        // 2. Non-zero header flags.
+        let mut bad_flags = valid;
+        bad_flags[6] = 1;
+        assert!(matches!(
+            FlightScrubber::open(&bad_flags),
+            Err(FlightDecodeError::MalformedContainer(_))
+        ));
+
+        // 3. Container larger than MAX_MRKFLIGHT_BYTES.
+        let oversized = vec![0u8; MAX_MRKFLIGHT_BYTES + 1];
+        assert_eq!(
+            FlightScrubber::open(&oversized).err(),
+            Some(FlightDecodeError::ContainerTooLarge {
+                actual: MAX_MRKFLIGHT_BYTES + 1,
+                max: MAX_MRKFLIGHT_BYTES,
+            })
+        );
+
+        // 4. Trailing byte inside uncompressed payload (with valid FNV-64 seal).
+        let mut raw_trailing =
+            serialize_uncompressed_payload(0x1234_5678, &[], &[], &VecDeque::new());
+        raw_trailing.push(0xFF);
+        let inner_trailing = seal_raw_mrkflight(0x1234_5678, 0, &raw_trailing);
+        assert!(matches!(
+            FlightScrubber::open(&inner_trailing),
+            Err(FlightDecodeError::MalformedContainer(_))
+        ));
+
+        // 5. Payload seed != header seed.
+        let raw_seed_mismatch =
+            serialize_uncompressed_payload(0x9999_9999, &[], &[], &VecDeque::new());
+        let seed_mismatch = seal_raw_mrkflight(0x1234_5678, 0, &raw_seed_mismatch);
+        assert!(matches!(
+            FlightScrubber::open(&seed_mismatch),
+            Err(FlightDecodeError::MalformedContainer(_))
+        ));
+
+        // 6. Zero generation entity handle in anchor.
+        let zero_gen_anchor = FlightAnchorKeyframe {
+            tick: 1,
+            world_state_hash: 10,
+            luau_vm_digest: 20,
+            entities: vec![CompactEntityPose {
+                entity: Entity {
+                    index: 0,
+                    generation: 0,
+                },
+                pos_mm: [0, 0, 0],
+                rot_snorm16: [0, 0, 0, 32_767],
+                vel_cms: [0, 0, 0],
+            }],
+        };
+        let bad_entity_capsule =
+            encode_mrkflight_slice(0x1234_5678, &[zero_gen_anchor], &base_ticks, &[]);
+        assert!(matches!(
+            FlightScrubber::open(&bad_entity_capsule),
+            Err(FlightDecodeError::MalformedContainer(_))
+        ));
+
+        // 7. Non-monotonic tick records.
+        let dup_ticks = vec![base_ticks[0].clone(), base_ticks[0].clone()];
+        let non_mono_capsule = encode_mrkflight_slice(0x1234_5678, &[], &dup_ticks, &[]);
+        assert!(matches!(
+            FlightScrubber::open(&non_mono_capsule),
+            Err(FlightDecodeError::MalformedContainer(_))
+        ));
+
+        // 8. Non-monotonic anchor keyframes.
+        let a1 = FlightAnchorKeyframe {
+            tick: 5,
+            world_state_hash: 1,
+            luau_vm_digest: 1,
+            entities: Vec::new(),
+        };
+        let a2 = FlightAnchorKeyframe {
+            tick: 5,
+            world_state_hash: 2,
+            luau_vm_digest: 2,
+            entities: Vec::new(),
+        };
+        let non_mono_anchors = encode_mrkflight_slice(0x1234_5678, &[a1, a2], &[], &[]);
+        assert!(matches!(
+            FlightScrubber::open(&non_mono_anchors),
+            Err(FlightDecodeError::MalformedContainer(_))
+        ));
     }
 }

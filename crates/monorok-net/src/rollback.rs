@@ -8,6 +8,9 @@ use monorok_input::DeterministicInputFrame;
 use monorok_physics::{PhysicsSnapshot, PhysicsWorld};
 use monorok_replay::ReplayLog;
 
+/// Minimum future-tick lead window accepted by [`RollbackSession::receive_remote_inputs`].
+const MAX_FUTURE_INPUT_TICKS: u64 = 64;
+
 /// Configuration for a [`RollbackSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RollbackConfig {
@@ -114,12 +117,25 @@ impl RollbackSession {
     /// predicted input differed from the newly received authoritative frame.
     ///
     /// `player_id` must already be the session id (`0..player_count`). Payload ids outside that
-    /// range are rejected and are not stored as confirmed input.
+    /// range, aged frames older than the retained rollback horizon, and frames beyond the future
+    /// acceptance window are rejected without altering state.
     pub fn receive_remote_inputs(&mut self, player_id: u8, frames: &[DeterministicInputFrame]) {
         if player_id >= self.config.player_count {
             return;
         }
+        let horizon_oldest = self
+            .current_tick
+            .saturating_sub(self.config.max_rollback_ticks as u64);
+        let oldest_allowed = self
+            .snapshots
+            .front()
+            .map_or(horizon_oldest, |s| s.tick.max(horizon_oldest));
+        let max_future = (self.config.max_rollback_ticks as u64).max(MAX_FUTURE_INPUT_TICKS);
+        let newest_allowed = self.current_tick.saturating_add(max_future);
         for frame in frames {
+            if frame.tick < oldest_allowed || frame.tick > newest_allowed {
+                continue;
+            }
             let key = (frame.tick, player_id);
             if self.confirmed_inputs.contains_key(&key) {
                 continue;
@@ -141,6 +157,12 @@ impl RollbackSession {
     }
 
     fn gather_tick_inputs(&mut self, tick: u64) -> Vec<DeterministicInputFrame> {
+        let fallback_oldest = tick.saturating_sub(self.config.max_rollback_ticks as u64 + 2);
+        let oldest = self
+            .snapshots
+            .front()
+            .map_or(fallback_oldest, |s| s.tick)
+            .min(tick);
         let mut out = Vec::with_capacity(self.config.player_count as usize);
         for pid in 0..self.config.player_count {
             if let Some(conf) = self.confirmed_inputs.get(&(tick, pid)).cloned() {
@@ -148,7 +170,7 @@ impl RollbackSession {
                 out.push(conf);
             } else {
                 // Predict by repeating the most recent confirmed or predicted frame for `pid`.
-                let mut predicted = (0..tick)
+                let mut predicted = (oldest..tick)
                     .rev()
                     .find_map(|prev_t| {
                         self.confirmed_inputs

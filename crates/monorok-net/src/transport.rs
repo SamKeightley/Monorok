@@ -2,6 +2,7 @@
 //! and spatial interest entity delta replication for massive open worlds.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::net::{SocketAddr, UdpSocket};
 
 use monorok_core::Vec3;
@@ -11,6 +12,8 @@ use crate::protocol::{EntityDeltaOp, NetPacket, NetPayload, ReliabilityTracker};
 
 /// Hard cap on entities spawned from a single state-delta packet.
 pub const MAX_SPAWNS_PER_PACKET: usize = 64;
+/// Hard cap on UDP datagrams drained per [`UdpNetEndpoint::poll_packets`] call.
+pub const MAX_DATAGRAMS_PER_POLL: usize = 256;
 
 /// Deterministic network link impairment simulator (packet loss + tick delay queue) for CI soak tests.
 #[derive(Clone, Debug)]
@@ -71,19 +74,34 @@ impl NetConditioner {
     }
 }
 
-/// Non-blocking `std::net::UdpSocket` endpoint with integrated [`ReliabilityTracker`].
+/// Non-blocking `std::net::UdpSocket` endpoint with per-peer [`ReliabilityTracker`] state.
 ///
 /// After [`Self::bind_session`], datagrams are authenticated with the session HMAC key.
-/// Packets from addresses that are not bound peers are ignored, and `InputRedundant.player_id`
+/// Packets from addresses that are not bound peers are ignored, duplicate or out-of-window
+/// sequences are dropped per peer before replying or forwarding, and `InputRedundant.player_id`
 /// is replaced with the id assigned to that peer (the payload id is not authoritative).
-#[derive(Debug)]
 pub struct UdpNetEndpoint {
     socket: UdpSocket,
     pub reliability: ReliabilityTracker,
+    peer_reliability: BTreeMap<SocketAddr, ReliabilityTracker>,
     mac_key: Vec<u8>,
     trusted_peers: BTreeMap<SocketAddr, u8>,
     player_count: u8,
     session_bound: bool,
+}
+
+impl fmt::Debug for UdpNetEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UdpNetEndpoint")
+            .field("socket", &self.socket)
+            .field("reliability", &self.reliability)
+            .field("peer_reliability", &self.peer_reliability)
+            .field("mac_key", &"[REDACTED]")
+            .field("trusted_peers", &self.trusted_peers)
+            .field("player_count", &self.player_count)
+            .field("session_bound", &self.session_bound)
+            .finish()
+    }
 }
 
 impl UdpNetEndpoint {
@@ -97,6 +115,7 @@ impl UdpNetEndpoint {
         Ok(Self {
             socket,
             reliability: ReliabilityTracker::new(),
+            peer_reliability: BTreeMap::new(),
             mac_key: Vec::new(),
             trusted_peers: BTreeMap::new(),
             player_count: 1,
@@ -117,9 +136,13 @@ impl UdpNetEndpoint {
         self.mac_key = key.to_vec();
         self.player_count = player_count.max(1);
         self.trusted_peers.clear();
+        self.peer_reliability.clear();
+        self.reliability = ReliabilityTracker::new();
         for (addr, pid) in peers {
             if pid < self.player_count {
                 self.trusted_peers.insert(addr, pid);
+                self.peer_reliability
+                    .insert(addr, ReliabilityTracker::new());
             }
         }
         self.session_bound = true;
@@ -129,6 +152,12 @@ impl UdpNetEndpoint {
     #[must_use]
     pub fn peer_player_id(&self, peer: SocketAddr) -> Option<u8> {
         self.trusted_peers.get(&peer).copied()
+    }
+
+    /// Per-peer [`ReliabilityTracker`] state for `peer`, if tracked.
+    #[must_use]
+    pub fn peer_reliability(&self, peer: SocketAddr) -> Option<&ReliabilityTracker> {
+        self.peer_reliability.get(&peer)
     }
 
     /// Returns the bound local `SocketAddr`.
@@ -144,7 +173,9 @@ impl UdpNetEndpoint {
     /// # Errors
     /// Returns [`std::io::Error`] if UDP transmission fails.
     pub fn send_payload(&mut self, peer: SocketAddr, payload: NetPayload) -> std::io::Result<u32> {
-        let (sequence, ack, ack_bits) = self.reliability.next_outbound_header();
+        let tracker = self.peer_reliability.entry(peer).or_default();
+        let (sequence, ack, ack_bits) = tracker.next_outbound_header();
+        self.reliability = tracker.clone();
         let pkt = NetPacket {
             sequence,
             ack,
@@ -156,14 +187,18 @@ impl UdpNetEndpoint {
         Ok(sequence)
     }
 
-    /// Polls all pending non-blocking UDP datagrams.
+    /// Polls up to [`MAX_DATAGRAMS_PER_POLL`] pending non-blocking UDP datagrams.
     ///
-    /// Corrupted, unauthenticated, and non-peer datagrams are discarded. `Ping` still draws a `Pong`.
-    /// `InputRedundant.player_id` is overwritten with the session id for `sender`.
+    /// Corrupted, unauthenticated, non-peer, and duplicate/stale replayed datagrams are discarded
+    /// before replying or forwarding. Fresh `Ping` packets draw a `Pong`. `InputRedundant.player_id`
+    /// is overwritten with the session id for `sender`.
     pub fn poll_packets(&mut self, now_nanos: u64) -> Vec<(SocketAddr, NetPacket)> {
         let mut received = Vec::new();
         let mut buf = [0u8; 2048];
-        while let Ok((len, sender)) = self.socket.recv_from(&mut buf) {
+        for _ in 0..MAX_DATAGRAMS_PER_POLL {
+            let Ok((len, sender)) = self.socket.recv_from(&mut buf) else {
+                break;
+            };
             if !self.session_bound {
                 continue;
             }
@@ -176,26 +211,29 @@ impl UdpNetEndpoint {
             let Ok(mut pkt) = NetPacket::decode(&buf[..len], &self.mac_key) else {
                 continue;
             };
+            let peer_tracker = self.peer_reliability.entry(sender).or_default();
+            if peer_tracker
+                .accept_packet(pkt.sequence, pkt.ack, pkt.ack_bits)
+                .is_none()
+            {
+                continue;
+            }
             if let NetPayload::InputRedundant { player_id, .. } = &mut pkt.payload {
                 *player_id = session_pid;
             }
-            let _ = self
-                .reliability
-                .on_packet_received(pkt.sequence, pkt.ack, pkt.ack_bits);
+            let mut reply_pong_nanos = None;
             match &pkt.payload {
                 NetPayload::Ping { sent_nanos } => {
-                    let _ = self.send_payload(
-                        sender,
-                        NetPayload::Pong {
-                            sent_nanos: *sent_nanos,
-                        },
-                    );
+                    reply_pong_nanos = Some(*sent_nanos);
                 }
                 NetPayload::Pong { sent_nanos } if now_nanos >= *sent_nanos => {
-                    self.reliability
-                        .record_rtt_sample_nanos(now_nanos - *sent_nanos);
+                    peer_tracker.record_rtt_sample_nanos(now_nanos - *sent_nanos);
                 }
                 _ => {}
+            }
+            self.reliability = peer_tracker.clone();
+            if let Some(sent_nanos) = reply_pong_nanos {
+                let _ = self.send_payload(sender, NetPayload::Pong { sent_nanos });
             }
             received.push((sender, pkt));
         }

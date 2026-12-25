@@ -74,6 +74,10 @@ impl Default for PersistentJobPool {
 }
 
 impl PersistentJobPool {
+    /// Maximum queued background jobs before executing inline on the caller thread to prevent
+    /// unbounded queue growth.
+    const MAX_BACKGROUND_QUEUE_DEPTH: usize = 4096;
+
     #[must_use]
     pub fn new(worker_count: usize) -> Self {
         let count = worker_count.clamp(1, 64);
@@ -106,7 +110,7 @@ impl PersistentJobPool {
                         guard.jobs.pop_front()
                     };
                     if let Some(job) = next_job {
-                        job();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                     }
                 })
             {
@@ -122,6 +126,9 @@ impl PersistentJobPool {
     }
 
     /// Fire-and-forget background task submission on a pre-parked worker thread (`0` thread spawns).
+    ///
+    /// Executes inline on the caller thread if no worker threads exist, the pool lock is poisoned,
+    /// or the queue has reached `MAX_BACKGROUND_QUEUE_DEPTH`.
     pub fn spawn_background<F>(&self, job: F)
     where
         F: FnOnce() + Send + 'static,
@@ -130,13 +137,21 @@ impl PersistentJobPool {
             job();
             return;
         }
-        match self.inner.state.lock() {
+        let fallback_job = match self.inner.state.lock() {
             Ok(mut guard) => {
-                guard.jobs.push_back(Box::new(job));
-                drop(guard);
-                self.inner.cv.notify_one();
+                if !guard.shutdown && guard.jobs.len() < Self::MAX_BACKGROUND_QUEUE_DEPTH {
+                    guard.jobs.push_back(Box::new(job));
+                    None
+                } else {
+                    Some(job)
+                }
             }
-            Err(_) => job(),
+            Err(_) => Some(job),
+        };
+        if let Some(job) = fallback_job {
+            job();
+        } else {
+            self.inner.cv.notify_one();
         }
     }
 
@@ -144,8 +159,8 @@ impl PersistentJobPool {
     /// and returns outputs in exact canonical input order (`DET-004`, `0` OS thread spawns!).
     ///
     /// # Errors
-    /// Returns [`IncompleteJobBatch`] when a worker slot cannot be locked. Completed outputs stay
-    /// index-aligned; the failed index is empty.
+    /// Returns [`IncompleteJobBatch`] when a worker task panics or a slot cannot be completed.
+    /// Completed outputs stay index-aligned; failed indices are `None`.
     pub fn execute_batch_deterministic<T, R, F>(
         &self,
         tasks: Vec<T>,
@@ -161,11 +176,22 @@ impl PersistentJobPool {
             return Ok(Vec::new());
         }
         if total == 1 || self.workers.is_empty() {
-            return Ok(tasks
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| f(i, t))
-                .collect());
+            let mut slots_out = Vec::with_capacity(total);
+            let mut missing = false;
+            for (i, t) in tasks.into_iter().enumerate() {
+                if let Ok(val) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i, t)))
+                {
+                    slots_out.push(Some(val));
+                } else {
+                    missing = true;
+                    slots_out.push(None);
+                }
+            }
+            return if missing {
+                Err(IncompleteJobBatch { slots: slots_out })
+            } else {
+                Ok(slots_out.into_iter().flatten().collect())
+            };
         }
 
         let func = Arc::new(f);
@@ -190,12 +216,7 @@ impl PersistentJobPool {
                         if idx >= total {
                             break;
                         }
-                        let item_opt = take_mutex_opt(&s_cl[idx]);
-                        if let Some(item) = item_opt {
-                            let val = f_cl(idx, item);
-                            store_mutex_opt(&r_cl[idx], val);
-                        }
-                        decrement_remaining(&rem_cl);
+                        run_batch_item(idx, &s_cl, &r_cl, &rem_cl, f_cl.as_ref());
                     }));
                 }
             }
@@ -208,12 +229,7 @@ impl PersistentJobPool {
             if idx >= total {
                 break;
             }
-            let item_opt = take_mutex_opt(&slots[idx]);
-            if let Some(item) = item_opt {
-                let val = func(idx, item);
-                store_mutex_opt(&results[idx], val);
-            }
-            decrement_remaining(&remaining);
+            run_batch_item(idx, &slots, &results, &remaining, func.as_ref());
         }
 
         let mut cnt = match remaining.0.lock() {
@@ -262,6 +278,31 @@ fn store_mutex_opt<T>(slot: &Mutex<Option<T>>, value: T) {
     match slot.lock() {
         Ok(mut guard) => *guard = Some(value),
         Err(poisoned) => *poisoned.into_inner() = Some(value),
+    }
+}
+
+struct RemainingGuard<'a>(&'a (Mutex<usize>, Condvar));
+
+impl Drop for RemainingGuard<'_> {
+    fn drop(&mut self) {
+        decrement_remaining(self.0);
+    }
+}
+
+fn run_batch_item<T, R, F>(
+    idx: usize,
+    slots: &[Mutex<Option<T>>],
+    results: &[Mutex<Option<R>>],
+    remaining: &(Mutex<usize>, Condvar),
+    f: &F,
+) where
+    F: Fn(usize, T) -> R,
+{
+    let _guard = RemainingGuard(remaining);
+    if let Some(item) = take_mutex_opt(&slots[idx]) {
+        if let Ok(val) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(idx, item))) {
+            store_mutex_opt(&results[idx], val);
+        }
     }
 }
 
@@ -613,5 +654,31 @@ mod tests {
             let expected = (i as u64) * (i as u64) + 3;
             assert_eq!(v, expected);
         }
+    }
+
+    #[test]
+    fn persistent_job_pool_recovers_from_panicking_task_without_deadlock() {
+        let pool = PersistentJobPool::new(4);
+        let inputs: Vec<usize> = (0..16).collect();
+        let err = pool
+            .execute_batch_deterministic(inputs, |idx, val| {
+                assert_ne!(idx, 5, "intentional worker panic");
+                val * 2
+            })
+            .expect_err("panicking task should yield IncompleteJobBatch");
+        assert_eq!(err.slots.len(), 16);
+        assert!(err.slots[5].is_none());
+        for (i, slot) in err.slots.iter().enumerate() {
+            if i != 5 {
+                assert_eq!(*slot, Some(i * 2));
+            }
+        }
+
+        // Subsequent batch must still succeed on the same pool (worker threads stay alive).
+        let next: Vec<usize> = (0..16).collect();
+        let out = pool
+            .execute_batch_deterministic(next, |_idx, val| val + 10)
+            .expect("pool should remain healthy after worker panic");
+        assert_eq!(out, (10..26).collect::<Vec<_>>());
     }
 }
