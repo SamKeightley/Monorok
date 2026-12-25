@@ -440,6 +440,29 @@ mod tests {
     }
 
     #[test]
+    fn mrk_container_rejects_bad_magic_and_unsupported_version() {
+        let id = StableId::from_path("meshes/citadel_arch.gltf");
+        let payload = [1u8, 2, 3, 4];
+        let valid = pack_mrk_container(AssetKind::MeshletClusterSet, id, &payload);
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0..4].copy_from_slice(b"NOPE");
+        assert_eq!(
+            map_mrk_slice(&bad_magic, false),
+            Err(AssetError::InvalidMagic { found: *b"NOPE" })
+        );
+
+        let mut bad_version = valid;
+        bad_version[4..8].copy_from_slice(&(MRK_FORMAT_VERSION + 1).to_le_bytes());
+        assert_eq!(
+            map_mrk_slice(&bad_version, false),
+            Err(AssetError::UnsupportedVersion {
+                found: MRK_FORMAT_VERSION + 1,
+            })
+        );
+    }
+
+    #[test]
     fn meshlet_clusterizer_respects_64_vertex_limit_and_computes_bounds() {
         // Generate a 10x10 grid (121 vertices, 200 triangles) -> must split into multiple <=64v clusters!
         let mut positions = Vec::new();
