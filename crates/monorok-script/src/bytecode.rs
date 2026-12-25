@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use crate::host::ScriptHost;
 use crate::vm::{
     eval_binary_values, host_apply_impulse, host_apply_torque, host_cast_ray, host_cast_sphere,
-    host_find_path, make_err, set_entity_audio_emitter, BinOp, Expr, LuauFunc, LuauTable,
-    LuauValue, Stmt,
+    host_find_path, make_err, set_entity_audio_emitter, validate_table_insertion, BinOp, Expr,
+    LuauFunc, LuauTable, LuauValue, Stmt,
 };
 use crate::{
     SandboxPolicy, ScriptAnimParamEvent, ScriptCaptionEvent, ScriptError, ScriptRuntime,
@@ -287,6 +287,7 @@ struct ChunkCompiler {
     symbols: Vec<String>,
     symbol_map: BTreeMap<String, u16>,
     locals: BTreeMap<String, (u16, bool)>,
+    locals_high_water: u16,
     next_reg: u16,
     max_reg: u16,
     loop_breaks: Vec<Vec<usize>>,
@@ -300,10 +301,15 @@ impl ChunkCompiler {
             symbols: Vec::with_capacity(16),
             symbol_map: BTreeMap::new(),
             locals: BTreeMap::new(),
+            locals_high_water: 0,
             next_reg: 0,
             max_reg: 0,
             loop_breaks: Vec::new(),
         }
+    }
+
+    fn rewind_temps(&mut self, saved: u16) {
+        self.next_reg = saved.max(self.locals_high_water);
     }
 
     fn alloc_reg(&mut self) -> u16 {
@@ -347,6 +353,7 @@ impl ChunkCompiler {
             return r;
         }
         let r = self.alloc_reg();
+        self.locals_high_water = self.locals_high_water.max(r.saturating_add(1));
         self.locals.insert(name.to_string(), (r, initialized));
         r
     }
@@ -389,7 +396,7 @@ impl ChunkCompiler {
                 Stmt::Local { name, expr, .. } | Stmt::AssignVar { name, expr, .. } => {
                     let saved = self.next_reg;
                     let src = self.compile_expr(expr);
-                    self.next_reg = saved;
+                    self.rewind_temps(saved);
                     let dst = self.get_or_declare_local(name, true);
                     if dst != src {
                         self.ops.push(BytecodeOp::Move { dst, src });
@@ -400,7 +407,7 @@ impl ChunkCompiler {
                     let src = self.compile_expr(expr);
                     let sym = self.intern_sym(field);
                     self.ops.push(BytecodeOp::SetState { sym, src });
-                    self.next_reg = saved;
+                    self.rewind_temps(saved);
                 }
                 Stmt::AssignTableField {
                     var_name,
@@ -431,7 +438,7 @@ impl ChunkCompiler {
                             line: *line,
                         });
                     }
-                    self.next_reg = saved;
+                    self.rewind_temps(saved);
                 }
                 Stmt::If {
                     branches,
@@ -442,7 +449,7 @@ impl ChunkCompiler {
                     for (cond, body) in branches {
                         let saved = self.next_reg;
                         let cond_reg = self.compile_expr(cond);
-                        self.next_reg = saved;
+                        self.rewind_temps(saved);
                         let jfalse_idx = self.ops.len();
                         self.ops.push(BytecodeOp::JumpIfFalse {
                             cond: cond_reg,
@@ -468,7 +475,7 @@ impl ChunkCompiler {
                     let loop_start = self.ops.len() as u32;
                     let saved = self.next_reg;
                     let cond_reg = self.compile_expr(cond);
-                    self.next_reg = saved;
+                    self.rewind_temps(saved);
                     let jexit_idx = self.ops.len();
                     self.ops.push(BytecodeOp::JumpIfFalse {
                         cond: cond_reg,
@@ -620,13 +627,13 @@ impl ChunkCompiler {
                     let saved = self.next_reg;
                     let src = expr.as_ref().map(|e| self.compile_expr(e));
                     self.ops.push(BytecodeOp::Return { src });
-                    self.next_reg = saved;
+                    self.rewind_temps(saved);
                 }
                 Stmt::Evaluate { expr, line } => {
                     self.ops.push(BytecodeOp::ChargeOp { line: *line });
                     let saved = self.next_reg;
                     let _ = self.compile_expr(expr);
-                    self.next_reg = saved;
+                    self.rewind_temps(saved);
                 }
             }
         }
@@ -666,7 +673,7 @@ impl ChunkCompiler {
                 self.ops.push(BytecodeOp::GetState { dst, sym });
                 dst
             }
-            Expr::TableLit { entries } => {
+            Expr::TableLit { entries, .. } => {
                 let dst = self.alloc_reg();
                 let array_cap = entries.iter().filter(|(k, _)| k.is_none()).count() as u16;
                 self.ops.push(BytecodeOp::NewTable { dst, array_cap });
@@ -680,7 +687,7 @@ impl ChunkCompiler {
                     } else {
                         self.ops.push(BytecodeOp::AppendArray { tbl: dst, src });
                     }
-                    self.next_reg = saved;
+                    self.rewind_temps(saved);
                 }
                 dst
             }
@@ -821,7 +828,7 @@ impl ChunkCompiler {
                     if r != slot {
                         self.ops.push(BytecodeOp::Move { dst: slot, src: r });
                     }
-                    self.next_reg = saved;
+                    self.rewind_temps(saved);
                 }
                 if let Some(builtin) = HostBuiltinId::from_name(target) {
                     self.ops.push(BytecodeOp::CallHost {
@@ -841,7 +848,7 @@ impl ChunkCompiler {
                         line: *line,
                     });
                 }
-                self.next_reg = dst + 1;
+                self.rewind_temps(dst.saturating_add(1));
                 dst
             }
         }
@@ -873,6 +880,7 @@ pub(crate) fn execute_bytecode_chunk(
     state_vars: &mut BTreeMap<String, LuauValue>,
     reg_stack: &mut Vec<LuauValue>,
     frame_base: usize,
+    call_depth: u32,
     args: &[LuauValue],
     world: &mut World,
     input: &DeterministicInputFrame,
@@ -892,11 +900,13 @@ pub(crate) fn execute_bytecode_chunk(
 
     let code = &chunk.ops;
     let mut pc = 0usize;
+    let mut last_line = 1u32;
     while pc < code.len() {
         let ins = code[pc];
         pc += 1;
         match ins {
             BytecodeOp::ChargeOp { line } => {
+                last_line = line;
                 *ops_count += 1;
                 if *ops_count > sandbox.max_ops_per_tick {
                     return Err(make_err(
@@ -948,15 +958,25 @@ pub(crate) fn execute_bytecode_chunk(
                     LuauValue::Table(LuauTable::with_array_capacity(usize::from(array_cap)));
             }
             BytecodeOp::AppendArray { tbl, src } => {
-                let v = reg_stack[frame_base + usize::from(src)].clone();
-                if let LuauValue::Table(ref mut t) = reg_stack[frame_base + usize::from(tbl)] {
+                let tbl_idx = frame_base + usize::from(tbl);
+                let src_idx = frame_base + usize::from(src);
+                if let LuauValue::Table(ref t) = reg_stack[tbl_idx] {
+                    validate_table_insertion(t, &reg_stack[src_idx], sandbox, file, last_line)?;
+                }
+                let v = reg_stack[src_idx].clone();
+                if let LuauValue::Table(ref mut t) = reg_stack[tbl_idx] {
                     t.array.push(v);
                 }
             }
             BytecodeOp::SetTableSym { tbl, sym, src } => {
-                let v = reg_stack[frame_base + usize::from(src)].clone();
+                let tbl_idx = frame_base + usize::from(tbl);
+                let src_idx = frame_base + usize::from(src);
+                if let LuauValue::Table(ref t) = reg_stack[tbl_idx] {
+                    validate_table_insertion(t, &reg_stack[src_idx], sandbox, file, last_line)?;
+                }
+                let v = reg_stack[src_idx].clone();
                 let key = chunk.symbols[usize::from(sym)].clone();
-                if let LuauValue::Table(ref mut t) = reg_stack[frame_base + usize::from(tbl)] {
+                if let LuauValue::Table(ref mut t) = reg_stack[tbl_idx] {
                     t.set_str(key, v);
                 }
             }
@@ -967,14 +987,18 @@ pub(crate) fn execute_bytecode_chunk(
                 sym_name,
                 line,
             } => {
-                let k = reg_stack[frame_base + usize::from(key_reg)].clone();
-                let v = reg_stack[frame_base + usize::from(val_reg)].clone();
-                let LuauValue::Table(ref mut t) = reg_stack[frame_base + usize::from(tbl_reg)]
-                else {
+                let tbl_idx = frame_base + usize::from(tbl_reg);
+                let val_idx = frame_base + usize::from(val_reg);
+                let LuauValue::Table(ref t) = reg_stack[tbl_idx] else {
                     let vn = &chunk.symbols[usize::from(sym_name)];
                     return Err(make_err(file, line, format!("'{vn}' is not a table")));
                 };
-                t.set_value_key(&k, v, file, line)?;
+                validate_table_insertion(t, &reg_stack[val_idx], sandbox, file, line)?;
+                let k = reg_stack[frame_base + usize::from(key_reg)].clone();
+                let v = reg_stack[val_idx].clone();
+                if let LuauValue::Table(ref mut t) = reg_stack[tbl_idx] {
+                    t.set_value_key(&k, v, file, line)?;
+                }
             }
             BytecodeOp::SetStateTableKey {
                 state_sym,
@@ -982,13 +1006,17 @@ pub(crate) fn execute_bytecode_chunk(
                 val_reg,
                 line,
             } => {
-                let k = reg_stack[frame_base + usize::from(key_reg)].clone();
-                let v = reg_stack[frame_base + usize::from(val_reg)].clone();
+                let val_idx = frame_base + usize::from(val_reg);
                 let sn = &chunk.symbols[usize::from(state_sym)];
-                let Some(LuauValue::Table(t)) = state_vars.get_mut(sn) else {
+                let Some(LuauValue::Table(t)) = state_vars.get(sn) else {
                     return Err(make_err(file, line, format!("'{sn}' is not a table")));
                 };
-                t.set_value_key(&k, v, file, line)?;
+                validate_table_insertion(t, &reg_stack[val_idx], sandbox, file, line)?;
+                let k = reg_stack[frame_base + usize::from(key_reg)].clone();
+                let v = reg_stack[val_idx].clone();
+                if let Some(LuauValue::Table(t)) = state_vars.get_mut(sn) {
+                    t.set_value_key(&k, v, file, line)?;
+                }
             }
             BytecodeOp::GetMember {
                 dst,
@@ -1078,7 +1106,7 @@ pub(crate) fn execute_bytecode_chunk(
                     let l = reg_stack[frame_base + usize::from(lhs)].clone();
                     let r = reg_stack[frame_base + usize::from(rhs)].clone();
                     reg_stack[frame_base + usize::from(dst)] =
-                        eval_binary_values(file, line, BinOp::Add, l, r)?;
+                        eval_binary_values(file, line, BinOp::Add, l, r, sandbox.max_string_bytes)?;
                 }
             }
             BytecodeOp::SubNum {
@@ -1096,7 +1124,7 @@ pub(crate) fn execute_bytecode_chunk(
                     let l = reg_stack[frame_base + usize::from(lhs)].clone();
                     let r = reg_stack[frame_base + usize::from(rhs)].clone();
                     reg_stack[frame_base + usize::from(dst)] =
-                        eval_binary_values(file, line, BinOp::Sub, l, r)?;
+                        eval_binary_values(file, line, BinOp::Sub, l, r, sandbox.max_string_bytes)?;
                 }
             }
             BytecodeOp::MulNum {
@@ -1114,7 +1142,7 @@ pub(crate) fn execute_bytecode_chunk(
                     let l = reg_stack[frame_base + usize::from(lhs)].clone();
                     let r = reg_stack[frame_base + usize::from(rhs)].clone();
                     reg_stack[frame_base + usize::from(dst)] =
-                        eval_binary_values(file, line, BinOp::Mul, l, r)?;
+                        eval_binary_values(file, line, BinOp::Mul, l, r, sandbox.max_string_bytes)?;
                 }
             }
             BytecodeOp::LtNum {
@@ -1132,7 +1160,7 @@ pub(crate) fn execute_bytecode_chunk(
                     let l = reg_stack[frame_base + usize::from(lhs)].clone();
                     let r = reg_stack[frame_base + usize::from(rhs)].clone();
                     reg_stack[frame_base + usize::from(dst)] =
-                        eval_binary_values(file, line, BinOp::Lt, l, r)?;
+                        eval_binary_values(file, line, BinOp::Lt, l, r, sandbox.max_string_bytes)?;
                 }
             }
             BytecodeOp::Binary {
@@ -1145,7 +1173,7 @@ pub(crate) fn execute_bytecode_chunk(
                 let l = reg_stack[frame_base + usize::from(lhs)].clone();
                 let r = reg_stack[frame_base + usize::from(rhs)].clone();
                 reg_stack[frame_base + usize::from(dst)] =
-                    eval_binary_values(file, line, op, l, r)?;
+                    eval_binary_values(file, line, op, l, r, sandbox.max_string_bytes)?;
             }
             BytecodeOp::Jump { target } => {
                 pc = target as usize;
@@ -1287,6 +1315,17 @@ pub(crate) fn execute_bytecode_chunk(
                         format!("unknown host or script function '{fname}'"),
                     ));
                 };
+                let next_depth = call_depth.saturating_add(1);
+                if next_depth > sandbox.max_call_depth {
+                    return Err(make_err(
+                        file,
+                        line,
+                        format!(
+                            "sandbox violation: script exceeded max_call_depth ({})",
+                            sandbox.max_call_depth
+                        ),
+                    ));
+                }
                 let a0 = frame_base + usize::from(arg_base);
                 let mut call_args = [
                     LuauValue::Nil,
@@ -1308,6 +1347,7 @@ pub(crate) fn execute_bytecode_chunk(
                     state_vars,
                     reg_stack,
                     needed,
+                    next_depth,
                     &call_args[..n],
                     world,
                     input,
