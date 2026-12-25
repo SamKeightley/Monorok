@@ -87,29 +87,35 @@ Performance and friendliness only fight each other when an engine forces one lev
 ## 5. Architecture overview
 
 ```text
- ┌───────────────────────────────────────────────────────────────────────┐
- │ Tools & Demos  monorok-cli, monorok-studio, examples, game-bastion    │  ▲ friendliness
- ├───────────────────────────────────────────────────────────────────────┤  │
- │ Friendly API   monorok (Game, AppBuilder, EngineContext, Multiverse)  │  │
- │                monorok-script (schema codegen, LuauVm, C#, WIT, DAP)  │  │
- ├───────────────────────────────────────────────────────────────────────┤  │
- │ Subsystems     monorok-render (Lite/Modern/HighEnd + FrameGraph)      │  │
- │                monorok-physics, monorok-ai, monorok-audio,            │  │
- │                monorok-anim, monorok-ui, monorok-net, monorok-2d      │  │
- ├───────────────────────────────────────────────────────────────────────┤  │
- │ Scene & IO     monorok-scene, monorok-assets, monorok-codecs,         │  │
- │                monorok-shader, monorok-input, monorok-replay          │  │
- ├───────────────────────────────────────────────────────────────────────┤  │
- │ Core Runtime   monorok-ecs (SparseSet, Hierarchy, Beliefs, Events)    │  │
- │                monorok-sim (entropy, Kirchhoff, sails, radiators)     │  │
- │                monorok-core (Handle<T>, JobPool, PhysicalSubstance)   │  │
- │                monorok-math (Vec/Quat/Mat4, SIMD4/8, WorldPos64)      │  │
- │                monorok-rhi (GPU packets, device, encoder, heap)       │  │
- ├───────────────────────────────────────────────────────────────────────┤  │
- │ Audited HAL    monorok-platform, monorok-rhi-{dx12,vk,metal}          │  ▼ performance
- └───────────────────────────────────────────────────────────────────────┘
-   OS Kernel (Win32/WASAPI) & GPU Drivers (DX12U / Vulkan 1.3 / Metal 3)
+ ┌─────────────────────────────────────────────────────────────────────────┐
+ │ L6 Tools & Games   monorok-cli, monorok-examples, game-bastion          │  ▲ friendliness
+ ├─────────────────────────────────────────────────────────────────────────┤  │
+ │ L5 Facade & Studio monorok (Game, AppBuilder, EngineContext, Multiverse)│  │
+ │                    monorok-script (schema codegen, LuauVm, C#, WIT)     │  │
+ │                    monorok-studio (3D editor, live F12 inspector)       │  │
+ ├─────────────────────────────────────────────────────────────────────────┤  │
+ │ L4 Subsystems      monorok-render (Lite/Modern/HighEnd + FrameGraph)    │  │
+ │                    monorok-scene, monorok-physics, monorok-ai,          │  │
+ │                    monorok-audio, monorok-anim, monorok-ui, monorok-net │  │
+ ├─────────────────────────────────────────────────────────────────────────┤  │
+ │ L3 IO & Codecs     monorok-codecs, monorok-assets, monorok-shader,      │  │
+ │                    monorok-replay                                       │  │
+ ├─────────────────────────────────────────────────────────────────────────┤  │
+ │ L2 Audited HAL     monorok-platform, monorok-rhi-{vk,dx12,metal}        │  │  (DIP over L0/L1;
+ │                    └── dynamic FFI -> OS (Win32/WASAPI) & DX12U/VK/Metal│  │   only unsafe crates)
+ ├─────────────────────────────────────────────────────────────────────────┤  │
+ │ L1 Core Sim & 2D   monorok-sim (entropy, Kirchhoff, sails, radiators)   │  │
+ │                    monorok-ecs (SparseSet, Hierarchy, Beliefs, Events)  │  │
+ │                    monorok-input, monorok-2d (Canvas2D, tilemaps)       │  │
+ ├─────────────────────────────────────────────────────────────────────────┤  │
+ │ L0 Foundation      monorok-math (Vec/Quat/Mat4, SIMD4/8, WorldPos64)    │  │
+ │                    monorok-core (Handle<T>, JobPool, PhysicalSubstance) │  │
+ │                    monorok-rhi (pure GPU PODs, descriptors, traits)     │  ▼ pure zero-FFI core
+ └─────────────────────────────────────────────────────────────────────────┘
 ```
+
+- **Dependency Inversion (HAL at L2):** Pure `#![forbid(unsafe_code)]` contracts in L0 (`monorok-math`, `monorok-core`, `monorok-rhi`) and L1 (`monorok-input`) stay completely independent of OS and GPU drivers; the 4 audited `unsafe` HAL crates sit at L2 to implement those contracts against dynamically loaded Win32/WASAPI/XInput, Vulkan 1.3, DX12 Ultimate, and Metal 3 libraries.
+- **Automated Layer-DAG Enforcement:** `monorok-cli` (`crates/monorok-cli/src/lib.rs`) enforces downward-only layer edges (`dep_layer <= pkg_layer`) and global acyclicity via Kahn's topological sort across all 29 workspace crates in CI.
 
 ---
 
@@ -172,7 +178,7 @@ Performance and friendliness only fight each other when an engine forces one lev
 | D-018 | `WorldPos64` 1024 m sector camera-relative `RenderExtract` (`MATH-003`) + retained Flexbox `UiTree` with 3-channel `MSDF` text (`UI-001`, `TXT-002`) | Decided | Resolves `Q-09` & `Q-10`: eliminates `f32` jitter beyond `1,000 km` while keeping GPU shaders fast `f32`, and unifies accessible game HUDs with `monorok-studio` panels |
 | D-019 | Reference desktop benchmark target locked on Windows 11 x64 + **NVIDIA GeForce RTX 5070 Ti** (16 GiB VRAM, Vulkan 1.3 + DX12 Ultimate) | Decided | Resolves `Q-12`: anchors `BUD-001`..`BUD-009` and live hardware RT validation (`VK_KHR_ray_query` multi-mesh PBR + DXR 1.1 `BLAS`/`TLAS`) to concrete measured telemetry |
 | D-020 | Dedicated Safe Rust `monorok-ai` (NavMesh + SSFA + ORCA + BT/Utility) and `monorok-net` (GGPO Rollback + `MRKN` UDP) crates plus `ClipmapTerrain`/`WorldSectorStreamer` | Decided | Completes open-world RPG & multiplayer engine foundations ahead of migrating `Noolith` and `Daggerfall` onto Monorok v3.0 |
-| D-021 | Direct Cargo Git consumption (`git = "https://github.com/OctoKeights/Monorok.git"`) across wide-spectrum genres (FPS/immersive-sim, planetary RPG, 6-DOF spaceflight, 2D/isometric squad tactics, lockstep RTS) | Decided | Keeps engine development clean in one zero-dependency repository while providing built-in RT alpha-cutout, `Fix32` lockstep math, `FlowField2D`/`FogOfWarGrid`, `SpaceflightState6Dof`, isometric `TilemapLayer`, Y-locked 8-way `billboards`, `ReverbZone3D`, optional `studio` feature, and automatic `engine_shaders_dir()` resolution |
+| D-021 | Direct Cargo Git consumption (`git = "https://github.com/monorok-org/Monorok.git"`) across wide-spectrum genres (FPS/immersive-sim, planetary RPG, 6-DOF spaceflight, 2D/isometric squad tactics, lockstep RTS) | Decided | Keeps engine development clean in one zero-dependency repository while providing built-in RT alpha-cutout, `Fix32` lockstep math, `FlowField2D`/`FogOfWarGrid`, `SpaceflightState6Dof`, isometric `TilemapLayer`, Y-locked 8-way `billboards`, `ReverbZone3D`, optional `studio` feature, and automatic `engine_shaders_dir()` resolution |
 | D-022 | Direct Safe Rust port of Jolt Physics's core architecture inside `monorok-physics` (`monorok::physics`) + end-to-end `VulkanPersistentRtScene` & custom audio wiring in `Engine::run_windowed` / `run_app_windowed` | Decided | Delivers Jolt's dual `NonMoving`/`Moving` broadphases, `IslandBuilder` atomic sleeping + parallel `JobPool` solving, `NGS` position solver, active-edge `TriMesh`, `Compound`/`Cylinder` shapes, `CharacterVirtual`, `VehicleConstraint` (wheeled & tracked), and `Ragdoll` without C++/CMake build dependencies while connecting real `.glb`/`.png`/`.wav` assets straight to the GPU & WASAPI |
 | D-023 | Single-submission zero-copy `VulkanRenderer` (`shaders/pbr_gi_post.slang` + `csCompositeUiSpritesAndMsdf`) unifying `Engine::run_windowed` and `Engine::run_app_windowed` | Decided | Eliminates CPU pixel staging roundtrips (`vkCmdCopyBufferToImage` directly into `VkSwapchainKHR`), scales `PbrAtlasPacker` to `256×256` tiles shared by 3D Disney BSDF materials and 2D `SpriteBatcher`/`TilemapLayer` quads, and executes multi-light `ReSTIR DI`, `SHARC` GI cache, ray-traced glossy reflections, volumetric god-rays, `5×5` SVGF + `prevViewProj` motion reprojection, GPU auto-exposure, cinematic post, and automatic `.glb` skeletal `BLAS` refitting in one frame loop |
 | D-024 | Rename `monorok-jolt` to `monorok-physics` (`PhysicsWorld`) + Monorok v6.0 Hardened Zero-Alloc Pipeline, SIGGRAPH Optical Leap & Signature Identity Suite | Decided | Establishes `monorok-physics` as the long-term expandable simulation crate (`PhysicsWorld`, preserving `JoltWorld` compatibility alias), eliminates all per-frame Vulkan allocations via a `FRAMES_IN_FLIGHT = 2` ring + pure `DEVICE_LOCAL` GDDR7 VRAM buffers + `VK_GEOMETRY_OPAQUE_BIT_KHR` + `16×16` UI tile binning + 256-bin histogram auto-exposure, surpasses UE5 Lumen/Substrate with Light-Space Caustic Photon Splatting + 5-cascade Jittered `SHARC` + Spatiotemporal `ReSTIR GI` + `ReBLUR` virtual-point reflections + Cauchy dispersion + Belcour-Barla Airy thin-film iridescence, and gives Monorok an unmistakable identity via 4 stylized RT resolve modes (`ArtStyleMode`) and live physics-coupled water ripples & snow tracks (`SurfaceInteractionStamp`) |

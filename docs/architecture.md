@@ -8,17 +8,21 @@ Monorok is a deterministic, desktop-first game engine written in zero-external-d
 
 ## Components & Boundaries
 
-Strict downward-only dependency layering (`DESIGN.md` §5):
+Strict downward-only 7-layer Dependency-Inversion (DIP) crate DAG (`DESIGN.md` §5), mechanically verified across all 29 workspace crates in CI:
 
-| Layer | Locations | Responsibility |
-| :--- | :--- | :--- |
-| **Audited OS/GPU HAL** *(4 crates, `#![deny(unsafe_op_in_unsafe_fn)]`)* | `crates/monorok-platform`, `crates/monorok-rhi-vk`, `crates/monorok-rhi-dx12`, `crates/monorok-rhi-metal` | Dynamically loaded Win32/WASAPI/XInput/mmap, Vulkan 1.3, D3D12/DXR 1.1, and Metal 3 FFI. |
-| **Safe Core & Sim** *(`#![forbid(unsafe_code)]`)* | `crates/monorok-math`, `monorok-core`, `monorok-sim`, `monorok-ecs`, `monorok-rhi` | SIMD math, `WorldPos64`, `JobPool`, `SparseSet` ECS, domain simulators, backend-agnostic GPU PODs. |
-| **Scene, IO & Tooling** | `crates/monorok-scene`, `monorok-assets`, `monorok-codecs`, `monorok-shader`, `monorok-input`, `monorok-replay` | `.mrks`/`.mrk`/`.mrkpak` containers, clean-room media/BCn codecs, `slangc` compiler + `.mrkpso` cache, input, deterministic flight recorder. |
-| **Engine Subsystems** | `crates/monorok-render`, `monorok-2d`, `monorok-physics`, `monorok-ai`, `monorok-audio`, `monorok-anim`, `monorok-ui`, `monorok-net`, `shaders/` | 3-tier renderer (`Lite`/`Modern`/`HighEnd`) + `FrameGraph`, 6-DOF physics, `NavMesh`/ORCA AI, spatial HRTF audio, IK/motion matching, immediate/retained UI, GGPO rollback netcode. |
-| **Public Facade & Scripting** | `crates/monorok`, `crates/monorok-script`, `api/engine.schema.toml` | Feature-gated ergonomic `Game`/`AppBuilder` API, register-bytecode `LuauVm`, and generated `.d.luau`, `.cs`, `.wit`, and `docs/SCRIPT_API.md`. |
-| **Tools, Studio & Demos** | `crates/monorok-cli`, `crates/monorok-studio`, `games/game-bastion`, `examples/` | CLI (`bench`, `verify-schemas`, `verify-replay`, `cook`, `editor`, `studio`), visual 3D editor, reference vertical slice, 15 paired 2D/3D examples. |
-| **Web Portal** | `src/`, `package.json`, `vite.config.ts` | Static documentation site and interactive browser labs (`monorok-website`). |
+| Layer | Safety | Crates / Locations | Responsibility |
+| :--- | :--- | :--- | :--- |
+| **L0 Foundation** | `#![forbid(unsafe_code)]` | `monorok-math`, `monorok-core`, `monorok-rhi` | Pure zero-FFI SIMD math, `WorldPos64`, `Handle<T>`, `JobPool`, `PhysicalSubstance`, and backend-agnostic GPU POD/RHI contracts. |
+| **L1 Core Sim, ECS, Input & 2D** | `#![forbid(unsafe_code)]` | `monorok-sim`, `monorok-ecs`, `monorok-input`, `monorok-2d` | Domain simulators (`EntropySHARC`, Kirchhoff, sails), `SparseSet` ECS, input/action contracts, and 2D primitives (`Canvas2D`, tilemaps). |
+| **L2 Audited OS/GPU HAL** | `#![deny(unsafe_op_in_unsafe_fn)]` | `monorok-platform`, `monorok-rhi-vk`, `monorok-rhi-dx12`, `monorok-rhi-metal` | Dynamically loaded Win32/WASAPI/XInput/mmap, Vulkan 1.3, DX12 Ultimate/DXR 1.1, and Metal 3 FFI implementing L0/L1 contracts via DIP. |
+| **L3 Codecs, Assets, Shaders & Replay** | `#![forbid(unsafe_code)]` | `monorok-codecs`, `monorok-assets`, `monorok-shader`, `monorok-replay` | Clean-room media/BCn codecs, zero-parse `.mrk`/`.mrkpak` containers, `slangc` compiler + `.mrkpso` cache, and deterministic `.mrkflight` replay. |
+| **L4 Scene & Engine Subsystems** | `#![forbid(unsafe_code)]` | `monorok-scene`, `monorok-physics`, `monorok-ai`, `monorok-audio`, `monorok-anim`, `monorok-ui`, `monorok-net`, `monorok-render`, `shaders/` | `.mrks` scenes/prefabs, 6-DOF physics, `NavMesh`/ORCA AI, spatial HRTF audio, IK/motion matching, Flexbox/MSDF UI, GGPO rollback netcode, and 3-tier renderer + `FrameGraph`. |
+| **L5 Studio, Scripting & Public Facade** | `#![forbid(unsafe_code)]` | `monorok-studio`, `monorok-script`, `monorok`, `api/engine.schema.toml` | Visual 3D editor/inspector, register-bytecode `LuauVm` + schema codegen (`.d.luau`, `.cs`, `.wit`, `docs/SCRIPT_API.md`), and ergonomic `Game`/`AppBuilder` facade. |
+| **L6 Tools, Examples & Games** | `#![forbid(unsafe_code)]` | `monorok-cli`, `monorok-examples` (`examples/`), `game-bastion` (`games/game-bastion`) | CLI (`bench`, `verify-schemas`, `verify-replay`, `cook`, `editor`, `studio`), paired 2D/3D examples, and the reference vertical slice. |
+| **Web Portal** *(companion app)* | TypeScript / React | `src/`, `package.json`, `vite.config.ts` | Static documentation site and interactive browser labs (`monorok-website`). |
+
+- **Why Audited HAL Sits at L2 (Dependency Inversion):** Pure, zero-FFI Safe Rust contracts (`monorok-rhi` GPU PODs/descriptors at L0 and `monorok-input` at L1) sit *below* the 4 audited `unsafe` HAL crates at L2. The HAL crates depend downward on those contracts to bind native OS and GPU drivers, keeping L0–L1 100% `#![forbid(unsafe_code)]`, deterministic, and headless-testable without driver dependencies.
+- **Automated Layer-DAG Fitness Check:** `monorok-cli` (`crates/monorok-cli/src/lib.rs`) enforces this 7-layer DAG in CI by verifying downward-only layer edges (`dep_layer <= pkg_layer`) and running Kahn's topological sort over the full 29-crate dependency graph to reject any inter- or intra-layer cycle.
 
 ## Key Invariants & Contracts
 
