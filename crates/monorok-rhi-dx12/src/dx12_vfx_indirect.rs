@@ -840,6 +840,10 @@ impl Dx12GpuVfxPool {
         // SAFETY: Caller synchronized GPU idle before resize; reallocates screen-tile bin UAV.
         unsafe {
             com_release(self.tile_bins_res as *mut ComObj);
+            self.tile_bins_res = 0;
+            self.tile_bins_va = 0;
+            self.width = 0;
+            self.height = 0;
             let tiles_bytes =
                 u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) * 65 * 4;
             let (bins_res, bins_va) = create_dx12_buffer(
@@ -976,14 +980,15 @@ impl Dx12GpuVfxPool {
                 self.upload_res[s] = 0;
             }
             for obj in [
-                self.tile_bins_res,
-                self.particles_res,
-                self.comp_pso,
-                self.step_pso,
-                self.clear_pso,
-                self.root_sig,
+                &mut self.tile_bins_res,
+                &mut self.particles_res,
+                &mut self.comp_pso,
+                &mut self.step_pso,
+                &mut self.clear_pso,
+                &mut self.root_sig,
             ] {
-                com_release(obj as *mut ComObj);
+                com_release(*obj as *mut ComObj);
+                *obj = 0;
             }
         }
     }

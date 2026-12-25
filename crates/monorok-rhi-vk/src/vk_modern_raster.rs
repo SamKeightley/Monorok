@@ -2290,19 +2290,31 @@ impl VulkanModernRasterPipeline {
         unsafe {
             let _ = (guard.dev_fns.device_wait_idle)(guard.device);
             for (buf, mem) in [
-                (self.depth_buf, self.depth_mem),
-                (self.vis64_buf, self.vis64_mem),
-                (self.hiz_buf, self.hiz_mem),
-                (self.modern_tile_bins_buf, self.modern_tile_bins_mem),
-                (self.ui_bins_buf, self.ui_bins_mem),
-                (self.final_rgba_buf, self.final_rgba_mem),
-                (self.scaled_rgba_buf, self.scaled_rgba_mem),
-                (self.readback_stage_buf, self.readback_stage_mem),
+                (&mut self.depth_buf, &mut self.depth_mem),
+                (&mut self.vis64_buf, &mut self.vis64_mem),
+                (&mut self.hiz_buf, &mut self.hiz_mem),
+                (
+                    &mut self.modern_tile_bins_buf,
+                    &mut self.modern_tile_bins_mem,
+                ),
+                (&mut self.ui_bins_buf, &mut self.ui_bins_mem),
+                (&mut self.final_rgba_buf, &mut self.final_rgba_mem),
+                (&mut self.scaled_rgba_buf, &mut self.scaled_rgba_mem),
+                (&mut self.readback_stage_buf, &mut self.readback_stage_mem),
             ] {
-                (guard.dev_fns.destroy_buffer)(guard.device, buf, null());
-                (guard.dev_fns.free_memory)(guard.device, mem, null());
+                if *buf != 0 {
+                    (guard.dev_fns.destroy_buffer)(guard.device, *buf, null());
+                    *buf = 0;
+                }
+                if *mem != 0 {
+                    (guard.dev_fns.free_memory)(guard.device, *mem, null());
+                    *mem = 0;
+                }
             }
         }
+        self.width = 0;
+        self.height = 0;
+        self.prev_hiz_ready = false;
         let pixel_count = u64::from(new_width) * u64::from(new_height);
         let half_count = u64::from(new_width.max(2) >> 1) * u64::from(new_height.max(2) >> 1);
         self.depth_size = (pixel_count * 4).max(16);
@@ -2365,7 +2377,6 @@ impl VulkanModernRasterPipeline {
         }
         self.width = new_width;
         self.height = new_height;
-        self.prev_hiz_ready = false;
         self.resizes_executed += 1;
         let vfx_att = self.vfx_attachments();
         if let Some(ref mut vfx) = self.gpu_vfx_pool {

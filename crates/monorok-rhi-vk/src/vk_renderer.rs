@@ -744,8 +744,7 @@ fn is_caustic_material(m: &GpuMaterial) -> bool {
     let alpha = m.base_color[3];
     let roughness = m.rough_uv_cutoff_coat[0];
     let ior = m.coat_rough_sheen_subsurf[3];
-    (alpha < 0.98 && spectral_dispersion > 0.02)
-        || (alpha < 0.85 && roughness < 0.25 && ior > 1.2)
+    (alpha < 0.98 && spectral_dispersion > 0.02) || (alpha < 0.85 && roughness < 0.25 && ior > 1.2)
 }
 
 fn sbo_binding(binding: u32) -> VkDescriptorSetLayoutBinding {
@@ -2111,32 +2110,47 @@ impl VulkanRenderer {
         // resolution-dependent VRAM/staging buffers while keeping BLASes, atlases, and PSOs intact.
         unsafe {
             let _ = (guard.dev_fns.device_wait_idle)(guard.device);
+            let [res0, res1] = &mut self.reservoir_bufs;
+            let [hist0, hist1] = &mut self.history_bufs;
             for (buf, mem) in [
-                self.reservoir_bufs[0],
-                self.reservoir_bufs[1],
-                (self.gbuffer_buf, self.gbuffer_mem),
-                self.history_bufs[0],
-                self.history_bufs[1],
-                (self.atrous_buf, self.atrous_mem),
-                (self.ui_tile_bins_buf, self.ui_tile_bins_mem),
-                (self.final_rgba_buf, self.final_rgba_mem),
-                (self.scaled_rgba_buf, self.scaled_rgba_mem),
-                (self.readback_stage_buf, self.readback_stage_mem),
+                (&mut res0.0, &mut res0.1),
+                (&mut res1.0, &mut res1.1),
+                (&mut self.gbuffer_buf, &mut self.gbuffer_mem),
+                (&mut hist0.0, &mut hist0.1),
+                (&mut hist1.0, &mut hist1.1),
+                (&mut self.atrous_buf, &mut self.atrous_mem),
+                (&mut self.ui_tile_bins_buf, &mut self.ui_tile_bins_mem),
+                (&mut self.final_rgba_buf, &mut self.final_rgba_mem),
+                (&mut self.scaled_rgba_buf, &mut self.scaled_rgba_mem),
+                (&mut self.readback_stage_buf, &mut self.readback_stage_mem),
             ] {
-                if buf != 0 {
-                    (guard.dev_fns.destroy_buffer)(guard.device, buf, null());
+                if *buf != 0 {
+                    (guard.dev_fns.destroy_buffer)(guard.device, *buf, null());
+                    *buf = 0;
                 }
-                if mem != 0 {
-                    (guard.dev_fns.free_memory)(guard.device, mem, null());
+                if *mem != 0 {
+                    (guard.dev_fns.free_memory)(guard.device, *mem, null());
+                    *mem = 0;
                 }
             }
             if self.present_blit_img != 0 {
                 (guard.dev_fns.destroy_image)(guard.device, self.present_blit_img, null());
+                self.present_blit_img = 0;
             }
             if self.present_blit_mem != 0 {
                 (guard.dev_fns.free_memory)(guard.device, self.present_blit_mem, null());
+                self.present_blit_mem = 0;
             }
         }
+        self.width = 0;
+        self.height = 0;
+        self.reservoir_size = 0;
+        self.gbuffer_size = 0;
+        self.history_size = 0;
+        self.history_parity = 0;
+        self.atrous_size = 0;
+        self.ui_tile_bins_size = 0;
+        self.final_rgba_size = 0;
         for (_, img, mem, view) in self.retired_bindless_images.drain(..) {
             // SAFETY: `device_wait_idle` completed above; safe to destroy retired bindless images.
             unsafe {
@@ -2171,12 +2185,27 @@ impl VulkanRenderer {
             if needed_ov > slot.overlay_upload.cap_bytes {
                 // SAFETY: `device_wait_idle` completed above; safe to grow per-slot overlay upload arena.
                 unsafe {
-                    if slot.overlay_upload.mapped_addr != 0 {
+                    if slot.overlay_upload.mapped_addr != 0 && slot.overlay_upload.mem != 0 {
                         (guard.dev_fns.unmap_memory)(guard.device, slot.overlay_upload.mem);
                     }
-                    (guard.dev_fns.destroy_buffer)(guard.device, slot.overlay_upload.buf, null());
-                    (guard.dev_fns.free_memory)(guard.device, slot.overlay_upload.mem, null());
+                    if slot.overlay_upload.buf != 0 {
+                        (guard.dev_fns.destroy_buffer)(
+                            guard.device,
+                            slot.overlay_upload.buf,
+                            null(),
+                        );
+                    }
+                    if slot.overlay_upload.mem != 0 {
+                        (guard.dev_fns.free_memory)(guard.device, slot.overlay_upload.mem, null());
+                    }
                 }
+                slot.overlay_upload = PersistentUploadBuf {
+                    buf: 0,
+                    mem: 0,
+                    mapped_addr: 0,
+                    dev_addr: 0,
+                    cap_bytes: 0,
+                };
                 slot.overlay_upload = alloc_persistent_upload(
                     &guard,
                     needed_ov,
@@ -2195,90 +2224,73 @@ impl VulkanRenderer {
         let tiles_y = height.div_ceil(16);
         let ui_tile_bins_size = u64::from(tiles_x * tiles_y) * 256;
 
-        let res_a = guard.create_device_local_buffer(
+        self.reservoir_bufs[0] = guard.create_device_local_buffer(
             reservoir_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             None,
             true,
         )?;
-        let res_b = guard.create_device_local_buffer(
+        self.reservoir_bufs[1] = guard.create_device_local_buffer(
             reservoir_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             None,
             true,
         )?;
-        let (gbuffer_buf, gbuffer_mem) = guard.create_device_local_buffer(
+        self.reservoir_size = reservoir_size;
+        (self.gbuffer_buf, self.gbuffer_mem) = guard.create_device_local_buffer(
             gbuffer_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             None,
             false,
         )?;
-        let hist_a = guard.create_device_local_buffer(
+        self.gbuffer_size = gbuffer_size;
+        self.history_bufs[0] = guard.create_device_local_buffer(
             history_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             None,
             true,
         )?;
-        let hist_b = guard.create_device_local_buffer(
+        self.history_bufs[1] = guard.create_device_local_buffer(
             history_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             None,
             true,
         )?;
-        let (atrous_buf, atrous_mem) = guard.create_device_local_buffer(
+        self.history_size = history_size;
+        (self.atrous_buf, self.atrous_mem) = guard.create_device_local_buffer(
             atrous_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             None,
             true,
         )?;
-        let (ui_tile_bins_buf, ui_tile_bins_mem) = guard.create_device_local_buffer(
+        self.atrous_size = atrous_size;
+        (self.ui_tile_bins_buf, self.ui_tile_bins_mem) = guard.create_device_local_buffer(
             ui_tile_bins_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             None,
             true,
         )?;
-        let (final_rgba_buf, final_rgba_mem) = guard.create_device_local_buffer(
+        self.ui_tile_bins_size = ui_tile_bins_size;
+        (self.final_rgba_buf, self.final_rgba_mem) = guard.create_device_local_buffer(
             final_rgba_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             None,
             false,
         )?;
-        let (scaled_rgba_buf, scaled_rgba_mem) = guard.create_device_local_buffer(
+        self.final_rgba_size = final_rgba_size;
+        (self.scaled_rgba_buf, self.scaled_rgba_mem) = guard.create_device_local_buffer(
             final_rgba_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             None,
             false,
         )?;
-        let (present_blit_img, present_blit_mem) =
+        (self.present_blit_img, self.present_blit_mem) =
             create_present_blit_image(&guard, width, height)?;
-        let (readback_stage_buf, readback_stage_mem) =
+        (self.readback_stage_buf, self.readback_stage_mem) =
             guard.create_host_buffer(final_rgba_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, None)?;
 
         self.width = width;
         self.height = height;
-        self.reservoir_bufs = [res_a, res_b];
-        self.reservoir_size = reservoir_size;
-        self.gbuffer_buf = gbuffer_buf;
-        self.gbuffer_mem = gbuffer_mem;
-        self.gbuffer_size = gbuffer_size;
-        self.history_bufs = [hist_a, hist_b];
-        self.history_size = history_size;
-        self.history_parity = 0;
-        self.atrous_buf = atrous_buf;
-        self.atrous_mem = atrous_mem;
-        self.atrous_size = atrous_size;
-        self.ui_tile_bins_buf = ui_tile_bins_buf;
-        self.ui_tile_bins_mem = ui_tile_bins_mem;
-        self.ui_tile_bins_size = ui_tile_bins_size;
-        self.final_rgba_buf = final_rgba_buf;
-        self.final_rgba_mem = final_rgba_mem;
-        self.final_rgba_size = final_rgba_size;
-        self.scaled_rgba_buf = scaled_rgba_buf;
-        self.scaled_rgba_mem = scaled_rgba_mem;
-        self.present_blit_img = present_blit_img;
-        self.present_blit_mem = present_blit_mem;
-        self.readback_stage_buf = readback_stage_buf;
-        self.readback_stage_mem = readback_stage_mem;
         self.desc_epoch = self.desc_epoch.wrapping_add(1);
         self.resizes_executed += 1;
         let vfx_att = self.vfx_attachments();
@@ -7660,11 +7672,15 @@ impl Drop for VulkanRenderer {
                 .into_iter()
                 .flatten()
                 {
-                    if up.mapped_addr != 0 {
+                    if up.mapped_addr != 0 && up.mem != 0 {
                         (guard.dev_fns.unmap_memory)(guard.device, up.mem);
                     }
-                    (guard.dev_fns.destroy_buffer)(guard.device, up.buf, null());
-                    (guard.dev_fns.free_memory)(guard.device, up.mem, null());
+                    if up.buf != 0 {
+                        (guard.dev_fns.destroy_buffer)(guard.device, up.buf, null());
+                    }
+                    if up.mem != 0 {
+                        (guard.dev_fns.free_memory)(guard.device, up.mem, null());
+                    }
                 }
                 (guard.dev_fns.destroy_buffer)(guard.device, slot.tlas_buf, null());
                 (guard.dev_fns.free_memory)(guard.device, slot.tlas_mem, null());
