@@ -1,7 +1,7 @@
 //! Binary wire packet codec (`MRKN`), HMAC-SHA256 datagram authentication, and 32-bit sliding-window
 //! sequence/ack reliability tracking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 
@@ -11,6 +11,8 @@ use monorok_input::{ActionId, DeterministicInputFrame};
 
 pub const NET_MAGIC: [u8; 4] = *b"MRKN";
 pub const NET_PROTOCOL_VERSION: u8 = 2;
+/// Sliding-window cap on retained local sequence acknowledgements per peer.
+pub const MAX_ACKED_LOCAL_SEQS: usize = 1024;
 const HEADER_LEN: usize = 52;
 const PREFIX_LEN: usize = 20;
 
@@ -21,7 +23,7 @@ pub enum NetError {
     InvalidMagic { found: [u8; 4] },
     UnsupportedVersion { found: u8 },
     UnknownPayloadKind { raw: u8 },
-    MacMismatch { expected: u64, actual: u64 },
+    MacMismatch,
     MalformedPayload,
     UntrustedPeer,
     PlayerIdOutOfRange { player_id: u8 },
@@ -38,10 +40,7 @@ impl fmt::Display for NetError {
                 write!(f, "unsupported MRKN protocol version {found}")
             }
             Self::UnknownPayloadKind { raw } => write!(f, "unknown MRKN payload tag {raw}"),
-            Self::MacMismatch { expected, actual } => write!(
-                f,
-                "MRKN datagram MAC mismatch: expected 0x{expected:016X}, got 0x{actual:016X}"
-            ),
+            Self::MacMismatch => write!(f, "MRKN datagram MAC verification failed"),
             Self::MalformedPayload => write!(f, "malformed MRKN payload body"),
             Self::UntrustedPeer => write!(f, "MRKN datagram from a non-peer was ignored"),
             Self::PlayerIdOutOfRange { player_id } => {
@@ -169,10 +168,10 @@ impl NetPacket {
         mac_input.extend_from_slice(body);
         let actual_mac = hmac_sha256(key, &mac_input);
         if !mac_equal(&actual_mac, &expected_mac) {
-            return Err(NetError::MacMismatch {
-                expected: u64::from_le_bytes(expected_mac[..8].try_into().unwrap_or([0; 8])),
-                actual: u64::from_le_bytes(actual_mac[..8].try_into().unwrap_or([0; 8])),
-            });
+            return Err(NetError::MacMismatch);
+        }
+        if datagram[6..8] != [0, 0] {
+            return Err(NetError::MalformedPayload);
         }
 
         let payload = decode_payload(kind, body)?;
@@ -192,6 +191,7 @@ pub struct ReliabilityTracker {
     latest_remote_seq: Option<u32>,
     remote_recv_mask: u32,
     acked_local_seqs: BTreeSet<u32>,
+    acked_local_order: VecDeque<u32>,
     pub srtt_ms: f32,
 }
 
@@ -209,8 +209,15 @@ impl ReliabilityTracker {
             latest_remote_seq: None,
             remote_recv_mask: 0,
             acked_local_seqs: BTreeSet::new(),
+            acked_local_order: VecDeque::new(),
             srtt_ms: 0.0,
         }
+    }
+
+    /// Number of retained local sequence acknowledgements (bounded by [`MAX_ACKED_LOCAL_SEQS`]).
+    #[must_use]
+    pub fn acked_local_len(&self) -> usize {
+        self.acked_local_seqs.len()
     }
 
     /// Allocates the next outbound packet header `(sequence, ack, ack_bits)`.
@@ -224,44 +231,79 @@ impl ReliabilityTracker {
         )
     }
 
-    /// Records an inbound packet `(remote_seq, ack, ack_bits)` and returns newly confirmed local sequences.
+    fn record_acked_local_seq(&mut self, confirmed_seq: u32) -> bool {
+        if !self.acked_local_seqs.insert(confirmed_seq) {
+            return false;
+        }
+        self.acked_local_order.push_back(confirmed_seq);
+        while self.acked_local_order.len() > MAX_ACKED_LOCAL_SEQS {
+            if let Some(evicted) = self.acked_local_order.pop_front() {
+                self.acked_local_seqs.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    /// Validates an inbound packet `(remote_seq, ack, ack_bits)` against the 32-packet sliding
+    /// window. Returns `Some(newly_acked)` if `remote_seq` is fresh and in-window, or `None` if
+    /// the packet is a duplicate or out-of-window replay.
     ///
-    /// Sequence comparisons use wrapping distance. A jump larger than the 32-packet window is ignored
-    /// instead of being adopted as the new latest sequence.
-    pub fn on_packet_received(&mut self, remote_seq: u32, ack: u32, ack_bits: u32) -> Vec<u32> {
-        match self.latest_remote_seq {
+    /// Sequence and acknowledgement comparisons use wrapping 32-bit arithmetic so wraparound across
+    /// `u32::MAX -> 0` is handled seamlessly.
+    pub fn accept_packet(&mut self, remote_seq: u32, ack: u32, ack_bits: u32) -> Option<Vec<u32>> {
+        let is_fresh = match self.latest_remote_seq {
             None => {
                 self.latest_remote_seq = Some(remote_seq);
                 self.remote_recv_mask = 1;
+                true
             }
             Some(prev) => {
                 let ahead = remote_seq.wrapping_sub(prev);
                 if ahead == 0 {
-                    // Duplicate of the latest sequence; the low bit is already set.
+                    false
                 } else if ahead < 32 {
                     self.remote_recv_mask = (self.remote_recv_mask << ahead) | 1;
                     self.latest_remote_seq = Some(remote_seq);
+                    true
                 } else {
                     let behind = prev.wrapping_sub(remote_seq);
                     if behind < 32 {
-                        self.remote_recv_mask |= 1u32 << behind;
+                        let bit = 1u32 << behind;
+                        if (self.remote_recv_mask & bit) == 0 {
+                            self.remote_recv_mask |= bit;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
                     }
                 }
             }
+        };
+        if !is_fresh {
+            return None;
         }
 
         let mut newly_acked = Vec::new();
-        if ack > 0 {
+        if ack_bits != 0 {
             for bit in 0..32u32 {
-                if (ack_bits & (1u32 << bit)) != 0 && ack > bit {
-                    let confirmed_seq = ack - bit;
-                    if self.acked_local_seqs.insert(confirmed_seq) {
+                if (ack_bits & (1u32 << bit)) != 0 {
+                    let confirmed_seq = ack.wrapping_sub(bit);
+                    if self.record_acked_local_seq(confirmed_seq) {
                         newly_acked.push(confirmed_seq);
                     }
                 }
             }
         }
-        newly_acked
+        Some(newly_acked)
+    }
+
+    /// Records an inbound packet `(remote_seq, ack, ack_bits)` and returns newly confirmed local
+    /// sequences (empty for duplicates or out-of-window packets).
+    pub fn on_packet_received(&mut self, remote_seq: u32, ack: u32, ack_bits: u32) -> Vec<u32> {
+        self.accept_packet(remote_seq, ack, ack_bits)
+            .unwrap_or_default()
     }
 
     pub fn record_rtt_sample_nanos(&mut self, rtt_nanos: u64) {
@@ -309,29 +351,86 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     sha256(&outer)
 }
 
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+const SHA256_H0: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
 fn sha256(message: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h = [
-        0x6a09e667u32,
-        0xbb67ae85,
-        0x3c6ef372,
-        0xa54ff53a,
-        0x510e527f,
-        0x9b05688c,
-        0x1f83d9ab,
-        0x5be0cd19,
-    ];
+    let mut h = SHA256_H0;
     let bit_len = (message.len() as u64).saturating_mul(8);
     let mut data = Vec::with_capacity(message.len() + 72);
     data.extend_from_slice(message);
@@ -372,7 +471,7 @@ fn sha256(message: &[u8]) -> [u8; 32] {
             let t1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
+                .wrapping_add(SHA256_K[i])
                 .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
@@ -434,8 +533,12 @@ fn read_u64(b: &[u8], cursor: &mut usize) -> Result<u64, NetError> {
     Ok(u64::from_le_bytes(arr))
 }
 
-fn read_f32(b: &[u8], cursor: &mut usize) -> Result<f32, NetError> {
-    Ok(f32::from_bits(read_u32(b, cursor)?))
+fn read_finite_f32(b: &[u8], cursor: &mut usize) -> Result<f32, NetError> {
+    let v = f32::from_bits(read_u32(b, cursor)?);
+    if !v.is_finite() {
+        return Err(NetError::MalformedPayload);
+    }
+    Ok(v)
 }
 
 fn encode_payload(payload: &NetPayload, out: &mut Vec<u8>) {
@@ -552,6 +655,9 @@ fn decode_payload(kind: u8, b: &[u8]) -> Result<NetPayload, NetError> {
                     just_released_actions,
                 });
             }
+            if c != b.len() {
+                return Err(NetError::MalformedPayload);
+            }
             Ok(NetPayload::InputRedundant {
                 player_id,
                 start_tick,
@@ -575,20 +681,20 @@ fn decode_payload(kind: u8, b: &[u8]) -> Result<NetPayload, NetError> {
                 match tag {
                     1 => {
                         let position = Vec3::new(
-                            read_f32(b, &mut c)?,
-                            read_f32(b, &mut c)?,
-                            read_f32(b, &mut c)?,
+                            read_finite_f32(b, &mut c)?,
+                            read_finite_f32(b, &mut c)?,
+                            read_finite_f32(b, &mut c)?,
                         );
                         let rotation = Quat::new(
-                            read_f32(b, &mut c)?,
-                            read_f32(b, &mut c)?,
-                            read_f32(b, &mut c)?,
-                            read_f32(b, &mut c)?,
+                            read_finite_f32(b, &mut c)?,
+                            read_finite_f32(b, &mut c)?,
+                            read_finite_f32(b, &mut c)?,
+                            read_finite_f32(b, &mut c)?,
                         );
                         let linear_vel = Vec3::new(
-                            read_f32(b, &mut c)?,
-                            read_f32(b, &mut c)?,
-                            read_f32(b, &mut c)?,
+                            read_finite_f32(b, &mut c)?,
+                            read_finite_f32(b, &mut c)?,
+                            read_finite_f32(b, &mut c)?,
                         );
                         ops.push(EntityDeltaOp::UpsertTransformVelocity {
                             entity,
@@ -601,6 +707,9 @@ fn decode_payload(kind: u8, b: &[u8]) -> Result<NetPayload, NetError> {
                     _ => return Err(NetError::MalformedPayload),
                 }
             }
+            if c != b.len() {
+                return Err(NetError::MalformedPayload);
+            }
             Ok(NetPayload::StateDelta {
                 baseline_tick,
                 target_tick,
@@ -608,12 +717,20 @@ fn decode_payload(kind: u8, b: &[u8]) -> Result<NetPayload, NetError> {
                 ops,
             })
         }
-        3 => Ok(NetPayload::Ping {
-            sent_nanos: read_u64(b, &mut c)?,
-        }),
-        4 => Ok(NetPayload::Pong {
-            sent_nanos: read_u64(b, &mut c)?,
-        }),
+        3 => {
+            let sent_nanos = read_u64(b, &mut c)?;
+            if c != b.len() {
+                return Err(NetError::MalformedPayload);
+            }
+            Ok(NetPayload::Ping { sent_nanos })
+        }
+        4 => {
+            let sent_nanos = read_u64(b, &mut c)?;
+            if c != b.len() {
+                return Err(NetError::MalformedPayload);
+            }
+            Ok(NetPayload::Pong { sent_nanos })
+        }
         other => Err(NetError::UnknownPayloadKind { raw: other }),
     }
 }

@@ -258,10 +258,10 @@ mod tests {
         .encode(TEST_MAC_KEY);
         let last = raw.len() - 1;
         raw[last] ^= 0xFF;
-        assert!(matches!(
+        assert_eq!(
             NetPacket::decode(&raw, TEST_MAC_KEY),
-            Err(NetError::MacMismatch { .. })
-        ));
+            Err(NetError::MacMismatch)
+        );
         assert!(NetPacket::decode(&raw, b"other-key").is_err());
     }
 
@@ -315,8 +315,265 @@ mod tests {
         let mut tracker = ReliabilityTracker::new();
         let _ = tracker.on_packet_received(10, 0, 0);
         let acked = tracker.on_packet_received(10u32.wrapping_add(1000), 0, 0);
-        assert!(acked.is_empty());
+        assert_eq!(acked, Vec::<u32>::new());
         let _ = tracker.on_packet_received(12, 0, 0);
-        assert_eq!(tracker.on_packet_received(11, 0, 0).len(), 0);
+        assert_eq!(tracker.on_packet_received(11, 0, 0), Vec::<u32>::new());
+    }
+
+    fn resign_datagram(raw: &mut [u8], key: &[u8]) {
+        let mut mac_input = Vec::with_capacity(20 + raw.len().saturating_sub(52));
+        mac_input.extend_from_slice(&raw[..20]);
+        mac_input.extend_from_slice(&raw[52..]);
+        let mac = protocol::hmac_sha256(key, &mac_input);
+        raw[20..52].copy_from_slice(&mac);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn net_packet_decode_kills_m06_m07_and_rejects_reserved_trailing_and_non_finite() {
+        let base_ping = NetPacket {
+            sequence: 1,
+            ack: 0,
+            ack_bits: 0,
+            payload: NetPayload::Ping { sent_nanos: 99 },
+        }
+        .encode(TEST_MAC_KEY);
+
+        // Kills M06: invalid magic must return `NetError::InvalidMagic`.
+        let mut bad_magic = base_ping.clone();
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(
+            NetPacket::decode(&bad_magic, TEST_MAC_KEY),
+            Err(NetError::InvalidMagic {
+                found: [bad_magic[0], bad_magic[1], bad_magic[2], bad_magic[3]],
+            })
+        );
+
+        // Kills M07: unsupported protocol version must return `NetError::UnsupportedVersion`.
+        let mut bad_ver = base_ping.clone();
+        bad_ver[4] = NET_PROTOCOL_VERSION.wrapping_add(1);
+        assert_eq!(
+            NetPacket::decode(&bad_ver, TEST_MAC_KEY),
+            Err(NetError::UnsupportedVersion { found: bad_ver[4] })
+        );
+
+        // Non-zero reserved header bytes `[6..8]` must be rejected even with a valid MAC.
+        let mut bad_reserved = base_ping;
+        bad_reserved[6] = 1;
+        resign_datagram(&mut bad_reserved, TEST_MAC_KEY);
+        assert_eq!(
+            NetPacket::decode(&bad_reserved, TEST_MAC_KEY),
+            Err(NetError::MalformedPayload)
+        );
+
+        // Trailing bytes must be rejected across all 4 payload kinds.
+        let payloads = [
+            NetPayload::InputRedundant {
+                player_id: 0,
+                start_tick: 0,
+                frames: vec![make_axis_frame(0, 500)],
+            },
+            NetPayload::StateDelta {
+                baseline_tick: 0,
+                target_tick: 1,
+                state_digest: 7,
+                ops: vec![EntityDeltaOp::Despawn {
+                    entity: monorok_ecs::Entity {
+                        index: 1,
+                        generation: 1,
+                    },
+                }],
+            },
+            NetPayload::Ping { sent_nanos: 123 },
+            NetPayload::Pong { sent_nanos: 456 },
+        ];
+        for payload in payloads {
+            let mut wire = NetPacket {
+                sequence: 2,
+                ack: 0,
+                ack_bits: 0,
+                payload,
+            }
+            .encode(TEST_MAC_KEY);
+            wire.push(0x00);
+            resign_datagram(&mut wire, TEST_MAC_KEY);
+            assert_eq!(
+                NetPacket::decode(&wire, TEST_MAC_KEY),
+                Err(NetError::MalformedPayload)
+            );
+        }
+
+        // Non-finite floats in `StateDelta` transforms/velocities must be rejected.
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let wire = NetPacket {
+                sequence: 3,
+                ack: 0,
+                ack_bits: 0,
+                payload: NetPayload::StateDelta {
+                    baseline_tick: 0,
+                    target_tick: 1,
+                    state_digest: 0,
+                    ops: vec![EntityDeltaOp::UpsertTransformVelocity {
+                        entity: monorok_ecs::Entity {
+                            index: 0,
+                            generation: 1,
+                        },
+                        position: Vec3::new(bad_val, 0.0, 0.0),
+                        rotation: monorok_core::Quat::IDENTITY,
+                        linear_vel: Vec3::ZERO,
+                    }],
+                },
+            }
+            .encode(TEST_MAC_KEY);
+            assert_eq!(
+                NetPacket::decode(&wire, TEST_MAC_KEY),
+                Err(NetError::MalformedPayload)
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_out_of_range_player_id_kills_m09_without_misprediction() {
+        let mut sess = RollbackSession::new(RollbackConfig {
+            player_count: 2,
+            max_rollback_ticks: 8,
+            input_delay_ticks: 0,
+        });
+        let mut w = World::new();
+        let mut p = PhysicsWorld::new();
+        for t in 0..4u64 {
+            let _ = sess.submit_local_input(0, make_axis_frame(t, 100), 1);
+            sess.receive_remote_inputs(1, &[make_axis_frame(t, -100)]);
+            let _ = sess.advance_frame(&mut w, &mut p, |_, _, _, _| {});
+        }
+        // Boundary `player_id == player_count` (2) and out-of-range (9) targeting past ticks
+        // must be ignored so they neither insert confirmed input nor trigger a rollback.
+        sess.receive_remote_inputs(2, &[make_axis_frame(1, 999)]);
+        sess.receive_remote_inputs(9, &[make_axis_frame(2, 999)]);
+        let _ = sess.submit_local_input(0, make_axis_frame(4, 100), 1);
+        sess.receive_remote_inputs(1, &[make_axis_frame(4, -100)]);
+        let out = sess.advance_frame(&mut w, &mut p, |_, _, _, _| {});
+        assert!(out.rolled_back_from.is_none());
+        assert_eq!(out.resimulated_ticks, 0);
+        assert!(out.hard_desync_tick.is_none());
+        assert_eq!(sess.total_rollbacks, 0);
+    }
+
+    #[test]
+    fn aged_replayed_input_after_pruning_triggers_zero_rollbacks_and_no_hard_desync() {
+        let mut sess = RollbackSession::new(RollbackConfig {
+            player_count: 2,
+            max_rollback_ticks: 6,
+            input_delay_ticks: 0,
+        });
+        let mut w = World::new();
+        let mut p = PhysicsWorld::new();
+        for t in 0..20u64 {
+            let _ = sess.submit_local_input(0, make_axis_frame(t, 250), 1);
+            sess.receive_remote_inputs(1, &[make_axis_frame(t, 250)]);
+            let _ = sess.advance_frame(&mut w, &mut p, |_, _, _, _| {});
+        }
+        assert_eq!(sess.total_rollbacks, 0);
+
+        // Replay an aged input packet (tick 2, already pruned) and a far-future frame (tick 500).
+        sess.receive_remote_inputs(1, &[make_axis_frame(2, -1000), make_axis_frame(500, 1000)]);
+        let _ = sess.submit_local_input(0, make_axis_frame(20, 250), 1);
+        sess.receive_remote_inputs(1, &[make_axis_frame(20, 250)]);
+        let out = sess.advance_frame(&mut w, &mut p, |_, _, _, _| {});
+        assert!(out.rolled_back_from.is_none());
+        assert!(out.hard_desync_tick.is_none());
+        assert_eq!(sess.total_rollbacks, 0);
+
+        // Same invariant on `CausalIslandRollbackSession`.
+        let mut csess = CausalIslandRollbackSession::new(CausalRollbackConfig {
+            player_count: 2,
+            max_rollback_ticks: 6,
+            ..CausalRollbackConfig::default()
+        });
+        let mut cw = World::new();
+        let mut cp = PhysicsWorld::new();
+        for t in 0..20u64 {
+            let _ = csess.submit_local_input(0, make_axis_frame(t, 250), 1);
+            csess.receive_remote_inputs(1, &[make_axis_frame(t, 250)]);
+            let _ = csess.advance_frame(&mut cw, &mut cp, |_, _, _, _, _| {});
+        }
+        csess.receive_remote_inputs(1, &[make_axis_frame(2, -1000), make_axis_frame(500, 1000)]);
+        let _ = csess.submit_local_input(0, make_axis_frame(20, 250), 1);
+        csess.receive_remote_inputs(1, &[make_axis_frame(20, 250)]);
+        let cout = csess.advance_frame(&mut cw, &mut cp, |_, _, _, _, _| {});
+        assert!(cout.rolled_back_from.is_none());
+        assert!(cout.hard_desync_tick.is_none());
+        assert_eq!(csess.total_rollbacks, 0);
+    }
+
+    #[test]
+    fn reliability_wraparound_cap_and_udp_replay_rejection_and_debug_redaction() {
+        // 32-bit wraparound acks & duplicate rejection.
+        let mut tracker = ReliabilityTracker::new();
+        let acked = tracker.accept_packet(1, 1, 0b1111).unwrap();
+        assert_eq!(acked, vec![1, 0, u32::MAX, u32::MAX - 1]);
+        // Duplicate of seq 1 must be rejected.
+        assert!(tracker.accept_packet(1, 1, 0b1111).is_none());
+        // Out-of-order seq 3 then 2 accepted once, second seq 2 rejected.
+        assert!(tracker.accept_packet(3, 0, 0).is_some());
+        assert!(tracker.accept_packet(2, 0, 0).is_some());
+        assert!(tracker.accept_packet(2, 0, 0).is_none());
+
+        // `acked_local_seqs` remains bounded at `MAX_ACKED_LOCAL_SEQS`.
+        for s in 10u32..2_500u32 {
+            let _ = tracker.accept_packet(s, s, 1);
+        }
+        assert!(tracker.acked_local_len() <= protocol::MAX_ACKED_LOCAL_SEQS);
+
+        // `UdpNetEndpoint` redacts `mac_key` in `Debug` and drops replayed UDP datagrams.
+        let mut server = UdpNetEndpoint::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let peer_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_sock.set_nonblocking(true).unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+        server.bind_session(TEST_MAC_KEY, 2, [(peer_addr, 1)]);
+
+        let debug_str = format!("{server:?}");
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(!debug_str.contains("109, 111, 110"));
+
+        let wire = NetPacket {
+            sequence: 1,
+            ack: 0,
+            ack_bits: 0,
+            payload: NetPayload::Ping { sent_nanos: 1_234 },
+        }
+        .encode(TEST_MAC_KEY);
+        let _ = peer_sock.send_to(&wire, server_addr).unwrap();
+        let _ = peer_sock.send_to(&wire, server_addr).unwrap();
+
+        let mut delivered = 0usize;
+        for _ in 0..20 {
+            delivered += server.poll_packets(5_000_000).len();
+            if delivered >= 1 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                delivered += server.poll_packets(5_000_000).len();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(delivered, 1);
+
+        let mut pongs = 0usize;
+        let mut buf = [0u8; 2048];
+        for _ in 0..10 {
+            while peer_sock.recv_from(&mut buf).is_ok() {
+                pongs += 1;
+            }
+            if pongs >= 1 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                while peer_sock.recv_from(&mut buf).is_ok() {
+                    pongs += 1;
+                }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(pongs, 1);
     }
 }
