@@ -96,7 +96,13 @@ panic = "unwind"
 strip = "symbols"
 
 # Default release `opt-level = "z"` with fat LTO keeps `game-bastion.exe` compact
-# (`BUD-001`) while keeping `panic = "unwind"` so library embedders can catch panics.
+# while keeping `panic = "unwind"` so library embedders can catch panics.
+# Shipping standalone game binaries and CI `BUD-001` use `[profile.release-dist]`
+# (`panic = "abort"`, keeping `game-bastion.exe <= 2.00 MiB`).
+[profile.release-dist]
+inherits = "release"
+panic = "abort"
+
 [profile.release.package."monorok-math"]
 opt-level = "s"
 

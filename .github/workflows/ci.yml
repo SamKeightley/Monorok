@@ -48,13 +48,13 @@ jobs:
       - name: Measure Release Binary Size & FrameGraph Budgets (GEN-007, BUD-001, BUD-008)
         shell: pwsh
         run: |
-          cargo build --release -p game-bastion -p monorok-cli
-          $sizeBytes = (Get-Item target/release/game-bastion.exe).Length
+          cargo build --profile release-dist -p game-bastion -p monorok-cli
+          $sizeBytes = (Get-Item target/release-dist/game-bastion.exe).Length
           $sizeKb = [math]::Round($sizeBytes / 1024, 1)
-          Write-Host "game-bastion release binary: $sizeKb KB (BUD-001 target <= 2048 KB)"
+          Write-Host "game-bastion release-dist binary: $sizeKb KB (BUD-001 target <= 2048 KB)"
           if ($sizeBytes -gt 2097152) { throw "BUD-001 binary budget exceeded: $sizeBytes bytes" }
-          ./target/release/monorok-cli.exe bench
-          ./target/release/game-bastion.exe
+          ./target/release-dist/monorok-cli.exe bench
+          ./target/release-dist/game-bastion.exe
 
   verify-engine-linux:
     name: Linux headless crate tests

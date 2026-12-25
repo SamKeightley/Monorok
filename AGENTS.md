@@ -16,7 +16,7 @@
 | Full Test | `cargo test --workspace --all-features && cargo test -p monorok --no-default-features` |
 | Lint / Format | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny check` |
 | Typecheck / Docs / Schema | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo run -p monorok-cli -- verify-schemas .` · Web: `npm run lint` |
-| Build | `cargo build --release -p game-bastion -p monorok-cli` *(must keep `game-bastion.exe <= 2 MiB`)* · Web: `npm run build` |
+| Build | `cargo build --profile release-dist -p game-bastion -p monorok-cli` *(keeps `game-bastion.exe <= 2 MiB`; library release uses `--release` with `panic = "unwind"`)* · Web: `npm run build` |
 
 ## Boundaries
 
@@ -48,7 +48,7 @@
 ## Known Landmines & Non-Obvious Rules
 
 - **Clean-Room Safety Split:** 25/29 crates enforce `#![forbid(unsafe_code)]`; audited FFI (`#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:`) is strictly confined to `monorok-platform`, `monorok-rhi-vk`, `monorok-rhi-dx12`, and `monorok-rhi-metal`. Zero external Rust crates (`GEN-004`) and zero Unreal EULA code (`GEN-005`).
-- **Binary Budget (`BUD-001`) & Unwind:** CI fails if `game-bastion.exe > 2,097,152 B` (relies on per-crate `opt-level = "z"/"s"` in `Cargo.toml`). Keep `[profile.release] panic = "unwind"` for library embedders.
+- **Binary Budget (`BUD-001`) & Unwind:** CI enforces `game-bastion.exe <= 2,097,152 B` using `[profile.release-dist]` (`opt-level = "z"`, `lto = "fat"`, `panic = "abort"`). Keep `[profile.release] panic = "unwind"` for library embedders.
 - **Schema & Workspace Sync:** Edit `api/engine.schema.toml` only—never hand-edit `api/monorok.{d.luau,wit}`, `api/monorok_bindings.cs`, or `docs/SCRIPT_API.md` (run `verify-schemas .`; CI checks `git diff --exit-code api/ docs/`). Workspace member changes also affect `crates/monorok-cli/src/lib.rs` and `src/engine/workspaceGenerator.ts`.
 - **Determinism & Coordinates:** Right-handed `+Y` up / `-Z` forward, Reverse-Z `[1.0, 0.0]`, zero steady-state frame allocations, no `HashMap`/`HashSet` iteration in simulation, LF line endings (`.gitattributes`).
 - **Toolchain Quirks:** `monorok-shader` tests silently skip without `slangc`; `DxilSm6_6` targets `-profile sm_6_5`; `src/engine/*.test.ts` use `node:test` with extensionless imports and are not run in CI.

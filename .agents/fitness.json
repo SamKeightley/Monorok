@@ -2,30 +2,22 @@
   "schemaVersion": "1.0.0",
   "maxAgentLines": 100,
   "importRules": [],
-  "bannedPatterns": [],
-  "maxFileLines": [],
-  "_examples": {
-    "importRules": [
-      {
-        "name": "core-no-ui-or-db-imports",
-        "fromGlob": "src/core/**",
-        "forbidImportPattern": "from\\s+.*(ui|db)|use\\s+crate::(ui|db)"
-      }
-    ],
-    "bannedPatterns": [
-      {
-        "name": "no-unwrap-in-prod-rust",
-        "glob": "src/**/*.rs",
-        "excludeGlobs": ["**/tests/**", "**/*_test.rs"],
-        "pattern": "\\.unwrap\\("
-      }
-    ],
-    "maxFileLines": [
-      {
-        "name": "cap-python-module-size",
-        "glob": "src/**/*.py",
-        "maxLines": 800
-      }
-    ]
-  }
+  "bannedPatterns": [
+    {
+      "name": "no-hashmap-or-hashset-in-deterministic-sim",
+      "glob": "crates/monorok-{ecs,physics,sim,replay,net}/src/**/*.rs",
+      "pattern": "std::collections::Hash(Map|Set)"
+    },
+    {
+      "name": "no-wall-clock-in-deterministic-sim",
+      "glob": "crates/monorok-{ecs,physics,sim,replay}/src/**/*.rs",
+      "pattern": "std::time::(SystemTime|Instant)"
+    },
+    {
+      "name": "no-unsafe-blocks-in-safe-crates",
+      "glob": "crates/monorok-{math,core,sim,2d,ecs,scene,input,physics,ai,audio,assets,codecs,shader,anim,ui,script,rhi,render,replay,net,studio,cli}/src/**/*.rs",
+      "pattern": "^\\s*unsafe\\s*\\{"
+    }
+  ],
+  "maxFileLines": []
 }
