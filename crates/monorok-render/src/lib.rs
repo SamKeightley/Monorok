@@ -12,7 +12,9 @@
 //! - Mermaid graph visualization export (`RG-008`).
 
 pub mod billboards;
+pub mod dx12_runtime_cache;
 pub mod frame_prep;
+pub mod frustum_cull;
 pub mod gpu_runtime;
 pub mod high_end;
 pub mod large_world;
@@ -25,6 +27,7 @@ pub mod svgf;
 pub mod terrain;
 pub mod upscaler_post;
 pub mod vfx;
+pub mod vk_runtime_cache;
 
 pub use billboards::{
     build_3d_billboard_quad, select_8way_sprite_angle, Billboard3dVertex, BillboardLockMode,
