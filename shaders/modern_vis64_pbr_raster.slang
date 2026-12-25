@@ -16,34 +16,8 @@
 //                                       splat atlas sampling, Cook-Torrance GGX Sun + Punctual Lights +
 //                                       Screen-Space Contact Shadows + Surface Stamps + Fog + Art Styles + AgX.
 
-struct GpuFrameUniforms
-{
-    column_major float4x4 viewProj;
-    column_major float4x4 prevViewProj;
-    float4 cameraEyeFov;          // xyz = cameraEye, w = fovTanHalf
-    float4 cameraForwardAspect;   // xyz = cameraForward, w = aspect
-    float4 cameraRightExposure;   // xyz = cameraRight, w = manualExposureEv100
-    float4 cameraUpTime;          // xyz = cameraUp, w = timeSeconds
-    float4 sunDirLux;             // xyz = toSun, w = sunIntensityScale
-    float4 sunColorFogDensity;    // xyz = sunColor, w = fogDensity
-    float4 fogParams;             // x = heightFalloff, y = anisotropyG, z = godRayIntensity, w = skyIntensity
-    float4 postParams0;           // x = bloomIntensity, y = chromaticAberration, z = vignetteIntensity, w = filmGrain
-    float4 postParams1;           // x = focusDistanceM, y = apertureCocScale, z = motionBlurStrength, w = tonemapMode + artStyle*4
-    float4 fogColorStart;         // xyz = linearFogColor (< 0 on x = auto sky horizon), w = fogStartM
-    float4 colorGradeParams;      // x = fogEndM (0 = disabled), y = contrast, z = saturation, w = ambientGiBoost
-    float4 skyParams0;
-    float4 skyTintCloudsRot;
-    float4 cloudsColorAlpha;
-    float4 cloudsOffsetPad;
-    float4 ppeColorBaseGray;
-    float4 ppeColorGrayDualityH;
-    float4 ppeColorAddDualityV;
-    float4 ppeNoiseBlur;
-    uint4 countsAndFlags;         // x = width, y = height, z = lightCount10 | (stampCount6 << 10) | (frameIdx << 16), w = flags16 | (atlasTilePx15 << 16)
-    float4 weatherSkyParams0;     // x = cloudCoverage, y = cloudDensity, z = proceduralSkyBlend, w = windGustStrength
-    float4 lightningParams;       // xyz = lightningBoltDir, w = lightningFlashIntensity
-    float4 emissionParams;        // x = emissionMode, y = emissionIntensity, z = emissionWavePhase, w = lightningBoltSeed
-};
+#include "modules/shared_pod.slang"
+#include "modules/tonemap_agx.slang"
 
 struct ModernGpuUniforms
 {
@@ -91,32 +65,6 @@ struct GpuModernProjectedTri
     float4 alphaCutParams;  // x = alphaCutoff, y = uvScale, z = baseAlpha, w = asfloat(albedoTileIdx)
 };
 
-struct GpuMaterial
-{
-    float4 baseColor;
-    float4 emissiveMetallic;
-    float4 roughUvCutoffCoat;
-    float4 coatRoughSheenSubsurf;
-    uint4 tiles;
-    uint4 splatDetailTiles;
-    float4 splatParams;
-};
-
-struct GpuPunctualLight
-{
-    float4 posRange;
-    float4 colorIntensity;
-    float4 dirInnerCos;
-    float4 outerRadiusShadowVol;
-};
-
-struct GpuPhysicsSurfaceStamp
-{
-    float4 posRadius;
-    float4 ageStrengthKind;
-};
-
-static const float PI = 3.14159265359;
 static const float NEAR_CLIP_Z = 0.04;
 static const uint MODERN_TILE_PX = 16u;
 static const uint MODERN_MAX_TILE_TRIS = 512u;
@@ -1122,13 +1070,6 @@ void csBuildModernHiZMip(uint3 dtid : SV_DispatchThreadID)
     gHiZMip1[dtid.y * dstW + dtid.x] = minInvZ;
 }
 
-uint modernPcgHash(uint v)
-{
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
 float modernValueNoise2D(float2 p)
 {
     int2 ip = int2(floor(p));
@@ -1138,10 +1079,10 @@ float modernValueNoise2D(float2 p)
     uint hx1 = uint(ip.x + 1);
     uint hy0 = uint(ip.y) * 4099u;
     uint hy1 = uint(ip.y + 1) * 4099u;
-    float v00 = float(modernPcgHash(hx0 ^ hy0) & 0xFFFFu) / 65535.0;
-    float v10 = float(modernPcgHash(hx1 ^ hy0) & 0xFFFFu) / 65535.0;
-    float v01 = float(modernPcgHash(hx0 ^ hy1) & 0xFFFFu) / 65535.0;
-    float v11 = float(modernPcgHash(hx1 ^ hy1) & 0xFFFFu) / 65535.0;
+    float v00 = float(pcgHash(hx0 ^ hy0) & 0xFFFFu) / 65535.0;
+    float v10 = float(pcgHash(hx1 ^ hy0) & 0xFFFFu) / 65535.0;
+    float v01 = float(pcgHash(hx0 ^ hy1) & 0xFFFFu) / 65535.0;
+    float v11 = float(pcgHash(hx1 ^ hy1) & 0xFFFFu) / 65535.0;
     return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
 }
 
@@ -1171,10 +1112,7 @@ float3 evalProceduralSky(GpuFrameUniforms u, float3 rayDir)
 
 float3 agxFilmTonemap(float3 hdr)
 {
-    float3 x = max(hdr, float3(0.0, 0.0, 0.0));
-    float3 num = x * (2.51 * x + 0.03);
-    float3 den = x * (2.43 * x + 0.59) + 0.14;
-    return clamp(num / max(den, float3(1e-4, 1e-4, 1e-4)), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    return agxFilmicCanonical(hdr);
 }
 
 float evalScreenSpaceContactShadow(GpuFrameUniforms u, float3 worldPos, float3 toSun)
@@ -1453,7 +1391,7 @@ void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
         uint nStep = uint(max(0.0, floor(u.cameraUpTime.w * nFps)));
         uint gx = uint(floor(float(dtid.x) / nGrain));
         uint gy = uint(floor(float(dtid.y) / nGrain));
-        uint nSeed = modernPcgHash((gy * 4099u + gx) ^ (nStep * 1597334677u));
+        uint nSeed = pcgHash((gy * 4099u + gx) ^ (nStep * 1597334677u));
         float nVal = float(nSeed & 0xFFFFu) / 65535.0;
         srgb = lerp(srgb, float3(nVal, nVal, nVal), clamp(u.ppeNoiseBlur.x * 0.45, 0.0, 0.85));
     }

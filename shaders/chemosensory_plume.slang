@@ -5,6 +5,8 @@
 // Zero IEEE-754 float instructions: matches `ChemosensoryPlumeField::eval_cell_kernel` in
 // `crates/monorok-core/src/chemosensory_plume.rs` bit-for-bit across every GPU vendor & CPU!
 
+#include "modules/q16_math.slang"
+
 struct ChemosensoryParamsQ16
 {
     uint width;
@@ -33,24 +35,7 @@ struct GpuChemosensoryCellQ16
 [[vk::binding(1, 0)]] StructuredBuffer<GpuChemosensoryCellQ16> gPlumeIn : register(t0);
 [[vk::binding(2, 0)]] RWStructuredBuffer<GpuChemosensoryCellQ16> gPlumeOut : register(u0);
 
-static const int kQ16One = 65536;
 static const int kLimitingOxygenQ16 = 9830;
-
-int q16MulExact32(int a, int b)
-{
-    int ac = clamp(a, -1073741824, 1073741824);
-    int bc = clamp(b, -1073741824, 1073741824);
-    int aHi = ac >> 16;
-    int aLo = ac & 65535;
-    int bHi = bc >> 16;
-    int bLo = bc & 65535;
-
-    int hh = (aHi * bHi) << 16;
-    int hl = aHi * bLo;
-    int lh = bHi * aLo;
-    int ll = int((uint(aLo) * uint(bLo)) >> 16u);
-    return hh + hl + lh + ll;
-}
 
 GpuChemosensoryCellQ16 sampleOpenNeumann(int sx, int sz, GpuChemosensoryCellQ16 fallback)
 {

@@ -25,16 +25,7 @@
 //                                             `Physical Cel + Ink`, `16-Bit Retro Dither`).
 
 #include "modules/shared_pod.slang"
-
-struct GpuRtPackedVertex
-{
-    float3 position;
-    float u;
-    float3 normal;
-    float v;
-    float3 prevPosition;
-    uint packedColor;
-};
+#include "modules/tonemap_agx.slang"
 
 struct GpuGbufferSample
 {
@@ -4795,29 +4786,15 @@ float3 ycocgToRgbPost(float3 ycc)
 
 float3 evalDisplayTonemap(float3 linearHdr, float mode)
 {
-    float3 x = max(linearHdr, float3(0.0, 0.0, 0.0));
     if (mode > 1.5)
     {
-        float3 num = x * (x + 0.0245786) - 0.000090537;
-        float3 den = x * (0.983729 * x + 0.432951) + 0.238081;
-        return clamp(num / max(den, float3(1e-6, 1e-6, 1e-6)), 0.0, 1.0);
+        return agxAcesFitted(linearHdr);
     }
-
-    float3 logEnc = clamp((log2(x + float3(1e-5, 1e-5, 1e-5)) + 10.0) / 16.5, 0.0, 1.0);
-    float3 x2 = logEnc * logEnc;
-    float3 x4 = x2 * x2;
-    float3 agx = clamp(
-        15.5 * x4 * x2 - 40.14 * x4 * logEnc + 31.96 * x4 - 6.868 * x2 * logEnc + 0.4298 * x2 + 0.1191 * logEnc - 0.00232,
-        0.0,
-        1.0
-    );
     if (mode > 0.5)
     {
-        agx = pow(agx, float3(1.22, 1.22, 1.22));
-        float luma = dot(agx, float3(0.2126, 0.7152, 0.0722));
-        agx = clamp(float3(luma, luma, luma) + (agx - float3(luma, luma, luma)) * 1.25, 0.0, 1.0);
+        return agxFilmicPunchy(linearHdr);
     }
-    return agx;
+    return agxFilmicCanonical(linearHdr);
 }
 
 float4 sampleHistoryBilinear(float2 prevPx, uint width, uint height, float centerDepth, bool centerIsDemod, out bool outValid)

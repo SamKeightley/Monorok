@@ -1,5 +1,7 @@
 // Monorok Engine — Multi-Mesh Hardware VK_KHR_ray_query PBR + Shadow + Ambient GI Renderer (SPEC.md REN-H02..REN-H06)
 
+#include "modules/tonemap_agx.slang"
+
 struct FullscreenRtViewUniforms
 {
     uint width;
@@ -119,9 +121,7 @@ float3 evalCookTorrancePbr(
 
 float3 agxTonemapSrgb(float3 hdr)
 {
-    float3 x = max(hdr, float3(0.0, 0.0, 0.0));
-    float3 mapped = x / (x + float3(1.0, 1.0, 1.0));
-    return pow(clamp(mapped, 0.0, 1.0), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    return agxLinearToSrgb(agxFilmicCanonical(hdr));
 }
 
 [shader("compute")]

@@ -1,6 +1,7 @@
 // Monorok Engine — Shared renderer / DX12U / VFX / Wave-Probe GPU Structs & Deterministic Hashes
 // Included via `#include "modules/shared_pod.slang"` across SPIR-V 1.5 and DXIL SM 6.6.
 
+#pragma once
 #ifndef MONOROK_RENDERER_SHARED_POD_SLANG
 #define MONOROK_RENDERER_SHARED_POD_SLANG
 
@@ -31,6 +32,16 @@ struct GpuFrameUniforms
     float4 weatherSkyParams0;     // x = cloudCoverage, y = cloudDensity, z = proceduralSkyBlend, w = windGustStrength
     float4 lightningParams;       // xyz = lightningBoltDir, w = lightningFlashIntensity
     float4 emissionParams;        // x = emissionMode, y = emissionIntensity, z = emissionWavePhase, w = lightningBoltSeed
+};
+
+struct GpuRtPackedVertex
+{
+    float3 position;
+    float u;
+    float3 normal;
+    float v;
+    float3 prevPosition;
+    uint packedColor;
 };
 
 struct GpuRtInstanceMeta

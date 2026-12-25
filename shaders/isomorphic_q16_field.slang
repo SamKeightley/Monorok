@@ -5,6 +5,8 @@
 // `Q16.16` fixed-point math (`q16MulExact32`) matching `crates/monorok-core/src/isomorphic_field.rs`
 // bit-for-bit across NVIDIA, AMD, Intel, Apple Silicon, and CPU servers!
 
+#include "modules/q16_math.slang"
+
 struct IsomorphicParamsQ16
 {
     uint width;
@@ -28,24 +30,6 @@ struct GpuIsomorphicQ16Cell
 [[vk::binding(0, 0)]] ConstantBuffer<IsomorphicParamsQ16> gIsoCfg : register(b0);
 [[vk::binding(1, 0)]] StructuredBuffer<GpuIsomorphicQ16Cell> gCellsIn : register(t0);
 [[vk::binding(2, 0)]] RWStructuredBuffer<GpuIsomorphicQ16Cell> gCellsOut : register(u0);
-
-static const int kQ16One = 65536;
-
-int q16MulExact32(int a, int b)
-{
-    int ac = clamp(a, -1073741824, 1073741824);
-    int bc = clamp(b, -1073741824, 1073741824);
-    int aHi = ac >> 16;
-    int aLo = ac & 65535;
-    int bHi = bc >> 16;
-    int bLo = bc & 65535;
-
-    int hh = (aHi * bHi) << 16;
-    int hl = aHi * bLo;
-    int lh = bHi * aLo;
-    int ll = int((uint(aLo) * uint(bLo)) >> 16u);
-    return hh + hl + lh + ll;
-}
 
 GpuIsomorphicQ16Cell sampleClamped(int sx, int sz)
 {

@@ -4,16 +4,7 @@
 // Exponential/Linear Fog + Stylized Art Modes + Color Grading + AgX Tonemap!
 
 #include "modules/shared_pod.slang"
-
-struct GpuRtPackedVertex
-{
-    float3 position;
-    float u;
-    float3 normal;
-    float v;
-    float3 prevPosition;
-    float pad0;
-};
+#include "modules/tonemap_agx.slang"
 
 ConstantBuffer<GpuFrameUniforms> gUni : register(b0);
 RaytracingAccelerationStructure gDxrTlas : register(t0);
@@ -124,9 +115,7 @@ float3 evalSky(float3 dir, float3 toSun, float3 sunColor, float skyIntensity)
 float3 agxFilmicLinear(float3 hdr, float ev100)
 {
     float exposure = exp2(-ev100) * 1.15;
-    float3 x = max(hdr * exposure, float3(1e-6, 1e-6, 1e-6));
-    float3 logVal = clamp((log2(x) + 12.47393) / 16.5, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
-    return logVal * logVal * (float3(3.0, 3.0, 3.0) - 2.0 * logVal);
+    return agxFilmicCanonical(hdr * exposure);
 }
 
 bool traceShadowVisibility(float3 origin, float3 dir, float maxDist)
