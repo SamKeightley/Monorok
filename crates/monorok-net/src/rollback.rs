@@ -1,6 +1,6 @@
 //! GGPO-style deterministic rollback & fast-forward re-simulation session (`DET-001`..`DET-004`).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 use monorok_core::Fnv64Hasher;
 use monorok_ecs::{World, WorldSnapshot};
@@ -8,8 +8,7 @@ use monorok_input::DeterministicInputFrame;
 use monorok_physics::{PhysicsSnapshot, PhysicsWorld};
 use monorok_replay::ReplayLog;
 
-/// Minimum future-tick lead window accepted by [`RollbackSession::receive_remote_inputs`].
-const MAX_FUTURE_INPUT_TICKS: u64 = 64;
+use crate::input_history::{InputWindow, RollbackInputHistory};
 
 /// Configuration for a [`RollbackSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,9 +64,7 @@ pub struct RollbackSession {
     pub total_rollbacks: u64,
     pub total_resimulated_ticks: u64,
     snapshots: VecDeque<SavedRollbackState>,
-    confirmed_inputs: BTreeMap<(u64, u8), DeterministicInputFrame>,
-    predicted_inputs: BTreeMap<(u64, u8), DeterministicInputFrame>,
-    earliest_mispredicted_tick: Option<u64>,
+    inputs: RollbackInputHistory,
 }
 
 impl RollbackSession {
@@ -83,9 +80,16 @@ impl RollbackSession {
             total_rollbacks: 0,
             total_resimulated_ticks: 0,
             snapshots: VecDeque::new(),
-            confirmed_inputs: BTreeMap::new(),
-            predicted_inputs: BTreeMap::new(),
-            earliest_mispredicted_tick: None,
+            inputs: RollbackInputHistory::new(),
+        }
+    }
+
+    fn input_window(&self) -> InputWindow {
+        InputWindow {
+            player_count: self.config.player_count,
+            current_tick: self.current_tick,
+            max_rollback_ticks: self.config.max_rollback_ticks,
+            oldest_snapshot_tick: self.snapshots.front().map(|s| s.tick),
         }
     }
 
@@ -94,99 +98,37 @@ impl RollbackSession {
     pub fn submit_local_input(
         &mut self,
         player_id: u8,
-        mut frame: DeterministicInputFrame,
+        frame: DeterministicInputFrame,
         redundant_window: usize,
     ) -> Vec<DeterministicInputFrame> {
-        let target_tick = self.current_tick + self.config.input_delay_ticks;
-        frame.tick = target_tick;
-        self.confirmed_inputs
-            .insert((target_tick, player_id), frame);
-
-        let win = redundant_window.clamp(1, 16) as u64;
-        let start = target_tick.saturating_sub(win - 1);
-        let mut bundle = Vec::new();
-        for t in start..=target_tick {
-            if let Some(f) = self.confirmed_inputs.get(&(t, player_id)) {
-                bundle.push(f.clone());
-            }
-        }
-        bundle
+        self.inputs.submit_local_input(
+            self.current_tick,
+            self.config.input_delay_ticks,
+            player_id,
+            frame,
+            redundant_window,
+        )
     }
 
-    /// Integrates authoritative remote inputs; marks `earliest_mispredicted_tick` if any past
-    /// predicted input differed from the newly received authoritative frame.
+    /// Integrates authoritative remote inputs; records any past tick whose predicted input
+    /// differed from the newly received authoritative frame.
     ///
     /// `player_id` must already be the session id (`0..player_count`). Payload ids outside that
     /// range, aged frames older than the retained rollback horizon, and frames beyond the future
     /// acceptance window are rejected without altering state.
     pub fn receive_remote_inputs(&mut self, player_id: u8, frames: &[DeterministicInputFrame]) {
-        if player_id >= self.config.player_count {
-            return;
-        }
-        let horizon_oldest = self
-            .current_tick
-            .saturating_sub(self.config.max_rollback_ticks as u64);
-        let oldest_allowed = self
-            .snapshots
-            .front()
-            .map_or(horizon_oldest, |s| s.tick.max(horizon_oldest));
-        let max_future = (self.config.max_rollback_ticks as u64).max(MAX_FUTURE_INPUT_TICKS);
-        let newest_allowed = self.current_tick.saturating_add(max_future);
-        for frame in frames {
-            if frame.tick < oldest_allowed || frame.tick > newest_allowed {
-                continue;
-            }
-            let key = (frame.tick, player_id);
-            if self.confirmed_inputs.contains_key(&key) {
-                continue;
-            }
-            if frame.tick < self.current_tick {
-                let mispredicted = self
-                    .predicted_inputs
-                    .get(&key)
-                    .is_none_or(|pred| !inputs_equivalent(pred, frame));
-                if mispredicted {
-                    self.earliest_mispredicted_tick = Some(
-                        self.earliest_mispredicted_tick
-                            .map_or(frame.tick, |prev| prev.min(frame.tick)),
-                    );
-                }
-            }
-            self.confirmed_inputs.insert(key, frame.clone());
-        }
+        let window = self.input_window();
+        let _ = self.inputs.receive_remote_inputs(window, player_id, frames);
     }
 
     fn gather_tick_inputs(&mut self, tick: u64) -> Vec<DeterministicInputFrame> {
-        let fallback_oldest = tick.saturating_sub(self.config.max_rollback_ticks as u64 + 2);
-        let oldest = self
-            .snapshots
-            .front()
-            .map_or(fallback_oldest, |s| s.tick)
-            .min(tick);
-        let mut out = Vec::with_capacity(self.config.player_count as usize);
-        for pid in 0..self.config.player_count {
-            if let Some(conf) = self.confirmed_inputs.get(&(tick, pid)).cloned() {
-                self.predicted_inputs.insert((tick, pid), conf.clone());
-                out.push(conf);
-            } else {
-                // Predict by repeating the most recent confirmed or predicted frame for `pid`.
-                let mut predicted = (oldest..tick)
-                    .rev()
-                    .find_map(|prev_t| {
-                        self.confirmed_inputs
-                            .get(&(prev_t, pid))
-                            .or_else(|| self.predicted_inputs.get(&(prev_t, pid)))
-                            .cloned()
-                    })
-                    .unwrap_or_else(|| empty_input_frame(tick));
-                predicted.tick = tick;
-                predicted.just_pressed_actions.clear();
-                predicted.just_released_actions.clear();
-                self.predicted_inputs.insert((tick, pid), predicted.clone());
-                out.push(predicted);
-            }
-        }
-        out
+        let oldest = self.snapshots.front().map(|s| s.tick);
+        self.inputs.gather_tick_inputs(
+            tick,
+            self.config.player_count,
+            self.config.max_rollback_ticks,
+            oldest,
+        )
     }
 
     fn save_snapshot(&mut self, tick: u64, world: &World, physics: &PhysicsWorld) -> u64 {
@@ -235,7 +177,7 @@ impl RollbackSession {
         let mut resim_ticks = 0u64;
         let mut hard_desync_tick = None;
 
-        if let Some(rb_tick) = self.earliest_mispredicted_tick {
+        if let Some(rb_tick) = self.inputs.earliest_mispredicted_tick() {
             let (snap_idx, inexact) = self.resolve_rollback_index(rb_tick);
             if let Some(snap_idx) = snap_idx {
                 let restore_tick = self.snapshots[snap_idx].tick;
@@ -247,7 +189,7 @@ impl RollbackSession {
                 if inexact {
                     hard_desync_tick = Some(rb_tick);
                 }
-                self.earliest_mispredicted_tick = None;
+                self.inputs.clear_mispredictions();
                 self.total_rollbacks += 1;
 
                 for t in restore_tick..self.current_tick {
@@ -259,7 +201,7 @@ impl RollbackSession {
                 self.total_resimulated_ticks += resim_ticks;
             } else {
                 hard_desync_tick = Some(rb_tick);
-                self.earliest_mispredicted_tick = None;
+                self.inputs.clear_mispredictions();
             }
         }
 
@@ -295,11 +237,9 @@ impl RollbackSession {
     }
 
     fn prune_input_history(&mut self) {
-        let Some(oldest) = self.snapshots.front().map(|s| s.tick) else {
-            return;
-        };
-        self.confirmed_inputs.retain(|&(t, _), _| t >= oldest);
-        self.predicted_inputs.retain(|&(t, _), _| t >= oldest);
+        if let Some(oldest) = self.snapshots.front().map(|s| s.tick) {
+            self.inputs.prune_before(oldest);
+        }
     }
 
     /// Compares a peer's state digest at `tick` against our saved snapshot ring (`DET-003`).
@@ -326,7 +266,7 @@ impl RollbackSession {
     pub fn export_replay_log(&self, seed: u32, player_id: u8) -> ReplayLog {
         let mut log = ReplayLog::new(seed);
         for snap in &self.snapshots {
-            if let Some(inp) = self.confirmed_inputs.get(&(snap.tick, player_id)) {
+            if let Some(inp) = self.inputs.confirmed_input(snap.tick, player_id) {
                 log.record_frame(inp.clone(), snap.digest);
             }
         }
@@ -343,18 +283,3 @@ pub fn combined_world_physics_digest(world: &World, physics: &PhysicsWorld) -> u
 }
 
 pub use combined_world_physics_digest as combined_world_jolt_digest;
-
-fn inputs_equivalent(a: &DeterministicInputFrame, b: &DeterministicInputFrame) -> bool {
-    a.values_milli == b.values_milli
-        && a.just_pressed_actions == b.just_pressed_actions
-        && a.just_released_actions == b.just_released_actions
-}
-
-fn empty_input_frame(tick: u64) -> DeterministicInputFrame {
-    DeterministicInputFrame {
-        tick,
-        values_milli: BTreeMap::new(),
-        just_pressed_actions: std::collections::BTreeSet::new(),
-        just_released_actions: std::collections::BTreeSet::new(),
-    }
-}

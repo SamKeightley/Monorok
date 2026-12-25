@@ -9,6 +9,7 @@ pub mod bytecode;
 pub mod csharp_abi;
 pub mod dap;
 pub mod host;
+mod host_dispatch;
 pub mod lexer;
 pub mod polyglot;
 pub mod schema_toml;
@@ -1079,5 +1080,115 @@ end";
                 .unwrap(),
             LuauValue::Number(10.0)
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ast_and_bytecode_vms_produce_identical_host_builtin_results_and_errors() {
+        use monorok_input::{ActionId, ActionKind, ActionMap, InputSource, KeyCode, RawInputState};
+
+        let mut map = ActionMap::new();
+        map.register_action(ActionId(1), "Move", ActionKind::Axis, 0.0);
+        map.bind(ActionId(1), InputSource::Key(KeyCode::KeyD), 1.0);
+        let mut raw = RawInputState::new();
+        raw.press_key(KeyCode::KeyD);
+        let input = map.sample_frame_stateful(&raw, 1);
+
+        let host = crate::host::TestScriptHost {
+            ray: Some(4.5),
+            sphere: Some(2.25),
+            impulse: true,
+            torque: true,
+            waypoint: Vec3::new(3.0, 0.0, -1.0),
+        };
+        let src = r"
+            function exercise_all()
+                local e = world.spawn(vec3(1.0, 2.0, 3.0))
+                world.translate(e, vec3(0.5, 0.0, -1.0))
+                world.set_velocity(e, vec3(2.0, 0.0, 0.0))
+                local moved = world.integrate_velocities_batch(0.5)
+                local pos = world.position(e)
+                local ax = input.axis(1)
+                local jp = input.just_pressed(1)
+                local r = physics.cast_ray(pos, vec3(0.0, 0.0, -1.0), 10.0)
+                local s = physics.cast_sphere(pos, 0.5, vec3(0.0, 0.0, -1.0), 10.0)
+                local imp = physics.apply_impulse(e, vec3(1.0, 0.0, 0.0))
+                local trq = physics.apply_torque_impulse(e, vec3(0.0, 1.0, 0.0))
+                audio.play_sfx(1, -3.0)
+                audio.set_emitter(e, 1, -2.0, 20.0)
+                anim.set_param(e, 2, 0.75)
+                local vfx_n = vfx.spawn_burst(pos, 8, 4.0)
+                local wp = ai.find_path_next(pos, vec3(5.0, 0.0, 0.0))
+                ui.push_caption(3, 1.5)
+                local gone = world.despawn(e)
+                return tostring(jp) .. ':' .. tostring(imp) .. ':' .. tostring(trq) .. ':' .. tostring(gone) .. ':' .. (moved + pos.x + ax + r + s + vfx_n + wp.x)
+            end
+            function err_arity() return vec3(1.0, 2.0) end
+            function err_type() return world.spawn(42) end
+            function err_stale()
+                local e = world.spawn(vec3(0.0, 0.0, 0.0))
+                world.despawn(e)
+                return world.position(e)
+            end
+            function err_host()
+                return physics.cast_ray(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), 5.0)
+            end
+        ";
+
+        let mut bc_world = World::new();
+        let mut ast_world = World::new();
+        let mut bc_vm = LuauVm::with_host(SandboxPolicy::default(), host);
+        let mut ast_vm = LuauVm::with_host(SandboxPolicy::default(), host);
+        bc_vm
+            .load_or_reload("parity.luau", src, &mut bc_world, &input)
+            .unwrap();
+        ast_vm
+            .load_or_reload("parity.luau", src, &mut ast_world, &input)
+            .unwrap();
+
+        let bc_val = bc_vm
+            .call("exercise_all", &[], &mut bc_world, &input)
+            .unwrap();
+        let ast_val = ast_vm
+            .call_with_debugger("exercise_all", &[], &mut ast_world, &input, None)
+            .unwrap();
+        assert_eq!(bc_val, ast_val);
+        assert_eq!(bc_world.state_hash(), ast_world.state_hash());
+        assert_eq!(
+            bc_world.read_events::<ScriptSfxEvent>(),
+            ast_world.read_events::<ScriptSfxEvent>()
+        );
+        assert_eq!(
+            bc_world.read_events::<ScriptAnimParamEvent>(),
+            ast_world.read_events::<ScriptAnimParamEvent>()
+        );
+        assert_eq!(
+            bc_world.read_events::<ScriptVfxBurstEvent>(),
+            ast_world.read_events::<ScriptVfxBurstEvent>()
+        );
+        assert_eq!(
+            bc_world.read_events::<ScriptCaptionEvent>(),
+            ast_world.read_events::<ScriptCaptionEvent>()
+        );
+
+        for name in ["err_arity", "err_type", "err_stale"] {
+            let bc_err = bc_vm.call(name, &[], &mut bc_world, &input).unwrap_err();
+            let ast_err = ast_vm
+                .call_with_debugger(name, &[], &mut ast_world, &input, None)
+                .unwrap_err();
+            assert_eq!(bc_err, ast_err, "error mismatch on {name}");
+        }
+
+        let mut no_host_vm = LuauVm::new(SandboxPolicy::default());
+        no_host_vm
+            .load_or_reload("parity.luau", src, &mut bc_world, &input)
+            .unwrap();
+        let bc_host_err = no_host_vm
+            .call("err_host", &[], &mut bc_world, &input)
+            .unwrap_err();
+        let ast_host_err = no_host_vm
+            .call_with_debugger("err_host", &[], &mut ast_world, &input, None)
+            .unwrap_err();
+        assert_eq!(bc_host_err, ast_host_err);
     }
 }
