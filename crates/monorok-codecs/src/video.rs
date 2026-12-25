@@ -16,6 +16,9 @@ use crate::AssetError;
 pub const MRKVID_MAGIC: [u8; 4] = *b"MRKV";
 pub const MRKVID_VERSION: u16 = 1;
 
+const VIDEO_MAX_EDGE: u32 = 8192;
+const VIDEO_MAX_PIXELS: usize = 8192 * 8192;
+
 const BLOCK_TYPE_SKIP: u8 = 0;
 const BLOCK_TYPE_MOTION_ONLY: u8 = 1;
 const BLOCK_TYPE_MOTION_RESIDUAL: u8 = 2;
@@ -594,6 +597,35 @@ pub struct VideoStreamDecoder<'a> {
     audio_scratch: Vec<f32>,
 }
 
+fn validated_plane_sizes(
+    width: u32,
+    height: u32,
+    file_len: usize,
+) -> Result<(usize, usize, usize), AssetError> {
+    let oob = |len: u64| AssetError::PayloadOutOfBounds {
+        offset: 8,
+        len,
+        file_len,
+    };
+    let area_u64 = u64::from(width).saturating_mul(u64::from(height));
+    if width > VIDEO_MAX_EDGE || height > VIDEO_MAX_EDGE {
+        return Err(oob(area_u64));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let pixel_count = w
+        .checked_mul(h)
+        .filter(|&px| px <= VIDEO_MAX_PIXELS)
+        .ok_or_else(|| oob(area_u64))?;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let chroma_count = cw.checked_mul(ch).ok_or_else(|| oob(area_u64))?;
+    let rgba_bytes = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| oob((pixel_count as u64).saturating_mul(4)))?;
+    Ok((pixel_count, chroma_count, rgba_bytes))
+}
+
 impl<'a> VideoStreamDecoder<'a> {
     /// Opens a `.mrkvid` container slice and pre-allocates internal `YCoCg420` & `RGBA8` plane buffers once.
     ///
@@ -628,7 +660,16 @@ impl<'a> VideoStreamDecoder<'a> {
         if width == 0 || height == 0 {
             return Err(AssetError::InvalidMagic { found: found_magic });
         }
-        let idx_end = 36 + (frame_count as usize) * 17;
+        let (pixel_count, chroma_count, rgba_bytes) =
+            validated_plane_sizes(width, height, data.len())?;
+        let idx_end = (frame_count as usize)
+            .checked_mul(17)
+            .and_then(|n| 36usize.checked_add(n))
+            .ok_or(AssetError::PayloadOutOfBounds {
+                offset: 36,
+                len: u64::from(frame_count).saturating_mul(17),
+                file_len: data.len(),
+            })?;
         if data.len() < idx_end {
             return Err(AssetError::TruncatedHeader {
                 actual_bytes: data.len(),
@@ -667,11 +708,6 @@ impl<'a> VideoStreamDecoder<'a> {
             });
         }
 
-        let w = width as usize;
-        let h = height as usize;
-        let cw = w.div_ceil(2);
-        let ch = h.div_ceil(2);
-
         Ok(Self {
             data,
             header: MrkVideoHeader {
@@ -687,14 +723,14 @@ impl<'a> VideoStreamDecoder<'a> {
             },
             index,
             next_frame_idx: 0,
-            y_prev: vec![0u8; w * h],
-            co_prev: vec![128u8; cw * ch],
-            cg_prev: vec![128u8; cw * ch],
-            y_cur: vec![0u8; w * h],
-            co_cur: vec![128u8; cw * ch],
-            cg_cur: vec![128u8; cw * ch],
-            a_cur: vec![255u8; w * h],
-            rgba_frame: vec![0u8; w * h * 4],
+            y_prev: vec![0u8; pixel_count],
+            co_prev: vec![128u8; chroma_count],
+            cg_prev: vec![128u8; chroma_count],
+            y_cur: vec![0u8; pixel_count],
+            co_cur: vec![128u8; chroma_count],
+            cg_cur: vec![128u8; chroma_count],
+            a_cur: vec![255u8; pixel_count],
+            rgba_frame: vec![0u8; rgba_bytes],
             audio_scratch: Vec::new(),
         })
     }
@@ -931,5 +967,27 @@ mod tests {
         let cx5 = 4 + 5 * 2 + 4;
         let px5 = (12 * w + cx5) * 4;
         assert!(rgba5[px5] > 215);
+    }
+
+    #[test]
+    fn mrkvid_rejects_oversized_and_overflowing_dimensions() {
+        for (width, height) in [(1_000_000u32, 1_000_000u32), (u32::MAX, u32::MAX)] {
+            let mut hdr = Vec::with_capacity(36);
+            hdr.extend_from_slice(&MRKVID_MAGIC);
+            hdr.extend_from_slice(&MRKVID_VERSION.to_le_bytes());
+            hdr.extend_from_slice(&1u16.to_le_bytes());
+            hdr.extend_from_slice(&width.to_le_bytes());
+            hdr.extend_from_slice(&height.to_le_bytes());
+            hdr.extend_from_slice(&30u32.to_le_bytes());
+            hdr.extend_from_slice(&1u32.to_le_bytes());
+            hdr.extend_from_slice(&0u32.to_le_bytes());
+            hdr.extend_from_slice(&[1, 0, 0, 0]);
+            hdr.extend_from_slice(&0u32.to_le_bytes());
+            assert_eq!(hdr.len(), 36);
+            assert!(matches!(
+                VideoStreamDecoder::open(&hdr),
+                Err(AssetError::PayloadOutOfBounds { .. })
+            ));
+        }
     }
 }

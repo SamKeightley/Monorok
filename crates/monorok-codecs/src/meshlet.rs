@@ -59,10 +59,14 @@ pub fn pack_meshlet_set_binary(clusters: &[MeshletCluster]) -> Vec<u8> {
     out
 }
 
+const MIN_CLUSTER_BYTES: usize = 40;
+const MAX_MESHLET_CLUSTERS: usize = 1_048_576;
+
 /// Unpacks a [`MeshletCluster`] set from a cooked `.mrk` `MeshletClusterSet` payload.
 ///
 /// # Errors
-/// Returns [`AssetError::PayloadOutOfBounds`] if the buffer is truncated.
+/// Returns [`AssetError::TruncatedHeader`] or [`AssetError::PayloadOutOfBounds`] if the buffer is
+/// truncated or declares more clusters/bytes than present.
 pub fn unpack_meshlet_set_binary(bytes: &[u8]) -> Result<Vec<MeshletCluster>, AssetError> {
     if bytes.len() < 4 {
         return Err(AssetError::TruncatedHeader {
@@ -70,14 +74,29 @@ pub fn unpack_meshlet_set_binary(bytes: &[u8]) -> Result<Vec<MeshletCluster>, As
         });
     }
     let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let max_possible = (bytes.len() - 4) / MIN_CLUSTER_BYTES;
+    if count > MAX_MESHLET_CLUSTERS || count > max_possible {
+        return Err(AssetError::PayloadOutOfBounds {
+            offset: 4,
+            len: (count as u64).saturating_mul(MIN_CLUSTER_BYTES as u64),
+            file_len: bytes.len(),
+        });
+    }
     let mut cursor = 4usize;
     let mut clusters = Vec::with_capacity(count);
 
     for _ in 0..count {
-        if cursor + 40 > bytes.len() {
+        let Some(header_end) = cursor.checked_add(MIN_CLUSTER_BYTES) else {
             return Err(AssetError::PayloadOutOfBounds {
                 offset: cursor as u64,
-                len: 40,
+                len: MIN_CLUSTER_BYTES as u64,
+                file_len: bytes.len(),
+            });
+        };
+        if header_end > bytes.len() {
+            return Err(AssetError::PayloadOutOfBounds {
+                offset: cursor as u64,
+                len: MIN_CLUSTER_BYTES as u64,
                 file_len: bytes.len(),
             });
         }
@@ -98,15 +117,24 @@ pub fn unpack_meshlet_set_binary(bytes: &[u8]) -> Result<Vec<MeshletCluster>, As
             bytes[cursor + 38],
             bytes[cursor + 39],
         ]) as usize;
-        cursor += 40;
+        cursor = header_end;
 
-        let v_bytes = v_len * 4;
-        if cursor + v_bytes + t_len > bytes.len() {
-            return Err(AssetError::PayloadOutOfBounds {
-                offset: cursor as u64,
-                len: (v_bytes + t_len) as u64,
-                file_len: bytes.len(),
-            });
+        let err_oob = |len: u64| AssetError::PayloadOutOfBounds {
+            offset: cursor as u64,
+            len,
+            file_len: bytes.len(),
+        };
+        let v_bytes = v_len
+            .checked_mul(4)
+            .ok_or_else(|| err_oob((v_len as u64).saturating_mul(4)))?;
+        let payload_bytes = v_bytes
+            .checked_add(t_len)
+            .ok_or_else(|| err_oob((v_bytes as u64).saturating_add(t_len as u64)))?;
+        let payload_end = cursor
+            .checked_add(payload_bytes)
+            .ok_or_else(|| err_oob(payload_bytes as u64))?;
+        if payload_end > bytes.len() {
+            return Err(err_oob(payload_bytes as u64));
         }
         let unique_vertices: Vec<u32> = bytes[cursor..cursor + v_bytes]
             .chunks_exact(4)
@@ -130,4 +158,27 @@ pub fn unpack_meshlet_set_binary(bytes: &[u8]) -> Result<Vec<MeshletCluster>, As
         });
     }
     Ok(clusters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpack_meshlet_set_rejects_huge_count_and_overflowing_vertex_len() {
+        assert!(matches!(
+            unpack_meshlet_set_binary(&[0xFF, 0xFF, 0xFF, 0xFF]),
+            Err(AssetError::PayloadOutOfBounds { .. })
+        ));
+
+        let mut crafted = Vec::with_capacity(44);
+        crafted.extend_from_slice(&1u32.to_le_bytes());
+        crafted.extend_from_slice(&[0u8; 32]);
+        crafted.extend_from_slice(&u32::MAX.to_le_bytes()); // v_len
+        crafted.extend_from_slice(&0u32.to_le_bytes()); // t_len
+        assert!(matches!(
+            unpack_meshlet_set_binary(&crafted),
+            Err(AssetError::PayloadOutOfBounds { .. })
+        ));
+    }
 }
