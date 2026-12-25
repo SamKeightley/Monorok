@@ -10,6 +10,7 @@ mod imp {
     use std::path::Path;
     use std::ptr::{addr_of_mut, null, null_mut};
     use std::slice;
+    use std::sync::Arc;
 
     type Handle = isize;
     type Bool = i32;
@@ -226,10 +227,25 @@ mod imp {
         }
     }
 
+    #[derive(Debug)]
+    struct OwnedFileHandle(Handle);
+
+    impl Drop for OwnedFileHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: Final `Arc<OwnedFileHandle>` owner; every `PendingAsyncRead` waits for
+                // overlapped I/O completion before dropping its clone, so closing is safe.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     pub struct PendingAsyncRead {
-        file_handle: Handle,
         overlapped: Box<Overlapped>,
         buffer: Box<[u8]>,
+        file_handle: Arc<OwnedFileHandle>,
         immediate_bytes: Option<u32>,
     }
 
@@ -260,15 +276,17 @@ mod imp {
                 done
             } else {
                 let mut bytes = 0u32;
-                // SAFETY: `self.overlapped` and `self.buffer` remained heap-pinned throughout IO.
+                // SAFETY: `self.file_handle` keeps the Win32 file handle alive and
+                // `self.overlapped` and `self.buffer` remained heap-pinned throughout IO.
                 let ok = unsafe {
                     GetOverlappedResult(
-                        self.file_handle,
+                        self.file_handle.0,
                         addr_of_mut!(*self.overlapped),
                         addr_of_mut!(bytes),
                         1,
                     )
                 };
+                self.immediate_bytes = Some(bytes);
                 if ok == 0 {
                     return Err("GetOverlappedResult failed during async file read".to_string());
                 }
@@ -284,27 +302,31 @@ mod imp {
         fn drop(&mut self) {
             if self.immediate_bytes.is_none() && self.overlapped.h_event != 0 {
                 let mut ignored = 0u32;
-                // SAFETY: Ensures kernel no longer writes into `self.buffer` or `self.overlapped` before free.
+                // SAFETY: `self.file_handle` keeps the Win32 file handle alive until this wait
+                // completes, ensuring the kernel no longer writes into `self.buffer` or
+                // `self.overlapped` before free.
                 unsafe {
                     let _ = GetOverlappedResult(
-                        self.file_handle,
+                        self.file_handle.0,
                         addr_of_mut!(*self.overlapped),
                         addr_of_mut!(ignored),
                         1,
                     );
                 }
+                self.immediate_bytes = Some(ignored);
             }
             if self.overlapped.h_event != 0 {
-                // SAFETY: Closes manual-reset event handle.
+                // SAFETY: Closes manual-reset event handle once after overlapped I/O finishes.
                 unsafe {
                     let _ = CloseHandle(self.overlapped.h_event);
                 }
+                self.overlapped.h_event = 0;
             }
         }
     }
 
     pub struct OverlappedFileReader {
-        file_handle: Handle,
+        file_handle: Arc<OwnedFileHandle>,
     }
 
     // SAFETY: Win32 overlapped file handle supports thread-safe explicit-offset reads.
@@ -315,7 +337,7 @@ mod imp {
     impl std::fmt::Debug for OverlappedFileReader {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("OverlappedFileReader")
-                .field("file_handle", &self.file_handle)
+                .field("file_handle", &self.file_handle.0)
                 .finish()
         }
     }
@@ -346,7 +368,7 @@ mod imp {
                 ));
             }
             Ok(Self {
-                file_handle: handle,
+                file_handle: Arc::new(OwnedFileHandle(handle)),
             })
         }
 
@@ -378,7 +400,7 @@ mod imp {
             // SAFETY: `buffer` and `overlapped` are heap-allocated (`Box`) so their addresses remain stable.
             let ok = unsafe {
                 ReadFile(
-                    self.file_handle,
+                    self.file_handle.0,
                     buffer.as_mut_ptr().cast::<c_void>(),
                     to_read,
                     null_mut(),
@@ -389,16 +411,16 @@ mod imp {
                 // SAFETY: Completed synchronously; retrieve exact transferred byte count.
                 unsafe {
                     let _ = GetOverlappedResult(
-                        self.file_handle,
+                        self.file_handle.0,
                         addr_of_mut!(*overlapped),
                         addr_of_mut!(sync_read),
                         1,
                     );
                 }
                 return Ok(PendingAsyncRead {
-                    file_handle: self.file_handle,
                     overlapped,
                     buffer,
+                    file_handle: Arc::clone(&self.file_handle),
                     immediate_bytes: Some(sync_read),
                 });
             }
@@ -414,22 +436,11 @@ mod imp {
             }
 
             Ok(PendingAsyncRead {
-                file_handle: self.file_handle,
                 overlapped,
                 buffer,
+                file_handle: Arc::clone(&self.file_handle),
                 immediate_bytes: None,
             })
-        }
-    }
-
-    impl Drop for OverlappedFileReader {
-        fn drop(&mut self) {
-            if self.file_handle != 0 && self.file_handle != INVALID_HANDLE_VALUE {
-                // SAFETY: Closes overlapped file handle.
-                unsafe {
-                    let _ = CloseHandle(self.file_handle);
-                }
-            }
         }
     }
 }
@@ -521,4 +532,29 @@ pub use imp::{MemoryMappedFile, OverlappedFileReader, PendingAsyncRead};
 /// Returns an actionable error string if mapping fails.
 pub fn mmap_readonly_file(path: &Path) -> Result<MemoryMappedFile, String> {
     MemoryMappedFile::open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OverlappedFileReader;
+
+    #[test]
+    fn overlapped_read_survives_reader_drop() {
+        let pid = std::process::id();
+        let tmp_path = std::env::temp_dir().join(format!("monorok_overlapped_drop_{pid}.bin"));
+        let payload: Vec<u8> = (0..65_536u32).map(|i| (i * 31) as u8).collect();
+        std::fs::write(&tmp_path, &payload).expect("write temp file");
+
+        let reader = OverlappedFileReader::open(&tmp_path).expect("open overlapped reader");
+        let offset = 1024usize;
+        let len = 16_384usize;
+        let pending = reader
+            .read_at_async(offset as u64, len)
+            .expect("start read");
+        drop(reader);
+
+        let bytes = pending.wait().expect("wait for overlapped read");
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(bytes.as_slice(), &payload[offset..offset + len]);
+    }
 }

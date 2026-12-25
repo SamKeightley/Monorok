@@ -420,16 +420,19 @@ impl VulkanGpuVfxPool {
         att: &VfxPipelineAttachments,
     ) -> Result<(), RhiError> {
         let needed_bins = vfx_tile_bins_bytes(att.out_width, att.out_height);
-        if needed_bins != self.tile_bins_size {
+        if needed_bins != self.tile_bins_size || self.tile_bins_buf == 0 {
             // SAFETY: Caller invoked `device_wait_idle` prior to resizing resolution-dependent buffers.
             unsafe {
                 if self.tile_bins_buf != 0 {
                     (hw.dev_fns.destroy_buffer)(hw.device, self.tile_bins_buf, null());
+                    self.tile_bins_buf = 0;
                 }
                 if self.tile_bins_mem != 0 {
                     (hw.dev_fns.free_memory)(hw.device, self.tile_bins_mem, null());
+                    self.tile_bins_mem = 0;
                 }
             }
+            self.tile_bins_size = 0;
             let (tb, tm) = hw.create_device_local_buffer(
                 needed_bins,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -761,17 +764,19 @@ impl VulkanGpuVfxPool {
                 }
             }
             for (buf, mem) in [
-                (self.pool_buf, self.pool_mem),
-                (self.sprites_buf, self.sprites_mem),
-                (self.tile_bins_buf, self.tile_bins_mem),
-                (self.counters_buf, self.counters_mem),
-                (self.dummy_buf, self.dummy_mem),
+                (&mut self.pool_buf, &mut self.pool_mem),
+                (&mut self.sprites_buf, &mut self.sprites_mem),
+                (&mut self.tile_bins_buf, &mut self.tile_bins_mem),
+                (&mut self.counters_buf, &mut self.counters_mem),
+                (&mut self.dummy_buf, &mut self.dummy_mem),
             ] {
-                if buf != 0 {
-                    (hw.dev_fns.destroy_buffer)(hw.device, buf, null());
+                if *buf != 0 {
+                    (hw.dev_fns.destroy_buffer)(hw.device, *buf, null());
+                    *buf = 0;
                 }
-                if mem != 0 {
-                    (hw.dev_fns.free_memory)(hw.device, mem, null());
+                if *mem != 0 {
+                    (hw.dev_fns.free_memory)(hw.device, *mem, null());
+                    *mem = 0;
                 }
             }
         }
