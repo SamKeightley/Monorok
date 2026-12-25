@@ -328,17 +328,24 @@ impl<'a> MrkPackArchive<'a> {
             return Err(AssetError::InvalidMagic { found: magic });
         }
         let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        let toc_end = 64usize
-            .checked_add(count * 64)
+        let toc_bytes_len = count
+            .checked_mul(64)
             .ok_or(AssetError::PayloadOutOfBounds {
                 offset: 64,
-                len: (count * 64) as u64,
+                len: (count as u64).saturating_mul(64),
+                file_len: bytes.len(),
+            })?;
+        let toc_end = 64usize
+            .checked_add(toc_bytes_len)
+            .ok_or(AssetError::PayloadOutOfBounds {
+                offset: 64,
+                len: toc_bytes_len as u64,
                 file_len: bytes.len(),
             })?;
         if toc_end > bytes.len() {
             return Err(AssetError::PayloadOutOfBounds {
                 offset: 64,
-                len: (count * 64) as u64,
+                len: toc_bytes_len as u64,
                 file_len: bytes.len(),
             });
         }
@@ -387,16 +394,15 @@ impl<'a> MrkPackArchive<'a> {
             .toc
             .get(&id)
             .ok_or(AssetError::UnknownAssetKind { raw: 404 })?;
-        let start = entry.offset as usize;
-        let end = start + (entry.stored_bytes as usize);
-        let raw_slice = self
-            .bytes
-            .get(start..end)
-            .ok_or(AssetError::PayloadOutOfBounds {
-                offset: entry.offset,
-                len: entry.stored_bytes,
-                file_len: self.bytes.len(),
-            })?;
+        let oob = || AssetError::PayloadOutOfBounds {
+            offset: entry.offset,
+            len: entry.stored_bytes,
+            file_len: self.bytes.len(),
+        };
+        let start = usize::try_from(entry.offset).map_err(|_| oob())?;
+        let stored_len = usize::try_from(entry.stored_bytes).map_err(|_| oob())?;
+        let end = start.checked_add(stored_len).ok_or_else(oob)?;
+        let raw_slice = self.bytes.get(start..end).ok_or_else(oob)?;
         let data = if entry.compressed_lz4 {
             lz4_decompress_capped(
                 raw_slice,
@@ -495,5 +501,64 @@ mod tests {
         let round = b"monorok-lz4-cap";
         let compressed = lz4_compress(round);
         assert_eq!(lz4_decompress(&compressed).unwrap(), round);
+    }
+
+    #[test]
+    fn lz4_rejects_header_length_over_cap_before_parsing_literals() {
+        let raw: Vec<u8> = (0u8..100).collect();
+        let compressed = lz4_compress(&raw);
+        assert_eq!(
+            lz4_decompress_capped(&compressed, 50, None),
+            Err(AssetError::PayloadOutOfBounds {
+                offset: 0,
+                len: 100,
+                file_len: 50,
+            })
+        );
+        assert_eq!(lz4_decompress_capped(&compressed, 100, None).unwrap(), raw);
+    }
+
+    #[test]
+    fn lz4_rejects_match_offset_past_output_start_or_zero() {
+        let mut past_start = Vec::new();
+        past_start.extend_from_slice(&10u32.to_le_bytes());
+        past_start.push(0x10); // 1 literal, 4-byte match
+        past_start.push(b'A');
+        past_start.extend_from_slice(&5u16.to_le_bytes()); // offset 5 > out.len() (1)
+        assert!(matches!(
+            lz4_decompress(&past_start),
+            Err(AssetError::PayloadOutOfBounds { .. })
+        ));
+
+        let mut zero_off = Vec::new();
+        zero_off.extend_from_slice(&10u32.to_le_bytes());
+        zero_off.push(0x10);
+        zero_off.push(b'A');
+        zero_off.extend_from_slice(&0u16.to_le_bytes()); // offset 0 is invalid
+        assert!(matches!(
+            lz4_decompress(&zero_off),
+            Err(AssetError::PayloadOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn mrkpak_extract_rejects_overflowing_offset_plus_stored_bytes() {
+        let id = StableId::from_path("meshes/overflow_entry.mrk");
+        let mut builder = MrkPackBuilder::new();
+        builder.add_asset(id, vec![1, 2, 3, 4], false);
+        let mut pak = builder.build();
+        // TOC entry 0 starts at byte 64: [0..16] id, [16..24] offset, [24..32] stored_bytes.
+        pak[80..88].copy_from_slice(&u64::MAX.to_le_bytes());
+        pak[88..96].copy_from_slice(&1u64.to_le_bytes());
+
+        let archive = MrkPackArchive::open(&pak).unwrap();
+        assert_eq!(
+            archive.extract(id),
+            Err(AssetError::PayloadOutOfBounds {
+                offset: u64::MAX,
+                len: 1,
+                file_len: pak.len(),
+            })
+        );
     }
 }

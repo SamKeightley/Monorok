@@ -280,6 +280,7 @@ pub(crate) enum Expr {
     },
     TableLit {
         entries: Vec<(Option<String>, Expr)>,
+        line: u32,
     },
     Member {
         base: Box<Expr>,
@@ -428,13 +429,34 @@ pub(crate) fn make_err(file: &str, line: u32, message: impl Into<String>) -> Scr
     }
 }
 
+const MAX_PARSE_DEPTH: usize = 64;
+
 struct Parser {
     file: String,
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn with_depth<T>(
+        &mut self,
+        line: u32,
+        f: impl FnOnce(&mut Self) -> Result<T, ScriptError>,
+    ) -> Result<T, ScriptError> {
+        self.depth = self.depth.saturating_add(1);
+        if self.depth > MAX_PARSE_DEPTH {
+            self.depth -= 1;
+            return Err(make_err(
+                &self.file,
+                line,
+                format!("script exceeded maximum parse nesting depth ({MAX_PARSE_DEPTH})"),
+            ));
+        }
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
     fn peek(&self) -> &Token {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
@@ -537,11 +559,14 @@ impl Parser {
     }
 
     fn parse_block(&mut self, terminators: &[TokenKind]) -> Result<Vec<Stmt>, ScriptError> {
-        let mut stmts = Vec::new();
-        while self.peek().kind != TokenKind::Eof && !terminators.contains(&self.peek().kind) {
-            stmts.push(self.parse_stmt()?);
-        }
-        Ok(stmts)
+        let line = self.peek().line;
+        self.with_depth(line, |p| {
+            let mut stmts = Vec::new();
+            while p.peek().kind != TokenKind::Eof && !terminators.contains(&p.peek().kind) {
+                stmts.push(p.parse_stmt()?);
+            }
+            Ok(stmts)
+        })
     }
 
     fn parse_for_stmt(&mut self, line: u32) -> Result<Stmt, ScriptError> {
@@ -758,49 +783,52 @@ impl Parser {
     }
 
     fn parse_expr(&mut self, min_bp: u8) -> Result<Expr, ScriptError> {
-        let mut lhs = self.parse_prefix()?;
-        loop {
-            let line = self.peek().line;
-            if self.peek().kind == TokenKind::Dot {
-                self.bump();
-                let field = self.expect_ident()?;
-                lhs = Expr::Member {
-                    base: Box::new(lhs),
-                    field,
+        let start_line = self.peek().line;
+        self.with_depth(start_line, |p| {
+            let mut lhs = p.parse_prefix()?;
+            loop {
+                let line = p.peek().line;
+                if p.peek().kind == TokenKind::Dot {
+                    p.bump();
+                    let field = p.expect_ident()?;
+                    lhs = Expr::Member {
+                        base: Box::new(lhs),
+                        field,
+                        line,
+                    };
+                    continue;
+                }
+                if p.peek().kind == TokenKind::LBracket {
+                    p.bump();
+                    let idx = p.parse_expr(0)?;
+                    p.expect(&TokenKind::RBracket)?;
+                    lhs = Expr::Index {
+                        base: Box::new(lhs),
+                        index: Box::new(idx),
+                        line,
+                    };
+                    continue;
+                }
+                let Some((l_bp, r_bp, op)) = Self::infix_binding_power(&p.peek().kind) else {
+                    break;
+                };
+                if l_bp < min_bp {
+                    break;
+                }
+                p.bump();
+                let rhs = p.parse_expr(r_bp)?;
+                lhs = Expr::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
                     line,
                 };
-                continue;
             }
-            if self.peek().kind == TokenKind::LBracket {
-                self.bump();
-                let idx = self.parse_expr(0)?;
-                self.expect(&TokenKind::RBracket)?;
-                lhs = Expr::Index {
-                    base: Box::new(lhs),
-                    index: Box::new(idx),
-                    line,
-                };
-                continue;
-            }
-            let Some((l_bp, r_bp, op)) = Self::infix_binding_power(&self.peek().kind) else {
-                break;
-            };
-            if l_bp < min_bp {
-                break;
-            }
-            self.bump();
-            let rhs = self.parse_expr(r_bp)?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                line,
-            };
-        }
-        Ok(lhs)
+            Ok(lhs)
+        })
     }
 
-    fn parse_table_literal(&mut self) -> Result<Expr, ScriptError> {
+    fn parse_table_literal(&mut self, line: u32) -> Result<Expr, ScriptError> {
         let mut entries = Vec::new();
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
             let saved = self.pos;
@@ -824,7 +852,7 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RBrace)?;
-        Ok(Expr::TableLit { entries })
+        Ok(Expr::TableLit { entries, line })
     }
 
     fn parse_prefix(&mut self) -> Result<Expr, ScriptError> {
@@ -835,7 +863,7 @@ impl Parser {
             TokenKind::KwNil => Ok(Expr::Literal(LuauValue::Nil)),
             TokenKind::KwTrue => Ok(Expr::Literal(LuauValue::Bool(true))),
             TokenKind::KwFalse => Ok(Expr::Literal(LuauValue::Bool(false))),
-            TokenKind::LBrace => self.parse_table_literal(),
+            TokenKind::LBrace => self.parse_table_literal(tok.line),
             TokenKind::Hash => Ok(Expr::Len {
                 inner: Box::new(self.parse_expr(12)?),
                 line: tok.line,
@@ -912,6 +940,7 @@ pub fn compile_luau_script(
         file: source_name.to_string(),
         tokens,
         pos: 0,
+        depth: 0,
     };
     parser.parse_module()
 }
@@ -1046,6 +1075,7 @@ impl LuauVm {
                     &mut vm.state_vars,
                     &mut vm.reg_stack,
                     0,
+                    0,
                     &[],
                     world,
                     input,
@@ -1087,6 +1117,7 @@ impl LuauVm {
                 &vm.sandbox,
                 &mut vm.state_vars,
                 &mut vm.reg_stack,
+                0,
                 0,
                 args,
                 world,
@@ -1139,6 +1170,7 @@ impl LuauVm {
                 input,
                 host,
                 &mut ops,
+                0,
                 debugger.as_deref_mut(),
             )?;
             if let Some(dbg) = debugger {
@@ -1179,6 +1211,7 @@ impl LuauVm {
         input: &DeterministicInputFrame,
         host: &mut dyn ScriptHost,
         ops: &mut u32,
+        call_depth: u32,
         mut debugger: Option<&mut DapDebugSession>,
     ) -> Result<BlockFlow, ScriptError> {
         let file = self
@@ -1198,12 +1231,12 @@ impl LuauVm {
             match stmt {
                 Stmt::Local { name, expr, line } | Stmt::AssignVar { name, expr, line } => {
                     self.charge_op(*line, ops)?;
-                    let val = self.eval_expr(expr, locals, world, input, host, ops)?;
+                    let val = self.eval_expr(expr, locals, world, input, host, ops, call_depth)?;
                     locals.insert(name.clone(), val);
                 }
                 Stmt::AssignState { field, expr, line } => {
                     self.charge_op(*line, ops)?;
-                    let val = self.eval_expr(expr, locals, world, input, host, ops)?;
+                    let val = self.eval_expr(expr, locals, world, input, host, ops, call_depth)?;
                     self.state_vars.insert(field.clone(), val);
                 }
                 Stmt::AssignTableField {
@@ -1214,8 +1247,10 @@ impl LuauVm {
                     line,
                 } => {
                     self.charge_op(*line, ops)?;
-                    let k_val = self.eval_expr(key_expr, locals, world, input, host, ops)?;
-                    let v = self.eval_expr(val_expr, locals, world, input, host, ops)?;
+                    let k_val =
+                        self.eval_expr(key_expr, locals, world, input, host, ops, call_depth)?;
+                    let v =
+                        self.eval_expr(val_expr, locals, world, input, host, ops, call_depth)?;
                     let target_slot = if *is_state {
                         self.state_vars.get_mut(var_name)
                     } else {
@@ -1228,6 +1263,7 @@ impl LuauVm {
                             format!("'{var_name}' is not a table"),
                         ));
                     };
+                    validate_table_insertion(tbl, &v, &self.sandbox, &file, *line)?;
                     tbl.set_value_key(&k_val, v, &file, *line)?;
                 }
                 Stmt::If {
@@ -1239,7 +1275,7 @@ impl LuauVm {
                     let mut matched = false;
                     for (cond, body) in branches {
                         if self
-                            .eval_expr(cond, locals, world, input, host, ops)?
+                            .eval_expr(cond, locals, world, input, host, ops, call_depth)?
                             .is_truthy()
                         {
                             matched = true;
@@ -1250,6 +1286,7 @@ impl LuauVm {
                                 input,
                                 host,
                                 ops,
+                                call_depth,
                                 debugger.as_deref_mut(),
                             )?;
                             if !matches!(flow, BlockFlow::Normal) {
@@ -1266,6 +1303,7 @@ impl LuauVm {
                             input,
                             host,
                             ops,
+                            call_depth,
                             debugger.as_deref_mut(),
                         )?;
                         if !matches!(flow, BlockFlow::Normal) {
@@ -1275,7 +1313,7 @@ impl LuauVm {
                 }
                 Stmt::While { cond, body, line } => {
                     while self
-                        .eval_expr(cond, locals, world, input, host, ops)?
+                        .eval_expr(cond, locals, world, input, host, ops, call_depth)?
                         .is_truthy()
                     {
                         self.charge_op(*line, ops)?;
@@ -1286,6 +1324,7 @@ impl LuauVm {
                             input,
                             host,
                             ops,
+                            call_depth,
                             debugger.as_deref_mut(),
                         )?;
                         match flow {
@@ -1304,16 +1343,16 @@ impl LuauVm {
                     line,
                 } => {
                     let mut cur = f64::from(
-                        self.eval_expr(start, locals, world, input, host, ops)?
+                        self.eval_expr(start, locals, world, input, host, ops, call_depth)?
                             .as_f32(&file, *line)?,
                     );
                     let end = f64::from(
-                        self.eval_expr(limit, locals, world, input, host, ops)?
+                        self.eval_expr(limit, locals, world, input, host, ops, call_depth)?
                             .as_f32(&file, *line)?,
                     );
                     let delta = if let Some(s_expr) = step {
                         f64::from(
-                            self.eval_expr(s_expr, locals, world, input, host, ops)?
+                            self.eval_expr(s_expr, locals, world, input, host, ops, call_depth)?
                                 .as_f32(&file, *line)?,
                         )
                     } else {
@@ -1332,6 +1371,7 @@ impl LuauVm {
                             input,
                             host,
                             ops,
+                            call_depth,
                             debugger.as_deref_mut(),
                         )?;
                         match flow {
@@ -1349,7 +1389,7 @@ impl LuauVm {
                     line,
                 } => {
                     let LuauValue::Table(tbl) =
-                        self.eval_expr(iter_expr, locals, world, input, host, ops)?
+                        self.eval_expr(iter_expr, locals, world, input, host, ops, call_depth)?
                     else {
                         return Err(make_err(&file, *line, "for..in requires a table value"));
                     };
@@ -1364,6 +1404,7 @@ impl LuauVm {
                             input,
                             host,
                             ops,
+                            call_depth,
                             debugger.as_deref_mut(),
                         )?;
                         match flow {
@@ -1380,14 +1421,16 @@ impl LuauVm {
                 Stmt::Return { expr, line } => {
                     self.charge_op(*line, ops)?;
                     let val = match expr {
-                        Some(e) => self.eval_expr(e, locals, world, input, host, ops)?,
+                        Some(e) => {
+                            self.eval_expr(e, locals, world, input, host, ops, call_depth)?
+                        }
                         None => LuauValue::Nil,
                     };
                     return Ok(BlockFlow::Return(val));
                 }
                 Stmt::Evaluate { expr, line } => {
                     self.charge_op(*line, ops)?;
-                    let _ = self.eval_expr(expr, locals, world, input, host, ops)?;
+                    let _ = self.eval_expr(expr, locals, world, input, host, ops, call_depth)?;
                 }
             }
         }
@@ -1403,6 +1446,7 @@ impl LuauVm {
         input: &DeterministicInputFrame,
         host: &mut dyn ScriptHost,
         ops: &mut u32,
+        call_depth: u32,
     ) -> Result<LuauValue, ScriptError> {
         let file = self
             .module
@@ -1416,11 +1460,13 @@ impl LuauVm {
                 .cloned()
                 .ok_or_else(|| make_err(&file, *line, format!("undefined variable '{name}'"))),
             Expr::StateField { field } => Ok(self.state_var(field)),
-            Expr::TableLit { entries } => {
+            Expr::TableLit { entries, line } => {
                 let array_cap = entries.iter().filter(|(k, _)| k.is_none()).count();
                 let mut tbl = LuauTable::with_array_capacity(array_cap);
                 for (opt_k, val_expr) in entries {
-                    let v = self.eval_expr(val_expr, locals, world, input, host, ops)?;
+                    let v =
+                        self.eval_expr(val_expr, locals, world, input, host, ops, call_depth)?;
+                    validate_table_insertion(&tbl, &v, &self.sandbox, &file, *line)?;
                     if let Some(k) = opt_k {
                         tbl.set_str(k.clone(), v);
                     } else {
@@ -1430,7 +1476,7 @@ impl LuauVm {
                 Ok(LuauValue::Table(tbl))
             }
             Expr::Member { base, field, line } => {
-                let b = self.eval_expr(base, locals, world, input, host, ops)?;
+                let b = self.eval_expr(base, locals, world, input, host, ops, call_depth)?;
                 match b {
                     LuauValue::Vec3(v) => match field.as_str() {
                         "x" => Ok(LuauValue::Number(f64::from(v.x))),
@@ -1451,15 +1497,15 @@ impl LuauVm {
                 }
             }
             Expr::Index { base, index, line } => {
-                let b = self.eval_expr(base, locals, world, input, host, ops)?;
-                let idx_v = self.eval_expr(index, locals, world, input, host, ops)?;
+                let b = self.eval_expr(base, locals, world, input, host, ops, call_depth)?;
+                let idx_v = self.eval_expr(index, locals, world, input, host, ops, call_depth)?;
                 let LuauValue::Table(tbl) = b else {
                     return Err(make_err(&file, *line, "bracket indexing requires a table"));
                 };
                 tbl.get_value_key(&idx_v, &file, *line)
             }
             Expr::Len { inner, line } => {
-                match self.eval_expr(inner, locals, world, input, host, ops)? {
+                match self.eval_expr(inner, locals, world, input, host, ops, call_depth)? {
                     LuauValue::Str(s) => Ok(LuauValue::Number(s.len() as f64)),
                     LuauValue::Table(tbl) => Ok(LuauValue::Number(tbl.luau_len() as f64)),
                     other => Err(make_err(
@@ -1470,21 +1516,21 @@ impl LuauVm {
                 }
             }
             Expr::Neg { inner, line } => {
-                match self.eval_expr(inner, locals, world, input, host, ops)? {
+                match self.eval_expr(inner, locals, world, input, host, ops, call_depth)? {
                     LuauValue::Number(n) => Ok(LuauValue::Number(-n)),
                     LuauValue::Vec3(v) => Ok(LuauValue::Vec3(-v)),
                     other => Err(make_err(&file, *line, format!("cannot negate {other:?}"))),
                 }
             }
             Expr::Not { inner } => {
-                let v = self.eval_expr(inner, locals, world, input, host, ops)?;
+                let v = self.eval_expr(inner, locals, world, input, host, ops, call_depth)?;
                 Ok(LuauValue::Bool(!v.is_truthy()))
             }
             Expr::Binary { op, lhs, rhs, line } => {
-                let left = self.eval_expr(lhs, locals, world, input, host, ops)?;
+                let left = self.eval_expr(lhs, locals, world, input, host, ops, call_depth)?;
                 if *op == BinOp::And {
                     return if left.is_truthy() {
-                        self.eval_expr(rhs, locals, world, input, host, ops)
+                        self.eval_expr(rhs, locals, world, input, host, ops, call_depth)
                     } else {
                         Ok(left)
                     };
@@ -1493,19 +1539,29 @@ impl LuauVm {
                     return if left.is_truthy() {
                         Ok(left)
                     } else {
-                        self.eval_expr(rhs, locals, world, input, host, ops)
+                        self.eval_expr(rhs, locals, world, input, host, ops, call_depth)
                     };
                 }
-                let right = self.eval_expr(rhs, locals, world, input, host, ops)?;
-                eval_binary_values(&file, *line, *op, left, right)
+                let right = self.eval_expr(rhs, locals, world, input, host, ops, call_depth)?;
+                eval_binary_values(
+                    &file,
+                    *line,
+                    *op,
+                    left,
+                    right,
+                    self.sandbox.max_string_bytes,
+                )
             }
             Expr::Call { target, args, line } => {
                 self.charge_op(*line, ops)?;
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
-                    eval_args.push(self.eval_expr(a, locals, world, input, host, ops)?);
+                    let v = self.eval_expr(a, locals, world, input, host, ops, call_depth)?;
+                    eval_args.push(v);
                 }
-                self.dispatch_call(&file, *line, target, &eval_args, world, input, host, ops)
+                self.dispatch_call(
+                    &file, *line, target, &eval_args, world, input, host, ops, call_depth,
+                )
             }
         }
     }
@@ -1521,6 +1577,7 @@ impl LuauVm {
         input: &DeterministicInputFrame,
         host: &mut dyn ScriptHost,
         ops: &mut u32,
+        call_depth: u32,
     ) -> Result<LuauValue, ScriptError> {
         if let Some(res) =
             dispatch_host_builtin(file, line, self.sandbox, target, args, world, input, host)
@@ -1538,12 +1595,32 @@ impl LuauVm {
                 format!("unknown host or script function '{target}'"),
             ));
         };
+        let next_depth = call_depth.saturating_add(1);
+        if next_depth > self.sandbox.max_call_depth {
+            return Err(make_err(
+                file,
+                line,
+                format!(
+                    "sandbox violation: script exceeded max_call_depth ({})",
+                    self.sandbox.max_call_depth
+                ),
+            ));
+        }
         let mut child_locals = BTreeMap::new();
         for (i, p) in func.params.iter().enumerate() {
             child_locals.insert(p.clone(), args.get(i).cloned().unwrap_or(LuauValue::Nil));
         }
         Ok(
-            match self.exec_block(&func.body, &mut child_locals, world, input, host, ops, None)? {
+            match self.exec_block(
+                &func.body,
+                &mut child_locals,
+                world,
+                input,
+                host,
+                ops,
+                next_depth,
+                None,
+            )? {
                 BlockFlow::Return(v) => v,
                 BlockFlow::Normal | BlockFlow::Break | BlockFlow::Paused => LuauValue::Nil,
             },
@@ -1932,19 +2009,137 @@ pub(crate) fn set_entity_audio_emitter(
     true
 }
 
+fn count_value_nodes_bounded(
+    val: &LuauValue,
+    depth: usize,
+    max_nodes: usize,
+    max_depth: usize,
+    acc: &mut usize,
+) -> Result<(), &'static str> {
+    *acc = acc.saturating_add(1);
+    if *acc > max_nodes {
+        return Err("max_table_nodes");
+    }
+    if let LuauValue::Table(tbl) = val {
+        let next_depth = depth.saturating_add(1);
+        if next_depth > max_depth {
+            return Err("max_value_depth");
+        }
+        count_table_nodes_bounded(tbl, next_depth, max_nodes, max_depth, acc)?;
+    }
+    Ok(())
+}
+
+fn count_table_nodes_bounded(
+    tbl: &LuauTable,
+    depth: usize,
+    max_nodes: usize,
+    max_depth: usize,
+    acc: &mut usize,
+) -> Result<(), &'static str> {
+    if depth > max_depth {
+        return Err("max_value_depth");
+    }
+    for v in &tbl.array {
+        count_value_nodes_bounded(v, depth, max_nodes, max_depth, acc)?;
+    }
+    for v in tbl.int_map.values() {
+        count_value_nodes_bounded(v, depth, max_nodes, max_depth, acc)?;
+    }
+    for v in tbl.map.values() {
+        count_value_nodes_bounded(v, depth, max_nodes, max_depth, acc)?;
+    }
+    Ok(())
+}
+
+/// Rejects table insertions that would exceed [`SandboxPolicy::max_table_nodes`] or
+/// [`SandboxPolicy::max_value_depth`], preventing exponential table memory bombs.
+pub(crate) fn validate_table_insertion(
+    tbl: &LuauTable,
+    new_val: &LuauValue,
+    sandbox: &SandboxPolicy,
+    file: &str,
+    line: u32,
+) -> Result<(), ScriptError> {
+    if matches!(new_val, LuauValue::Nil) {
+        return Ok(());
+    }
+    let max_nodes = sandbox.max_table_nodes;
+    let max_depth = sandbox.max_value_depth;
+    let shallow_after = tbl
+        .array
+        .len()
+        .saturating_add(tbl.int_map.len())
+        .saturating_add(tbl.map.len())
+        .saturating_add(1);
+    if shallow_after > max_nodes {
+        return Err(make_err(
+            file,
+            line,
+            format!("sandbox violation: table size exceeded max_table_nodes ({max_nodes})"),
+        ));
+    }
+    if matches!(new_val, LuauValue::Table(_)) {
+        let mut nodes = 1usize;
+        let check = count_table_nodes_bounded(tbl, 1, max_nodes, max_depth, &mut nodes)
+            .and_then(|()| count_value_nodes_bounded(new_val, 1, max_nodes, max_depth, &mut nodes));
+        if let Err(limit_name) = check {
+            let cap = if limit_name == "max_value_depth" {
+                max_depth
+            } else {
+                max_nodes
+            };
+            return Err(make_err(
+                file,
+                line,
+                format!("sandbox violation: nested table exceeded {limit_name} ({cap})"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn eval_binary_values(
     file: &str,
     line: u32,
     op: BinOp,
     left: LuauValue,
     right: LuauValue,
+    max_string_bytes: usize,
 ) -> Result<LuauValue, ScriptError> {
     match (op, left, right) {
-        (BinOp::Concat, a, b) => Ok(LuauValue::Str(format!(
-            "{}{}",
-            a.display_string(),
-            b.display_string()
-        ))),
+        (BinOp::Concat, a, b) => {
+            let left_owned;
+            let left_str: &str = match &a {
+                LuauValue::Str(s) => s.as_str(),
+                other => {
+                    left_owned = other.display_string();
+                    left_owned.as_str()
+                }
+            };
+            let right_owned;
+            let right_str: &str = match &b {
+                LuauValue::Str(s) => s.as_str(),
+                other => {
+                    right_owned = other.display_string();
+                    right_owned.as_str()
+                }
+            };
+            let total_len = left_str.len().saturating_add(right_str.len());
+            if total_len > max_string_bytes {
+                return Err(make_err(
+                    file,
+                    line,
+                    format!(
+                        "sandbox violation: string length ({total_len} bytes) exceeded max_string_bytes ({max_string_bytes})"
+                    ),
+                ));
+            }
+            let mut out = String::with_capacity(total_len);
+            out.push_str(left_str);
+            out.push_str(right_str);
+            Ok(LuauValue::Str(out))
+        }
         (BinOp::Add, LuauValue::Number(a), LuauValue::Number(b)) => Ok(LuauValue::Number(a + b)),
         (BinOp::Sub, LuauValue::Number(a), LuauValue::Number(b)) => Ok(LuauValue::Number(a - b)),
         (BinOp::Mul, LuauValue::Number(a), LuauValue::Number(b)) => Ok(LuauValue::Number(a * b)),

@@ -20,6 +20,9 @@ use monorok_physics::{BodyHandle, PhysicsSnapshot, PhysicsWorld};
 
 use crate::rollback::combined_world_physics_digest;
 
+/// Minimum future-tick lead window accepted by [`CausalIslandRollbackSession::receive_remote_inputs`].
+const MAX_FUTURE_INPUT_TICKS: u64 = 64;
+
 /// Configuration for [`CausalIslandRollbackSession`] (`NET-005`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CausalRollbackConfig {
@@ -160,7 +163,19 @@ impl CausalIslandRollbackSession {
         if player_id >= self.config.player_count {
             return;
         }
+        let horizon_oldest = self
+            .current_tick
+            .saturating_sub(self.config.max_rollback_ticks as u64);
+        let oldest_allowed = self
+            .snapshots
+            .front()
+            .map_or(horizon_oldest, |s| s.tick.max(horizon_oldest));
+        let max_future = (self.config.max_rollback_ticks as u64).max(MAX_FUTURE_INPUT_TICKS);
+        let newest_allowed = self.current_tick.saturating_add(max_future);
         for frame in frames {
+            if frame.tick < oldest_allowed || frame.tick > newest_allowed {
+                continue;
+            }
             let key = (frame.tick, player_id);
             if self.confirmed_inputs.contains_key(&key) {
                 continue;
@@ -198,6 +213,12 @@ impl CausalIslandRollbackSession {
         ApplyFn: FnMut(u64, &[DeterministicInputFrame], u32, &mut World, &mut PhysicsWorld),
     {
         let total_dyn = physics.dynamic_body_count().max(1);
+        let player_bits = u32::from(self.config.player_count.min(32));
+        let all_players_mask = if player_bits >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << player_bits) - 1
+        };
         let mut rolled_back_from = None;
         let mut resim_ticks = 0u64;
         let mut active_subgraph_bodies = 0usize;
@@ -269,19 +290,18 @@ impl CausalIslandRollbackSession {
                 }
 
                 let mut sub_world = World::from_snapshot(saved_base.world);
-                self.snapshots.truncate(snap_pos);
                 rolled_back_from = Some(restore_tick);
                 self.total_rollbacks += 1;
 
+                // Preserve full-world snapshots in `self.snapshots[snap_pos..]`; splice only the
+                // re-simulated causal subgraph back into each intermediate tick snapshot.
+                let mut snap_phys = PhysicsWorld::new();
+                let empty_phys_snap = snap_phys.capture_compact_snapshot();
+                let mut snap_world = World::new();
+                let empty_world_snap = snap_world.capture_snapshot();
+
                 // Re-simulate ONLY `sub_phys` (`active_handles`) from `restore_tick .. current_tick`!
                 for t in restore_tick..self.current_tick {
-                    let p_positions = self.sample_player_positions(&sub_phys);
-                    self.snapshots.push_back(SavedCausalState {
-                        tick: t,
-                        world: sub_world.capture_snapshot(),
-                        physics: sub_phys.capture_compact_snapshot(),
-                        player_positions: p_positions,
-                    });
                     let inputs = self.gather_tick_inputs(t);
                     sub_world.tick = t;
                     apply_player_inputs(
@@ -292,24 +312,75 @@ impl CausalIslandRollbackSession {
                         &mut sub_phys,
                     );
                     let _ = sub_phys.step_deterministic(self.config.dt);
+                    let next_tick = t + 1;
                     self.sync_subgraph_transforms(
-                        t + 1,
+                        next_tick,
                         &active_handles,
                         &sub_phys,
                         &mut sub_world,
                     );
+
+                    if next_tick < self.current_tick {
+                        if let Some(preserved) =
+                            self.snapshots.iter_mut().find(|s| s.tick == next_tick)
+                        {
+                            let prev_phys =
+                                std::mem::replace(&mut preserved.physics, empty_phys_snap.clone());
+                            snap_phys.restore_compact_snapshot(prev_phys);
+                            snap_phys.splice_causal_subgraph(&sub_phys, &active_handles);
+                            preserved.physics = snap_phys.capture_compact_snapshot();
+
+                            let prev_world =
+                                std::mem::replace(&mut preserved.world, empty_world_snap.clone());
+                            snap_world.restore_snapshot(prev_world);
+                            for &bh in &active_handles {
+                                if let Some(&ent) = self.body_to_entity.get(&bh) {
+                                    snap_world.copy_entity_state_from(&sub_world, ent);
+                                    if let Some(sub_tr) = sub_world.transforms.get(ent).copied() {
+                                        snap_world
+                                            .transforms
+                                            .insert_tracked(ent, sub_tr, next_tick);
+                                    }
+                                }
+                            }
+                            if active_player_mask == all_players_mask {
+                                snap_world.copy_resources_from(&sub_world);
+                            }
+                            preserved.world = snap_world.capture_snapshot();
+
+                            if preserved.player_positions.len() < self.player_avatars.len() {
+                                preserved
+                                    .player_positions
+                                    .resize(self.player_avatars.len(), Vec3::ZERO);
+                            }
+                            for (pid, slot) in self.player_avatars.iter().enumerate() {
+                                if pid >= 32 || (active_player_mask & (1u32 << pid)) == 0 {
+                                    continue;
+                                }
+                                if let Some((_, bh)) = slot {
+                                    if let Some(b) = sub_phys.body(*bh) {
+                                        preserved.player_positions[pid] = b.position;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     resim_ticks += 1;
                     self.total_resimulated_ticks += 1;
                 }
 
                 // Corrected inputs were applied to `sub_world`. Copy every component of active
-                // entities (not just Transform) and resources back before splicing physics.
+                // entities back (preserving non-active resources unless all players were active)
+                // before splicing physics.
                 for &bh in &active_handles {
                     if let Some(&ent) = self.body_to_entity.get(&bh) {
                         world.copy_entity_state_from(&sub_world, ent);
                     }
                 }
-                world.copy_resources_from(&sub_world);
+                if active_player_mask == all_players_mask {
+                    world.copy_resources_from(&sub_world);
+                }
                 physics.splice_causal_subgraph(&sub_phys, &active_handles);
                 for &bh in &active_handles {
                     if let Some(&ent) = self.body_to_entity.get(&bh) {
@@ -342,12 +413,6 @@ impl CausalIslandRollbackSession {
             self.predicted_inputs.retain(|&(t, _), _| t >= oldest);
         }
 
-        let player_bits = u32::from(self.config.player_count.min(32));
-        let all_players_mask = if player_bits >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << player_bits) - 1
-        };
         let inputs = self.gather_tick_inputs(tick);
         world.tick = tick;
         apply_player_inputs(tick, &inputs, all_players_mask, world, physics);
@@ -395,13 +460,19 @@ impl CausalIslandRollbackSession {
     }
 
     fn gather_tick_inputs(&mut self, tick: u64) -> Vec<DeterministicInputFrame> {
+        let fallback_oldest = tick.saturating_sub(self.config.max_rollback_ticks as u64 + 2);
+        let oldest = self
+            .snapshots
+            .front()
+            .map_or(fallback_oldest, |s| s.tick)
+            .min(tick);
         let mut out = Vec::with_capacity(self.config.player_count as usize);
         for pid in 0..self.config.player_count {
             if let Some(conf) = self.confirmed_inputs.get(&(tick, pid)).cloned() {
                 self.predicted_inputs.insert((tick, pid), conf.clone());
                 out.push(conf);
             } else {
-                let mut predicted = (0..tick)
+                let mut predicted = (oldest..tick)
                     .rev()
                     .find_map(|prev_t| {
                         self.confirmed_inputs
@@ -664,8 +735,10 @@ mod tests {
     #[test]
     fn bind_player_avatar_rejects_ids_past_the_mask_and_leaves_gaps_empty() {
         use monorok_core::GenerationId;
-        let mut cfg = CausalRollbackConfig::default();
-        cfg.player_count = 32;
+        let mut cfg = CausalRollbackConfig {
+            player_count: 32,
+            ..CausalRollbackConfig::default()
+        };
         let mut session = CausalIslandRollbackSession::new(cfg);
         let avatar = GenerationId {
             index: 1,
@@ -685,5 +758,181 @@ mod tests {
         cfg.player_count = 2;
         let mut small = CausalIslandRollbackSession::new(cfg);
         assert!(!small.bind_player_avatar(2, avatar, body));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn overlapping_multi_player_causal_rollbacks_preserve_full_snapshots_and_converge_bit_exact() {
+        let build_world = || {
+            let mut w = World::new();
+            let mut p = PhysicsWorld::new();
+            p.add_body(RigidBodyDesc {
+                position: Vec3::new(0.0, -0.5, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::new(500.0, 0.5, 500.0),
+                inv_mass: 0.0,
+                restitution: 0.2,
+                friction: 0.5,
+            });
+            // Player 0 at `(-150, 0.6, 0)` + nearby crate at `(-148.4, 0.6, 0)`.
+            let e0 = w.spawn();
+            w.transforms
+                .insert_tracked(e0, Transform::from_xyz(-150.0, 0.6, 0.0), 0);
+            let b0 = p.add_body(RigidBodyDesc {
+                position: Vec3::new(-150.0, 0.6, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(0.5),
+                inv_mass: 1.0,
+                restitution: 0.2,
+                friction: 0.4,
+            });
+            let c0_e = w.spawn();
+            w.transforms
+                .insert_tracked(c0_e, Transform::from_xyz(-148.4, 0.6, 0.0), 0);
+            let c0_b = p.add_body(RigidBodyDesc {
+                position: Vec3::new(-148.4, 0.6, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(0.5),
+                inv_mass: 1.0,
+                restitution: 0.3,
+                friction: 0.4,
+            });
+
+            // Player 1 at `(0, 0.6, 0)` + nearby crate at `(1.6, 0.6, 0)`.
+            let e1 = w.spawn();
+            w.transforms
+                .insert_tracked(e1, Transform::from_xyz(0.0, 0.6, 0.0), 0);
+            let b1 = p.add_body(RigidBodyDesc {
+                position: Vec3::new(0.0, 0.6, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(0.5),
+                inv_mass: 1.0,
+                restitution: 0.2,
+                friction: 0.4,
+            });
+            let c1_e = w.spawn();
+            w.transforms
+                .insert_tracked(c1_e, Transform::from_xyz(1.6, 0.6, 0.0), 0);
+            let c1_b = p.add_body(RigidBodyDesc {
+                position: Vec3::new(1.6, 0.6, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::splat(0.5),
+                inv_mass: 1.0,
+                restitution: 0.3,
+                friction: 0.4,
+            });
+
+            let mut props = vec![(c0_e, c0_b), (c1_e, c1_b)];
+            for i in 0..48u32 {
+                let px = 40.0 + (i as f32) * 2.0;
+                let pe = w.spawn();
+                w.transforms
+                    .insert_tracked(pe, Transform::from_xyz(px, 1.5, 0.0), 0);
+                let pb = p.add_body(RigidBodyDesc {
+                    position: Vec3::new(px, 1.5, 0.0),
+                    velocity: Vec3::new(0.4, -0.8, 0.0),
+                    half_extents: Vec3::splat(0.45),
+                    inv_mass: 1.0,
+                    restitution: 0.4,
+                    friction: 0.4,
+                });
+                props.push((pe, pb));
+            }
+            (w, p, [(e0, b0), (e1, b1)], props)
+        };
+
+        let (mut w_lag, mut p_lag, players_lag, props_lag) = build_world();
+        let (mut w_ref, mut p_ref, players_ref, props_ref) = build_world();
+
+        let cfg = CausalRollbackConfig {
+            player_count: 2,
+            max_rollback_ticks: 16,
+            input_delay_ticks: 0,
+            dt: 1.0 / 60.0,
+            max_signal_speed_mps: 15.0,
+            base_interaction_radius_m: 5.5,
+            boundary_shell_m: 2.5,
+        };
+        let mut sess_lag = CausalIslandRollbackSession::new(cfg);
+        let mut sess_ref = CausalIslandRollbackSession::new(cfg);
+        for pid in 0..2 {
+            sess_lag.bind_player_avatar(pid as u8, players_lag[pid].0, players_lag[pid].1);
+            sess_ref.bind_player_avatar(pid as u8, players_ref[pid].0, players_ref[pid].1);
+        }
+        for &(pe, pb) in &props_lag {
+            sess_lag.register_dynamic_prop(pe, pb);
+        }
+        for &(pe, pb) in &props_ref {
+            sess_ref.register_dynamic_prop(pe, pb);
+        }
+
+        let apply_ctrl = |avatars: [(Entity, BodyHandle); 2],
+                          _tick: u64,
+                          inputs: &[DeterministicInputFrame],
+                          active_mask: u32,
+                          _w: &mut World,
+                          p: &mut PhysicsWorld| {
+            for pid in 0..2 {
+                if (active_mask & (1u32 << pid)) != 0 {
+                    if let Some(b) = p.body_mut(avatars[pid].1) {
+                        b.velocity.x = inputs[pid].axis_f32(ActionId(1)) * 6.5;
+                    }
+                }
+            }
+        };
+
+        let p0_inputs: Vec<DeterministicInputFrame> = (0..16u64)
+            .map(|t| make_move_frame(t, if t < 8 { -200 } else { 1000 }))
+            .collect();
+        let p1_inputs: Vec<DeterministicInputFrame> = (0..16u64)
+            .map(|t| make_move_frame(t, if t < 6 { -200 } else { 1000 }))
+            .collect();
+
+        for t in 0..16usize {
+            let tick = t as u64;
+            // Reference peer gets both players' true inputs immediately every tick.
+            sess_ref.receive_remote_inputs(0, std::slice::from_ref(&p0_inputs[t]));
+            sess_ref.receive_remote_inputs(1, std::slice::from_ref(&p1_inputs[t]));
+            let _ = sess_ref.advance_frame(&mut w_ref, &mut p_ref, |tk, ins, msk, w, p| {
+                apply_ctrl(players_ref, tk, ins, msk, w, p);
+            });
+
+            // Laggy peer:
+            // - Player 1's inputs for ticks 6..=9 are held back and delivered at tick 10!
+            // - Player 0's inputs for ticks 8..=10 are held back and delivered at tick 11!
+            if !(8..12).contains(&tick) {
+                sess_lag.receive_remote_inputs(0, std::slice::from_ref(&p0_inputs[t]));
+            } else if tick == 11 {
+                sess_lag.receive_remote_inputs(0, &p0_inputs[8..=11]);
+            }
+            if !(6..11).contains(&tick) {
+                sess_lag.receive_remote_inputs(1, std::slice::from_ref(&p1_inputs[t]));
+            } else if tick == 10 {
+                sess_lag.receive_remote_inputs(1, &p1_inputs[6..=10]);
+            }
+
+            let out = sess_lag.advance_frame(&mut w_lag, &mut p_lag, |tk, ins, msk, w, p| {
+                apply_ctrl(players_lag, tk, ins, msk, w, p);
+            });
+            if tick == 10 {
+                assert_eq!(out.rolled_back_from, Some(6));
+                assert!(out.hard_desync_tick.is_none());
+                assert!(out.active_subgraph_bodies < out.total_dynamic_bodies);
+            } else if tick == 11 {
+                assert_eq!(out.rolled_back_from, Some(8));
+                assert!(out.hard_desync_tick.is_none());
+                assert!(out.active_subgraph_bodies < out.total_dynamic_bodies);
+            }
+        }
+
+        assert_eq!(
+            combined_world_physics_digest(&w_lag, &p_lag),
+            combined_world_physics_digest(&w_ref, &p_ref),
+            "overlapping multi-player causal rollbacks must converge bit-identically with full sim"
+        );
+        for ((_, b_lag), (_, b_ref)) in p_lag.iter_bodies().zip(p_ref.iter_bodies()) {
+            assert_eq!(b_lag.position, b_ref.position);
+            assert_eq!(b_lag.velocity, b_ref.velocity);
+        }
     }
 }

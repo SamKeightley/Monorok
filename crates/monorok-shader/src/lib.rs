@@ -846,7 +846,8 @@ impl SlangCompiler {
     /// Loads a PCI/driver-keyed shader cache from disk (`GPU-011`), returning the number of restored blobs.
     ///
     /// # Errors
-    /// Returns [`ShaderError::IoFailure`] if reading or checksum verification fails.
+    /// Returns [`ShaderError::IoFailure`] or [`ShaderError::InvalidSpirvHeader`] if reading,
+    /// GPU/driver header verification, FNV-64 checksum, entry framing, or SPIR-V validation fails.
     pub fn load_disk_cache(
         &mut self,
         cache_dir: &Path,
@@ -886,66 +887,129 @@ impl SlangCompiler {
             });
         }
 
+        let stored_vendor = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let stored_device = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let stored_driver = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        if stored_vendor != vendor_id
+            || stored_device != device_id
+            || stored_driver != driver_version
+        {
+            return Err(ShaderError::IoFailure {
+                path: file_path.display().to_string(),
+                detail: format!(
+                    "MPSO GPU/driver header mismatch (stored {stored_vendor:04x}:{stored_device:04x}:{stored_driver:08x}, expected {vendor_id:04x}:{device_id:04x}:{driver_version:08x})"
+                ),
+            });
+        }
+
         let count = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
-        let mut pos = 20usize;
-        let mut loaded = 0usize;
-
-        for _ in 0..count {
-            if pos + 12 > body_end {
-                break;
-            }
-            let mut fnv_b = [0u8; 8];
-            fnv_b.copy_from_slice(&bytes[pos..pos + 8]);
-            let source_fnv64 = u64::from_le_bytes(fnv_b);
-            let target = match bytes[pos + 8] {
-                1 => ShaderTarget::DxilSm6_6,
-                2 => ShaderTarget::MetalMsl,
-                _ => ShaderTarget::Spirv1_5,
-            };
-            let stage = match bytes[pos + 9] {
-                0 => ShaderStage::Vertex,
-                1 => ShaderStage::Fragment,
-                3 => ShaderStage::Mesh,
-                4 => ShaderStage::RayGen,
-                _ => ShaderStage::Compute,
-            };
-            let ep_len = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]) as usize;
-            pos += 12;
-            if pos + ep_len + 4 > body_end {
-                break;
-            }
-            let entry_point = String::from_utf8_lossy(&bytes[pos..pos + ep_len]).into_owned();
-            pos += ep_len;
-            let bc_len =
-                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                    as usize;
-            pos += 4;
-            if pos + bc_len > body_end {
-                break;
-            }
-            let bytecode = bytes[pos..pos + bc_len].to_vec();
-            pos += bc_len;
-
-            let key = CacheKey {
-                source_fnv64,
-                entry_point: entry_point.clone(),
-                target,
-            };
-            self.cache.insert(
-                key,
-                CompiledShaderBlob {
-                    entry_point,
-                    target,
-                    stage,
-                    source_fnv64,
-                    reload_generation: 1,
-                    bytecode,
-                },
-            );
-            loaded += 1;
+        let decoded = decode_disk_cache_entries(&file_path, &bytes[20..body_end], count)?;
+        let loaded = decoded.len();
+        for (key, blob) in decoded {
+            self.cache.insert(key, blob);
         }
         Ok(loaded)
     }
+}
+
+fn decode_disk_cache_entries(
+    file_path: &Path,
+    body: &[u8],
+    count: usize,
+) -> Result<Vec<(CacheKey, CompiledShaderBlob)>, ShaderError> {
+    let mut pos = 0usize;
+    let body_end = body.len();
+    let mut decoded = Vec::new();
+    let make_io_err = |detail: String| ShaderError::IoFailure {
+        path: file_path.display().to_string(),
+        detail,
+    };
+
+    for _ in 0..count {
+        if body_end - pos < 12 {
+            return Err(make_io_err("truncated MPSO entry header".to_string()));
+        }
+        let mut fnv_b = [0u8; 8];
+        fnv_b.copy_from_slice(&body[pos..pos + 8]);
+        let source_fnv64 = u64::from_le_bytes(fnv_b);
+        let target = match body[pos + 8] {
+            0 => ShaderTarget::Spirv1_5,
+            1 => ShaderTarget::DxilSm6_6,
+            2 => ShaderTarget::MetalMsl,
+            other => {
+                return Err(make_io_err(format!(
+                    "corrupt MPSO entry: unknown shader target id {other}"
+                )));
+            }
+        };
+        let stage = match body[pos + 9] {
+            0 => ShaderStage::Vertex,
+            1 => ShaderStage::Fragment,
+            2 => ShaderStage::Compute,
+            3 => ShaderStage::Mesh,
+            4 => ShaderStage::RayGen,
+            other => {
+                return Err(make_io_err(format!(
+                    "corrupt MPSO entry: unknown shader stage id {other}"
+                )));
+            }
+        };
+        let ep_len = u16::from_le_bytes([body[pos + 10], body[pos + 11]]) as usize;
+        pos += 12;
+        if body_end - pos < ep_len.saturating_add(4) {
+            return Err(make_io_err("truncated MPSO entry point".to_string()));
+        }
+        let entry_point = std::str::from_utf8(&body[pos..pos + ep_len])
+            .map_err(|_| make_io_err("corrupt MPSO entry: invalid UTF-8 entry point".to_string()))?
+            .to_string();
+        pos += ep_len;
+        let bc_len =
+            u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
+        pos += 4;
+        if body_end - pos < bc_len {
+            return Err(make_io_err("truncated MPSO bytecode payload".to_string()));
+        }
+        let bytecode = body[pos..pos + bc_len].to_vec();
+        pos += bc_len;
+
+        if target == ShaderTarget::Spirv1_5 {
+            if bytecode.len() < 4 || bytecode.len() % 4 != 0 {
+                return Err(ShaderError::InvalidSpirvHeader {
+                    byte_len: bytecode.len(),
+                });
+            }
+            let magic = u32::from_le_bytes([bytecode[0], bytecode[1], bytecode[2], bytecode[3]]);
+            if magic != SPIRV_MAGIC {
+                return Err(ShaderError::InvalidSpirvHeader {
+                    byte_len: bytecode.len(),
+                });
+            }
+        }
+
+        let key = CacheKey {
+            source_fnv64,
+            entry_point: entry_point.clone(),
+            target,
+        };
+        decoded.push((
+            key,
+            CompiledShaderBlob {
+                entry_point,
+                target,
+                stage,
+                source_fnv64,
+                reload_generation: 1,
+                bytecode,
+            },
+        ));
+    }
+
+    if pos != body_end {
+        return Err(make_io_err(
+            "corrupt MPSO trailing bytes after entry table".to_string(),
+        ));
+    }
+    Ok(decoded)
 }
 
 #[cfg(test)]
@@ -1248,6 +1312,7 @@ mod tests {
             },
         );
         let saved = compiler.save_disk_cache(&dir, 0x1002, 0x0001, 0x1).unwrap();
+        assert!(saved.is_file());
         let mut cold = SlangCompiler::discover();
         assert_eq!(cold.load_disk_cache(&dir, 0x1002, 0x0001, 0x1).unwrap(), 1);
         #[cfg(unix)]
@@ -1260,6 +1325,73 @@ mod tests {
                 0
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_disk_cache_rejects_mismatched_gpu_corrupt_entries_and_bad_spirv() {
+        let dir = std::env::temp_dir().join("monorok_cache_validation_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_blob = |driver: u32,
+                          hdr_vendor: u32,
+                          count: u32,
+                          target_id: u8,
+                          stage_id: u8,
+                          bytecode: &[u8]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(b"MPSO");
+            p.extend_from_slice(&hdr_vendor.to_le_bytes());
+            p.extend_from_slice(&0x2C05u32.to_le_bytes());
+            p.extend_from_slice(&driver.to_le_bytes());
+            p.extend_from_slice(&count.to_le_bytes());
+            p.extend_from_slice(&42u64.to_le_bytes());
+            p.push(target_id);
+            p.push(stage_id);
+            p.extend_from_slice(&4u16.to_le_bytes());
+            p.extend_from_slice(b"main");
+            p.extend_from_slice(&(bytecode.len() as u32).to_le_bytes());
+            p.extend_from_slice(bytecode);
+            let mut hasher = Fnv64Hasher::new();
+            hasher.write_bytes(&p);
+            p.extend_from_slice(&hasher.finish().to_le_bytes());
+            let path = dir.join(format!("pso_cache_10de_2c05_{driver:08x}.mrkpso"));
+            std::fs::write(&path, &p).unwrap();
+            restrict_cache_permissions(&dir, &path);
+        };
+
+        let valid_spv = SPIRV_MAGIC.to_le_bytes();
+        // Mismatched GPU vendor, unknown target, unknown stage, and truncated entry count.
+        let io_cases: [(u32, u32, u32, u8, u8); 4] = [
+            (1, 0x1002, 1, 0, 2),
+            (2, 0x10DE, 1, 99, 2),
+            (3, 0x10DE, 1, 0, 99),
+            (4, 0x10DE, 2, 0, 2),
+        ];
+        let mut c = SlangCompiler::discover();
+        for (driver, hdr_vendor, count, target_id, stage_id) in io_cases {
+            write_blob(driver, hdr_vendor, count, target_id, stage_id, &valid_spv);
+            assert!(matches!(
+                c.load_disk_cache(&dir, 0x10DE, 0x2C05, driver),
+                Err(ShaderError::IoFailure { .. })
+            ));
+            assert!(c.cache.is_empty());
+        }
+
+        // Non-SPIR-V magic and misaligned 5-byte SPIR-V payload.
+        write_blob(5, 0x10DE, 1, 0, 2, b"NOPE");
+        assert!(matches!(
+            c.load_disk_cache(&dir, 0x10DE, 0x2C05, 5),
+            Err(ShaderError::InvalidSpirvHeader { byte_len: 4 })
+        ));
+        write_blob(6, 0x10DE, 1, 0, 2, &[0x03, 0x02, 0x23, 0x07, 0x00]);
+        assert!(matches!(
+            c.load_disk_cache(&dir, 0x10DE, 0x2C05, 6),
+            Err(ShaderError::InvalidSpirvHeader { byte_len: 5 })
+        ));
+        assert!(c.cache.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

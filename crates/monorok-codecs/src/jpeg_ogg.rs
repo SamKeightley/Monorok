@@ -488,7 +488,7 @@ impl<'a> JpegBitReader<'a> {
 }
 
 fn receive_extend(bits: u16, cat: u8) -> i16 {
-    if cat == 0 {
+    if cat == 0 || cat > 15 {
         return 0;
     }
     let half = 1u16 << (cat - 1);
@@ -517,6 +517,9 @@ fn decode_one_8x8(
     prev_dc: &mut i16,
 ) -> Option<[f32; 64]> {
     let dc_cat = br.decode_huff(dc_tab)?;
+    if dc_cat > 11 {
+        return None;
+    }
     let dc_bits = br.read_bits(dc_cat)?;
     let diff = receive_extend(dc_bits, dc_cat);
     *prev_dc = prev_dc.wrapping_add(diff);
@@ -1168,6 +1171,30 @@ mod jpeg_cap_tests {
         assert!(matches!(
             decode_jpeg_to_rgba8(&bad_samp),
             Err(AssetError::PayloadOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn jpeg_rejects_invalid_baseline_dc_category_in_dht() {
+        let mut jpg = Vec::new();
+        // SOI
+        jpg.extend_from_slice(&[0xFF, 0xD8]);
+        // SOF0: 8x8, 1 component (id=1, 1x1 sampling, qt=0)
+        jpg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        // DHT: DC table 0 with single 1-bit code mapped to invalid category 17
+        jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00]);
+        jpg.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        jpg.push(17);
+        // SOS: 1 component (id=1, dc=0, ac=0)
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        // Entropy data (0 bits select 1-bit code -> dc_cat = 17) + EOI
+        jpg.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0xFF, 0xD9]);
+
+        assert!(matches!(
+            decode_jpeg_to_rgba8(&jpg),
+            Err(AssetError::UnknownAssetKind { raw: 0xDEC0 })
         ));
     }
 }

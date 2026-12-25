@@ -812,4 +812,60 @@ mod tests {
             Err(AssetError::PayloadOutOfBounds { .. })
         ));
     }
+
+    #[test]
+    fn png_rejects_corrupted_signature_and_truncated_header() {
+        let valid = encode_rgba8_to_png(1, 1, &[255, 0, 0, 255]).unwrap();
+        let mut bad_first = valid.clone();
+        bad_first[0] ^= 0xFF;
+        assert!(matches!(
+            decode_png_to_rgba8(&bad_first),
+            Err(AssetError::InvalidMagic { .. })
+        ));
+
+        let mut bad_last = valid;
+        bad_last[7] ^= 0xFF;
+        assert!(matches!(
+            decode_png_to_rgba8(&bad_last),
+            Err(AssetError::InvalidMagic { .. })
+        ));
+
+        let mut truncated = PNG_SIG.to_vec();
+        truncated.resize(32, 0);
+        assert!(matches!(
+            decode_png_to_rgba8(&truncated),
+            Err(AssetError::TruncatedHeader { actual_bytes: 32 })
+        ));
+    }
+
+    #[test]
+    fn png_paeth_predictor_prefers_b_over_c_on_pb_pc_tie() {
+        // p = 50 + 20 - 40 = 30 -> pa = 20, pb = 10, pc = 10; RFC 2083 requires `b` when pb == pc.
+        assert_eq!(paeth_predictor(50, 20, 40), 20);
+
+        // Also exercise Filter 4 (Paeth) end-to-end on a 2x2 grayscale PNG with the same triple.
+        let raw_scanlines = [0u8, 40, 20, 4, 10, 5];
+        let mut zlib = Vec::new();
+        zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+        let len = raw_scanlines.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw_scanlines);
+        zlib.extend_from_slice(&adler32(&raw_scanlines).to_be_bytes());
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+
+        let mut png = PNG_SIG.to_vec();
+        write_png_chunk(&mut png, *b"IHDR", &ihdr);
+        write_png_chunk(&mut png, *b"IDAT", &zlib);
+        write_png_chunk(&mut png, *b"IEND", &[]);
+
+        let decoded = decode_png_to_rgba8(&png).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        // Pixel (1, 1) has a=50, b=20, c=40 -> pred=20, raw=5 -> reconstructed gray=25.
+        assert_eq!(&decoded.rgba[12..16], &[25, 25, 25, 255]);
+    }
 }

@@ -1,0 +1,34 @@
+# Build & dependency artifacts
+target/
+dist/
+node_modules/
+build/
+coverage/
+
+# Lockfiles
+Cargo.lock
+package-lock.json
+bun.lock
+
+# Generated API bindings & docs (edit api/engine.schema.toml instead)
+api/monorok.d.luau
+api/monorok_bindings.cs
+api/monorok.wit
+docs/SCRIPT_API.md
+
+# Legacy screenshots & binary media assets
+.aistudio/
+src/assets/images/
+*.png
+*.jpg
+*.jpeg
+*.ico
+*.mrk
+*.mrkpak
+*.spv
+*.dxil
+*.glb
+*.wav
+*.ogg
+*.ttf
+*.otf

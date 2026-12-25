@@ -7,6 +7,8 @@ use monorok_core::Vec3;
 
 use crate::AssetError;
 
+const HDR_MAX_EDGE: u32 = 8192;
+
 /// Converts non-negative `f32` to IEEE-754 binary16 (`f16` bits) clamped to finite positive range.
 #[must_use]
 pub fn f32_to_uf16_bits(val: f32) -> u16 {
@@ -95,12 +97,19 @@ pub fn decode_radiance_hdr(bytes: &[u8]) -> Result<(u32, u32, Vec<Vec3>), AssetE
     }
     // Locate empty line (`\n\n`) separating header from `-Y <H> +X <W>\n` resolution line.
     let mut cursor = 0usize;
+    let mut found_sep = false;
     while cursor + 1 < bytes.len() {
         if bytes[cursor] == b'\n' && bytes[cursor + 1] == b'\n' {
             cursor += 2;
+            found_sep = true;
             break;
         }
         cursor += 1;
+    }
+    if !found_sep {
+        return Err(AssetError::TruncatedHeader {
+            actual_bytes: bytes.len(),
+        });
     }
     let Some(res_end_rel) = bytes[cursor..].iter().position(|&b| b == b'\n') else {
         return Err(AssetError::TruncatedHeader {
@@ -114,21 +123,44 @@ pub fn decode_radiance_hdr(bytes: &[u8]) -> Result<(u32, u32, Vec<Vec3>), AssetE
             actual_bytes: bytes.len(),
         });
     }
-    let height: u32 = parts[1].parse().unwrap_or(0);
-    let width: u32 = parts[3].parse().unwrap_or(0);
-    let data_start = cursor + res_end_rel + 1;
-    let pixel_count = (width * height) as usize;
-    let needed = pixel_count * 4;
-    if data_start + needed > bytes.len() {
+    let Ok(height) = parts[1].parse::<u32>() else {
+        return Err(AssetError::TruncatedHeader {
+            actual_bytes: bytes.len(),
+        });
+    };
+    let Ok(width) = parts[3].parse::<u32>() else {
+        return Err(AssetError::TruncatedHeader {
+            actual_bytes: bytes.len(),
+        });
+    };
+    if width == 0 || height == 0 || width > HDR_MAX_EDGE || height > HDR_MAX_EDGE {
         return Err(AssetError::PayloadOutOfBounds {
-            offset: data_start as u64,
-            len: needed as u64,
+            offset: cursor as u64,
+            len: u64::from(width).saturating_mul(u64::from(height)),
             file_len: bytes.len(),
         });
     }
+    let data_start = cursor + res_end_rel + 1;
+    let oob = |len: u64| AssetError::PayloadOutOfBounds {
+        offset: data_start as u64,
+        len,
+        file_len: bytes.len(),
+    };
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| oob(u64::from(width).saturating_mul(u64::from(height))))?;
+    let needed = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| oob((pixel_count as u64).saturating_mul(4)))?;
+    let Some(data_end) = data_start.checked_add(needed) else {
+        return Err(oob(needed as u64));
+    };
+    if data_end > bytes.len() {
+        return Err(oob(needed as u64));
+    }
 
     let mut out = Vec::with_capacity(pixel_count);
-    for rgbe in bytes[data_start..data_start + needed].chunks_exact(4) {
+    for rgbe in bytes[data_start..data_end].chunks_exact(4) {
         if rgbe[3] == 0 {
             out.push(Vec3::ZERO);
         } else {
@@ -256,4 +288,25 @@ pub fn compress_hdr_to_bc6h_uf16(width: u32, height: u32, pixels: &[Vec3]) -> Ve
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr_rejects_overflowing_and_unparseable_dimensions() {
+        assert!(matches!(
+            decode_radiance_hdr(b"#?RADIANCE\n\n-Y 65536 +X 65536\n"),
+            Err(AssetError::PayloadOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            decode_radiance_hdr(b"#?RADIANCE\n\n-Y foo +X bar\n"),
+            Err(AssetError::TruncatedHeader { .. })
+        ));
+        assert!(matches!(
+            decode_radiance_hdr(b"#?RADIANCE\n\n-Y 0 +X 0\n"),
+            Err(AssetError::PayloadOutOfBounds { .. })
+        ));
+    }
 }
