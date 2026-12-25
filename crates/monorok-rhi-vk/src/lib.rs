@@ -3,6 +3,10 @@
 //! `VK_KHR_synchronization2`, `VK_EXT_descriptor_buffer`, `VK_EXT_mesh_shader`, `RES-001`).
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
+mod vk_atlas;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod vk_blas;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_common;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_gpu_skin_bc7;
@@ -12,9 +16,13 @@ mod vk_hal;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_modern_raster;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
+mod vk_pso_cache;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_renderer;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_rt;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod vk_ui_pass;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vk_vsm_decal_fog_bcn;
 
