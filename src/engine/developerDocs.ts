@@ -141,10 +141,10 @@ edition = "2021"
 
 [dependencies]
 # Engine release v21.0 corresponds to crate version 0.21.0
-monorok = { git = "https://github.com/SamKeightley/Monorok.git", tag = "v0.21.0" }
+monorok = { git = "https://github.com/SamKeightley/monorok.git", tag = "v0.21.0" }
 
 # Optional: include the embeddable 3D Studio editor
-# monorok = { git = "https://github.com/SamKeightley/Monorok.git", tag = "v0.21.0", features = ["studio"] }`,
+# monorok = { git = "https://github.com/SamKeightley/monorok.git", tag = "v0.21.0", features = ["studio"] }`,
         },
       },
       {
@@ -198,11 +198,11 @@ cargo run --release -p monorok-examples --example collision_physics_3d`,
         table: {
           headers: ['Repository', 'Targets', 'Focus'],
           rows: [
-            ['SamKeightley/Monorok-Examples (showcases/monolith)', '1 binary', 'Volcanic basalt monoliths at twilight, ReSTIR DI/GI, wet-slate ReBLUR & GPU embers'],
-            ['SamKeightley/Monorok-Examples (showcases/cathedral)', '1 binary', 'Vaulted stone cathedral nave, stained-glass sunbeams, multi-bounce GI & wet speculars'],
-            ['SamKeightley/Monorok-Examples (showcases/canyon)', '1 binary', 'Procedural ridge-valley gorge, auto-LOD hex basalt columns, wind foliage & 4-cascade VSM'],
-            ['SamKeightley/Monorok-Examples (showcases/foundry)', '1 binary', 'ChronoSurfaceHistory temper-oxide steel billets, 1,340 K EntropySHARC crucible & GPU sparks'],
-            ['SamKeightley/Monorok-Examples (primitives)', '65 examples', 'Walkable 3D Kishōtenketsu labs & --headless demos for Primitives #01 through #65 (prim_01..prim_41)'],
+            ['SamKeightley/monorok-examples (showcases/monolith)', '1 binary', 'Volcanic basalt monoliths at twilight, ReSTIR DI/GI, wet-slate ReBLUR & GPU embers'],
+            ['SamKeightley/monorok-examples (showcases/cathedral)', '1 binary', 'Vaulted stone cathedral nave, stained-glass sunbeams, multi-bounce GI & wet speculars'],
+            ['SamKeightley/monorok-examples (showcases/canyon)', '1 binary', 'Procedural ridge-valley gorge, auto-LOD hex basalt columns, wind foliage & 4-cascade VSM'],
+            ['SamKeightley/monorok-examples (showcases/foundry)', '1 binary', 'ChronoSurfaceHistory temper-oxide steel billets, 1,340 K EntropySHARC crucible & GPU sparks'],
+            ['SamKeightley/monorok-examples (primitives)', '65 examples', 'Walkable 3D Kishōtenketsu labs & --headless demos for Primitives #01 through #65 (prim_01..prim_41)'],
           ],
         },
       },

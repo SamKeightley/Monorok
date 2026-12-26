@@ -23,7 +23,7 @@ export interface MonorokPrimitive {
 }
 
 export const PRIMITIVE_EXAMPLES_REPO_URL =
-  'https://github.com/SamKeightley/Monorok-Examples';
+  'https://github.com/SamKeightley/monorok-examples';
 
 export function getPrimitiveExampleMeta(item: MonorokPrimitive): {
   exampleTarget: string;
