@@ -121,36 +121,36 @@ edition = "2021"
 
 [dependencies]
 # Engine v21.0 == crate version 0.21.0 (zero external crate dependencies)
-monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.21.0" }`,
+monorok = { git = "https://github.com/SamKeightley/Monorok.git", tag = "v0.21.0" }`,
   },
 };
 
 const SHOWCASE_REPOS = [
   {
     title: 'Volcanic Basalt Monoliths at Twilight',
-    repo: 'OctoKeights/monorok-showcase-monolith',
-    url: 'https://github.com/OctoKeights/monorok-showcase-monolith',
+    repo: 'SamKeightley/Monorok-Examples/showcases/monolith',
+    url: 'https://github.com/SamKeightley/Monorok-Examples/tree/main/showcases/monolith',
     image: heroRenderUrl,
     features: '360° Walk/Fly · 512² PBR Normal Maps · Wet-Slate ReBLUR · 3D Spatial Audio',
   },
   {
     title: 'Cathedral Hardware RTGI & Wet Speculars',
-    repo: 'OctoKeights/monorok-showcase-cathedral',
-    url: 'https://github.com/OctoKeights/monorok-showcase-cathedral',
+    repo: 'SamKeightley/Monorok-Examples/showcases/cathedral',
+    url: 'https://github.com/SamKeightley/Monorok-Examples/tree/main/showcases/cathedral',
     image: cathedralRenderUrl,
     features: '360° Nave Walk · Ashlar & Slate PBR · Stained Glass GI · Cathedral Reverb',
   },
   {
     title: 'Meshlet Basalt Canyon & 4-Cascade VSM',
-    repo: 'OctoKeights/monorok-showcase-canyon',
-    url: 'https://github.com/OctoKeights/monorok-showcase-canyon',
+    repo: 'SamKeightley/Monorok-Examples/showcases/canyon',
+    url: 'https://github.com/SamKeightley/Monorok-Examples/tree/main/showcases/canyon',
     image: canyonRenderUrl,
     features: 'Terrain-Following Hike · Timber Bridge & Rock PBR · Wind Foliage · 3D Rapids',
   },
   {
     title: 'Brutalist Foundry PBR & EntropySHARC',
-    repo: 'OctoKeights/monorok-showcase-foundry',
-    url: 'https://github.com/OctoKeights/monorok-showcase-foundry',
+    repo: 'SamKeightley/Monorok-Examples/showcases/foundry',
+    url: 'https://github.com/SamKeightley/Monorok-Examples/tree/main/showcases/foundry',
     image: forgeRenderUrl,
     features: 'Diamond-Plate Steel PBR · Temper Iridescence · 1,340 K Crucible · Forge Audio',
   },
@@ -376,12 +376,12 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                       Monorok v0.21.0 Live Capture — ReSTIR DI/GI · SHARC · SVGF · AgX
                     </span>
                     <a
-                      href="https://github.com/OctoKeights/monorok-showcase-monolith"
+                      href="https://github.com/SamKeightley/Monorok-Examples/tree/main/showcases/monolith"
                       target="_blank"
                       rel="noreferrer"
                       className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-[#D6A74F] hover:underline"
                     >
-                      <span>monorok-showcase-monolith</span>
+                      <span>Monorok-Examples / monolith</span>
                       <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                     </a>
                   </div>
@@ -680,12 +680,12 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                 </p>
               </div>
               <a
-                href="https://github.com/OctoKeights/monorok-primitive-examples"
+                href="https://github.com/SamKeightley/Monorok-Examples/tree/main/primitives"
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[var(--mrk-accent)] hover:underline"
               >
-                <span>OctoKeights/monorok-primitive-examples (65 targets)</span>
+                <span>SamKeightley/Monorok-Examples (65 primitives)</span>
                 <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
             </div>
@@ -720,7 +720,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                     className="flex items-center justify-between border-t px-4 py-2.5 font-mono text-[11px]"
                     style={{ borderColor: 'var(--mrk-border)', color: 'var(--mrk-accent)' }}
                   >
-                    <span className="truncate">{sc.repo.replace('OctoKeights/', '')}</span>
+                    <span className="truncate">{sc.repo.replace('SamKeightley/Monorok-Examples/', '')}</span>
                     <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   </div>
                 </a>
