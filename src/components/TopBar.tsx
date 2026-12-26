@@ -54,7 +54,7 @@ export function TopBar({
     >
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-4 focus:z-50 focus:rounded-md focus:bg-[#E85D2A] focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-white"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-4 focus:z-50 focus:rounded-md focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-white mrk-btn-primary"
       >
         Skip to main content
       </a>
@@ -68,7 +68,7 @@ export function TopBar({
               e.preventDefault();
               onNavigate('overview');
             }}
-            className="inline-flex items-center gap-2.5 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#E85D2A]"
+            className="inline-flex items-center gap-2.5 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--mrk-accent)]"
           >
             <BrandMark className="h-8 w-8 shrink-0" />
             <span className="font-display text-lg font-bold tracking-tight text-[var(--mrk-ink)]">
@@ -107,9 +107,11 @@ export function TopBar({
                   e.preventDefault();
                   onNavigate(item.id);
                 }}
-                className="rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap"
+                className={`rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  active ? 'mrk-btn-primary' : ''
+                }`}
                 style={{
-                  backgroundColor: active ? 'var(--mrk-accent)' : 'transparent',
+                  backgroundColor: active ? undefined : 'transparent',
                   color: active ? 'var(--mrk-accent-contrast)' : 'var(--mrk-muted)',
                 }}
               >
@@ -182,11 +184,7 @@ export function TopBar({
             href="https://github.com/SamKeightley/monorok"
             target="_blank"
             rel="noreferrer"
-            className="hidden sm:inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors"
-            style={{
-              backgroundColor: 'var(--mrk-accent)',
-              color: 'var(--mrk-accent-contrast)',
-            }}
+            className="hidden sm:inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-all mrk-btn-primary"
           >
             <span>GitHub</span>
             <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />

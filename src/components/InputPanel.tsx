@@ -122,7 +122,7 @@ export function InputPanel() {
                 aria-pressed={platform === id}
                 className={`rounded px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   platform === id
-                    ? 'bg-[#E85D2A] text-[#09090B] font-semibold'
+                    ? 'mrk-btn-primary text-white font-semibold'
                     : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
                 }`}
               >
@@ -168,7 +168,7 @@ export function InputPanel() {
                     </div>
 
                     <div className="flex items-center gap-3 font-mono text-xs tabular-nums">
-                      <span className={state.active ? 'text-[#E85D2A] font-semibold' : 'text-[#6B7280]'}>
+                      <span className={state.active ? 'text-[#4AA8DE] font-semibold' : 'text-[#6B7280]'}>
                         {state.active ? 'ACTIVE' : 'IDLE'}
                       </span>
                       <span className="w-16 text-right text-[#F4F4F6]">
@@ -240,7 +240,7 @@ export function InputPanel() {
               <button
                 type="button"
                 onClick={handleAddBinding}
-                className="inline-flex items-center gap-1 rounded-md bg-[#E85D2A] px-3.5 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#F26C3B] whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-md mrk-btn-primary px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Bind Input</span>
@@ -296,13 +296,13 @@ export function InputPanel() {
               }}
               className={`mt-4 flex w-full flex-col items-center justify-center rounded-md border px-4 py-4 text-center transition-colors cursor-pointer ${
                 captureFocused
-                  ? 'border-[#E85D2A] bg-[#17191F] text-[#F4F4F6]'
+                  ? 'border-[#4AA8DE] bg-[#17191F] text-[#F4F4F6]'
                   : 'border-white/15 bg-[#09090B] text-[#9CA3AF] hover:border-white/30'
               }`}
             >
               <div className="flex items-center gap-3">
-                <Keyboard className="h-4 w-4 text-[#E85D2A]" aria-hidden="true" />
-                <Mouse className="h-4 w-4 text-[#E85D2A]" aria-hidden="true" />
+                <Keyboard className="h-4 w-4 text-[#4AA8DE]" aria-hidden="true" />
+                <Mouse className="h-4 w-4 text-[#4AA8DE]" aria-hidden="true" />
               </div>
               <span className="mt-2 text-xs font-medium">
                 {captureFocused
@@ -331,7 +331,7 @@ export function InputPanel() {
                       aria-pressed={btn.active}
                       className={`rounded border px-2.5 py-1.5 font-mono text-[11px] transition-colors cursor-pointer ${
                         btn.active
-                          ? 'border-[#E85D2A] bg-[#E85D2A] text-[#09090B] font-semibold'
+                          ? 'border-[#1888B8] mrk-btn-primary text-white font-semibold'
                           : 'border-white/15 bg-[#09090B] text-[#D1D5DB] hover:bg-white/[0.06]'
                       }`}
                     >
@@ -344,7 +344,7 @@ export function InputPanel() {
               {/* Gamepad Analog Axis Sliders */}
               <div className="space-y-3 border-t border-white/[0.08] pt-3">
                 <div className="flex items-center gap-2 text-xs font-medium text-[#D1D5DB]">
-                  <Gamepad2 className="h-4 w-4 text-[#E85D2A]" aria-hidden="true" />
+                  <Gamepad2 className="h-4 w-4 text-[#4AA8DE]" aria-hidden="true" />
                   <span>Gamepad Analog Axes (Deadzone Tested)</span>
                 </div>
 

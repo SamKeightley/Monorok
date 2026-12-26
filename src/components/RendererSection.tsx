@@ -103,9 +103,9 @@ export function RendererSection() {
                     type="button"
                     onClick={() => setBackend(id)}
                     aria-pressed={active}
-                    className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A] ${
+                    className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4AA8DE] ${
                       active
-                        ? 'bg-[#E85D2A] text-[#09090B]'
+                        ? 'mrk-btn-primary text-white'
                         : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
                     }`}
                   >
@@ -128,7 +128,7 @@ export function RendererSection() {
                     type="button"
                     onClick={() => setPreset(id)}
                     aria-pressed={active}
-                    className={`rounded px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A] ${
+                    className={`rounded px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4AA8DE] ${
                       active
                         ? 'bg-white/[0.12] text-[#F4F4F6]'
                         : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
@@ -193,7 +193,7 @@ export function RendererSection() {
               </div>
               <div className="mt-2 h-2 w-full overflow-hidden rounded-sm bg-white/[0.08]">
                 <div
-                  className="h-full bg-[#E85D2A] transition-all duration-150"
+                  className="h-full bg-gradient-to-r from-[#094D8E] via-[#0B5EAA] to-[#4AA8DE] transition-all duration-150"
                   style={{ width: `${Math.min(100, summary.budgetUtilizationPct)}%` }}
                 />
               </div>
@@ -223,7 +223,7 @@ export function RendererSection() {
                         }}
                         className={`absolute top-1 bottom-1 overflow-hidden rounded-sm px-2 text-left transition-colors duration-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#F4F4F6] ${
                           isSelected
-                            ? 'bg-[#E85D2A] text-[#09090B]'
+                            ? 'mrk-btn-primary text-white'
                             : 'bg-[#1D2028] text-[#E5E7EB] hover:bg-[#272B36] border border-white/[0.08]'
                         }`}
                       >
@@ -265,7 +265,7 @@ export function RendererSection() {
                         }}
                         className={`absolute top-1 bottom-1 overflow-hidden rounded-sm px-2 text-left transition-colors duration-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#F4F4F6] ${
                           isSelected
-                            ? 'bg-[#E85D2A] text-[#09090B]'
+                            ? 'mrk-btn-primary text-white'
                             : 'bg-[#18222B] text-[#E5E7EB] hover:bg-[#22313F] border border-white/[0.08]'
                         }`}
                       >
@@ -292,7 +292,7 @@ export function RendererSection() {
                 <h4 className="font-display text-base font-semibold text-[#F4F4F6]">
                   {selectedPass.name}
                 </h4>
-                <span className="font-mono text-xs tabular-nums text-[#E85D2A]">
+                <span className="font-mono text-xs tabular-nums text-[#4AA8DE]">
                   {selectedPass.durationMs.toFixed(2)} ms ·{' '}
                   {selectedPass.queue === 'graphics' ? 'Graphics Queue' : 'Async Compute'}
                 </span>
@@ -344,7 +344,7 @@ export function RendererSection() {
                     onClick={() => setCodeTab('safe')}
                     className={`rounded px-2.5 py-1 text-xs font-medium transition-colors duration-100 whitespace-nowrap shrink-0 cursor-pointer ${
                       codeTab === 'safe'
-                        ? 'bg-[#E85D2A] text-[#09090B] font-semibold'
+                        ? 'mrk-btn-primary text-white font-semibold'
                         : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
                     }`}
                   >
@@ -357,7 +357,7 @@ export function RendererSection() {
                     onClick={() => setCodeTab('hal')}
                     className={`rounded px-2.5 py-1 text-xs font-medium transition-colors duration-100 whitespace-nowrap shrink-0 cursor-pointer ${
                       codeTab === 'hal'
-                        ? 'bg-[#E85D2A] text-[#09090B] font-semibold'
+                        ? 'mrk-btn-primary text-white font-semibold'
                         : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
                     }`}
                   >
@@ -408,7 +408,7 @@ export function RendererSection() {
                     type="button"
                     onClick={() => setActiveSceneId(scene.id)}
                     aria-pressed={active}
-                    className={`py-4 text-left transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A] ${
+                    className={`py-4 text-left transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4AA8DE] ${
                       active ? 'text-[#F4F4F6]' : 'text-[#9CA3AF] hover:text-[#D1D5DB]'
                     }`}
                   >
@@ -417,7 +417,7 @@ export function RendererSection() {
                         {scene.title}
                       </span>
                       {active && (
-                        <span className="font-mono text-[11px] text-[#E85D2A]">Viewing</span>
+                        <span className="font-mono text-[11px] text-[#4AA8DE]">Viewing</span>
                       )}
                     </div>
                     <p className="mt-1 text-xs leading-relaxed text-[#9CA3AF]">
@@ -461,7 +461,7 @@ export function RendererSection() {
                       href={activeScene.repoUrl}
                       target="_blank"
                       rel="noreferrer"
-                      className="mt-0.5 flex items-center gap-1 font-mono text-xs text-[#E85D2A] hover:underline"
+                      className="mt-0.5 flex items-center gap-1 font-mono text-xs text-[#4AA8DE] hover:underline"
                     >
                       <span>{activeScene.repoName}</span>
                       <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />

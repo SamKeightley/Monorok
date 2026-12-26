@@ -143,7 +143,7 @@ export function ScenePanel() {
                 key={scene.id}
                 className={`rounded-lg border p-5 transition-colors ${
                   isActive
-                    ? 'border-[#E85D2A]/70 bg-[#17191F]'
+                    ? 'border-[#4AA8DE]/70 bg-[#17191F]'
                     : 'border-white/[0.08] bg-[#111216]'
                 }`}
               >
@@ -154,7 +154,7 @@ export function ScenePanel() {
                   <span
                     className={`font-mono text-[11px] ${
                       isActive
-                        ? 'text-[#E85D2A]'
+                        ? 'text-[#4AA8DE]'
                         : isLoaded
                           ? 'text-emerald-400'
                           : 'text-[#6B7280]'
@@ -173,7 +173,7 @@ export function ScenePanel() {
                     <button
                       type="button"
                       onClick={() => handleSwitch(scene.id)}
-                      className="rounded bg-[#E85D2A] px-3 py-1.5 text-xs font-semibold text-[#09090B] hover:bg-[#F26C3B] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      className="rounded mrk-btn-primary px-3 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       Switch Active
                     </button>
@@ -233,14 +233,14 @@ export function ScenePanel() {
                     type="button"
                     onClick={() => setSelectedNodeId(node.id)}
                     style={{ paddingLeft: `${node.depth * 18}px` }}
-                    className="flex flex-1 items-center gap-2 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
+                    className="flex flex-1 items-center gap-2 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-[#4AA8DE]"
                   >
                     <span className="font-mono text-[#6B7280]" aria-hidden="true">
                       {node.depth === 0 ? '■' : '└'}
                     </span>
                     <span
                       className={`font-medium ${
-                        isSelected ? 'text-[#E85D2A]' : 'text-[#F4F4F6]'
+                        isSelected ? 'text-[#4AA8DE]' : 'text-[#F4F4F6]'
                       }`}
                     >
                       {node.name}
@@ -289,7 +289,7 @@ export function ScenePanel() {
               </div>
               <div>
                 <span className="block text-[11px] text-[#9CA3AF]">Propagated World</span>
-                <span className="mt-1 block text-[#E85D2A]">
+                <span className="mt-1 block text-[#4AA8DE]">
                   {selectedNode.worldPosition.x}, {selectedNode.worldPosition.y},{' '}
                   {selectedNode.worldPosition.z}
                 </span>
@@ -360,7 +360,7 @@ export function ScenePanel() {
                   id="reparent-select"
                   value={selectedNode.parentId}
                   onChange={(e) => handleReparent(e.target.value)}
-                  className="mt-1.5 w-full rounded-md border border-white/15 bg-[#09090B] px-3 py-2 text-xs text-[#F4F4F6] focus:border-[#E85D2A] focus:outline-none"
+                  className="mt-1.5 w-full rounded-md border border-white/15 bg-[#09090B] px-3 py-2 text-xs text-[#F4F4F6] focus:border-[#4AA8DE] focus:outline-none"
                 >
                   {resolvedHierarchy
                     .filter((n) => n.id !== selectedNode.id)
@@ -388,7 +388,7 @@ export function ScenePanel() {
                     if (newObjError) setNewObjError(null);
                   }}
                   placeholder="e.g. BasaltArchway"
-                  className="min-w-0 flex-1 rounded-md border border-white/15 bg-[#09090B] px-3 py-2 text-xs text-[#F4F4F6] placeholder:text-[#6B7280] focus:border-[#E85D2A] focus:outline-none"
+                  className="min-w-0 flex-1 rounded-md border border-white/15 bg-[#09090B] px-3 py-2 text-xs text-[#F4F4F6] placeholder:text-[#6B7280] focus:border-[#4AA8DE] focus:outline-none"
                 />
                 <select
                   aria-label="Object kind"
@@ -403,7 +403,7 @@ export function ScenePanel() {
                 </select>
                 <button
                   type="submit"
-                  className="inline-flex items-center gap-1 rounded-md bg-[#E85D2A] px-3 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#F26C3B] whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-md mrk-btn-primary px-3 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Add</span>
