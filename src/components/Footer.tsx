@@ -1,6 +1,6 @@
 import { ArrowUpRight } from 'lucide-react';
 import { BrandMark } from './BrandMark';
-import { MONOROK_PRIMITIVES } from '../engine/primitivesCatalog';
+import { MONOROK_PRIMITIVE_COUNT } from '../engine/siteStats';
 import { buildHashHref, SitePageId } from '../engine/siteNavigation';
 
 interface FooterProps {
@@ -112,7 +112,7 @@ export function Footer({ onNavigate }: FooterProps) {
                     }}
                     className="hover:text-[var(--mrk-ink)] transition-colors"
                   >
-                    {MONOROK_PRIMITIVES.length} Industry-First Primitives
+                    {MONOROK_PRIMITIVE_COUNT} Industry-First Primitives
                   </a>
                 </li>
                 <li>
