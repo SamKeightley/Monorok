@@ -107,16 +107,16 @@ export function RustRepoBrowser() {
   const activeLineCount = useMemo(() => activeContent.split('\n').length, [activeContent]);
 
   return (
-    <div className="mt-8 rounded-lg border border-white/[0.08] bg-[#111216] text-[#F4F4F6]">
-      <div className="flex flex-col gap-4 border-b border-white/[0.08] p-6 lg:flex-row lg:items-center lg:justify-between">
+    <div className="mt-8 rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] text-[var(--mrk-ink)]">
+      <div className="flex flex-col gap-4 border-b border-[var(--mrk-border)] p-6 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <div className="flex items-center gap-2">
-            <FolderGit2 className="h-4 w-4 text-[#4AA8DE]" aria-hidden="true" />
-            <h3 className="font-display text-lg font-bold text-[#F4F4F6]">
+            <FolderGit2 className="h-4 w-4 text-[var(--mrk-accent)]" aria-hidden="true" />
+            <h3 className="font-display text-lg font-bold text-[var(--mrk-ink)]">
               Live Repository Source Explorer (v0.21.0)
             </h3>
           </div>
-          <p className="mt-1 text-xs text-[#9CA3AF]">
+          <p className="mt-1 text-xs text-[var(--mrk-muted)]">
             Inspect all {repoStats.totalFiles} committed files ({repoStats.rustFiles} Rust modules,{' '}
             {repoStats.slangFiles} Slang shaders, manifests, and specs) on demand.
           </p>
@@ -140,13 +140,13 @@ export function RustRepoBrowser() {
       </div>
 
       {lastZipSummary && (
-        <div className="border-b border-white/[0.08] bg-[#4AA8DE]/10 px-6 py-2.5 font-mono text-xs text-[#F4F4F6]">
+        <div className="border-b border-[var(--mrk-border)] bg-[var(--mrk-accent-soft)] px-6 py-2.5 font-mono text-xs text-[var(--mrk-ink)]">
           {lastZipSummary}
         </div>
       )}
 
       {/* Filter Bar */}
-      <div className="flex flex-col gap-3 border-b border-white/[0.08] bg-[#0D0F14] px-6 py-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 border-b border-[var(--mrk-border)] bg-[var(--mrk-code-bg)] px-6 py-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-1.5">
           {(
             [
@@ -166,7 +166,7 @@ export function RustRepoBrowser() {
                 className={`rounded px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
                   active
                     ? 'mrk-btn-primary text-white'
-                    : 'text-[#9CA3AF] hover:bg-white/5 hover:text-[#F4F4F6]'
+                    : 'text-[var(--mrk-muted)] hover:bg-[var(--mrk-hover-subtle)] hover:text-[var(--mrk-ink)]'
                 }`}
               >
                 {tab.label}
@@ -177,7 +177,7 @@ export function RustRepoBrowser() {
 
         <div className="relative">
           <Search
-            className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#9CA3AF]"
+            className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mrk-muted)]"
             aria-hidden="true"
           />
           <input
@@ -185,14 +185,14 @@ export function RustRepoBrowser() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter file path or crate..."
-            className="w-full sm:w-64 rounded border border-white/12 bg-[#111216] py-1.5 pr-3 pl-8 text-xs text-[#F4F4F6] placeholder:text-[#6B7280] focus:outline-2 focus:outline-[#4AA8DE]"
+            className="w-full sm:w-64 rounded border border-[var(--mrk-border)] bg-[var(--mrk-surface)] py-1.5 pr-3 pl-8 text-xs text-[var(--mrk-ink)] placeholder:text-[var(--mrk-muted)] focus:outline-2 focus:outline-[#4AA8DE]"
           />
         </div>
       </div>
 
       {/* Split Explorer */}
       <div className="grid grid-cols-1 lg:grid-cols-12">
-        <div className="max-h-[460px] overflow-y-auto border-b border-white/[0.08] lg:col-span-4 lg:border-r lg:border-b-0 divide-y divide-white/[0.05]">
+        <div className="max-h-[460px] overflow-y-auto border-b border-[var(--mrk-border)] lg:col-span-4 lg:border-r lg:border-b-0 divide-y divide-white/[0.05]">
           {filteredFiles.map((file) => {
             const selected = activeEntry?.path === file.path;
             return (
@@ -201,17 +201,17 @@ export function RustRepoBrowser() {
                 type="button"
                 onClick={() => setSelectedPath(file.path)}
                 className={`flex w-full items-start justify-between gap-2 px-4 py-2.5 text-left text-xs transition-colors cursor-pointer ${
-                  selected ? 'bg-[#4AA8DE]/15 text-[#F4F4F6]' : 'text-[#D1D5DB] hover:bg-white/[0.03]'
+                  selected ? 'bg-[var(--mrk-accent-soft)] text-[var(--mrk-ink)]' : 'text-[var(--mrk-ink-secondary)] hover:bg-[var(--mrk-hover-subtle)]'
                 }`}
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[#9CA3AF]" aria-hidden="true" />
+                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--mrk-muted)]" aria-hidden="true" />
                     <span className="truncate font-mono text-[11px]">{file.path}</span>
                   </div>
-                  <span className="mt-0.5 block text-[10px] text-[#9CA3AF]">{file.group}</span>
+                  <span className="mt-0.5 block text-[10px] text-[var(--mrk-muted)]">{file.group}</span>
                 </div>
-                <span className="shrink-0 rounded border border-white/10 px-1.5 py-0.5 font-mono text-[10px] text-[#9CA3AF]">
+                <span className="shrink-0 rounded border border-[var(--mrk-border)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--mrk-muted)]">
                   {file.safetyTag}
                 </span>
               </button>
@@ -219,11 +219,11 @@ export function RustRepoBrowser() {
           })}
         </div>
 
-        <div className="flex flex-col lg:col-span-8 bg-[#09090B]">
-          <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] px-4 py-2.5 text-xs">
+        <div className="flex flex-col lg:col-span-8 bg-[var(--mrk-bg-elevated)]">
+          <div className="flex items-center justify-between gap-3 border-b border-[var(--mrk-border)] px-4 py-2.5 text-xs">
             <div className="min-w-0">
-              <span className="truncate font-mono text-[#F4F4F6]">{activeEntry?.path}</span>
-              <span className="ml-2 font-mono text-[11px] text-[#9CA3AF]">
+              <span className="truncate font-mono text-[var(--mrk-ink)]">{activeEntry?.path}</span>
+              <span className="ml-2 font-mono text-[11px] text-[var(--mrk-muted)]">
                 ({activeLineCount.toLocaleString()} lines)
               </span>
             </div>
@@ -231,12 +231,12 @@ export function RustRepoBrowser() {
             <button
               type="button"
               onClick={handleCopyActiveFile}
-              className="inline-flex items-center gap-1 rounded border border-white/12 px-2.5 py-1 font-mono text-[11px] text-[#D1D5DB] hover:bg-white/5 cursor-pointer"
+              className="inline-flex items-center gap-1 rounded border border-[var(--mrk-border)] px-2.5 py-1 font-mono text-[11px] text-[var(--mrk-ink-secondary)] hover:bg-[var(--mrk-hover-subtle)] cursor-pointer"
             >
               {copiedFile ? (
                 <>
-                  <Check className="h-3.5 w-3.5 text-[#2DD4BF]" />
-                  <span className="text-[#2DD4BF]">Copied</span>
+                  <Check className="h-3.5 w-3.5 text-[var(--mrk-teal)]" />
+                  <span className="text-[var(--mrk-teal)]">Copied</span>
                 </>
               ) : (
                 <>
@@ -247,7 +247,7 @@ export function RustRepoBrowser() {
             </button>
           </div>
 
-          <pre className="max-h-[415px] overflow-auto p-4 font-mono text-xs leading-relaxed text-[#E5E7EB]">
+          <pre className="max-h-[415px] overflow-auto bg-[var(--mrk-code-bg)] p-4 font-mono text-xs leading-relaxed text-[var(--mrk-code-ink)]">
             <code>{loadingFile ? '// Loading source chunk...' : activeContent}</code>
           </pre>
         </div>

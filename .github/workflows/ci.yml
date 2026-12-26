@@ -85,7 +85,7 @@ jobs:
       - name: Typecheck Web Portal and Run Workspace Repo Tests
         run: |
           npm run lint
-          node --test src/engine/rustRepo.test.ts
+          node --test src/engine/rustRepo.test.ts src/engine/webPlatform.test.ts
 
       - name: Enforce .agents/fitness.json & AGENTS.md Line Budget
         run: |

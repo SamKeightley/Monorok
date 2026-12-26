@@ -94,7 +94,7 @@ export function EcsPanel() {
   return (
     <div className="space-y-8">
       {/* Controls + Deterministic World Digest Bar */}
-      <div className="flex flex-col gap-4 rounded-lg border border-white/[0.08] bg-[#111216] p-5 lg:flex-row lg:items-center lg:justify-between">
+      <div className="flex flex-col gap-4 rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-5 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
@@ -108,7 +108,7 @@ export function EcsPanel() {
           <button
             type="button"
             onClick={() => handleStep(10)}
-            className="inline-flex items-center rounded-md border border-white/15 bg-[#17191F] px-3.5 py-2 text-xs font-medium text-[#F4F4F6] hover:bg-white/[0.08] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-surface-2)] px-3.5 py-2 text-xs font-medium text-[var(--mrk-ink)] hover:bg-[var(--mrk-track)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             Run 10 Ticks
           </button>
@@ -116,37 +116,37 @@ export function EcsPanel() {
           <button
             type="button"
             onClick={handleVerifyParity}
-            className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-[#17191F] px-3.5 py-2 text-xs font-medium text-[#F4F4F6] hover:bg-white/[0.08] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-surface-2)] px-3.5 py-2 text-xs font-medium text-[var(--mrk-ink)] hover:bg-[var(--mrk-track)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <ShieldCheck className="h-3.5 w-3.5 text-[#4AA8DE]" aria-hidden="true" />
+            <ShieldCheck className="h-3.5 w-3.5 text-[var(--mrk-accent)]" aria-hidden="true" />
             <span>Verify Determinism</span>
           </button>
 
           <button
             type="button"
             onClick={handleReset}
-            className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] px-3 py-2 text-xs font-medium text-[#9CA3AF] hover:text-[#F4F4F6] hover:bg-white/[0.05] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mrk-border)] px-3 py-2 text-xs font-medium text-[var(--mrk-muted)] hover:text-[var(--mrk-ink)] hover:bg-[var(--mrk-hover-subtle)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Reset</span>
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-1 font-mono text-xs tabular-nums text-[#9CA3AF]">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1 font-mono text-xs tabular-nums text-[var(--mrk-muted)]">
           <span>
-            Tick <strong className="text-[#F4F4F6]">{snap.tick}</strong>
+            Tick <strong className="text-[var(--mrk-ink)]">{snap.tick}</strong>
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            Entities <strong className="text-[#F4F4F6]">{snap.entities.length}</strong>
+            Entities <strong className="text-[var(--mrk-ink)]">{snap.entities.length}</strong>
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            Visible Draws <strong className="text-[#F4F4F6]">{snap.visibleDrawCalls}</strong>
+            Visible Draws <strong className="text-[var(--mrk-ink)]">{snap.visibleDrawCalls}</strong>
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            FNV-1a <strong className="text-[#4AA8DE]">0x{snap.stateHash}</strong>
+            FNV-1a <strong className="text-[var(--mrk-accent)]">0x{snap.stateHash}</strong>
           </span>
         </div>
       </div>
@@ -172,20 +172,20 @@ export function EcsPanel() {
         {snap.stages.map((stage, idx) => (
           <div
             key={stage.id}
-            className="rounded-lg border border-white/[0.08] bg-[#111216] p-5"
+            className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-5"
           >
             <div className="flex items-baseline justify-between gap-2">
-              <span className="text-xs font-medium text-[#9CA3AF]">Stage 0{idx + 1}</span>
-              <span className="font-mono text-xs tabular-nums text-[#4AA8DE]">
+              <span className="text-xs font-medium text-[var(--mrk-muted)]">Stage 0{idx + 1}</span>
+              <span className="font-mono text-xs tabular-nums text-[var(--mrk-accent)]">
                 {stage.entitiesMatched} matched · {stage.mutatedCount} updated
               </span>
             </div>
-            <h3 className="mt-1.5 font-display text-base font-semibold text-[#F4F4F6]">
+            <h3 className="mt-1.5 font-display text-base font-semibold text-[var(--mrk-ink)]">
               {stage.name}
             </h3>
-            <p className="mt-1.5 text-xs leading-relaxed text-[#9CA3AF]">{stage.summary}</p>
-            <div className="mt-3.5 border-t border-white/[0.08] pt-3 font-mono text-[11px] text-[#D1D5DB]">
-              <span className="text-[#9CA3AF]">Writes: </span>
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--mrk-muted)]">{stage.summary}</p>
+            <div className="mt-3.5 border-t border-[var(--mrk-border)] pt-3 font-mono text-[11px] text-[var(--mrk-ink-secondary)]">
+              <span className="text-[var(--mrk-muted)]">Writes: </span>
               {stage.writes.join(', ')}
             </div>
           </div>
@@ -195,19 +195,19 @@ export function EcsPanel() {
       {/* Main Split: Entity Table + Spawn/Rust Inspector */}
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
         {/* Left 7 Cols: Live Component Archetype Table */}
-        <div className="rounded-lg border border-white/[0.08] bg-[#111216] p-6 lg:col-span-7">
+        <div className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6 lg:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="font-display text-lg font-semibold text-[#F4F4F6]">
+              <h3 className="font-display text-lg font-semibold text-[var(--mrk-ink)]">
                 Active Entity Archetypes
               </h3>
-              <p className="mt-0.5 text-xs text-[#9CA3AF]">
+              <p className="mt-0.5 text-xs text-[var(--mrk-muted)]">
                 Strict ascending index order guarantees zero HashMap variance.
                 {snap.lastRecycledSlot && (
                   <>
                     {' '}
                     Last recycled slot:{' '}
-                    <code className="text-[#4AA8DE]">{snap.lastRecycledSlot}</code>
+                    <code className="text-[var(--mrk-accent)]">{snap.lastRecycledSlot}</code>
                   </>
                 )}
               </p>
@@ -216,7 +216,7 @@ export function EcsPanel() {
             <div
               role="group"
               aria-label="Filter ECS entities by component query"
-              className="inline-flex rounded-md border border-white/[0.1] bg-[#09090B] p-0.5"
+              className="inline-flex rounded-md border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)] p-0.5"
             >
               {(
                 [
@@ -233,8 +233,8 @@ export function EcsPanel() {
                   aria-pressed={filter === id}
                   className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     filter === id
-                      ? 'bg-white/[0.14] text-[#F4F4F6]'
-                      : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
+                      ? 'bg-[var(--mrk-track)] text-[var(--mrk-ink)]'
+                      : 'text-[var(--mrk-muted)] hover:text-[var(--mrk-ink)]'
                   }`}
                 >
                   {label}
@@ -245,13 +245,13 @@ export function EcsPanel() {
 
           <div className="mt-5 overflow-x-auto">
             {filteredEntities.length === 0 ? (
-              <div className="rounded border border-white/[0.08] bg-[#09090B] p-6 text-center text-sm text-[#9CA3AF]">
+              <div className="rounded border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)] p-6 text-center text-sm text-[var(--mrk-muted)]">
                 No entities match the current component query. Spawn a new entity or clear the filter.
               </div>
             ) : (
               <table className="w-full border-collapse text-left text-xs">
                 <thead>
-                  <tr className="border-b border-white/[0.08] text-[#9CA3AF]">
+                  <tr className="border-b border-[var(--mrk-border)] text-[var(--mrk-muted)]">
                     <th className="py-2.5 pr-3 font-medium">ID</th>
                     <th className="py-2.5 pr-3 font-medium">Entity / Archetype</th>
                     <th className="py-2.5 pr-3 font-medium text-right">Transform (X, Y, Z)</th>
@@ -261,20 +261,20 @@ export function EcsPanel() {
                 </thead>
                 <tbody className="divide-y divide-white/[0.06]">
                   {filteredEntities.map((entity) => (
-                    <tr key={`${entity.id.index}-${entity.id.generation}`} className="hover:bg-white/[0.02]">
-                      <td className="py-3 pr-3 font-mono tabular-nums text-[#4AA8DE] whitespace-nowrap">
+                    <tr key={`${entity.id.index}-${entity.id.generation}`} className="hover:bg-[var(--mrk-hover-subtle)]">
+                      <td className="py-3 pr-3 font-mono tabular-nums text-[var(--mrk-accent)] whitespace-nowrap">
                         e{entity.id.index}:g{entity.id.generation}
                       </td>
                       <td className="py-3 pr-3">
-                        <p className="font-medium text-[#F4F4F6]">{entity.name}</p>
-                        <p className="mt-0.5 text-[11px] text-[#9CA3AF]">{entity.archetype}</p>
+                        <p className="font-medium text-[var(--mrk-ink)]">{entity.name}</p>
+                        <p className="mt-0.5 text-[11px] text-[var(--mrk-muted)]">{entity.archetype}</p>
                       </td>
-                      <td className="py-3 pr-3 text-right font-mono tabular-nums text-[#D1D5DB] whitespace-nowrap">
+                      <td className="py-3 pr-3 text-right font-mono tabular-nums text-[var(--mrk-ink-secondary)] whitespace-nowrap">
                         {entity.transform
                           ? `${entity.transform.x.toFixed(1)}, ${entity.transform.y.toFixed(1)}, ${entity.transform.z.toFixed(1)}`
                           : '—'}
                       </td>
-                      <td className="py-3 pr-3 text-[11px] text-[#9CA3AF]">
+                      <td className="py-3 pr-3 text-[11px] text-[var(--mrk-muted)]">
                         {entity.physicsBody
                           ? entity.physicsBody.sleeping
                             ? 'Sleeping'
@@ -290,7 +290,7 @@ export function EcsPanel() {
                           type="button"
                           onClick={() => handleDespawn(entity.id.index)}
                           aria-label={`Despawn ${entity.name}`}
-                          className="inline-flex items-center justify-center rounded p-1.5 text-[#9CA3AF] hover:bg-white/[0.08] hover:text-[#F4F4F6] transition-colors cursor-pointer"
+                          className="inline-flex items-center justify-center rounded p-1.5 text-[var(--mrk-muted)] hover:bg-[var(--mrk-track)] hover:text-[var(--mrk-ink)] transition-colors cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
@@ -308,18 +308,18 @@ export function EcsPanel() {
           <form
             onSubmit={handleSpawn}
             noValidate
-            className="rounded-lg border border-white/[0.08] bg-[#111216] p-6"
+            className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6"
           >
-            <h3 className="font-display text-base font-semibold text-[#F4F4F6]">
+            <h3 className="font-display text-base font-semibold text-[var(--mrk-ink)]">
               Spawn Archetype Entity
             </h3>
-            <p className="mt-1 text-xs text-[#9CA3AF]">
+            <p className="mt-1 text-xs text-[var(--mrk-muted)]">
               Attach core components and insert into the deterministic arena. Despawning frees
               slots with incremented generations.
             </p>
 
             <div className="mt-4">
-              <label htmlFor="ecs-entity-name" className="block text-xs font-medium text-[#D1D5DB]">
+              <label htmlFor="ecs-entity-name" className="block text-xs font-medium text-[var(--mrk-ink-secondary)]">
                 Entity Name
               </label>
               <input
@@ -331,7 +331,7 @@ export function EcsPanel() {
                   if (spawnError) setSpawnError(null);
                 }}
                 placeholder="e.g. Obsidian Pillar"
-                className="mt-1.5 w-full rounded-md border border-white/15 bg-[#09090B] px-3 py-2 text-sm text-[#F4F4F6] placeholder:text-[#6B7280] focus:border-[#4AA8DE] focus:outline-none"
+                className="mt-1.5 w-full rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-bg-elevated)] px-3 py-2 text-sm text-[var(--mrk-ink)] placeholder:text-[var(--mrk-muted)] focus:border-[var(--mrk-accent)] focus:outline-none"
               />
               {spawnError && (
                 <p role="alert" className="mt-1.5 text-xs text-rose-400">
@@ -341,14 +341,14 @@ export function EcsPanel() {
             </div>
 
             <fieldset className="mt-4">
-              <legend className="text-xs font-medium text-[#D1D5DB]">Core Components</legend>
-              <div className="mt-2 grid grid-cols-2 gap-2 text-xs text-[#D1D5DB]">
+              <legend className="text-xs font-medium text-[var(--mrk-ink-secondary)]">Core Components</legend>
+              <div className="mt-2 grid grid-cols-2 gap-2 text-xs text-[var(--mrk-ink-secondary)]">
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={incTransform}
                     onChange={(e) => setIncTransform(e.target.checked)}
-                    className="accent-[#1888B8]"
+                    className="accent-[var(--mrk-accent)]"
                   />
                   <span>Transform</span>
                 </label>
@@ -357,7 +357,7 @@ export function EcsPanel() {
                     type="checkbox"
                     checked={incVelocity}
                     onChange={(e) => setIncVelocity(e.target.checked)}
-                    className="accent-[#1888B8]"
+                    className="accent-[var(--mrk-accent)]"
                   />
                   <span>Velocity</span>
                 </label>
@@ -366,7 +366,7 @@ export function EcsPanel() {
                     type="checkbox"
                     checked={incPhysics}
                     onChange={(e) => setIncPhysics(e.target.checked)}
-                    className="accent-[#1888B8]"
+                    className="accent-[var(--mrk-accent)]"
                   />
                   <span>PhysicsBody</span>
                 </label>
@@ -375,7 +375,7 @@ export function EcsPanel() {
                     type="checkbox"
                     checked={incRenderable}
                     onChange={(e) => setIncRenderable(e.target.checked)}
-                    className="accent-[#1888B8]"
+                    className="accent-[var(--mrk-accent)]"
                   />
                   <span>Renderable</span>
                 </label>
@@ -384,7 +384,7 @@ export function EcsPanel() {
                     type="checkbox"
                     checked={incAudio}
                     onChange={(e) => setIncAudio(e.target.checked)}
-                    className="accent-[#1888B8]"
+                    className="accent-[var(--mrk-accent)]"
                   />
                   <span>AudioEmitter</span>
                 </label>
@@ -400,19 +400,19 @@ export function EcsPanel() {
           </form>
 
           {/* Safe Rust monorok-ecs Code Preview */}
-          <div className="rounded-lg border border-white/[0.08] bg-[#111216] p-6">
+          <div className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="font-display text-sm font-semibold text-[#F4F4F6]">
+              <h3 className="font-display text-sm font-semibold text-[var(--mrk-ink)]">
                 Safe Rust Implementation
               </h3>
-              <div className="inline-flex rounded border border-white/[0.1] bg-[#09090B] p-0.5">
+              <div className="inline-flex rounded border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)] p-0.5">
                 <button
                   type="button"
                   onClick={() => setCodeView('components')}
                   className={`rounded px-2 py-1 text-[11px] font-medium cursor-pointer ${
                     codeView === 'components'
-                      ? 'bg-white/[0.14] text-[#F4F4F6]'
-                      : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
+                      ? 'bg-[var(--mrk-track)] text-[var(--mrk-ink)]'
+                      : 'text-[var(--mrk-muted)] hover:text-[var(--mrk-ink)]'
                   }`}
                 >
                   Components
@@ -422,15 +422,15 @@ export function EcsPanel() {
                   onClick={() => setCodeView('schedule')}
                   className={`rounded px-2 py-1 text-[11px] font-medium cursor-pointer ${
                     codeView === 'schedule'
-                      ? 'bg-white/[0.14] text-[#F4F4F6]'
-                      : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
+                      ? 'bg-[var(--mrk-track)] text-[var(--mrk-ink)]'
+                      : 'text-[var(--mrk-muted)] hover:text-[var(--mrk-ink)]'
                   }`}
                 >
                   Schedule
                 </button>
               </div>
             </div>
-            <pre className="mt-3 overflow-x-auto rounded border border-white/[0.08] bg-[#09090B] p-3.5 font-mono text-[11px] leading-relaxed text-[#E5E7EB]">
+            <pre className="mt-3 overflow-x-auto rounded border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)] p-3.5 font-mono text-[11px] leading-relaxed text-[var(--mrk-ink)]">
               <code>
                 {codeView === 'components' ? RUST_ECS_COMPONENTS_CODE : RUST_ECS_SCHEDULE_CODE}
               </code>

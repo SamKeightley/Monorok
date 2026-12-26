@@ -114,17 +114,17 @@ export function ScenePanel() {
       <div>
         <div className="flex flex-wrap items-baseline justify-between gap-4">
           <div>
-            <h3 className="font-display text-lg font-semibold text-[#F4F4F6]">
+            <h3 className="font-display text-lg font-semibold text-[var(--mrk-ink)]">
               Level Streaming &amp; Scene Registry
             </h3>
-            <p className="mt-1 text-xs text-[#9CA3AF]">
+            <p className="mt-1 text-xs text-[var(--mrk-muted)]">
               Preload standby levels into memory for zero-hitch switching, or unload unused scenes
               to reclaim desktop VRAM and arena budgets.
             </p>
           </div>
-          <div className="font-mono text-xs tabular-nums text-[#9CA3AF]">
+          <div className="font-mono text-xs tabular-nums text-[var(--mrk-muted)]">
             Resident Scene Memory:{' '}
-            <strong className="text-[#F4F4F6]">{residentMemoryMb} MB</strong>
+            <strong className="text-[var(--mrk-ink)]">{residentMemoryMb} MB</strong>
           </div>
         </div>
 
@@ -143,28 +143,28 @@ export function ScenePanel() {
                 key={scene.id}
                 className={`rounded-lg border p-5 transition-colors ${
                   isActive
-                    ? 'border-[#4AA8DE]/70 bg-[#17191F]'
-                    : 'border-white/[0.08] bg-[#111216]'
+                    ? 'border-[var(--mrk-accent)] bg-[var(--mrk-surface-2)]'
+                    : 'border-[var(--mrk-border)] bg-[var(--mrk-surface)]'
                 }`}
               >
                 <div className="flex items-baseline justify-between gap-2">
-                  <span className="font-display text-sm font-semibold text-[#F4F4F6]">
+                  <span className="font-display text-sm font-semibold text-[var(--mrk-ink)]">
                     {scene.name}
                   </span>
                   <span
                     className={`font-mono text-[11px] ${
                       isActive
-                        ? 'text-[#4AA8DE]'
+                        ? 'text-[var(--mrk-accent)]'
                         : isLoaded
                           ? 'text-emerald-400'
-                          : 'text-[#6B7280]'
+                          : 'text-[var(--mrk-muted)]'
                     }`}
                   >
                     {isActive ? 'Active' : isLoaded ? 'Loaded' : 'Unloaded'}
                   </span>
                 </div>
 
-                <p className="mt-1.5 font-mono text-[11px] tabular-nums text-[#9CA3AF]">
+                <p className="mt-1.5 font-mono text-[11px] tabular-nums text-[var(--mrk-muted)]">
                   {scene.assetPack} · {scene.memoryMb} MB · {scene.nodes.length} nodes
                 </p>
 
@@ -182,7 +182,7 @@ export function ScenePanel() {
                     <button
                       type="button"
                       onClick={() => handleLoad(scene.id)}
-                      className="rounded border border-white/15 px-3 py-1.5 text-xs font-medium text-[#F4F4F6] hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      className="rounded border border-[var(--mrk-border-strong)] px-3 py-1.5 text-xs font-medium text-[var(--mrk-ink)] hover:bg-[var(--mrk-hover)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       Load Scene
                     </button>
@@ -190,7 +190,7 @@ export function ScenePanel() {
                     <button
                       type="button"
                       onClick={() => handleUnload(scene.id)}
-                      className="rounded border border-white/10 px-3 py-1.5 text-xs font-medium text-[#9CA3AF] hover:text-[#F4F4F6] hover:bg-white/[0.05] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      className="rounded border border-[var(--mrk-border)] px-3 py-1.5 text-xs font-medium text-[var(--mrk-muted)] hover:text-[var(--mrk-ink)] hover:bg-[var(--mrk-hover-subtle)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       Unload
                     </button>
@@ -205,51 +205,51 @@ export function ScenePanel() {
       {/* Hierarchy Tree + Transform Cascade Inspector */}
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
         {/* Left 7 Cols: Interactive Scene Hierarchy Tree */}
-        <div className="rounded-lg border border-white/[0.08] bg-[#111216] p-6 lg:col-span-7">
+        <div className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6 lg:col-span-7">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <h3 className="font-display text-lg font-semibold text-[#F4F4F6]">
+              <h3 className="font-display text-lg font-semibold text-[var(--mrk-ink)]">
                 Scene Hierarchy — {activeScene.name}
               </h3>
-              <p className="mt-0.5 text-xs text-[#9CA3AF]">
+              <p className="mt-0.5 text-xs text-[var(--mrk-muted)]">
                 Select any node to translate its local coordinates or reparent it. World transforms
                 propagate deterministically down to all children.
               </p>
             </div>
-            <FolderTree className="h-5 w-5 text-[#9CA3AF] shrink-0" aria-hidden="true" />
+            <FolderTree className="h-5 w-5 text-[var(--mrk-muted)] shrink-0" aria-hidden="true" />
           </div>
 
-          <div className="mt-5 divide-y divide-white/[0.06] rounded border border-white/[0.08] bg-[#09090B]">
+          <div className="mt-5 divide-y divide-white/[0.06] rounded border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)]">
             {resolvedHierarchy.map((node) => {
               const isSelected = node.id === selectedNode.id;
               return (
                 <div
                   key={node.id}
                   className={`flex items-center justify-between gap-3 px-4 py-3 text-xs transition-colors ${
-                    isSelected ? 'bg-[#17191F]' : 'hover:bg-white/[0.02]'
+                    isSelected ? 'bg-[var(--mrk-surface-2)]' : 'hover:bg-[var(--mrk-hover-subtle)]'
                   }`}
                 >
                   <button
                     type="button"
                     onClick={() => setSelectedNodeId(node.id)}
                     style={{ paddingLeft: `${node.depth * 18}px` }}
-                    className="flex flex-1 items-center gap-2 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-[#4AA8DE]"
+                    className="flex flex-1 items-center gap-2 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--mrk-accent)]"
                   >
-                    <span className="font-mono text-[#6B7280]" aria-hidden="true">
+                    <span className="font-mono text-[var(--mrk-muted)]" aria-hidden="true">
                       {node.depth === 0 ? '■' : '└'}
                     </span>
                     <span
                       className={`font-medium ${
-                        isSelected ? 'text-[#4AA8DE]' : 'text-[#F4F4F6]'
+                        isSelected ? 'text-[var(--mrk-accent)]' : 'text-[var(--mrk-ink)]'
                       }`}
                     >
                       {node.name}
                     </span>
-                    <span className="text-[11px] text-[#6B7280]">{node.kind}</span>
+                    <span className="text-[11px] text-[var(--mrk-muted)]">{node.kind}</span>
                   </button>
 
                   <div className="flex items-center gap-4 shrink-0">
-                    <span className="font-mono text-[11px] tabular-nums text-[#9CA3AF] hidden sm:inline">
+                    <span className="font-mono text-[11px] tabular-nums text-[var(--mrk-muted)] hidden sm:inline">
                       World ({node.worldPosition.x}, {node.worldPosition.y}, {node.worldPosition.z})
                     </span>
                     {node.parentId !== null && (
@@ -257,7 +257,7 @@ export function ScenePanel() {
                         type="button"
                         onClick={() => handleDeleteNode(node.id)}
                         aria-label={`Remove ${node.name}`}
-                        className="rounded p-1 text-[#9CA3AF] hover:bg-white/[0.08] hover:text-[#F4F4F6] cursor-pointer"
+                        className="rounded p-1 text-[var(--mrk-muted)] hover:bg-[var(--mrk-track)] hover:text-[var(--mrk-ink)] cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
@@ -271,25 +271,25 @@ export function ScenePanel() {
 
         {/* Right 5 Cols: Selected Node Inspector, Add Child & Rust Reference */}
         <div className="flex flex-col gap-6 lg:col-span-5">
-          <div className="rounded-lg border border-white/[0.08] bg-[#111216] p-6">
+          <div className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6">
             <div className="flex items-baseline justify-between gap-2">
-              <h3 className="font-display text-base font-semibold text-[#F4F4F6]">
+              <h3 className="font-display text-base font-semibold text-[var(--mrk-ink)]">
                 Selected Node: {selectedNode.name}
               </h3>
-              <span className="font-mono text-xs text-[#9CA3AF]">{selectedNode.kind}</span>
+              <span className="font-mono text-xs text-[var(--mrk-muted)]">{selectedNode.kind}</span>
             </div>
 
-            <div className="mt-4 grid grid-cols-2 gap-4 rounded border border-white/[0.08] bg-[#09090B] p-3.5 font-mono text-xs tabular-nums">
+            <div className="mt-4 grid grid-cols-2 gap-4 rounded border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)] p-3.5 font-mono text-xs tabular-nums">
               <div>
-                <span className="block text-[11px] text-[#9CA3AF]">Local Position</span>
-                <span className="mt-1 block text-[#F4F4F6]">
+                <span className="block text-[11px] text-[var(--mrk-muted)]">Local Position</span>
+                <span className="mt-1 block text-[var(--mrk-ink)]">
                   {selectedNode.localPosition.x}, {selectedNode.localPosition.y},{' '}
                   {selectedNode.localPosition.z}
                 </span>
               </div>
               <div>
-                <span className="block text-[11px] text-[#9CA3AF]">Propagated World</span>
-                <span className="mt-1 block text-[#4AA8DE]">
+                <span className="block text-[11px] text-[var(--mrk-muted)]">Propagated World</span>
+                <span className="mt-1 block text-[var(--mrk-accent)]">
                   {selectedNode.worldPosition.x}, {selectedNode.worldPosition.y},{' '}
                   {selectedNode.worldPosition.z}
                 </span>
@@ -298,7 +298,7 @@ export function ScenePanel() {
 
             {/* Translate Controls to watch child world positions cascade */}
             <div className="mt-4">
-              <span className="block text-xs font-medium text-[#D1D5DB]">
+              <span className="block text-xs font-medium text-[var(--mrk-ink-secondary)]">
                 Translate Local Offset (Cascades to {selectedNode.childCount} Direct Children)
               </span>
               <div className="mt-2 flex flex-wrap gap-2">
@@ -313,7 +313,7 @@ export function ScenePanel() {
                       }),
                     )
                   }
-                  className="rounded border border-white/15 bg-[#17191F] px-3 py-1.5 font-mono text-xs text-[#F4F4F6] hover:bg-white/[0.08] cursor-pointer"
+                  className="rounded border border-[var(--mrk-border-strong)] bg-[var(--mrk-surface-2)] px-3 py-1.5 font-mono text-xs text-[var(--mrk-ink)] hover:bg-[var(--mrk-track)] cursor-pointer"
                 >
                   +2.0 X
                 </button>
@@ -328,7 +328,7 @@ export function ScenePanel() {
                       }),
                     )
                   }
-                  className="rounded border border-white/15 bg-[#17191F] px-3 py-1.5 font-mono text-xs text-[#F4F4F6] hover:bg-white/[0.08] cursor-pointer"
+                  className="rounded border border-[var(--mrk-border-strong)] bg-[var(--mrk-surface-2)] px-3 py-1.5 font-mono text-xs text-[var(--mrk-ink)] hover:bg-[var(--mrk-track)] cursor-pointer"
                 >
                   -2.0 X
                 </button>
@@ -343,7 +343,7 @@ export function ScenePanel() {
                       }),
                     )
                   }
-                  className="rounded border border-white/15 bg-[#17191F] px-3 py-1.5 font-mono text-xs text-[#F4F4F6] hover:bg-white/[0.08] cursor-pointer"
+                  className="rounded border border-[var(--mrk-border-strong)] bg-[var(--mrk-surface-2)] px-3 py-1.5 font-mono text-xs text-[var(--mrk-ink)] hover:bg-[var(--mrk-track)] cursor-pointer"
                 >
                   +1.5 Y
                 </button>
@@ -353,14 +353,14 @@ export function ScenePanel() {
             {/* Reparent Selector */}
             {selectedNode.parentId !== null && (
               <div className="mt-4">
-                <label htmlFor="reparent-select" className="block text-xs font-medium text-[#D1D5DB]">
+                <label htmlFor="reparent-select" className="block text-xs font-medium text-[var(--mrk-ink-secondary)]">
                   Reparent Under Node
                 </label>
                 <select
                   id="reparent-select"
                   value={selectedNode.parentId}
                   onChange={(e) => handleReparent(e.target.value)}
-                  className="mt-1.5 w-full rounded-md border border-white/15 bg-[#09090B] px-3 py-2 text-xs text-[#F4F4F6] focus:border-[#4AA8DE] focus:outline-none"
+                  className="mt-1.5 w-full rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-bg-elevated)] px-3 py-2 text-xs text-[var(--mrk-ink)] focus:border-[var(--mrk-accent)] focus:outline-none"
                 >
                   {resolvedHierarchy
                     .filter((n) => n.id !== selectedNode.id)
@@ -374,8 +374,8 @@ export function ScenePanel() {
             )}
 
             {/* Add Child Object Form */}
-            <form onSubmit={handleAddObject} noValidate className="mt-5 border-t border-white/[0.08] pt-4">
-              <label htmlFor="scene-child-name" className="block text-xs font-medium text-[#D1D5DB]">
+            <form onSubmit={handleAddObject} noValidate className="mt-5 border-t border-[var(--mrk-border)] pt-4">
+              <label htmlFor="scene-child-name" className="block text-xs font-medium text-[var(--mrk-ink-secondary)]">
                 Add Child Object under {selectedNode.name}
               </label>
               <div className="mt-2 flex gap-2">
@@ -388,13 +388,13 @@ export function ScenePanel() {
                     if (newObjError) setNewObjError(null);
                   }}
                   placeholder="e.g. BasaltArchway"
-                  className="min-w-0 flex-1 rounded-md border border-white/15 bg-[#09090B] px-3 py-2 text-xs text-[#F4F4F6] placeholder:text-[#6B7280] focus:border-[#4AA8DE] focus:outline-none"
+                  className="min-w-0 flex-1 rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-bg-elevated)] px-3 py-2 text-xs text-[var(--mrk-ink)] placeholder:text-[var(--mrk-muted)] focus:border-[var(--mrk-accent)] focus:outline-none"
                 />
                 <select
                   aria-label="Object kind"
                   value={newObjKind}
                   onChange={(e) => setNewObjKind(e.target.value as SceneNodeKind)}
-                  className="rounded-md border border-white/15 bg-[#09090B] px-2.5 py-2 text-xs text-[#F4F4F6]"
+                  className="rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-bg-elevated)] px-2.5 py-2 text-xs text-[var(--mrk-ink)]"
                 >
                   <option value="mesh">mesh</option>
                   <option value="light">light</option>
@@ -417,11 +417,11 @@ export function ScenePanel() {
             </form>
           </div>
 
-          <div className="rounded-lg border border-white/[0.08] bg-[#111216] p-5">
-            <h3 className="font-display text-sm font-semibold text-[#F4F4F6]">
+          <div className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-5">
+            <h3 className="font-display text-sm font-semibold text-[var(--mrk-ink)]">
               Safe Rust Scene Manager
             </h3>
-            <pre className="mt-3 overflow-x-auto rounded border border-white/[0.08] bg-[#09090B] p-3.5 font-mono text-[11px] leading-relaxed text-[#E5E7EB]">
+            <pre className="mt-3 overflow-x-auto rounded border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)] p-3.5 font-mono text-[11px] leading-relaxed text-[var(--mrk-ink)]">
               <code>{RUST_SCENE_MANAGER_CODE}</code>
             </pre>
           </div>

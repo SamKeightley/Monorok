@@ -26,6 +26,9 @@ html[data-theme="obsidian"] {
   --mrk-surface-2: #171B26;
   --mrk-border: rgba(255, 255, 255, 0.075);
   --mrk-border-strong: rgba(255, 255, 255, 0.15);
+  --mrk-hover: rgba(255, 255, 255, 0.08);
+  --mrk-hover-subtle: rgba(255, 255, 255, 0.035);
+  --mrk-track: rgba(255, 255, 255, 0.09);
   --mrk-specular: rgba(255, 255, 255, 0.06);
   --mrk-ink: #F5F6F8;
   --mrk-ink-secondary: #C4CAD7;
@@ -45,6 +48,7 @@ html[data-theme="obsidian"] {
   --mrk-teal: #2DD4BF;
   --mrk-teal-soft: rgba(45, 212, 191, 0.11);
   --mrk-code-bg: #090B10;
+  --mrk-code-ink: #E5E7EB;
   --mrk-stage-glow: rgba(24, 136, 184, 0.17);
   --mrk-stage-glow-2: rgba(9, 77, 142, 0.15);
   color-scheme: dark;
@@ -57,6 +61,9 @@ html[data-theme="paper"] {
   --mrk-surface-2: #F2EFE8;
   --mrk-border: rgba(17, 20, 28, 0.095);
   --mrk-border-strong: rgba(17, 20, 28, 0.20);
+  --mrk-hover: rgba(17, 20, 28, 0.07);
+  --mrk-hover-subtle: rgba(17, 20, 28, 0.035);
+  --mrk-track: rgba(17, 20, 28, 0.085);
   --mrk-specular: rgba(255, 255, 255, 0.75);
   --mrk-ink: #11141C;
   --mrk-ink-secondary: #313747;
@@ -76,6 +83,7 @@ html[data-theme="paper"] {
   --mrk-teal: #0F766E;
   --mrk-teal-soft: rgba(15, 118, 110, 0.09);
   --mrk-code-bg: #101219;
+  --mrk-code-ink: #E5E7EB;
   --mrk-stage-glow: rgba(11, 94, 170, 0.085);
   --mrk-stage-glow-2: rgba(24, 136, 184, 0.06);
   color-scheme: light;
