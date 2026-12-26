@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { FlaskConical } from 'lucide-react';
+import { ErrorBoundary } from './ErrorBoundary';
 import { RendererSection } from './RendererSection';
 import { CoreRuntimeSection } from './CoreRuntimeSection';
 import { PhysicsSection } from './PhysicsSection';
@@ -23,6 +24,7 @@ const LAB_TABS: { id: LabTabId; label: string; subtitle: string }[] = [
 export function InteractiveLabsPage({ initialLab }: InteractiveLabsPageProps) {
   const validInitial = LAB_TABS.find((t) => t.id === initialLab)?.id ?? 'renderer';
   const [activeLab, setActiveLab] = useState<LabTabId>(validInitial);
+  const activeTabMeta = LAB_TABS.find((t) => t.id === activeLab) ?? LAB_TABS[0];
 
   return (
     <div className="py-10 lg:py-14">
@@ -53,13 +55,19 @@ export function InteractiveLabsPage({ initialLab }: InteractiveLabsPageProps) {
         </div>
 
         {/* Lab Selector Tabs */}
-        <div className="mt-8 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+        <div
+          role="tablist"
+          aria-label="Interactive engine sandboxes"
+          className="mt-8 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5"
+        >
           {LAB_TABS.map((tab) => {
             const active = activeLab === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
+                role="tab"
+                aria-selected={active}
                 onClick={() => setActiveLab(tab.id)}
                 className="rounded-lg border p-3.5 text-left transition-colors cursor-pointer"
                 style={{
@@ -83,12 +91,21 @@ export function InteractiveLabsPage({ initialLab }: InteractiveLabsPageProps) {
       </div>
 
       {/* Active Sandbox */}
-      <div className="mt-8 rounded-none bg-[#09090B] text-[#F4F4F6] border-t border-white/[0.08]">
-        {activeLab === 'renderer' && <RendererSection />}
-        {activeLab === 'runtime' && <CoreRuntimeSection />}
-        {activeLab === 'physics' && <PhysicsSection />}
-        {activeLab === 'audio' && <AudioSection />}
-        {activeLab === 'workspace' && <WorkspaceSection />}
+      <div
+        className="mt-8 border-t"
+        style={{
+          borderColor: 'var(--mrk-border)',
+          backgroundColor: 'var(--mrk-bg)',
+          color: 'var(--mrk-ink)',
+        }}
+      >
+        <ErrorBoundary key={activeLab} sectionLabel={activeTabMeta.label}>
+          {activeLab === 'renderer' && <RendererSection />}
+          {activeLab === 'runtime' && <CoreRuntimeSection />}
+          {activeLab === 'physics' && <PhysicsSection />}
+          {activeLab === 'audio' && <AudioSection />}
+          {activeLab === 'workspace' && <WorkspaceSection />}
+        </ErrorBoundary>
       </div>
     </div>
   );

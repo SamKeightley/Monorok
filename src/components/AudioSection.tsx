@@ -123,14 +123,14 @@ export function AudioSection() {
   };
 
   return (
-    <section id="audio" className="border-b border-white/[0.08] py-16 lg:py-24">
+    <section id="audio" className="border-b border-[var(--mrk-border)] py-16 lg:py-24">
       <div className="mx-auto max-w-[1360px] px-6 lg:px-10">
         <div className="max-w-2xl">
-          <h2 className="font-display text-3xl font-bold tracking-tight text-[#F4F4F6] sm:text-4xl">
+          <h2 className="font-display text-3xl font-bold tracking-tight text-[var(--mrk-ink)] sm:text-4xl">
             04. In-House Spatial Audio Engine
           </h2>
-          <p className="mt-3 text-base leading-relaxed text-[#9CA3AF]">
-            Built natively in Safe Rust (<code className="text-[#F4F4F6]">monorok-audio</code>) to
+          <p className="mt-3 text-base leading-relaxed text-[var(--mrk-muted)]">
+            Built natively in Safe Rust (<code className="text-[var(--mrk-ink)]">monorok-audio</code>) to
             replace FMOD and Wwise with zero commercial royalties, zero C++ ABI friction, and a
             lock-free real-time DSP signal graph.
           </p>
@@ -139,17 +139,17 @@ export function AudioSection() {
         {/* Interactive DSP Graph + Live Web Audio Audition */}
         <div className="mt-8 grid grid-cols-1 gap-8 lg:grid-cols-12">
           {/* Left 7 Cols: DSP Pipeline + Oscilloscope + Audition Controls */}
-          <div className="rounded-lg border border-white/[0.08] bg-[#111216] p-6 lg:col-span-7">
+          <div className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6 lg:col-span-7">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h3 className="font-display text-lg font-semibold text-[#F4F4F6]">
+                <h3 className="font-display text-lg font-semibold text-[var(--mrk-ink)]">
                   Lock-Free DSP Signal Graph
                 </h3>
-                <p className="mt-0.5 text-xs text-[#9CA3AF]">
+                <p className="mt-0.5 text-xs text-[var(--mrk-muted)]">
                   Audition Monorok&apos;s DSP routing live in your browser via Web Audio API.
                 </p>
               </div>
-              <span className="font-mono text-xs tabular-nums text-[#4AA8DE]">
+              <span className="font-mono text-xs tabular-nums text-[var(--mrk-accent)]">
                 {totalCpuUs} µs / 5.33 ms audio block
               </span>
             </div>
@@ -159,16 +159,16 @@ export function AudioSection() {
               {nodes.map((node, index) => (
                 <div
                   key={node.id}
-                  className="rounded border border-white/[0.08] bg-[#09090B] p-3"
+                  className="rounded border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)] p-3"
                 >
-                  <span className="font-mono text-[10px] text-[#6B7280]">
+                  <span className="font-mono text-[10px] text-[var(--mrk-muted)]">
                     0{index + 1} · {node.cpuBudgetUs} µs
                   </span>
-                  <p className="mt-1 font-display text-xs font-semibold text-[#F4F4F6]">
+                  <p className="mt-1 font-display text-xs font-semibold text-[var(--mrk-ink)]">
                     {node.label}
                   </p>
-                  <p className="mt-0.5 text-[11px] text-[#9CA3AF]">{node.stage}</p>
-                  <p className="mt-2 font-mono text-[11px] tabular-nums text-[#4AA8DE]">
+                  <p className="mt-0.5 text-[11px] text-[var(--mrk-muted)]">{node.stage}</p>
+                  <p className="mt-2 font-mono text-[11px] tabular-nums text-[var(--mrk-accent)]">
                     {node.metric}
                   </p>
                 </div>
@@ -176,7 +176,7 @@ export function AudioSection() {
             </div>
 
             {/* Waveform Canvas */}
-            <div className="mt-5 overflow-hidden rounded border border-white/[0.08] bg-[#09090B]">
+            <div className="mt-5 overflow-hidden rounded border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)]">
               <canvas
                 ref={canvasRef}
                 data-testid="audio-waveform-canvas"
@@ -210,7 +210,7 @@ export function AudioSection() {
                 <button
                   type="button"
                   onClick={() => handleTriggerCue('cavern', 'Cavern Resonance')}
-                  className="rounded-md border border-white/15 bg-[#17191F] px-3 py-2 text-xs font-medium text-[#F4F4F6] hover:bg-white/[0.08] whitespace-nowrap shrink-0 cursor-pointer"
+                  className="rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-surface-2)] px-3 py-2 text-xs font-medium text-[var(--mrk-ink)] hover:bg-[var(--mrk-track)] whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Cavern Chord
                 </button>
@@ -218,7 +218,7 @@ export function AudioSection() {
                 <button
                   type="button"
                   onClick={() => handleTriggerCue('footstep', 'Basalt Footstep')}
-                  className="rounded-md border border-white/15 bg-[#17191F] px-3 py-2 text-xs font-medium text-[#F4F4F6] hover:bg-white/[0.08] whitespace-nowrap shrink-0 cursor-pointer"
+                  className="rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-surface-2)] px-3 py-2 text-xs font-medium text-[var(--mrk-ink)] hover:bg-[var(--mrk-track)] whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Basalt Footstep
                 </button>
@@ -226,23 +226,23 @@ export function AudioSection() {
                 <button
                   type="button"
                   onClick={() => handleTriggerCue('impact', 'Monolith Impact')}
-                  className="rounded-md border border-white/15 bg-[#17191F] px-3 py-2 text-xs font-medium text-[#F4F4F6] hover:bg-white/[0.08] whitespace-nowrap shrink-0 cursor-pointer"
+                  className="rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-surface-2)] px-3 py-2 text-xs font-medium text-[var(--mrk-ink)] hover:bg-[var(--mrk-track)] whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Sub-Bass Impact
                 </button>
               </div>
 
-              <span className="font-mono text-[11px] text-[#9CA3AF]">{lastCueLabel}</span>
+              <span className="font-mono text-[11px] text-[var(--mrk-muted)]">{lastCueLabel}</span>
             </div>
 
             {/* Interactive DSP Parameter Sliders */}
-            <div className="mt-6 grid grid-cols-1 gap-5 border-t border-white/[0.08] pt-5 sm:grid-cols-2">
+            <div className="mt-6 grid grid-cols-1 gap-5 border-t border-[var(--mrk-border)] pt-5 sm:grid-cols-2">
               <div>
                 <div className="flex justify-between text-xs">
-                  <label htmlFor="dsp-occlusion" className="font-medium text-[#D1D5DB]">
+                  <label htmlFor="dsp-occlusion" className="font-medium text-[var(--mrk-ink-secondary)]">
                     Occlusion Lowpass Cutoff
                   </label>
-                  <span className="font-mono tabular-nums text-[#F4F4F6]">
+                  <span className="font-mono tabular-nums text-[var(--mrk-ink)]">
                     {params.occlusionHz.toLocaleString()} Hz
                   </span>
                 </div>
@@ -262,10 +262,10 @@ export function AudioSection() {
 
               <div>
                 <div className="flex justify-between text-xs">
-                  <label htmlFor="dsp-reverb" className="font-medium text-[#D1D5DB]">
+                  <label htmlFor="dsp-reverb" className="font-medium text-[var(--mrk-ink-secondary)]">
                     Hadamard Room Reverb Mix
                   </label>
-                  <span className="font-mono tabular-nums text-[#F4F4F6]">{params.reverbMix}%</span>
+                  <span className="font-mono tabular-nums text-[var(--mrk-ink)]">{params.reverbMix}%</span>
                 </div>
                 <input
                   id="dsp-reverb"
@@ -283,10 +283,10 @@ export function AudioSection() {
 
               <div>
                 <div className="flex justify-between text-xs">
-                  <label htmlFor="dsp-azimuth" className="font-medium text-[#D1D5DB]">
+                  <label htmlFor="dsp-azimuth" className="font-medium text-[var(--mrk-ink-secondary)]">
                     HRTF Spatial Azimuth
                   </label>
-                  <span className="font-mono tabular-nums text-[#F4F4F6]">
+                  <span className="font-mono tabular-nums text-[var(--mrk-ink)]">
                     {params.azimuthDeg > 0 ? `+${params.azimuthDeg}°` : `${params.azimuthDeg}°`}
                   </span>
                 </div>
@@ -306,10 +306,10 @@ export function AudioSection() {
 
               <div>
                 <div className="flex justify-between text-xs">
-                  <label htmlFor="dsp-gain" className="font-medium text-[#D1D5DB]">
+                  <label htmlFor="dsp-gain" className="font-medium text-[var(--mrk-ink-secondary)]">
                     Master Bus Gain
                   </label>
-                  <span className="font-mono tabular-nums text-[#F4F4F6]">
+                  <span className="font-mono tabular-nums text-[var(--mrk-ink)]">
                     {params.masterGainDb} dB
                   </span>
                 </div>
@@ -330,12 +330,12 @@ export function AudioSection() {
           </div>
 
           {/* Right 5 Cols: Middleware Replacement Matrix */}
-          <div className="flex flex-col justify-between rounded-lg border border-white/[0.08] bg-[#111216] p-6 lg:col-span-5">
+          <div className="flex flex-col justify-between rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6 lg:col-span-5">
             <div>
-              <h3 className="font-display text-lg font-semibold text-[#F4F4F6]">
+              <h3 className="font-display text-lg font-semibold text-[var(--mrk-ink)]">
                 Replacing FMOD &amp; Wwise
               </h3>
-              <p className="mt-2 text-sm leading-relaxed text-[#9CA3AF]">
+              <p className="mt-2 text-sm leading-relaxed text-[var(--mrk-muted)]">
                 Commercial audio middleware introduces opaque C++ runtimes, licensing tiers across
                 multiple games, and async thread drift. Monorok owns the full signal path down to
                 WASAPI, PipeWire, and CoreAudio.
@@ -344,9 +344,9 @@ export function AudioSection() {
               <div className="mt-6 overflow-x-auto">
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-white/[0.1] text-[#9CA3AF]">
+                    <tr className="border-b border-[var(--mrk-border)] text-[var(--mrk-muted)]">
                       <th className="py-2.5 pr-3 font-medium">Dimension</th>
-                      <th className="py-2.5 pr-3 font-semibold text-[#4AA8DE]">Monorok</th>
+                      <th className="py-2.5 pr-3 font-semibold text-[var(--mrk-accent)]">Monorok</th>
                       <th className="py-2.5 pr-3 font-medium">FMOD</th>
                       <th className="py-2.5 font-medium">Wwise</th>
                     </tr>
@@ -354,10 +354,10 @@ export function AudioSection() {
                   <tbody className="divide-y divide-white/[0.06]">
                     {AUDIO_MIDDLEWARE_COMPARISON.map((row) => (
                       <tr key={row.metric}>
-                        <td className="py-3 pr-3 font-medium text-[#D1D5DB]">{row.metric}</td>
-                        <td className="py-3 pr-3 font-medium text-[#F4F4F6]">{row.monorok}</td>
-                        <td className="py-3 pr-3 text-[#9CA3AF]">{row.fmod}</td>
-                        <td className="py-3 text-[#9CA3AF]">{row.wwise}</td>
+                        <td className="py-3 pr-3 font-medium text-[var(--mrk-ink-secondary)]">{row.metric}</td>
+                        <td className="py-3 pr-3 font-medium text-[var(--mrk-ink)]">{row.monorok}</td>
+                        <td className="py-3 pr-3 text-[var(--mrk-muted)]">{row.fmod}</td>
+                        <td className="py-3 text-[var(--mrk-muted)]">{row.wwise}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -365,8 +365,8 @@ export function AudioSection() {
               </div>
             </div>
 
-            <div className="mt-6 border-t border-white/[0.08] pt-4 text-xs text-[#9CA3AF]">
-              OS Hardware Output Bridges: <span className="text-[#D1D5DB]">WASAPI · PipeWire/ALSA · CoreAudio</span>
+            <div className="mt-6 border-t border-[var(--mrk-border)] pt-4 text-xs text-[var(--mrk-muted)]">
+              OS Hardware Output Bridges: <span className="text-[var(--mrk-ink-secondary)]">WASAPI · PipeWire/ALSA · CoreAudio</span>
             </div>
           </div>
         </div>
