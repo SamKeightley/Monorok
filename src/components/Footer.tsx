@@ -1,5 +1,6 @@
 import { ArrowUpRight } from 'lucide-react';
 import { BrandMark } from './BrandMark';
+import { MONOROK_PRIMITIVES } from '../engine/primitivesCatalog';
 import { buildHashHref, SitePageId } from '../engine/siteNavigation';
 
 interface FooterProps {
@@ -111,7 +112,7 @@ export function Footer({ onNavigate }: FooterProps) {
                     }}
                     className="hover:text-[var(--mrk-ink)] transition-colors"
                   >
-                    65 Industry-First Primitives
+                    {MONOROK_PRIMITIVES.length} Industry-First Primitives
                   </a>
                 </li>
                 <li>
@@ -200,6 +201,17 @@ export function Footer({ onNavigate }: FooterProps) {
                     <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </a>
                 </li>
+                <li>
+                  <a
+                    href="https://github.com/SamKeightley/monorok-examples"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
+                  >
+                    <span>Showcases &amp; Examples</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </a>
+                </li>
               </ul>
             </div>
           </div>
@@ -210,11 +222,11 @@ export function Footer({ onNavigate }: FooterProps) {
           style={{ borderColor: 'var(--mrk-border)', color: 'var(--mrk-muted)' }}
         >
           <p>
-            Monorok v21.0 (`0.21.0`) · 29 workspace crates · 0 external Rust dependencies · Dual
+            Monorok v21.0 (0.21.0) · 29 workspace crates · 0 external Rust dependencies · Dual
             licensed under MIT OR Apache-2.0.
           </p>
           <p className="font-mono tabular-nums">
-            BUD-001: 1,884.5 KiB · Empty Frame: 3.92 µs · Modern GPU: 0.869 ms · renderer RT+GI: 6.692 ms
+            BUD-001: 1,803.5 KiB (release-dist) · Empty Frame: 3.92 µs · Modern GPU: 0.869 ms · HighEnd RT+GI: 6.692 ms
           </p>
         </div>
       </div>
