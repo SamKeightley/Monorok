@@ -37,10 +37,10 @@ cargo run -p monorok-examples --example collision_arena_2d -- --frames 5
 For standalone external repositories pinned to `Monorok v0.17.0`, see:
 
 - **4 Hardware Ray-Traced Showcase Scenes:**
-  - [`SamKeightley/Monorok-Examples` (`showcases/monolith`)](https://github.com/SamKeightley/Monorok-Examples/tree/main/showcases/monolith) — Volcanic Basalt Monoliths at Twilight
-  - [`SamKeightley/Monorok-Examples` (`showcases/cathedral`)](https://github.com/SamKeightley/Monorok-Examples/tree/main/showcases/cathedral) — Cathedral Hardware RTGI & Wet Speculars
-  - [`SamKeightley/Monorok-Examples` (`showcases/canyon`)](https://github.com/SamKeightley/Monorok-Examples/tree/main/showcases/canyon) — Meshlet Basalt Column Canyon & 4-Cascade VSM
-  - [`SamKeightley/Monorok-Examples` (`showcases/foundry`)](https://github.com/SamKeightley/Monorok-Examples/tree/main/showcases/foundry) — Brutalist Foundry PBR, `EntropySHARC` Furnace & GPU Sparks
+  - [`SamKeightley/monorok-examples` (`showcases/monolith`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/monolith) — Volcanic Basalt Monoliths at Twilight
+  - [`SamKeightley/monorok-examples` (`showcases/cathedral`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/cathedral) — Cathedral Hardware RTGI & Wet Speculars
+  - [`SamKeightley/monorok-examples` (`showcases/canyon`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/canyon) — Meshlet Basalt Column Canyon & 4-Cascade VSM
+  - [`SamKeightley/monorok-examples` (`showcases/foundry`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/foundry) — Brutalist Foundry PBR, `EntropySHARC` Furnace & GPU Sparks
 - **All 29 Industry-First Primitive Examples (`prim_01` – `prim_29`):**
-  - [`SamKeightley/Monorok-Examples` (`primitives`)](https://github.com/SamKeightley/Monorok-Examples/tree/main/primitives) — One runnable 3D + HUD & `--headless` example for every primitive in `v14.0`–`v17.0`
+  - [`SamKeightley/monorok-examples` (`primitives`)](https://github.com/SamKeightley/monorok-examples/tree/main/primitives) — One runnable 3D + HUD & `--headless` example for every primitive in `v14.0`–`v17.0`
 

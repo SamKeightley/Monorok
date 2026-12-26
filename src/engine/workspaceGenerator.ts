@@ -648,7 +648,7 @@ export function generateCargoWorkspaceToml(config: WorkspaceConfig): string {
   const membersBlock = allMembers.map((m) => `  "${m}",`).join('\n');
 
   return `# Monorok Engine Workspace Manifest (v0.21.0)
-# Repository: https://github.com/SamKeightley/Monorok
+# Repository: https://github.com/SamKeightley/monorok
 
 [workspace]
 resolver = "2"
@@ -661,7 +661,7 @@ version = "0.21.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/SamKeightley/Monorok"
+repository = "https://github.com/SamKeightley/monorok"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"          # Overridden strictly in monorok-rhi-* & monorok-platform
