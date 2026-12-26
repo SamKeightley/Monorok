@@ -9,8 +9,8 @@ use monorok_assets::CookManifest;
 use monorok_cli::{
     compile_encounter_to_file, cook_directory, generate_schema_bindings, inspect_flight_capsule,
     minimize_flight_capsule, package_cooked_directory, prove_scene_file, run_budget_benchmarks,
-    run_gpu_benchmarks, run_studio_window, scaffold_project, scan_bevy_project_directory,
-    verify_deterministic_replay,
+    run_gpu_benchmarks, run_studio_ctl, run_studio_window, scaffold_project,
+    scan_bevy_project_directory, verify_deterministic_replay,
 };
 
 fn print_usage() {
@@ -32,6 +32,9 @@ fn print_usage() {
         "  monorok-cli prove-scene [scene.mrks] [--waves N] [--bounds M] [--out witness.mrkflight]"
     );
     println!("  monorok-cli compile-encounter [out.mrks] [--seed N]");
+    println!(
+        "  monorok-cli studio-ctl <capabilities|command-bus|prefab-ofpe|whitebox-pcg|time-travel-proof|net-desync-proof> [--out DIR]"
+    );
     println!("  monorok-cli bench [--gpu]");
 }
 
@@ -389,6 +392,25 @@ fn main() -> ExitCode {
             match compile_encounter_to_file(out_p, seed) {
                 Ok(report) => {
                     print!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "studio-ctl" => {
+            let sub = args.get(1).map_or("capabilities", String::as_str);
+            let mut out_dir: Option<&Path> = None;
+            for w in args.windows(2) {
+                if w[0] == "--out" {
+                    out_dir = Some(Path::new(&w[1]));
+                }
+            }
+            match run_studio_ctl(sub, out_dir) {
+                Ok(json) => {
+                    print!("{json}");
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
