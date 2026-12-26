@@ -2,9 +2,9 @@
 
 **Official Website & Developer Manual:** [https://samkeightley.github.io/monorok/](https://samkeightley.github.io/monorok/) · **Rustdoc API:** [https://samkeightley.github.io/monorok/rustdoc/monorok/index.html](https://samkeightley.github.io/monorok/rustdoc/monorok/index.html) · **Specification:** [SPEC.md](SPEC.md) · **Design Rationale:** [DESIGN.md](DESIGN.md)
 
-Monorok is a deterministic, desktop-first game engine written in **Safe Rust** directly above **Vulkan 1.3**, **DirectX 12 Ultimate**, and **Apple Metal 3**. It is engineered from first principles to be small, fast, polite to learn, and built to last—scaling from a 12-line 2D or 3D prototype up to large open-world RPGs, rollback multiplayer, and ray-traced global illumination with **zero external Rust crate dependencies (`std`-only)**.
+Monorok is a deterministic, desktop-first game engine written in **Safe Rust** directly above **Vulkan 1.3**, **DirectX 12 Ultimate**, and **Apple Metal 3**. It builds every subsystem from first principles to stay small, fast, approachable, and durable—scaling from a 12-line 2D or 3D prototype up to large open-world RPGs, rollback multiplayer, and ray-traced global illumination with **zero external Rust crate dependencies (`std`-only)**.
 
-Every subsystem is designed in **layers with escape hatches**: high-level gameplay code uses lifetime-free handles (`Entity`, `Handle<T>`) across **Safe Rust**, **Typed Luau**, or **C#**, while every underlying ECS, physics, audio, AI, shader, and GPU crate remains public, documented, and accessible whenever you need direct control.
+Every subsystem layers clean abstractions with escape hatches: high-level gameplay code uses lifetime-free handles (`Entity`, `Handle<T>`) across **Safe Rust**, **Typed Luau**, or **C#**, while every underlying ECS, physics, audio, AI, shader, and GPU crate remains public, documented, and accessible whenever you need direct control.
 
 ---
 
@@ -14,7 +14,7 @@ Every subsystem is designed in **layers with escape hatches**: high-level gamepl
 | :--- | :--- |
 | **Workspace Footprint** | **29 crates** · **0 external crates** (`100%` standard library) |
 | **Memory Safety (`GEN-002`)** | **25 crates** enforce `#![forbid(unsafe_code)]`; **4 thin OS/GPU HAL crates** isolate audited FFI |
-| **Release Binary (`BUD-001`)** | **`1,803.5 KiB` (`1,846,784` B via `release-dist`)** for the full reference game + 10-scene showcase (`target ≤ 2.00 MiB`) |
+| **Release Binary (`BUD-001`)** | **`1,803.5 KiB` (`1,846,784` B via `release-dist`)** for the full reference game + 6-scene showcase (`target ≤ 2.00 MiB`) |
 | **CPU Frame Overhead (`BUD-005`)** | **`3.92 µs`** empty-scene frame · **`35.6 µs`** 100-pass `FrameGraph` compile · `0` steady-state heap allocs |
 | **Hardware GPU Timing (RTX 5070 Ti)** | **`0.869 ms`** (`RenderTier::Modern` `Vis64 + Hi-Z`) · **`6.692 ms`** (`RenderTier::HighEnd` RT+GI+SVGF, 32 lights) |
 | **AI & Scripting Throughput** | **`61.7 µs`** 64-agent `ORCA` + `NavMesh` A* (`0` allocs) · **`0.18 µs`** register-bytecode `LuauVm` tick |
@@ -36,7 +36,7 @@ impl Game for CubeGame {
         ctx.translate(self.cube, Vec3::new(ctx.axis(ActionId(1)) * 4.0 * dt, 0.0, 0.0));
     }
 }
-fn main() { Engine::default().run_windowed::<CubeGame>("Monorok", 1600, 900); }
+fn main() { Engine::default().with_title("Monorok").run_windowed::<CubeGame>(true, None).unwrap(); }
 ```
 
 ### Adding Monorok to an External Game (`Cargo.toml`)
@@ -71,9 +71,9 @@ Built-in `.slang` shaders resolve automatically from the Cargo checkout via `mon
 
 ---
 
-## 65 First-Principles Engine Primitives (`v14.0` – `v20.0`)
+## 73 First-Principles Engine Primitives (`v14.0` – `v21.0`)
 
-Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI material constants enables **65 built-in primitives** across seven domains (documented interactively on the [Official Website](https://samkeightley.github.io/monorok/#/primitives), paired with [15 Flagship Game & Psychology Specifications](docs/FLAGSHIP_GAMES_AND_DESIGN_PSYCHOLOGY.md), and accompanied by **65 standalone walkable examples** in [`SamKeightley/monorok-examples` (`primitives`)](https://github.com/SamKeightley/monorok-examples/tree/main/primitives)):
+Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI material constants enables **73 built-in primitives** across eight domains (documented interactively on the [Official Website](https://samkeightley.github.io/monorok/#/primitives), paired with [15 Flagship Game & Psychology Specifications](docs/FLAGSHIP_GAMES_AND_DESIGN_PSYCHOLOGY.md)). The companion repository [`SamKeightley/monorok-examples`](https://github.com/SamKeightley/monorok-examples) hosts **4 GPU showcases** and **65 standalone walkable primitive demos** (`prim_01`–`prim_65`), while Wave `v21.0` primitives (`#66`–`#73`) run directly inside `monorok_ui_game_editor` and the workspace test suite:
 
 1. **Causal Time, Relativity, Debugging & Balance Proofs (`10`)**: `MultiverseEngine`, `< 512 KiB` `HolographicFlightRecorder`, `TemporalHotReloadSession`, `InverseTimelineSolver`, `CounterfactualMinimizer` (`ddmin`), `InvariantSwarmProver`, `TransactionalTickSandbox`, `CausalLightconeRelativity` (retarded lightcones & Doppler), `SymplecticContractSynthesizer` (multi-archetype sequence-break prover), and `FeistelStarField` (guaranteed-solvable procedural seed oracle).
 2. **SI Matter, Electromagnetism, Phase Change & Morphogenesis (`15`)**: `PhysicalSubstance`, `EntropySharcGrid`, `PhaseChangeContinuum` (Stefan ice/liquid/steam transitions), `GalvanicCorrosionCell` (seawater rust & sacrificial Zn anodes), `TriboelectricChargeField` (ash static & Paschen arcs), `StructuralEquilibriumGraph`, `ChronoSurfaceHistory`, `SparseBrickCsgVolume`, `KirchhoffGridSolver`, `GeomorphicErosionField` (live storm gullies & talus), `PhototropicBiomeField` (`SHARC` flora & Rothermel wildfire), `LorentzEddyBrakeField` (non-contact eddy braking & Joule heat), `PiezoMechanoElectricCoupler` (impact voltage harvesting & acoustic traps), `GranularJammingVault` (vacuum-jammed morphing cover), and `TuringMorphogenesisShader` (Gray-Scott reaction-diffusion growth).
@@ -82,6 +82,7 @@ Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI m
 5. **Embodied AI, Retinal Vision, Theory-of-Mind & Camouflage (`12`)**: `EpistemicBeliefWorld`, `PerceptualSalienceCortex`, `ChemosensoryPlumeField`, `PredictiveMotorCortex`, `PerceptualLodScheduler`, `AdversarialSceneCompiler`, `ForensicCausalGraph` (Newton-cooling crime reconstruction), `MemeticGossipNetwork` (Faraday-gated rumor & spoofed radios), `ScotopicPhotopigmentRetina` (rhodopsin dark adaptation & 655 nm tactical red light), `PavlovianThreatConditioner` (Rescorla-Wagner conditioned AI phobias & feints), `TheoryOfMindDeceptionPlanner` (2nd-order recursive belief & decoy ambushes), and `ErgodicInformationCamouflage` (KL-divergence information-theoretic camouflage).
 6. **Subgraph Rollback, Lockstep & Save Algebra (`4`)**: `CausalIslandRollbackSession`, `IsomorphicComputeField`, `SpeculativeSectorStreamer`, and `LandmarkSaveJournal`.
 7. **Spaceflight, Astrodynamics & Vacuum Physics (`12`)**: `SymplecticOrbitalPropagator` (Yoshida 4th-order N-body, J2, Lambert & Lagrange points), `NestedInertialFrameBridge` (jitter-free `f64`/`f32` EVA-to-spin-ring Coriolis frames), `RcsControlAllocationMatrix` (6-DOF thruster allocation under damage & CoM shift), `ChokedBlowdownHullBreach` (isentropic hull decompression, thrust & vacuum audio cutoff), `StefanBoltzmannRadiatorLoop` ($T^4$ radiator wings & thermal combat budget), `CryoBolometricSpaceStealth` (`LH2` directional cold-baffle IRST stealth), `SuttonGravesAerocaptureSheath` (hypersonic reentry ablation & plasma RF blackout), `WhippleHypervelocitySpall` (Cour-Palais Whipple shields vs monolithic armor), `MagnetosphericRadiationBelt` (Van Allen / Jovian storm-shelter SEU avionics hazards), `ElectrodynamicTetherGravityGrad` (propellantless $\mathbf{I}\times\mathbf{B}$ tether & tidal torque), `PhotonSailRadiationPressure` (solar/laser sails & Poynting-Robertson drag), and `RelativisticDeepSpaceComms` (light-time delayed laser/RF telemetry & Doppler shift).
+8. **Ballistics, Detonation, Rainfall Hydrology & Synoptic Weather (`8`, Wave `v21.0`, `#66`–`#73`)**: `ExternalBallisticsSolver6Dof` (external 6-DOF ballistics), `SupersonicCrackBoomWavefront` (supersonic crack/boom), `BallisticInterceptEnvelope` (intercept envelope), `DetonationBlastWaveField` (detonation blast waves), `MarshallPalmerRainSpectrum` (Marshall-Palmer rain spectrum), `PluvialCanopyHydrology` (pluvial hydrology), `SynopticWeatherFrontContinuum` (synoptic weather fronts), and `CryogenicSurfaceGlazing` (cryogenic glazing).
 
 ### Standalone Showcase & Primitive Example Repositories
 
@@ -91,7 +92,7 @@ Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI m
 | [`SamKeightley/monorok-examples` (`showcases/cathedral`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/cathedral) | Cathedral Hardware RTGI & Wet Speculars — `360°` nave walk, ashlar/slate PBR, stained-glass sunbeams & cathedral reverb |
 | [`SamKeightley/monorok-examples` (`showcases/canyon`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/canyon) | Meshlet Basalt Column Canyon & VSM — terrain-following hike, timber rapids bridge, wind foliage & 4-cascade VSM |
 | [`SamKeightley/monorok-examples` (`showcases/foundry`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/foundry) | Brutalist Foundry PBR & `EntropySHARC` — diamond-plate steel PBR, temper steel, `1,340 K` crucible & 3D forge audio |
-| [`SamKeightley/monorok-examples` (`primitives`)](https://github.com/SamKeightley/monorok-examples/tree/main/primitives) | **65 walkable Safe Rust examples** (`prim_01_multiverse_engine` .. `prim_65_relativistic_deep_space_comms`), one per Industry-First Primitive |
+| [`SamKeightley/monorok-examples` (`primitives`)](https://github.com/SamKeightley/monorok-examples/tree/main/primitives) | **65 standalone walkable Safe Rust primitive demos** (`prim_01_multiverse_engine` .. `prim_65_relativistic_deep_space_comms`) paired with the 4 GPU showcases above |
 
 ---
 
@@ -100,12 +101,12 @@ Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI m
 ```text
 Monorok/
 ├── Cargo.toml                  # 29-crate workspace manifest, LTO profile & pedantic lints
-├── SPEC.md                     # Numbered testable specification & measured budgets (v17.0)
-├── DESIGN.md                   # Architecture rationale, principles & decision log (v17.0)
+├── SPEC.md                     # Numbered testable specification & measured budgets (v21.0)
+├── DESIGN.md                   # Architecture rationale, principles & decision log (v21.0)
 ├── api/                        # engine.schema.toml + generated .d.luau, .cs & .wit bindings
 ├── docs/                       # Generated SCRIPT_API.md + Bevy/Unreal/Unity/Godot migration guides
-├── shaders/                    # Modular Slang shaders (renderer RT/GI/SVGF, Modern Vis64, DXR, VFX, Q16)
-├── examples/                   # 14 paired 2D (examples/2d/) & 3D (examples/3d/) runnable demos
+├── shaders/                    # Modular Slang shaders (HighEnd RT/GI/SVGF, Modern Vis64, DXR, VFX, Q16)
+├── examples/                   # 15 runnable 2D & 3D demos including monorok_ui_game_editor
 ├── src/                        # Official GitHub Pages website, interactive labs & developer manual
 ├── crates/
 │   ├── monorok/                # Public facade (Game, AppBuilder, Multiverse, TransactionalTickSandbox)
@@ -125,9 +126,9 @@ Monorok/
 │   ├── monorok-assets/         # Zero-parse .mrk/.mrkpak containers, meshlets & streaming queues
 │   ├── monorok-shader/         # Slang SPIR-V/DXIL/MSL compiler, .mrkpso cache & MaterialGraph
 │   ├── monorok-anim/           # AnimStateMachine, BlendSpaces, Foot/Mantle IK & MotionMatching
-│   ├── monorok-ui/             # Retained Flexbox UiTree, AccessKit semantics, BiDi & GPU UI batcher
+│   ├── monorok-ui/             # Retained Flexbox UiTree, ImmediateUi, AccessKit semantics, BiDi & GPU UI batcher
 │   ├── monorok-script/         # Register-bytecode LuauVm, CSharpNativeApiTable, Timers & TCP DAP
-│   ├── monorok-rhi/            # Backend-agnostic GPU handles, renderer uniform PODs, Heap & Breadcrumbs
+│   ├── monorok-rhi/            # Backend-agnostic GPU handles, GPU uniform PODs, Heap & Breadcrumbs
 │   ├── monorok-render/         # FrameGraph, PersistentGpuCache, Terrain, Foliage, VSM, Fog & SparseCSG
 │   ├── monorok-rhi-dx12/       # Audited DirectX 12 Ultimate HAL (DXGI/D3D12 + DXIL + DXR 1.1)
 │   ├── monorok-rhi-vk/         # Audited Vulkan 1.3 HAL (VulkanRenderer & VulkanModernRasterPipeline)
@@ -136,35 +137,39 @@ Monorok/
 │   ├── monorok-replay/         # Deterministic ReplayLog, .mrkflight recorder & CounterfactualMinimizer
 │   └── monorok-net/            # GGPO RollbackSession, CausalIslandRollbackSession & MRKN UDP codec
 └── games/
-    └── game-bastion/           # Reference vertical slice and interactive renderer showcase
+    └── game-bastion/           # Reference vertical slice and 6-scene HighEnd showcase
 ```
 
 ---
 
 ## Quick Start & Verification Commands
 
+**Prerequisites:** Rust `1.85+` (pinned in [rust-toolchain.toml](rust-toolchain.toml)); optional `slangc` (via `SLANGC`, `VULKAN_SDK`, or `PATH`) for live `.slang` shader compilation and `monorok-shader` tests.
+
 ```bash
-# Verify formatting, pedantic Clippy lints, rustdoc, and workspace unit/doc tests
+# Verify formatting, pedantic Clippy lints, workspace unit/doc tests, and shipping binary budget (BUD-001 <= 2 MiB)
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-targets
+cargo build --profile release-dist -p game-bastion -p monorok-cli
 
 # Run paired 2D and 3D examples (see examples/README.md)
 cargo run --release -p monorok-examples --example shapes_and_splines_2d
 cargo run --release -p monorok-examples --example collision_physics_3d
 
-# Run CPU & GPU performance budget benchmarks, verify replay, or launch Studio
+# Run CPU & GPU performance budget benchmarks, verify replay, or launch Creator Editor / Studio
 cargo run --release -p monorok-cli -- bench --gpu
 cargo run --release -p monorok-cli -- verify-replay 60
-# Launch the Monorok Immediate-Mode Game Creator Editor (or Studio)
 cargo run --release -p monorok-cli -- editor
 cargo run --release -p monorok-examples --example monorok_ui_game_editor
 cargo run --release -p monorok-cli -- studio games/game-bastion/scenes/citadel.mrks
 
-# Launch the interactive renderer showcase or reference vertical slice
+# Launch the interactive 6-scene HighEnd showcase or reference vertical slice
 cargo run --release -p game-bastion -- --showcase
 cargo run --release -p game-bastion
 ```
+
+**Verify / Expected Output:** `cargo fmt` and `cargo clippy` exit `0` with zero warnings; `cargo test --workspace --all-targets` passes all workspace tests; `target/release-dist/game-bastion.exe` builds under `2,097,152` bytes (`BUD-001`); and `monorok-cli verify-replay 60` prints `Verified 60 deterministic ticks (FNV-64 state hash ...)`.
 
 ## Engine Migration Guides
 

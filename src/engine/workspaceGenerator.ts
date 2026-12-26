@@ -224,7 +224,7 @@ pub struct OcclusionFilter {
     unsafeLines: 0,
     deps: ['monorok-core', 'monorok-ecs', 'monorok-rhi'],
     responsibility:
-      'renderer high-level renderer: frame-graph compiler, meshlet visibility buffer, virtual shadow maps, RTGI scheduler, and AgX filmic post stack.',
+      'High-level renderer: frame-graph compiler, meshlet visibility buffer, virtual shadow maps, RTGI scheduler, and AgX filmic post stack.',
     invariantNote: 'All resource lifetimes, barrier transitions, and bindless slots are validated in Safe Rust before encoding.',
     sampleCode: `#![forbid(unsafe_code)]
 
@@ -522,11 +522,11 @@ pub struct RollbackSession<S: Clone> {
     unsafeLines: 0,
     deps: ['monorok', 'monorok-2d', 'monorok-codecs'],
     responsibility:
-      '14 runnable 2D & 3D engine examples covering Canvas2D splines, procedural meshgen, PBR optics, terrain, spatial Doppler audio, and 6-DOF physics.',
+      '15 runnable 2D & 3D engine examples covering Canvas2D splines, procedural meshgen, PBR optics, terrain, spatial Doppler audio, 6-DOF physics, and the immediate-mode Creator Editor.',
     invariantNote: '100% Safe Rust runnable gallery verified in headless and windowed modes.',
     sampleCode: `#![forbid(unsafe_code)]
 
-// cargo run -p monorok-examples --bin 12_collision_physics_3d`,
+// cargo run --release -p monorok-examples --example collision_physics_3d`,
   },
   {
     name: 'game-bastion',
@@ -693,8 +693,14 @@ monorok-render = { path = "crates/monorok-render" }${
   }
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+
+[profile.release-dist]
+inherits = "release"
 panic = "abort"
 
 # Active Feature Set: [${defaultFeatures.join(', ')}]

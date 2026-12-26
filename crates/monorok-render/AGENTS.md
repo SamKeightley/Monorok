@@ -7,6 +7,13 @@
 - Targeted test: `cargo test -p monorok-render -p monorok-shader <test_name> -- --nocapture`
 - Feature-matrix check: `cargo test -p monorok --no-default-features && cargo clippy -p monorok-render -p monorok-shader --all-targets --all-features -- -D warnings`
 
+## Module Map (`gpu_runtime` Facade Split)
+
+- `src/gpu_runtime.rs`: Thin facade re-exporting `FrameOutcome`, `engine_shaders_dir()`, SIMD frustum culling, and backend caches.
+- `src/frustum_cull.rs`: Backend-agnostic SIMD sphere perspective culling (`cull_spheres_perspective_simd4`, `cull_spheres_perspective_simd8`).
+- `src/vk_runtime_cache.rs`: `WindowedPersistentGpuCache` Vulkan 1.3 persistent runtime cache.
+- `src/dx12_runtime_cache.rs`: `Dx12PersistentGpuCache` DirectX 12 Ultimate persistent runtime cache.
+
 ## Non-Negotiable Invariants & Landmines
 
 - **Strict `#![forbid(unsafe_code)]`:** `monorok-render` and `monorok-shader` contain zero `unsafe`; GPU FFI belongs only in `monorok-rhi-{vk,dx12,metal}`.
