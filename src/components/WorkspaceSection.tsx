@@ -103,7 +103,7 @@ export function WorkspaceSection() {
               Browse and export the actual Safe Rust Cargo workspace committed in this repository,
               audit Monorok&apos;s <code className="text-[#F4F4F6]">unsafe</code> HAL boundary across
               all {safety.totalCrates} engine crates, or customize a multi-game manifest for{' '}
-              <code className="text-[#F4F4F6]">monorok-org/Monorok</code>.
+              <code className="text-[#F4F4F6]">SamKeightley/Monorok</code>.
             </p>
           </div>
 
