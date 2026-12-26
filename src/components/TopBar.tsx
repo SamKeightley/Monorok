@@ -178,7 +178,7 @@ export function TopBar({
           </a>
 
           <a
-            href="https://github.com/monorok-org/Monorok"
+            href="https://github.com/SamKeightley/Monorok"
             target="_blank"
             rel="noreferrer"
             className="hidden sm:inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors"
@@ -254,13 +254,13 @@ export function TopBar({
                 <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
               <a
-                href="https://github.com/monorok-org/Monorok"
+                href="https://github.com/SamKeightley/Monorok"
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 font-medium"
                 style={{ color: 'var(--mrk-accent)' }}
               >
-                <span>github.com/monorok-org/Monorok</span>
+                <span>github.com/SamKeightley/Monorok</span>
                 <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
             </div>

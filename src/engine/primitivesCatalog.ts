@@ -23,7 +23,7 @@ export interface MonorokPrimitive {
 }
 
 export const PRIMITIVE_EXAMPLES_REPO_URL =
-  'https://github.com/OctoKeights/monorok-primitive-examples';
+  'https://github.com/SamKeightley/Monorok-Examples';
 
 export function getPrimitiveExampleMeta(item: MonorokPrimitive): {
   exampleTarget: string;
@@ -34,13 +34,13 @@ export function getPrimitiveExampleMeta(item: MonorokPrimitive): {
 } {
   const num = String(item.number).padStart(2, '0');
   const exampleTarget = `prim_${num}_${item.id.replace(/-/g, '_')}`;
-  const sourcePath = `examples/${exampleTarget}.rs`;
+  const sourcePath = `primitives/examples/${exampleTarget}.rs`;
   return {
     exampleTarget,
     sourcePath,
     githubFileUrl: `${PRIMITIVE_EXAMPLES_REPO_URL}/blob/main/${sourcePath}`,
     repoUrl: PRIMITIVE_EXAMPLES_REPO_URL,
-    runCommand: `cargo run --release --example ${exampleTarget}`,
+    runCommand: `cargo run --release -p monorok-primitive-examples --example ${exampleTarget}`,
   };
 }
 
