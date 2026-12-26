@@ -209,10 +209,8 @@ impl SandboxPolicy {
             self.allow_filesystem
         } else if cap.contains("net") || cap.contains("http") || cap.contains("socket") {
             self.allow_network
-        } else if cap.contains("env") {
-            self.allow_os_env
         } else {
-            false
+            cap.contains("env") && self.allow_os_env
         }
     }
 }
