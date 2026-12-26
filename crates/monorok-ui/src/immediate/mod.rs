@@ -10,10 +10,15 @@
 //! - **Built-in Safe Arithmetic Expression Evaluator ([`eval_math_expr`])** so numeric fields accept
 //!   live design expressions such as `360/8`, `1.25*4`, or `90+45`.
 
+pub mod docking;
 pub mod layout;
 pub mod node_graph;
 pub mod widgets;
 
+pub use docking::{
+    DragPayload, DragPayloadKind, FlameSegment, TimelineScrubberResponse, ViewportOverlayAnchor,
+    WorkspacePreset,
+};
 pub use layout::{AreaSplitLayout, PanelCursor, WorkspaceRects};
 pub use node_graph::{GraphLink, GraphNode, GraphPin, NodeCanvasResponse, NodeCanvasState};
 pub use widgets::{CommandPaletteEntry, PieSlice, StatusHint};
@@ -73,6 +78,9 @@ pub struct UiTheme {
     pub border_subtle: Color,
     pub border_strong: Color,
     pub accent_ember: Color,
+    pub accent_blue_deep: Color,
+    pub accent_blue_mid: Color,
+    pub accent_blue_sky: Color,
     pub accent_gold: Color,
     pub accent_teal: Color,
     pub axis_x: Color,
@@ -96,28 +104,66 @@ impl Default for UiTheme {
 }
 
 impl UiTheme {
-    /// Warm low-halation dark charcoal theme inspired by Blender 4.x + Monorok Ember/Gold accents.
+    /// Low-halation dark obsidian studio theme with Monorok's corporate blue gradient palette
+    /// (`#094D8E` -> `#0B5EAA` -> `#1888B8` / `#4AA8DE`).
     #[must_use]
     pub const fn obsidian_studio() -> Self {
         Self {
-            bg_window: Color::rgba8(20, 22, 27, 255),
-            bg_panel: Color::rgba8(28, 31, 38, 244),
-            bg_header: Color::rgba8(36, 40, 49, 252),
-            bg_card: Color::rgba8(34, 38, 47, 240),
-            bg_widget: Color::rgba8(46, 51, 63, 255),
-            bg_widget_hover: Color::rgba8(60, 67, 82, 255),
-            bg_widget_active: Color::rgba8(74, 83, 102, 255),
-            border_subtle: Color::rgba8(58, 64, 78, 220),
-            border_strong: Color::rgba8(88, 97, 118, 245),
-            accent_ember: Color::rgba8(232, 93, 42, 255),
-            accent_gold: Color::rgba8(214, 167, 79, 255),
-            accent_teal: Color::rgba8(56, 189, 168, 255),
+            bg_window: Color::rgba8(10, 12, 18, 255),
+            bg_panel: Color::rgba8(17, 20, 28, 246),
+            bg_header: Color::rgba8(23, 27, 38, 252),
+            bg_card: Color::rgba8(21, 26, 36, 242),
+            bg_widget: Color::rgba8(32, 38, 52, 255),
+            bg_widget_hover: Color::rgba8(44, 53, 72, 255),
+            bg_widget_active: Color::rgba8(54, 67, 92, 255),
+            border_subtle: Color::rgba8(46, 55, 74, 224),
+            border_strong: Color::rgba8(74, 92, 122, 245),
+            accent_ember: Color::rgba8(24, 136, 184, 255),
+            accent_blue_deep: Color::rgba8(9, 77, 142, 255),
+            accent_blue_mid: Color::rgba8(11, 94, 170, 255),
+            accent_blue_sky: Color::rgba8(74, 168, 222, 255),
+            accent_gold: Color::rgba8(217, 173, 91, 255),
+            accent_teal: Color::rgba8(45, 212, 191, 255),
             axis_x: Color::rgba8(224, 84, 84, 255),
             axis_y: Color::rgba8(82, 196, 120, 255),
             axis_z: Color::rgba8(77, 148, 255, 255),
-            text_primary: Color::rgba8(238, 241, 246, 255),
-            text_secondary: Color::rgba8(184, 191, 204, 255),
-            text_muted: Color::rgba8(128, 136, 152, 255),
+            text_primary: Color::rgba8(245, 246, 248, 255),
+            text_secondary: Color::rgba8(196, 202, 215, 255),
+            text_muted: Color::rgba8(140, 149, 168, 255),
+            corner_radius: 5.0,
+            row_height: 24.0,
+            font_size: 13.5,
+            font_size_small: 11.5,
+            item_spacing: 5.0,
+            panel_padding: 9.0,
+        }
+    }
+
+    /// Archival light studio theme matching the Monorok portal Paper mode (`#F7F5F0` + `#0B5EAA`).
+    #[must_use]
+    pub const fn paper_studio() -> Self {
+        Self {
+            bg_window: Color::rgba8(247, 245, 240, 255),
+            bg_panel: Color::rgba8(255, 255, 255, 248),
+            bg_header: Color::rgba8(239, 236, 229, 255),
+            bg_card: Color::rgba8(242, 239, 232, 246),
+            bg_widget: Color::rgba8(232, 229, 222, 255),
+            bg_widget_hover: Color::rgba8(220, 228, 240, 255),
+            bg_widget_active: Color::rgba8(204, 220, 238, 255),
+            border_subtle: Color::rgba8(204, 209, 219, 240),
+            border_strong: Color::rgba8(144, 156, 178, 250),
+            accent_ember: Color::rgba8(11, 94, 170, 255),
+            accent_blue_deep: Color::rgba8(9, 77, 142, 255),
+            accent_blue_mid: Color::rgba8(11, 94, 170, 255),
+            accent_blue_sky: Color::rgba8(24, 136, 184, 255),
+            accent_gold: Color::rgba8(139, 98, 18, 255),
+            accent_teal: Color::rgba8(15, 118, 110, 255),
+            axis_x: Color::rgba8(200, 56, 56, 255),
+            axis_y: Color::rgba8(32, 148, 82, 255),
+            axis_z: Color::rgba8(11, 94, 170, 255),
+            text_primary: Color::rgba8(17, 20, 28, 255),
+            text_secondary: Color::rgba8(49, 55, 71, 255),
+            text_muted: Color::rgba8(92, 100, 120, 255),
             corner_radius: 5.0,
             row_height: 24.0,
             font_size: 13.5,
@@ -332,6 +378,7 @@ pub struct ImmediateUi {
     overlay_blocking: bool,
     pending_tooltip: Option<(Vec2, String)>,
     toasts: Vec<ToastEntry>,
+    drag_payload: Option<DragPayload>,
     pub cursor_stack: Vec<PanelCursor>,
 }
 
@@ -369,6 +416,7 @@ impl ImmediateUi {
             overlay_blocking: false,
             pending_tooltip: None,
             toasts: Vec::new(),
+            drag_payload: None,
             cursor_stack: Vec::new(),
         }
     }
@@ -661,6 +709,28 @@ impl ImmediateUi {
                 12.0,
                 self.theme.text_primary,
             );
+        }
+
+        if let Some(payload) = &self.drag_payload {
+            let label = format!("Drop: {}", payload.label);
+            let w = (Canvas2D::measure_text_width(&label, 12.0) + 22.0).clamp(96.0, 260.0);
+            let p = self.input.cursor_px;
+            let r = Rect::new(p.x + 12.0, p.y + 12.0, w, 24.0);
+            self.layers[UiLayer::Tooltip as usize].rounded_rect(
+                r,
+                5.0,
+                with_alpha(self.theme.bg_panel, 0.94),
+            );
+            self.layers[UiLayer::Tooltip as usize].rounded_rect_stroke(r, 5.0, 1.4, payload.accent);
+            self.layers[UiLayer::Tooltip as usize].text(
+                label,
+                Vec2::new(r.x + 10.0, r.y + 5.5),
+                12.0,
+                self.theme.text_primary,
+            );
+            if self.input.lmb_just_released || !self.input.lmb_down {
+                self.drag_payload = None;
+            }
         }
     }
 }
