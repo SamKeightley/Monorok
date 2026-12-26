@@ -3,13 +3,53 @@
 //! snapping, marquee multi-selection, editable reflection-driven Inspector, asset browser,
 //! live subsystem docks, and instant Play-in-Editor (`PIE`) (`TOOL-003`..`TOOL-005`).
 
+pub mod command_bus;
 pub mod commands;
+pub mod content_drawer;
+pub mod inspector;
+pub mod net_profiler;
+pub mod pcg;
+pub mod prefabs;
+pub mod sequencer;
+pub mod time_travel;
 pub mod viewport;
+pub mod whitebox;
+pub mod xray_matter;
 
+pub use command_bus::{
+    MacroRecorder, StudioAction, StudioActionOutcome, StudioCommandBus, StudioMode,
+};
 pub use commands::{EditorCommand, EditorCommandStack};
+pub use content_drawer::{ContentDrawerState, DrawerAssetEntry, DrawerAssetKind};
+pub use inspector::{
+    inspect_batch_selection, BatchFieldValue, BatchInspectedField, InspectorHistory,
+    InspectorTarget,
+};
+pub use net_profiler::{
+    run_dual_peer_desync_proof, CraftBudgetSnapshot, NetDesyncWitness, NetImpairmentProfile,
+    NetProofReport, StudioLuauPlugin, StudioPluginRegistry,
+};
+pub use pcg::{PcgScatterVolume, PcgScatteredInstance, PcgSpline};
+pub use prefabs::{
+    load_scene_ofpe, save_scene_ofpe, PrefabAsset, PrefabInstance, PrefabNodeTemplate,
+    PrefabOverride, PrefabOverrideDiffRow, PrefabPropValue, PrefabRegistry,
+};
+pub use sequencer::{
+    AnimCurve, KeyInterp, ScalarKeyframe, SequencerFrameSample, SequencerTrack, StudioSequence,
+    TrackBinding,
+};
+pub use time_travel::{
+    commit_keep_from_play_deltas, compute_keep_from_play_diff, hash_world_transforms,
+    MultiverseDivergence, MultiverseLane, MultiverseViewportSession, RecordedTickInput,
+    SimulationNodeDelta, TimeTravelPieSession, TrajectoryGhostDiff,
+};
 pub use viewport::{
     compute_axis_ray_drag_delta, pick_gizmo_axis, EditorViewportCamera, GizmoAxis, GizmoMode,
     GizmoSnapSettings, Ray3D,
+};
+pub use whitebox::{WhiteBoxFace, WhiteBoxMesh};
+pub use xray_matter::{
+    find_si_matter_preset, SiMatterBinding, SiMatterPreset, ViewportLensMode, SI_MATTER_PRESETS,
 };
 
 use std::path::Path;
