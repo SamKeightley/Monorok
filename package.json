@@ -1,7 +1,7 @@
 {
   "name": "monorok-website",
   "private": true,
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Official website, interactive engine labs, and developer documentation portal for the Monorok Safe Rust Game Engine.",
   "type": "module",
   "scripts": {
