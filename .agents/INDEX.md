@@ -47,3 +47,7 @@
 - Rule: [`systems-and-hardware.md`](./rules/systems-and-hardware.md) — Zero-alloc real-time paths, binary/RAM/latency budgets, unsafe/FFI HAL quarantine, & ABI layout parity.
 - Skill: [`realtime-budget-audit`](./skills/realtime-budget-audit/SKILL.md) — Measure and gate allocations, binary/RAM/CPU/GPU budgets, ABI assertions, & hardware validation layers.
 - Rule: [`concurrency-and-resilience.md`](./rules/concurrency-and-resilience.md) — Lock ordering, bounded queues/backpressure, crash-safe atomic persistence, & concurrency testing.
+- Rule: [`web-engineering.md`](./rules/web-engineering.md) — Progressive enhancement, bundle budgets, CSP/referrer security headers, caching/WebP/LCP, and technical SEO.
+- Skill: [`web-audit`](./skills/web-audit/SKILL.md) — Convergent web platform audit covering headers, bundle splitting, media budgets, SEO, and resilience.
+- Rule: [`ui-engineering.md`](./rules/ui-engineering.md) — View/logic separation (<800 LOC), 3-tier design tokens, 5 mandatory UI states, WCAG 2.2 AA, and CWV/frame budgets.
+- Skill: [`ui-audit`](./skills/ui-audit/SKILL.md) — Convergent UI engineering audit covering tokens, component architecture, keyboard/focus flows, and 5 UI states.
