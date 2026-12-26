@@ -8,9 +8,10 @@ pub mod immediate;
 pub mod text_bidi;
 
 pub use immediate::{
-    eval_math_expr, AreaSplitLayout, CommandPaletteEntry, DragResponse, GraphLink, GraphNode,
-    GraphPin, ImmediateUi, NodeCanvasResponse, NodeCanvasState, PieSlice, StatusHint, UiId,
-    UiInputFrame, UiLayer, UiTheme, WorkspaceRects,
+    eval_math_expr, AreaSplitLayout, CommandPaletteEntry, DragPayload, DragPayloadKind,
+    DragResponse, FlameSegment, GraphLink, GraphNode, GraphPin, ImmediateUi, NodeCanvasResponse,
+    NodeCanvasState, PieSlice, StatusHint, TimelineScrubberResponse, UiId, UiInputFrame, UiLayer,
+    UiTheme, ViewportOverlayAnchor, WorkspacePreset, WorkspaceRects,
 };
 
 pub use gpu_batch::{
