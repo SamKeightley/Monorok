@@ -4,10 +4,12 @@
 //! performance budget benchmark suite (`bench`) (`TOOL-001`, `TOOL-002`, `BUD-005`, `BUD-008`, `SCR-010`).
 
 pub mod migrate_bevy;
+pub mod studio_ctl;
 
 pub use migrate_bevy::{
     scan_bevy_project_directory, BevyMigrationReport, MappedConstruct, MigrationDomain,
 };
+pub use studio_ctl::run_studio_ctl;
 
 use std::error::Error;
 use std::fmt;

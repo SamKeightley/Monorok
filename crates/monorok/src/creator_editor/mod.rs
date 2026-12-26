@@ -9,6 +9,7 @@ pub mod gizmo_modal;
 pub mod model;
 pub mod pie_runtime;
 pub mod studio_docks;
+pub mod vnext_overlays;
 
 pub use gizmo_modal::{ActiveGizmoTool, EditorOrbitCamera, ModalTransformOp, TransformAxisLock};
 pub use model::{
@@ -20,6 +21,10 @@ pub use pie_runtime::PlayInEditorSession;
 pub use studio_docks::{
     draw_trajectory_preview_ribbon, SculptBrushKind, SculptTerrainState, StudioAssetShelf,
     StudioNodeGraphModel,
+};
+pub use vnext_overlays::{
+    apply_si_swatch_to_object, draw_studio_vnext_overlays, CreatorLensMode, PendingPlayDiff,
+    PlayDiffDecision, SiSwatch, StudioVNextState, VNextOverlayActions, SI_SWATCHES,
 };
 
 use std::path::{Path, PathBuf};
@@ -90,6 +95,7 @@ pub struct CreatorEditor {
     pub asset_shelf: StudioAssetShelf,
     pub weather_continuum: SynopticWeatherFrontContinuum,
     pub surface_glazing: CryogenicSurfaceGlazing,
+    pub vnext: StudioVNextState,
     pub sun_azimuth_deg: f32,
     pub sun_elevation_deg: f32,
     pub weather_idx: usize,
@@ -596,13 +602,29 @@ impl CreatorEditor {
             }
             CMD_TOGGLE_PIE => {
                 if let Some(pie) = self.pie_session.take() {
+                    // Capture simulated positions before restoring so Keep-From-Play can cherry-pick!
+                    let mut moved_uids = Vec::new();
+                    for obj in &self.objects {
+                        if let Some(sim_tr) = ctx.world.transforms.get(obj.entity) {
+                            if sim_tr.position.distance(obj.position) > 0.02 {
+                                moved_uids.push((obj.uid, sim_tr.position));
+                            }
+                        }
+                    }
                     pie.stop_and_restore(ctx, &mut self.objects, &mut self.camera);
+                    self.vnext.pending_play_diff = if moved_uids.is_empty() {
+                        None
+                    } else {
+                        Some(PendingPlayDiff { moved_uids })
+                    };
                     self.ui.push_toast(
-                        "Stopped Playtest — Scene Restored Bit-Exact",
+                        "Stopped Playtest — Scene Restored Bit-Exact (Keep-From-Play Ready)",
                         self.ui.theme.accent_gold,
                     );
                 } else {
                     self.modal_op = None;
+                    self.vnext.pending_play_diff = None;
+                    self.vnext.tpie_scrub_frame = 0;
                     let mu = self.surface_glazing.evaluate().effective_friction_mu;
                     let session = PlayInEditorSession::start(
                         ctx,
@@ -846,6 +868,7 @@ impl CreatorEditor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_shortcuts(&mut self, ctx: &mut EngineContext, vp_rect: Rect) {
         let ctrl = ctx.is_key_down(KeyCode::ControlLeft) || ctx.is_key_down(KeyCode::ControlRight);
         let shift = ctx.is_key_down(KeyCode::ShiftLeft) || ctx.is_key_down(KeyCode::ShiftRight);
@@ -879,6 +902,22 @@ impl CreatorEditor {
 
         if ctrl && ctx.key_just_pressed(KeyCode::Space) {
             self.layout.toggle_maximize_viewport();
+        } else if alt && ctx.key_just_pressed(KeyCode::KeyM) {
+            self.vnext.multiverse_ab_active = !self.vnext.multiverse_ab_active;
+            self.ui.push_toast(
+                if self.vnext.multiverse_ab_active {
+                    "Multiverse A/B Split-Viewport Enabled (Alt+M)"
+                } else {
+                    "Multiverse A/B Split-Viewport Disabled"
+                },
+                self.ui.theme.accent_teal,
+            );
+        } else if !ctrl && !alt && ctx.key_just_pressed(KeyCode::KeyV) {
+            self.vnext.lens_mode = self.vnext.lens_mode.next();
+            self.ui.push_toast(
+                format!("Viewport Lens -> {}", self.vnext.lens_mode.label()),
+                self.ui.theme.accent_blue_sky,
+            );
         } else if ctrl && ctx.key_just_pressed(KeyCode::KeyP) {
             self.execute_command(ctx, CMD_PARENT_SELECTION, drop_p);
         } else if alt && ctx.key_just_pressed(KeyCode::KeyP) {
@@ -2128,6 +2167,7 @@ impl Game for CreatorEditor {
                 SubstrateThermalBacking::ElevatedBridgeDeck,
                 0.0,
             ),
+            vnext: StudioVNextState::default(),
             sun_azimuth_deg: 42.0,
             sun_elevation_deg: 34.0,
             weather_idx: 0,
@@ -2165,6 +2205,85 @@ impl Game for CreatorEditor {
             }
         }
         self.draw_overlays_and_status(ctx, rects, center_drop);
+        let vnext_actions = draw_studio_vnext_overlays(
+            &mut self.ui,
+            rects.viewport,
+            &mut self.vnext,
+            self.pie_session.is_some(),
+            self.fps_smooth,
+        );
+        if let Some(preset) = vnext_actions.apply_preset {
+            self.layout.apply_preset(preset);
+            self.ui.push_toast(
+                format!("Workspace Preset -> {}", preset.label()),
+                self.ui.theme.accent_blue_sky,
+            );
+        }
+        if let Some(sw_idx) = vnext_actions.apply_si_swatch {
+            if let (Some(sw), Some(sel_uid)) = (SI_SWATCHES.get(sw_idx), self.selected_uid) {
+                let before = self.objects.clone();
+                if let Some(obj) = self.objects.iter_mut().find(|o| o.uid == sel_uid) {
+                    apply_si_swatch_to_object(obj, sw);
+                    obj.sync_to_engine(ctx);
+                    let mass = obj.mass_kg;
+                    self.undo
+                        .record_discrete("Apply SI-Matter", &before, Some(sel_uid));
+                    self.ui.push_toast(
+                        format!("SI-Matter {} -> {:.1} kg derived", sw.label, mass),
+                        self.ui.theme.accent_blue_sky,
+                    );
+                }
+            }
+        }
+        match vnext_actions.play_diff_decision {
+            Some(PlayDiffDecision::Keep) => {
+                if let Some(diff) = self.vnext.pending_play_diff.take() {
+                    let before = self.objects.clone();
+                    let count = diff.moved_uids.len();
+                    for (uid, new_pos) in diff.moved_uids {
+                        if let Some(obj) = self.objects.iter_mut().find(|o| o.uid == uid) {
+                            obj.position = new_pos;
+                            obj.sync_to_engine(ctx);
+                        }
+                    }
+                    self.undo
+                        .record_discrete("Keep From Play", &before, self.selected_uid);
+                    self.ui.push_toast(
+                        format!("Committed {count} simulated transform(s) to Scene!"),
+                        self.ui.theme.accent_teal,
+                    );
+                }
+            }
+            Some(PlayDiffDecision::Discard) => {
+                self.vnext.pending_play_diff = None;
+            }
+            None => {}
+        }
+        if vnext_actions.spawn_pcg_ring && self.pie_session.is_none() {
+            let before = self.objects.clone();
+            let radius = 5.4_f32;
+            for i in 0..6usize {
+                let ang = (i as f32 / 6.0) * std::f32::consts::TAU;
+                let pos = Vec3::new(ang.cos() * radius, 0.9, ang.sin() * radius);
+                let _ = self.spawn_editor_object(
+                    ctx,
+                    format!("PCG_Pillar_{}", i + 1),
+                    MeshPrimitiveKind::Cylinder,
+                    GameplayRole::StaticCollider,
+                    pos,
+                    Vec3::new(0.65, 1.8, 0.65),
+                    [0.24, 0.36, 0.48],
+                    0.18,
+                    0.34,
+                );
+            }
+            self.undo
+                .record_discrete("PCG Pillar Ring", &before, self.selected_uid);
+            self.ui.push_toast(
+                "PCG Generated Deterministic 6-Pillar Courtyard Ring!",
+                self.ui.theme.accent_gold,
+            );
+        }
         self.handle_shortcuts(ctx, rects.viewport);
 
         let ui_wants_ptr = self.ui.wants_pointer();

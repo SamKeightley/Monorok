@@ -51,7 +51,7 @@ Why do certain creative applications (**Blender**, **Figma**, **Linear**, **Able
 ### 1.6 Don Norman's Three Levels of Emotional Design & The Peak–End Rule (*Why Applications Become Beloved & Memorable*)
 | Level | Psychological Driver | Concrete Design Execution in Monorok UI & Editor |
 |---|---|---|
-| **Visceral** *(First 50 ms — Craft & Calm)* | Warmth, typographic rhythm, visual hierarchy, absence of harsh visual noise. | Warm dark obsidian-slate surfaces (`#16181D`, `#1E2128`, `#262A34` — avoiding pure `#000` halation), signature **Monorok Ember (`#E85D2A`)** & **Precision Gold (`#D6A74F`)**, muted axis badges (`X #E05555`, `Y #52C478`, `Z #4D94FF`), `5 px` SDF pill corners, and `90 ms` exponential hover glow. |
+| **Visceral** *(First 50 ms — Craft & Calm)* | Warmth, typographic rhythm, visual hierarchy, absence of harsh visual noise. | Low-halation dark obsidian-slate surfaces (`#0A0C12`, `#11141C`, `#171B26`) paired with Monorok's **Corporate Blue Gradient (`#094D8E` → `#0B5EAA` → `#1888B8` / `#4AA8DE`)**, optional **Archival Paper Light (`#F7F5F0`)** theme, **Precision Gold (`#D9AD5B`)**, muted axis badges (`X #E05555`, `Y #52C478`, `Z #4D94FF`), `5 px` SDF pill corners, and `90 ms` exponential hover glow. |
 | **Behavioral** *(Every Minute — Effortless Competence)* | Feeling smart, fast, and never fighting the tool. | `+4 px` forgiving splitter hit-slop, coalesced undo, `Shift+D` duplicate-into-grab, `F` smooth camera framing, and one-click physics/gameplay prefabs that *immediately work* when you press Play! |
 | **Reflective** *(Peak–End Memory & Pride)* | *"I built a playable, ray-traced physics mini-game in 60 seconds and the scene file is clean readable text!"* | Instant Play-In-Editor (`PIE`) moment of delight (watching crates tumble, lights bounce GI, and jumping around your own level with 3D spatial sound), plus clean human-readable `.mrks` saves (`Ctrl+S`). |
 
@@ -94,3 +94,21 @@ Following `DESIGN.md` Principle 1 (*Layers with escape hatches*) and `#![forbid(
    - [`gizmo_modal.rs`](../crates/monorok/src/creator_editor/gizmo_modal.rs): `EditorOrbitCamera`, marquee multi-selection, 3D viewport axis gizmos (`W`/`E`/`R`), parent-child hierarchy link lines, and modal `G`/`R`/`S` + `X`/`Y`/`Z` axis-locked transforms.
    - [`pie_runtime.rs`](../crates/monorok/src/creator_editor/pie_runtime.rs): `PlayInEditorSession` (`F5` `< 0.3 ms` PIE runtime) with `CharacterVirtual` collide-and-slide, sculpted `HeightField`, live `LuauBehaviorKind` platforms, `CryogenicSurfaceGlazing`, 6-DOF ballistics, and `DetonationBlastWaveField`.
    - [`studio_docks.rs`](../crates/monorok/src/creator_editor/studio_docks.rs): `SculptTerrainState` (`Raise`/`Lower`/`Smooth`/`Flatten` brushes), `StudioNodeGraphModel` (reactive Bezier graph dock), 60-step Luau trajectory preview ribbon, and `StudioAssetShelf`.
+
+---
+
+## 4. Studio vNext: Parity-Plus & Exponential Capabilities (`TOOL-010`..`TOOL-014`)
+
+Building directly on `monorok-ui::immediate`, `monorok-studio`, `monorok::creator_editor`, and `monorok-cli studio-ctl`:
+
+- **Unified Command Bus & Luau Macro Recorder (`monorok_studio::command_bus`):** Every editor action (`StudioAction`) runs identically across GUI buttons, hotkeys, macros (`MacroRecorder::export_luau`), headless tests, and `monorok-cli studio-ctl`.
+- **Workspace Presets, Tabbed Docks & Unity 6 Scene View Overlays (`monorok_ui::immediate::docking`, `creator_editor::vnext_overlays`):** Instant `Layout` / `LookDev` / `WorldBuild` / `Sequencer` / `Profile` presets, translucent viewport overlays, drag-and-drop payload transfers, Obsidian Dark & Paper Light corporate-blue themes, and a live Craft Budget Flamebar.
+- **Composable Prefabs, Sparse Delta Overrides & One-File-Per-Entity (`monorok_studio::prefabs`):** Nested `.mrkp` prefabs with O3DE-style sparse overrides, Unity-style `diff_instance_overrides` / `apply_override_to_prefab` / `revert_override`, and UE5-style `save_scene_ofpe` / `load_scene_ofpe` directory layouts.
+- **Multi-Object Batch Reflection Inspector & Collapsible Content Drawer (`monorok_studio::{inspector, content_drawer}`):** `BatchFieldValue::Uniform` / `Mixed` multi-editing, Godot-style `InspectorHistory` Back/Forward navigation, and `ContentDrawerState` incremental asset indexing.
+- **In-Viewport White-Box Modeling, Deterministic PCG & Frame-Exact Sequencer (`monorok_studio::{whitebox, pcg, sequencer}`):** Face push/pull, extrude, inset, bevel, doorway recess carving, `.obj` export, Catmull-Rom PCG splines & FNV-64 seeded scatter volumes, and Cubic Hermite Sequencer tracks with Luau frame triggers.
+- **Monorok-Exclusive Exponential Superpowers (`monorok_studio::{time_travel, xray_matter, net_profiler}`):**
+  - **Time-Travel PIE (`TimeTravelPieSession`):** Rewind to any recorded tick and compute ghosted before/after 3D trajectories on retroactive script/parameter edits.
+  - **Keep From Play (`compute_keep_from_play_diff`, `commit_keep_from_play_deltas`):** Cherry-pick simulated transforms back into the authored scene with full `Ctrl+Z` undo.
+  - **Multiverse A/B Split-Viewport (`MultiverseViewportSession`, `Alt+M`):** Run 2–4 isolated realities on identical live inputs with `FNV-64` divergence pinpointing and 1-click promotion.
+  - **Physical-Reality X-Ray Lenses (`ViewportLensMode`, `V`) & SI-Matter First Authoring (`SI_MATTER_PRESETS`):** 11 diagnostic optical/multi-physics lenses and 8 SI-unit matter presets auto-deriving BSDF, volume-based mass, restitution, modal pitch, and fracture toughness.
+  - **1-Click Dual-Peer Netcode Proof (`run_dual_peer_desync_proof`) & Agent Control (`monorok-cli studio-ctl`):** In-process RTT/jitter/loss rollback verification pinpointing exact `(tick, entity, field)` desyncs, plus JSON-output CLI control across all subsystems.
