@@ -79,18 +79,15 @@ impl ForesightTacticalPlanner {
 
         let to_target = target_pos - muzzle_pos;
         let dist_to_target = to_target.length();
-        let direct_los_was_blocked = if dist_to_target > 1e-3 {
-            physics
+        let direct_los_was_blocked = dist_to_target > 1e-3
+            && physics
                 .cast_ray_filtered(
                     muzzle_pos,
                     to_target / dist_to_target,
                     dist_to_target - 0.15,
                     SpatialQueryFilter::DEFAULT,
                 )
-                .is_some()
-        } else {
-            false
-        };
+                .is_some();
 
         let mut candidates = Vec::with_capacity(az_n * elevs.len());
         for ai in 0..az_n {
