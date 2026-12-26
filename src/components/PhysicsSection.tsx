@@ -233,17 +233,17 @@ export function PhysicsSection() {
   };
 
   return (
-    <section id="physics" className="border-b border-white/[0.08] py-16 lg:py-24">
+    <section id="physics" className="border-b border-[var(--mrk-border)] py-16 lg:py-24">
       <div className="mx-auto max-w-[1360px] px-6 lg:px-10">
         <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
           <div className="max-w-2xl">
-            <h2 className="font-display text-3xl font-bold tracking-tight text-[#F4F4F6] sm:text-4xl">
+            <h2 className="font-display text-3xl font-bold tracking-tight text-[var(--mrk-ink)] sm:text-4xl">
               03. Jolt Physics Ported to Safe Rust
             </h2>
-            <p className="mt-3 text-base leading-relaxed text-[#9CA3AF]">
-              <code className="text-[#F4F4F6]">monorok-physics</code> ports Jolt Physics&apos;
+            <p className="mt-3 text-base leading-relaxed text-[var(--mrk-muted)]">
+              <code className="text-[var(--mrk-ink)]">monorok-physics</code> ports Jolt Physics&apos;
               dual-tree broadphase and island sequential-impulse solver into{' '}
-              <code className="text-[#F4F4F6]">#![forbid(unsafe_code)]</code> Rust—guaranteeing
+              <code className="text-[var(--mrk-ink)]">#![forbid(unsafe_code)]</code> Rust—guaranteeing
               bit-exact deterministic replays across desktop CPUs.
             </p>
           </div>
@@ -251,7 +251,7 @@ export function PhysicsSection() {
           <div
             role="group"
             aria-label="Select physics simulation scenario"
-            className="inline-flex flex-wrap items-center rounded-md border border-white/[0.1] bg-[#111216] p-1"
+            className="inline-flex flex-wrap items-center rounded-md border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-1"
           >
             {SCENARIOS.map((item) => (
               <button
@@ -262,7 +262,7 @@ export function PhysicsSection() {
                 className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   scenario === item.id
                     ? 'mrk-btn-primary text-white'
-                    : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
+                    : 'text-[var(--mrk-muted)] hover:text-[var(--mrk-ink)]'
                 }`}
               >
                 {item.label}
@@ -273,7 +273,7 @@ export function PhysicsSection() {
 
         <div className="mt-8 grid grid-cols-1 gap-8 lg:grid-cols-12">
           {/* Left 8 Cols: Interactive Deterministic Rigid-Body Canvas */}
-          <div className="rounded-lg border border-white/[0.08] bg-[#111216] p-6 lg:col-span-8">
+          <div className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6 lg:col-span-8">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -297,7 +297,7 @@ export function PhysicsSection() {
                 <button
                   type="button"
                   onClick={handleStepFrame}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-[#17191F] px-3 py-2 text-xs font-medium text-[#F4F4F6] hover:bg-white/[0.08] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-surface-2)] px-3 py-2 text-xs font-medium text-[var(--mrk-ink)] hover:bg-[var(--mrk-track)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <StepForward className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Step Frame</span>
@@ -306,29 +306,29 @@ export function PhysicsSection() {
                 <button
                   type="button"
                   onClick={handleVerifyReplay}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-[#17191F] px-3 py-2 text-xs font-medium text-[#F4F4F6] hover:bg-white/[0.08] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-surface-2)] px-3 py-2 text-xs font-medium text-[var(--mrk-ink)] hover:bg-[var(--mrk-track)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <ShieldCheck className="h-3.5 w-3.5 text-[#4AA8DE]" aria-hidden="true" />
+                  <ShieldCheck className="h-3.5 w-3.5 text-[var(--mrk-accent)]" aria-hidden="true" />
                   <span>Verify Replay Hash</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={handleReset}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] px-3 py-2 text-xs font-medium text-[#9CA3AF] hover:text-[#F4F4F6] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mrk-border)] px-3 py-2 text-xs font-medium text-[var(--mrk-muted)] hover:text-[var(--mrk-ink)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Reset Seed</span>
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3 text-xs text-[#D1D5DB]">
+              <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--mrk-ink-secondary)]">
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={showBroadphase}
                     onChange={(e) => setShowBroadphase(e.target.checked)}
-                    className="accent-[#1888B8]"
+                    className="accent-[var(--mrk-accent)]"
                   />
                   <span>Broadphase AABBs</span>
                 </label>
@@ -337,7 +337,7 @@ export function PhysicsSection() {
                     type="checkbox"
                     checked={showContacts}
                     onChange={(e) => setShowContacts(e.target.checked)}
-                    className="accent-[#1888B8]"
+                    className="accent-[var(--mrk-accent)]"
                   />
                   <span>Contacts</span>
                 </label>
@@ -346,14 +346,14 @@ export function PhysicsSection() {
                     type="checkbox"
                     checked={showSleepState}
                     onChange={(e) => setShowSleepState(e.target.checked)}
-                    className="accent-[#1888B8]"
+                    className="accent-[var(--mrk-accent)]"
                   />
                   <span>Sleep State</span>
                 </label>
               </div>
             </div>
 
-            <div className="mt-4 overflow-hidden rounded border border-white/[0.08] bg-[#09090B]">
+            <div className="mt-4 overflow-hidden rounded border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)]">
               <canvas
                 ref={canvasRef}
                 data-testid="physics-canvas"
@@ -363,23 +363,23 @@ export function PhysicsSection() {
             </div>
 
             {/* Live Tabular Metrics Strip */}
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] pt-4 font-mono text-xs tabular-nums text-[#9CA3AF]">
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--mrk-border)] pt-4 font-mono text-xs tabular-nums text-[var(--mrk-muted)]">
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                 <span>
-                  Frame <strong className="text-[#F4F4F6]">{hud.frame}</strong> (60 Hz)
+                  Frame <strong className="text-[var(--mrk-ink)]">{hud.frame}</strong> (60 Hz)
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  Awake <strong className="text-[#F4F4F6]">{hud.activeBodies}</strong> / Sleeping{' '}
-                  <strong className="text-[#F4F4F6]">{hud.sleepingBodies}</strong>
+                  Awake <strong className="text-[var(--mrk-ink)]">{hud.activeBodies}</strong> / Sleeping{' '}
+                  <strong className="text-[var(--mrk-ink)]">{hud.sleepingBodies}</strong>
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  Contacts <strong className="text-[#F4F4F6]">{hud.contacts}</strong>
+                  Contacts <strong className="text-[var(--mrk-ink)]">{hud.contacts}</strong>
                 </span>
               </div>
               <div>
-                State Digest <strong className="text-[#4AA8DE]">0x{hud.stateHash}</strong>
+                State Digest <strong className="text-[var(--mrk-accent)]">0x{hud.stateHash}</strong>
               </div>
             </div>
 
@@ -401,50 +401,50 @@ export function PhysicsSection() {
           </div>
 
           {/* Right 4 Cols: Jolt-to-Safe-Rust Architectural Notes */}
-          <div className="flex flex-col justify-between rounded-lg border border-white/[0.08] bg-[#111216] p-6 lg:col-span-4">
+          <div className="flex flex-col justify-between rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6 lg:col-span-4">
             <div className="space-y-6">
               <div>
-                <h3 className="font-display text-lg font-semibold text-[#F4F4F6]">
+                <h3 className="font-display text-lg font-semibold text-[var(--mrk-ink)]">
                   Why Port Jolt to Safe Rust?
                 </h3>
-                <p className="mt-2 text-sm leading-relaxed text-[#9CA3AF]">
+                <p className="mt-2 text-sm leading-relaxed text-[var(--mrk-muted)]">
                   Instead of wrapping a C++ binary through fragile FFI callbacks, Monorok translates
                   Jolt&apos;s core data-oriented algorithms into ownership-checked Rust arenas.
                 </p>
               </div>
 
-              <div className="divide-y divide-white/[0.08] border-y border-white/[0.08] text-xs">
+              <div className="divide-y divide-[var(--mrk-border)] border-y border-[var(--mrk-border)] text-xs">
                 <div className="py-3.5">
-                  <p className="font-display text-sm font-semibold text-[#F4F4F6]">
+                  <p className="font-display text-sm font-semibold text-[var(--mrk-ink)]">
                     Dual-Tree Lock-Free Broadphase
                   </p>
-                  <p className="mt-1 leading-relaxed text-[#9CA3AF]">
+                  <p className="mt-1 leading-relaxed text-[var(--mrk-muted)]">
                     Separates static world geometry from moving dynamic bodies using generational
                     indices—zero raw pointer aliasing or use-after-free bugs.
                   </p>
                 </div>
                 <div className="py-3.5">
-                  <p className="font-display text-sm font-semibold text-[#F4F4F6]">
+                  <p className="font-display text-sm font-semibold text-[var(--mrk-ink)]">
                     Deterministic Island Solver
                   </p>
-                  <p className="mt-1 leading-relaxed text-[#9CA3AF]">
+                  <p className="mt-1 leading-relaxed text-[var(--mrk-muted)]">
                     Contact manifolds sort by canonical BodyHandle before impulse iteration,
                     eliminating floating-point summation drift across thread counts.
                   </p>
                 </div>
                 <div className="py-3.5">
-                  <p className="font-display text-sm font-semibold text-[#F4F4F6]">
+                  <p className="font-display text-sm font-semibold text-[var(--mrk-ink)]">
                     Direct ECS Sync
                   </p>
-                  <p className="mt-1 leading-relaxed text-[#9CA3AF]">
-                    Reads and writes <code className="text-[#F4F4F6]">monorok-ecs</code> Transform
+                  <p className="mt-1 leading-relaxed text-[var(--mrk-muted)]">
+                    Reads and writes <code className="text-[var(--mrk-ink)]">monorok-ecs</code> Transform
                     and PhysicsBody slices directly with zero marshaling copies.
                   </p>
                 </div>
               </div>
             </div>
 
-            <div className="mt-6 flex items-center justify-between text-xs text-[#9CA3AF] font-mono tabular-nums">
+            <div className="mt-6 flex items-center justify-between text-xs text-[var(--mrk-muted)] font-mono tabular-nums">
               <span>Legend:</span>
               <span>Amber = Striker · Slate = Sleeping</span>
             </div>

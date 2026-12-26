@@ -97,14 +97,14 @@ export function InputPanel() {
   return (
     <div className="space-y-8">
       {/* Platform HAL Abstraction Selector */}
-      <div className="rounded-lg border border-white/[0.08] bg-[#111216] p-6">
+      <div className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <h3 className="font-display text-lg font-semibold text-[#F4F4F6]">
+            <h3 className="font-display text-lg font-semibold text-[var(--mrk-ink)]">
               Platform HAL Normalization
             </h3>
-            <p className="mt-1 text-xs text-[#9CA3AF]">
-              Native OS input APIs are isolated in <code className="text-[#F4F4F6]">monorok-platform</code>{' '}
+            <p className="mt-1 text-xs text-[var(--mrk-muted)]">
+              Native OS input APIs are isolated in <code className="text-[var(--mrk-ink)]">monorok-platform</code>{' '}
               and lowered into identical deterministic fixed-tick action frames.
             </p>
           </div>
@@ -112,7 +112,7 @@ export function InputPanel() {
           <div
             role="group"
             aria-label="Inspect OS input backend"
-            className="inline-flex rounded-md border border-white/[0.1] bg-[#09090B] p-1"
+            className="inline-flex rounded-md border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)] p-1"
           >
             {(Object.keys(PLATFORM_INPUT_ADAPTERS) as PlatformInputBackend[]).map((id) => (
               <button
@@ -123,7 +123,7 @@ export function InputPanel() {
                 className={`rounded px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   platform === id
                     ? 'mrk-btn-primary text-white font-semibold'
-                    : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
+                    : 'text-[var(--mrk-muted)] hover:text-[var(--mrk-ink)]'
                 }`}
               >
                 {PLATFORM_INPUT_ADAPTERS[id].label}
@@ -132,46 +132,46 @@ export function InputPanel() {
           </div>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-white/[0.08] pt-4 text-xs text-[#9CA3AF]">
-          <span className="font-mono text-[#F4F4F6]">{adapter.osApis}</span>
+        <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-[var(--mrk-border)] pt-4 text-xs text-[var(--mrk-muted)]">
+          <span className="font-mono text-[var(--mrk-ink)]">{adapter.osApis}</span>
           <span aria-hidden="true">·</span>
           <span>{adapter.latencyProfile}</span>
         </div>
-        <p className="mt-2 text-xs leading-relaxed text-[#B4BAC6]">{adapter.normalizationNote}</p>
+        <p className="mt-2 text-xs leading-relaxed text-[var(--mrk-ink-secondary)]">{adapter.normalizationNote}</p>
       </div>
 
       {/* Main Split: Action Binding Matrix + Live Input Capture & Gamepad Emulator */}
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
         {/* Left 7 Cols: Action Map & Live Evaluated Action States */}
-        <div className="rounded-lg border border-white/[0.08] bg-[#111216] p-6 lg:col-span-7">
-          <h3 className="font-display text-lg font-semibold text-[#F4F4F6]">
+        <div className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6 lg:col-span-7">
+          <h3 className="font-display text-lg font-semibold text-[var(--mrk-ink)]">
             Action Map &amp; Live Evaluated State
           </h3>
-          <p className="mt-1 text-xs text-[#9CA3AF]">
+          <p className="mt-1 text-xs text-[var(--mrk-muted)]">
             Bind keyboard, mouse, or gamepad controls to abstract game actions. Values quantize to
             1/1000 for bit-exact replay logs.
           </p>
 
-          <div className="mt-5 divide-y divide-white/[0.08] border-y border-white/[0.08]">
+          <div className="mt-5 divide-y divide-[var(--mrk-border)] border-y border-[var(--mrk-border)]">
             {actions.map((action) => {
               const state = evaluatedActions.find((s) => s.actionId === action.id)!;
               return (
                 <div key={action.id} className="py-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-baseline gap-2.5">
-                      <span className="font-display text-sm font-semibold text-[#F4F4F6]">
+                      <span className="font-display text-sm font-semibold text-[var(--mrk-ink)]">
                         {action.name}
                       </span>
-                      <span className="font-mono text-[11px] text-[#9CA3AF]">
+                      <span className="font-mono text-[11px] text-[var(--mrk-muted)]">
                         {action.kind} · dz {action.deadzone}
                       </span>
                     </div>
 
                     <div className="flex items-center gap-3 font-mono text-xs tabular-nums">
-                      <span className={state.active ? 'text-[#4AA8DE] font-semibold' : 'text-[#6B7280]'}>
+                      <span className={state.active ? 'text-[var(--mrk-accent)] font-semibold' : 'text-[var(--mrk-muted)]'}>
                         {state.active ? 'ACTIVE' : 'IDLE'}
                       </span>
-                      <span className="w-16 text-right text-[#F4F4F6]">
+                      <span className="w-16 text-right text-[var(--mrk-ink)]">
                         {state.value >= 0 ? `+${state.value.toFixed(2)}` : state.value.toFixed(2)}
                       </span>
                     </div>
@@ -182,14 +182,14 @@ export function InputPanel() {
                     {action.bindings.map((b) => (
                       <span
                         key={b.id}
-                        className="inline-flex items-center gap-1.5 rounded border border-white/[0.1] bg-[#09090B] px-2 py-1 font-mono text-[11px] text-[#D1D5DB]"
+                        className="inline-flex items-center gap-1.5 rounded border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--mrk-ink-secondary)]"
                       >
                         <span>{b.label}</span>
                         <button
                           type="button"
                           onClick={() => setActions((prev) => removeBindingFromAction(prev, action.id, b.id))}
                           aria-label={`Unbind ${b.label} from ${action.name}`}
-                          className="text-[#9CA3AF] hover:text-[#F4F4F6] cursor-pointer"
+                          className="text-[var(--mrk-muted)] hover:text-[var(--mrk-ink)] cursor-pointer"
                         >
                           <X className="h-3 w-3" aria-hidden="true" />
                         </button>
@@ -203,7 +203,7 @@ export function InputPanel() {
 
           {/* Add New Binding Control */}
           <div className="mt-5">
-            <span className="block text-xs font-medium text-[#D1D5DB]">Add Input Binding</span>
+            <span className="block text-xs font-medium text-[var(--mrk-ink-secondary)]">Add Input Binding</span>
             <div className="mt-2 flex flex-wrap gap-2">
               <select
                 aria-label="Select game action to bind"
@@ -212,7 +212,7 @@ export function InputPanel() {
                   setSelectedActionId(e.target.value);
                   setBindError(null);
                 }}
-                className="rounded-md border border-white/15 bg-[#09090B] px-3 py-2 text-xs text-[#F4F4F6]"
+                className="rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-bg-elevated)] px-3 py-2 text-xs text-[var(--mrk-ink)]"
               >
                 {actions.map((a) => (
                   <option key={a.id} value={a.id}>
@@ -228,7 +228,7 @@ export function InputPanel() {
                   setSelectedChoiceCode(e.target.value);
                   setBindError(null);
                 }}
-                className="rounded-md border border-white/15 bg-[#09090B] px-3 py-2 text-xs text-[#F4F4F6]"
+                className="rounded-md border border-[var(--mrk-border-strong)] bg-[var(--mrk-bg-elevated)] px-3 py-2 text-xs text-[var(--mrk-ink)]"
               >
                 {AVAILABLE_BINDING_CHOICES.map((opt) => (
                   <option key={opt.code} value={opt.code}>
@@ -256,11 +256,11 @@ export function InputPanel() {
 
         {/* Right 5 Cols: Live Multi-Device Input Test Surface + Rust Code */}
         <div className="flex flex-col gap-6 lg:col-span-5">
-          <div className="rounded-lg border border-white/[0.08] bg-[#111216] p-6">
-            <h3 className="font-display text-base font-semibold text-[#F4F4F6]">
+          <div className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-6">
+            <h3 className="font-display text-base font-semibold text-[var(--mrk-ink)]">
               Unified Input Test Harness
             </h3>
-            <p className="mt-1 text-xs text-[#9CA3AF]">
+            <p className="mt-1 text-xs text-[var(--mrk-muted)]">
               Click the capture pad to test real keyboard keys and mouse movement, or test virtual
               buttons and gamepad axes below.
             </p>
@@ -296,13 +296,13 @@ export function InputPanel() {
               }}
               className={`mt-4 flex w-full flex-col items-center justify-center rounded-md border px-4 py-4 text-center transition-colors cursor-pointer ${
                 captureFocused
-                  ? 'border-[#4AA8DE] bg-[#17191F] text-[#F4F4F6]'
-                  : 'border-white/15 bg-[#09090B] text-[#9CA3AF] hover:border-white/30'
+                  ? 'border-[var(--mrk-accent)] bg-[var(--mrk-surface-2)] text-[var(--mrk-ink)]'
+                  : 'border-[var(--mrk-border-strong)] bg-[var(--mrk-bg-elevated)] text-[var(--mrk-muted)] hover:border-[var(--mrk-border-strong)]'
               }`}
             >
               <div className="flex items-center gap-3">
-                <Keyboard className="h-4 w-4 text-[#4AA8DE]" aria-hidden="true" />
-                <Mouse className="h-4 w-4 text-[#4AA8DE]" aria-hidden="true" />
+                <Keyboard className="h-4 w-4 text-[var(--mrk-accent)]" aria-hidden="true" />
+                <Mouse className="h-4 w-4 text-[var(--mrk-accent)]" aria-hidden="true" />
               </div>
               <span className="mt-2 text-xs font-medium">
                 {captureFocused
@@ -314,7 +314,7 @@ export function InputPanel() {
             {/* Quick Toggle Triggers for Testing */}
             <div className="mt-4 space-y-4">
               <div>
-                <span className="text-[11px] font-medium text-[#9CA3AF]">
+                <span className="text-[11px] font-medium text-[var(--mrk-muted)]">
                   Simulated Key / Gamepad Triggers
                 </span>
                 <div className="mt-2 flex flex-wrap gap-2">
@@ -331,8 +331,8 @@ export function InputPanel() {
                       aria-pressed={btn.active}
                       className={`rounded border px-2.5 py-1.5 font-mono text-[11px] transition-colors cursor-pointer ${
                         btn.active
-                          ? 'border-[#1888B8] mrk-btn-primary text-white font-semibold'
-                          : 'border-white/15 bg-[#09090B] text-[#D1D5DB] hover:bg-white/[0.06]'
+                          ? 'border-[var(--mrk-brand-light)] mrk-btn-primary text-white font-semibold'
+                          : 'border-[var(--mrk-border-strong)] bg-[var(--mrk-bg-elevated)] text-[var(--mrk-ink-secondary)] hover:bg-[var(--mrk-hover)]'
                       }`}
                     >
                       {btn.label}
@@ -342,14 +342,14 @@ export function InputPanel() {
               </div>
 
               {/* Gamepad Analog Axis Sliders */}
-              <div className="space-y-3 border-t border-white/[0.08] pt-3">
-                <div className="flex items-center gap-2 text-xs font-medium text-[#D1D5DB]">
-                  <Gamepad2 className="h-4 w-4 text-[#4AA8DE]" aria-hidden="true" />
+              <div className="space-y-3 border-t border-[var(--mrk-border)] pt-3">
+                <div className="flex items-center gap-2 text-xs font-medium text-[var(--mrk-ink-secondary)]">
+                  <Gamepad2 className="h-4 w-4 text-[var(--mrk-accent)]" aria-hidden="true" />
                   <span>Gamepad Analog Axes (Deadzone Tested)</span>
                 </div>
 
                 <div>
-                  <div className="flex justify-between text-[11px] text-[#9CA3AF] font-mono tabular-nums">
+                  <div className="flex justify-between text-[11px] text-[var(--mrk-muted)] font-mono tabular-nums">
                     <label htmlFor="gp-left-y">Left Stick Y (Move Forward)</label>
                     <span>{rawInput.gamepadAxes.leftY.toFixed(2)}</span>
                   </div>
@@ -371,7 +371,7 @@ export function InputPanel() {
                 </div>
 
                 <div>
-                  <div className="flex justify-between text-[11px] text-[#9CA3AF] font-mono tabular-nums">
+                  <div className="flex justify-between text-[11px] text-[var(--mrk-muted)] font-mono tabular-nums">
                     <label htmlFor="gp-r2">Right Trigger R2 (Primary Action)</label>
                     <span>{rawInput.gamepadAxes.r2.toFixed(2)}</span>
                   </div>
@@ -395,11 +395,11 @@ export function InputPanel() {
             </div>
           </div>
 
-          <div className="rounded-lg border border-white/[0.08] bg-[#111216] p-5">
-            <h3 className="font-display text-sm font-semibold text-[#F4F4F6]">
+          <div className="rounded-lg border border-[var(--mrk-border)] bg-[var(--mrk-surface)] p-5">
+            <h3 className="font-display text-sm font-semibold text-[var(--mrk-ink)]">
               Safe Rust Input Abstraction
             </h3>
-            <pre className="mt-3 overflow-x-auto rounded border border-white/[0.08] bg-[#09090B] p-3.5 font-mono text-[11px] leading-relaxed text-[#E5E7EB]">
+            <pre className="mt-3 overflow-x-auto rounded border border-[var(--mrk-border)] bg-[var(--mrk-bg-elevated)] p-3.5 font-mono text-[11px] leading-relaxed text-[var(--mrk-ink)]">
               <code>{RUST_INPUT_ABSTRACTION_CODE}</code>
             </pre>
           </div>
