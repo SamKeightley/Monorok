@@ -51,7 +51,7 @@ export const DEVELOPER_DOCS: DocChapter[] = [
         heading: 'What is Monorok?',
         paragraphs: [
           'Monorok is a deterministic, desktop-first game engine written in Safe Rust directly above Vulkan 1.3, DirectX 12 Ultimate, and Apple Metal 3. Every subsystem—rendering, 6-DOF rigid-body physics, spatial acoustics, 3D navigation, UI, asset cooking, rollback networking, Luau scripting, and the visual 3D editor—lives in one cohesive 29-crate workspace with zero external Rust crate dependencies (std-only).',
-          'Whether you are prototyping a crisp 2D arcade game in 12 lines of code or shipping a large 3D ray-traced immersive simulation, Monorok compiles cleanly into a standalone executable under 2.0 MiB (1,884.5 KiB for the full reference slice with LTO).',
+          'Whether you are prototyping a crisp 2D arcade game in 12 lines of code or shipping a large 3D ray-traced immersive simulation, Monorok compiles cleanly into a standalone executable under 2.0 MiB (1,803.5 KiB for the full reference slice via --profile release-dist with LTO and panic = "abort", while [profile.release] retains panic = "unwind" for library embedders).',
         ],
         callout: {
           kind: 'note',
@@ -67,32 +67,42 @@ export const DEVELOPER_DOCS: DocChapter[] = [
           'Across the entire stack, you interact with engine state through lightweight 64-bit generational handles (Entity and Handle<T>). Stale handles return None cleanly rather than causing borrow-checker lifetime tangles or use-after-free bugs.',
         ],
         table: {
-          headers: ['Layer', 'Crates', 'Responsibility & Safety Policy'],
+          headers: ['Layer (DIP DAG)', 'Crates', 'Responsibility & Safety Policy'],
           rows: [
             [
-              '5. Facade & Tooling',
-              'monorok, monorok-studio, monorok-cli',
-              'Friendly Game/Plugin facade, 3D editor, cooker & benchmarks (#![forbid(unsafe_code)])',
+              'L0. Foundation',
+              'monorok-math, monorok-core, monorok-rhi',
+              'Vec/Quat/Mat4, SIMD4/SIMD8, Fix32, WorldPos64, JobPool, FrameArena, PhysicalSubstance & Safe RHI traits (#![forbid(unsafe_code)])',
             ],
             [
-              '4. Domain Subsystems',
-              'monorok-render, monorok-physics, monorok-ai, monorok-audio, monorok-anim, monorok-ui, monorok-script, monorok-net',
-              'Tiered renderer, 6-DOF physics, NavMesh/ORCA, HRTF audio, IK, Flexbox UI, Luau/C# & rollback (#![forbid(unsafe_code)])',
+              'L1. Core',
+              'monorok-sim, monorok-ecs, monorok-input, monorok-2d',
+              '31 deterministic domain simulators, SparseSet ECS, ActionMap/InputBuffer & Canvas2D/Tilemaps (#![forbid(unsafe_code)])',
             ],
             [
-              '3. Scene, Assets & Shaders',
-              'monorok-scene, monorok-ecs, monorok-2d, monorok-assets, monorok-codecs, monorok-shader, monorok-replay, monorok-input',
-              'SparseSet ECS, .mrks scenes, Canvas2D, .mrk/.mrkpak IO, PNG/GLB/WAV/BC7 codecs, Slang PSOs (#![forbid(unsafe_code)])',
-            ],
-            [
-              '2. Deterministic Core',
-              'monorok-core, monorok-sim, monorok-math, monorok-rhi',
-              'Vec/Quat/Mat4, SIMD4/SIMD8, Fix32, WorldPos64, JobPool, FrameArena, Domain Simulators & Safe RHI traits (#![forbid(unsafe_code)])',
-            ],
-            [
-              '1. Audited OS / GPU HAL',
+              'L2. Audited HAL',
               'monorok-platform, monorok-rhi-vk, monorok-rhi-dx12, monorok-rhi-metal',
               'Dynamic Win32, WASAPI, Vulkan 1.3, DirectX 12 Ultimate & Metal 3 FFI (#![deny(unsafe_op_in_unsafe_fn)])',
+            ],
+            [
+              'L3. Data / Pipeline',
+              'monorok-codecs, monorok-assets, monorok-shader, monorok-replay',
+              'PNG/JPEG/GLB/WAV/Ogg codecs, .mrk/.mrkpak IO, Slang compiler/.mrkpso cache & .mrkflight replay (#![forbid(unsafe_code)])',
+            ],
+            [
+              'L4. Subsystems',
+              'monorok-scene, monorok-physics, monorok-ai, monorok-audio, monorok-anim, monorok-ui, monorok-net, monorok-render',
+              'Scenes/.mrks, 6-DOF physics, NavMesh/ORCA, HRTF audio, IK, Flexbox UI, rollback netcode & tiered renderer (#![forbid(unsafe_code)])',
+            ],
+            [
+              'L5. Studio / Facade',
+              'monorok-studio, monorok-script, monorok',
+              'Visual 3D Studio editor, Luau/C#/WIT scripting & lifetime-free Game/Plugin public facade (#![forbid(unsafe_code)])',
+            ],
+            [
+              'L6. Apps',
+              'monorok-cli, monorok-examples, game-bastion',
+              'Unified CLI scaffolder/cooker/benchmarks, 15 2D/3D examples & reference vertical slice (#![forbid(unsafe_code)])',
             ],
           ],
         },
@@ -159,7 +169,7 @@ monorok = { git = "https://github.com/SamKeightley/monorok.git", tag = "v0.21.0"
           snippet: `# Create a new project scaffold
 cargo run --release -p monorok-cli -- new my-first-game
 
-# Or run any of the 14 built-in 2D and 3D examples
+# Or run any of the 15 built-in 2D and 3D examples
 cargo run --release -p monorok-examples --example shapes_and_splines_2d
 cargo run --release -p monorok-examples --example collision_physics_3d`,
         },
@@ -186,23 +196,23 @@ cargo run --release -p monorok-examples --example collision_physics_3d`,
         callout: {
           kind: 'tip',
           title: 'Choosing Vulkan 1.3 vs DirectX 12 Ultimate at Runtime',
-          body: 'Set Engine::default().with_backend_preference(WindowBackendPreference::Dx12Ultimate) in code, or set the environment variable MONOROK_BACKEND=dx12 (or vulkan) when launching any binary.',
+          body: 'Call Engine::default().run_windowed_with_backend::<MyGame>(true, None, WindowBackendPreference::Dx12Ultimate) in code, or set the environment variable MONOROK_BACKEND=dx12 (or vulkan) when launching any binary.',
         },
       },
       {
         id: 'standalone-showcases-and-examples',
         heading: 'Standalone Showcase Scenes & 65 Primitive Examples',
         paragraphs: [
-          'In addition to the 14 built-in 2D/3D examples inside examples/, five dedicated standalone repositories demonstrate full hardware ray-traced scenes and every Industry-First Primitive on Monorok v0.20.0:',
+          'In addition to the 15 built-in 2D/3D examples inside examples/, the unified SamKeightley/monorok-examples repository demonstrates full hardware ray-traced scenes and standalone First-Principles Primitive labs on Monorok v0.21.0:',
         ],
         table: {
-          headers: ['Repository', 'Targets', 'Focus'],
+          headers: ['Repository Path', 'Targets', 'Focus'],
           rows: [
             ['SamKeightley/monorok-examples (showcases/monolith)', '1 binary', 'Volcanic basalt monoliths at twilight, ReSTIR DI/GI, wet-slate ReBLUR & GPU embers'],
             ['SamKeightley/monorok-examples (showcases/cathedral)', '1 binary', 'Vaulted stone cathedral nave, stained-glass sunbeams, multi-bounce GI & wet speculars'],
             ['SamKeightley/monorok-examples (showcases/canyon)', '1 binary', 'Procedural ridge-valley gorge, auto-LOD hex basalt columns, wind foliage & 4-cascade VSM'],
             ['SamKeightley/monorok-examples (showcases/foundry)', '1 binary', 'ChronoSurfaceHistory temper-oxide steel billets, 1,340 K EntropySHARC crucible & GPU sparks'],
-            ['SamKeightley/monorok-examples (primitives)', '65 examples', 'Walkable 3D Kishōtenketsu labs & --headless demos for Primitives #01 through #65 (prim_01..prim_41)'],
+            ['SamKeightley/monorok-examples (primitives)', '65 examples', 'Walkable 3D Kishōtenketsu labs & --headless demos for Primitives #01 through #65 (prim_01..prim_65)'],
           ],
         },
       },
@@ -253,37 +263,56 @@ struct ArenaGame {
 
 impl Game for ArenaGame {
     fn setup(ctx: &mut EngineContext) -> Self {
-        let floor_mat = ctx.register_material(RuntimeMaterialDesc::from_physical_substance(
-            &PhysicalSubstance::REINFORCED_CONCRETE,
-        ));
-        ctx.spawn_pbr_rigid_body(
-            Vec3::new(0.0, -0.5, 0.0),
-            Vec3::new(24.0, 1.0, 24.0),
-            RigidBodyMode::Static,
-            0.0,
-            floor_mat,
+        let concrete_mat = ctx.assets.register_material(
+            RuntimeMaterialDesc::from_physical_substance(&PhysicalSubstance::REINFORCED_CONCRETE),
         );
-        let player = ctx.spawn_lit_mesh(Vec3::new(0.0, 1.0, 0.0), 1);
-        Self {
-            player,
-            camera: CameraRig3D::third_person(Vec3::ZERO, 7.5),
-        }
+        let _ = ctx.spawn_pbr_rigid_body(
+            RigidBodyDesc {
+                position: Vec3::new(0.0, -0.5, 0.0),
+                velocity: Vec3::ZERO,
+                half_extents: Vec3::new(12.0, 0.5, 12.0),
+                inv_mass: 0.0, // static floor
+                restitution: 0.4,
+                friction: 0.65,
+            },
+            ColliderShape::Box {
+                half_extents: Vec3::new(12.0, 0.5, 12.0),
+            },
+            Vec3::new(24.0, 1.0, 24.0),
+            0,
+            Color::rgba8(140, 144, 150, 255),
+            0.05,
+            0.75,
+        );
+        let player = ctx.spawn_mesh_with_material(
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::ONE,
+            1,
+            concrete_mat,
+        );
+        ctx.environment.fov_y_degrees = 60.0;
+        let mut camera = CameraRig3D::orbit(Vec3::ZERO, 7.5, 0.0, -0.35);
+        camera.mode = CameraRigMode3D::ThirdPerson;
+        ctx.apply_camera_rig(&camera);
+        Self { player, camera }
     }
 
     fn fixed_update(&mut self, ctx: &mut EngineContext, dt: f32) {
         let wish = ctx.wasd_or_arrows_2d();
-        ctx.translate(self.player, Vec3::new(wish.x, 0.0, -wish.y) * (6.0 * dt));
+        ctx.translate(self.player, Vec3::new(wish.x, 0.0, wish.y) * (6.0 * dt));
     }
 
-    fn update(&mut self, ctx: &mut EngineContext, dt: f32) {
-        let focus = ctx.position(self.player).unwrap_or(Vec3::ZERO);
-        self.camera.set_target(focus);
-        self.camera.apply_to_environment(&mut ctx.scene_env, dt);
+    fn update(&mut self, ctx: &mut EngineContext, _dt: f32) {
+        self.camera.focus = ctx.position(self.player);
+        ctx.apply_camera_rig(&self.camera);
     }
 }
 
 fn main() {
-    Engine::default().run_windowed::<ArenaGame>("Arena Slice", 1920, 1080);
+    Engine::default()
+        .with_title("Arena Slice")
+        .run_windowed::<ArenaGame>(true, None)
+        .unwrap();
 }`,
         },
       },
@@ -397,7 +426,7 @@ for (entity, tr) in world.transforms.iter_changed_since(last_synced_tick) {
         id: 'input-contexts-and-buffering',
         heading: 'Action Contexts, Jump Buffering & Coyote Time',
         paragraphs: [
-          'EngineContext exposes immediate Raylib-style helpers (key_down, key_just_pressed, mouse_just_pressed, mouse_delta, wasd_or_arrows_2d) alongside rebindable ActionMap bindings grouped into ActionContextId layers (Gameplay, UiMenu, Dialogue, Editor). Muting Gameplay while an inventory menu is open requires one call without unbinding player keys.',
+          'EngineContext exposes immediate Raylib-style helpers (is_key_down, key_just_pressed, mouse_just_pressed, mouse_delta, wasd_or_arrows_2d) alongside rebindable ActionMap bindings grouped into ActionContextId layers (Gameplay, UiMenu, Dialogue, Editor). Muting Gameplay while an inventory menu is open requires one call without unbinding player keys.',
           'Responsive platformers and action combat games also get InputBuffer (remembering a jump or parry pressed a few frames early) and CoyoteTimer (allowing jumps briefly after stepping off a ledge) out of the box:',
         ],
         code: {
@@ -428,13 +457,15 @@ if jump_buffer.consume_if_ready(coyote.can_jump()) {
           filename: 'CameraRig3D Modes',
           language: 'rust',
           snippet: `// Switch seamlessly between 3D camera paradigms:
-let mut cam = CameraRig3D::first_person(Vec3::new(0.0, 1.75, 4.0));
-cam.rotate_yaw_pitch(-ctx.mouse_delta().x * 0.0025, -ctx.mouse_delta().y * 0.0025);
-cam.translate_local(Vec3::new(strafe, 0.0, -forward) * (6.0 * dt));
-cam.apply_to_environment(&mut ctx.scene_env, dt);
+let mut cam = CameraRig3D::free_fly(Vec3::new(0.0, 1.75, 4.0), 0.0, 0.0);
+cam.mode = CameraRigMode3D::FirstPerson;
+cam.rotate_mouse(ctx.mouse_delta());
+let vertical = ctx.axis_1d(KeyCode::KeyQ, KeyCode::KeyE);
+cam.step(ctx.wasd_or_arrows_2d(), vertical, dt);
+ctx.apply_camera_rig(&cam); // writes ctx.environment.camera_eye & camera_target
 
 // Cast a 3D picking ray directly through the cursor:
-let ray: ViewportRay = ctx.screen_ray(ctx.cursor_position());`,
+let ray: ViewportRay = ctx.screen_ray(ctx.mouse_pos());`,
         },
       },
     ],
@@ -495,7 +526,7 @@ ctx.canvas_2d.with_camera(&cam_2d, |c| {
     subtitle:
       'Configure SceneEnvironment, multi-lobe Disney BSDF materials, PhysicalSubstance + ChronoSurfaceHistory, GPU VFX, and custom Slang shaders.',
     readingTime: '9 min read',
-    cratesCovered: ['monorok-render', 'monorok-scene', 'monorok-shader', 'monorok-rhi-vk', 'monorok-rhi-dx12'],
+    cratesCovered: ['monorok-render', 'monorok-scene', 'monorok-sim', 'monorok-shader', 'monorok-rhi-vk', 'monorok-rhi-dx12'],
     sections: [
       {
         id: 'meshes-and-materials',
@@ -558,7 +589,7 @@ let spirv = compiler.compile_file(
     subtitle:
       'Simulate rigid bodies, CharacterVirtual controllers, vehicles, active ragdolls, Voronoï fracture, structural collapse, and Kirchhoff power grids.',
     readingTime: '9 min read',
-    cratesCovered: ['monorok-physics', 'monorok-anim', 'monorok-core'],
+    cratesCovered: ['monorok-physics', 'monorok-sim', 'monorok-anim', 'monorok-core'],
     sections: [
       {
         id: 'rigid-bodies-and-queries',
@@ -613,7 +644,7 @@ power_grid.step_grid(dt, Some(&mut entropy_sharc), vfx_pool_slot, tick as u32);`
     subtitle:
       'Replace external audio middleware with lock-free Pinna HRTF, doorway portal diffraction, procedural synthesis, and solid-borne seismic waves.',
     readingTime: '6 min read',
-    cratesCovered: ['monorok-audio', 'monorok-core'],
+    cratesCovered: ['monorok-audio', 'monorok-sim', 'monorok-core'],
     sections: [
       {
         id: 'spatial-audio-and-portals',
@@ -649,7 +680,7 @@ power_grid.step_grid(dt, Some(&mut entropy_sharc), vfx_pool_slot, tick as u32);`
     subtitle:
       'Route 64+ agents in 62 µs, give NPCs honest epistemic beliefs and retinal/olfactory senses, and scale rollback multiplayer to open worlds.',
     readingTime: '8 min read',
-    cratesCovered: ['monorok-ai', 'monorok-net', 'monorok-ecs', 'monorok-core'],
+    cratesCovered: ['monorok-ai', 'monorok-net', 'monorok-sim', 'monorok-ecs', 'monorok-core'],
     sections: [
       {
         id: 'navmesh-orca-utility',
@@ -776,18 +807,20 @@ let commit = sandbox.execute_acid_tick(
         code: {
           filename: 'monorok-cli Cheatsheet',
           language: 'bash',
-          snippet: `monorok-cli new <project-name>               # Scaffold a new Monorok game crate
-monorok-cli cook <src-dir> <out-dir>         # Incremental FNV-64 asset & BCn/GLB cooker
-monorok-cli studio [scene.mrks]              # Launch the visual 3D Studio editor & PIE
-monorok-cli showcase                         # Launch the interactive renderer Renderer Showcase
-monorok-cli bench [--gpu]                    # Run CPU & hardware GPU budget benchmarks
-monorok-cli verify-replay <ticks>            # Verify bit-exact FNV-64 deterministic replay
-monorok-cli verify-schemas .                 # Regenerate & check Luau, C#, WIT & API docs
-monorok-cli inspect-flight <file.mrkflight>  # Inspect & scrub a < 512 KiB flight capsule
-monorok-cli minimize-flight <in> <out>       # Parallel ddmin 1-minimal bug reducer
-monorok-cli prove-scene <scene.mrks>         # Coverage-guided swarm level invariant prover
-monorok-cli compile-encounter <out.mrks>     # Co-evolutionary stealth encounter synthesizer
-monorok-cli migrate-bevy <bevy-src> <out>    # Scan a Bevy project & scaffold Monorok plugins`,
+          snippet: `monorok-cli new <project-name>                # Scaffold a new Monorok game crate
+monorok-cli cook <src-dir> <out-dir>          # Incremental FNV-64 asset & BCn/GLB cooker
+monorok-cli package <cooked-dir> <out.mrkpak> # Bundle cooked .mrk assets into an LZ4 .mrkpak archive
+monorok-cli editor [--headless]               # Launch the immediate-mode Creator Studio editor
+monorok-cli studio [scene.mrks]               # Launch the visual 3D Studio editor & PIE
+monorok-cli showcase                          # Launch the interactive HighEnd 6-Scene Showcase
+monorok-cli bench [--gpu]                     # Run CPU & hardware GPU budget benchmarks
+monorok-cli verify-replay <ticks>             # Verify bit-exact FNV-64 deterministic replay
+monorok-cli verify-schemas .                  # Regenerate & check Luau, C#, WIT & API docs
+monorok-cli inspect-flight <file.mrkflight>   # Inspect & scrub a < 512 KiB flight capsule
+monorok-cli minimize-flight <in> <out>        # Parallel ddmin 1-minimal bug reducer
+monorok-cli prove-scene <scene.mrks>          # Coverage-guided swarm level invariant prover
+monorok-cli compile-encounter <out.mrks>      # Co-evolutionary stealth encounter synthesizer
+monorok-cli migrate-bevy <bevy-src> <out>     # Scan a Bevy project & scaffold Monorok plugins`,
         },
       },
     ],

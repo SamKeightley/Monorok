@@ -1,8 +1,11 @@
 # Migrating from Bevy + Bevy Solari + Avian to Monorok (`D-014`)
 
-Monorok provides a familiar, idiomatic Rust workflow for developers coming from **Bevy**, **Bevy Solari**, and **Avian 3D**, while removing external crate-tree churn (`0` external Rust crates), keeping full LTO release binaries under `2.00 MiB` (`1,884.5 KiB` in `v0.17.0`), and guaranteeing deterministic simulation (`DET-001`..`DET-004`).
+Monorok provides a familiar, idiomatic Rust workflow for developers coming from **Bevy**, **Bevy Solari**, and **Avian 3D**, while removing external crate-tree churn (`0` external Rust crates), keeping full LTO shipping binaries under `2.00 MiB` (`1,803.5 KiB (--profile release-dist)` in `v0.21.0`), and guaranteeing deterministic simulation (`DET-001`..`DET-004`).
 
-You can scan any existing Bevy source directory to generate a file-by-file mapping checklist and starter `Plugin` scaffold:
+**Prerequisites:** Rust `1.85+` and a local clone of the Monorok workspace (zero external crates to fetch).
+**Verify:** Run `cargo run --release -p monorok-cli -- editor --headless` and `cargo test -p monorok-cli` — both exit `0` with deterministic verification output.
+
+Scan any existing Bevy source directory to generate a file-by-file mapping checklist and starter `Plugin` scaffold (or inspect scenes visually with `monorok-cli editor` / `monorok-cli studio`):
 
 ```bash
 cargo run --release -p monorok-cli -- migrate-bevy path/to/bevy_game/src path/to/monorok_port

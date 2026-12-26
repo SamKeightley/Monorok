@@ -1,4 +1,4 @@
-//! Interactive 5-Scene renderer Ray-Tracing, Photon-Splatted Spectral Caustics, Thin-Film Iridescence,
+//! Interactive 6-Scene `HighEnd` Ray-Tracing, Photon-Splatted Spectral Caustics, Thin-Film Iridescence,
 //! Coupled `monorok-physics` Ripples/Snow Tracks & Signature Art-Style Showcase (`Monorok v6.0`).
 //!
 //! Launch live on desktop with:

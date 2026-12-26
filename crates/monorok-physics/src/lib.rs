@@ -1,13 +1,11 @@
 #![forbid(unsafe_code)]
-//! Noolith's 6-DOF rigid-body solver (`PHY-001`..`PHY-007`).
+//! `monorok-physics`: Deterministic clean-room 6-DOF rigid-body solver (`PHY-001`..`PHY-007`) in Safe Rust.
 //!
-//! Brought into this workspace from the clean-room solver that shipped inside
-//! Monorok at `bdca5bed`. Same contacts, joints, characters, and parallel
-//! island step. Safe Rust only.
 //! Implements box/sphere/capsule colliders, full 3D rotational inertia & quaternion integration,
 //! `CollisionLayers` + `Sensor` triggers + `CollisionEvent`s, filtered `SpatialQuery` casts/overlaps,
-//! articulated joints (`Fixed`, `Spherical`, `Revolute`, `Prismatic`), ECS `PhysicsSyncBridge`,
-//! zero steady-state heap allocations, and bit-exact FNV-1a replay digests.
+//! articulated joints (`Fixed`, `Spherical`, `Revolute`, `Prismatic`), parallel island stepping,
+//! character controllers, ECS `PhysicsSyncBridge`, zero steady-state heap allocations, and
+//! bit-exact FNV-1a replay digests.
 
 pub mod ballistics;
 pub mod bvh;
