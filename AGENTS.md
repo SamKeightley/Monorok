@@ -51,7 +51,7 @@
 - **Binary Budget (`BUD-001`) & Unwind:** CI enforces `game-bastion.exe <= 2,097,152 B` using `[profile.release-dist]` (`opt-level = "z"`, `lto = "fat"`, `panic = "abort"`). Keep `[profile.release] panic = "unwind"` for library embedders.
 - **Schema & Workspace Sync:** Edit `api/engine.schema.toml` only—never hand-edit `api/monorok.{d.luau,wit}`, `api/monorok_bindings.cs`, or `docs/SCRIPT_API.md` (run `verify-schemas .`; CI checks `git diff --exit-code api/ docs/`). Workspace member changes also affect `crates/monorok-cli/src/lib.rs` and `src/engine/workspaceGenerator.ts`.
 - **Determinism & Coordinates:** Right-handed `+Y` up / `-Z` forward, Reverse-Z `[1.0, 0.0]`, zero steady-state frame allocations, no `HashMap`/`HashSet` iteration in simulation, LF line endings (`.gitattributes`).
-- **Toolchain Quirks:** `monorok-shader` tests silently skip without `slangc`; `DxilSm6_6` targets `-profile sm_6_5`; `src/engine/*.test.ts` use `node:test` with extensionless imports and are not run in CI.
+- **Toolchain Quirks:** `monorok-shader` tests silently skip without `slangc`; `DxilSm6_6` targets `-profile sm_6_5`; `node --test src/engine/rustRepo.test.ts` runs in CI (other `src/engine/*.test.ts` use extensionless imports).
 
 ## On-Demand Context Hub
 
