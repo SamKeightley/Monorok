@@ -1,4 +1,7 @@
+use monorok_core::{GenerationId, JobPool, Vec2};
+
 use super::*;
+use crate::dynamics6dof::solve_6dof_position_ngs;
 
 fn create_stack_world() -> PhysicsWorld {
     let mut world = PhysicsWorld::new();
