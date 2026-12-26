@@ -8,7 +8,7 @@ interface ComparePageProps {
 const COMPARISON_ROWS = [
   {
     dimension: 'Minimal Shipping Executable',
-    monorok: '1.80 MiB (all 29 crates + LTO)',
+    monorok: '1.80 MiB (all 29 crates + release-dist)',
     unreal: '150+ MB',
     unity: '35–80 MB',
     godot: '35–45 MB',
@@ -26,7 +26,7 @@ const COMPARISON_ROWS = [
   },
   {
     dimension: 'Memory Safety Model',
-    monorok: '24 #![forbid(unsafe_code)] crates + 4 HALs',
+    monorok: '25 #![forbid(unsafe_code)] crates + 4 HALs',
     unreal: 'Unchecked C++ + GC UObjects',
     unity: 'C++ core + Managed C#',
     godot: 'C++ core + GDScript / C#',
@@ -92,7 +92,7 @@ const ECOSYSTEM_NOTES = [
     engine: 'Coming from Unreal Engine 5',
     strengths: 'You rely on Visibility Buffers, Virtual Shadow Maps, Meshlets, Hardware RTGI, and PIE.',
     whySwitch:
-      'Monorok delivers modern GPU-driven rendering, Slang shaders, and sub-millisecond Play-in-Editor snapshots in a 1.88 MiB Safe Rust binary with ~30s clean LTO builds and zero royalties.',
+      'Monorok delivers modern GPU-driven rendering, Slang shaders, and sub-millisecond Play-in-Editor snapshots in a 1.80 MiB Safe Rust binary (release-dist) with ~30s clean LTO builds and zero royalties.',
     guideSlug: 'migration',
   },
   {
