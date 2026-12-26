@@ -3,21 +3,42 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { TopBar, ThemeMode } from './components/TopBar';
 import { OverviewPage } from './components/OverviewPage';
-import { DeveloperDocsPage } from './components/DeveloperDocsPage';
-import { PrimitivesPage } from './components/PrimitivesPage';
-import { InteractiveLabsPage } from './components/InteractiveLabsPage';
-import { ComparePage } from './components/ComparePage';
-import { SearchModal } from './components/SearchModal';
 import { Footer } from './components/Footer';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { RouteSkeleton } from './components/RouteSkeleton';
 import {
   buildHashHref,
   parseHashRoute,
   SitePageId,
   SiteRoute,
 } from './engine/siteNavigation';
+
+const DeveloperDocsPage = lazy(() =>
+  import('./components/DeveloperDocsPage').then((m) => ({ default: m.DeveloperDocsPage })),
+);
+const PrimitivesPage = lazy(() =>
+  import('./components/PrimitivesPage').then((m) => ({ default: m.PrimitivesPage })),
+);
+const InteractiveLabsPage = lazy(() =>
+  import('./components/InteractiveLabsPage').then((m) => ({ default: m.InteractiveLabsPage })),
+);
+const ComparePage = lazy(() =>
+  import('./components/ComparePage').then((m) => ({ default: m.ComparePage })),
+);
+const SearchModal = lazy(() =>
+  import('./components/SearchModal').then((m) => ({ default: m.SearchModal })),
+);
+
+const ROUTE_TITLES: Record<SitePageId, string> = {
+  overview: 'Monorok Engine — Deterministic Safe Rust Game Engine (v0.21.0)',
+  docs: 'Developer Documentation — Monorok Engine (v0.21.0)',
+  primitives: '73 First-Principles Primitives — Monorok Engine (v0.21.0)',
+  labs: 'Interactive Engine Labs — Monorok Engine (v0.21.0)',
+  compare: 'Engine Comparison — Monorok Engine (v0.21.0)',
+};
 
 export default function App() {
   const [route, setRoute] = useState<SiteRoute>(() =>
@@ -34,12 +55,20 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', theme === 'obsidian' ? '#094D8E' : '#F7F5F0');
+    }
     try {
       window.localStorage.setItem('monorok-theme', theme);
     } catch {
       // Ignore storage restrictions
     }
   }, [theme]);
+
+  useEffect(() => {
+    document.title = ROUTE_TITLES[route.page];
+  }, [route.page]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -74,6 +103,8 @@ export default function App() {
     setTheme((prev) => (prev === 'obsidian' ? 'paper' : 'obsidian'));
   }, []);
 
+  const routeKey = `${route.page}:${route.docSlug ?? ''}:${route.labId ?? ''}`;
+
   return (
     <div className="min-h-screen flex flex-col">
       <TopBar
@@ -85,29 +116,41 @@ export default function App() {
       />
 
       <main id="main-content" className="flex-1">
-        {route.page === 'overview' && <OverviewPage onNavigate={navigate} />}
-        {route.page === 'docs' && (
-          <DeveloperDocsPage
-            activeSlug={route.docSlug || 'introduction'}
-            onNavigate={navigate}
-          />
-        )}
-        {route.page === 'primitives' && (
-          <PrimitivesPage key={route.docSlug || 'default'} initialPrimitiveId={route.docSlug} />
-        )}
-        {route.page === 'labs' && (
-          <InteractiveLabsPage key={route.labId || 'renderer'} initialLab={route.labId} />
-        )}
-        {route.page === 'compare' && <ComparePage onNavigate={navigate} />}
+        <ErrorBoundary
+          key={routeKey}
+          sectionLabel={`the ${route.page} page`}
+          onResetToHome={() => navigate('overview')}
+        >
+          <Suspense fallback={<RouteSkeleton />}>
+            {route.page === 'overview' && <OverviewPage onNavigate={navigate} />}
+            {route.page === 'docs' && (
+              <DeveloperDocsPage
+                activeSlug={route.docSlug || 'introduction'}
+                onNavigate={navigate}
+              />
+            )}
+            {route.page === 'primitives' && (
+              <PrimitivesPage key={route.docSlug || 'default'} initialPrimitiveId={route.docSlug} />
+            )}
+            {route.page === 'labs' && (
+              <InteractiveLabsPage key={route.labId || 'renderer'} initialLab={route.labId} />
+            )}
+            {route.page === 'compare' && <ComparePage onNavigate={navigate} />}
+          </Suspense>
+        </ErrorBoundary>
       </main>
 
       <Footer onNavigate={navigate} />
 
-      <SearchModal
-        open={searchOpen}
-        onClose={() => setSearchOpen(false)}
-        onNavigate={navigate}
-      />
+      {searchOpen && (
+        <Suspense fallback={null}>
+          <SearchModal
+            open={searchOpen}
+            onClose={() => setSearchOpen(false)}
+            onNavigate={navigate}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
