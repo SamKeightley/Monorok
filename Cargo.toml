@@ -33,7 +33,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.20.0"
+version = "0.21.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -61,32 +61,32 @@ cast_possible_wrap = "allow"
 cast_sign_loss = "allow"
 
 [workspace.dependencies]
-monorok-math = { version = "0.20.0", path = "crates/monorok-math" }
-monorok-core = { version = "0.20.0", path = "crates/monorok-core" }
-monorok-sim = { version = "0.20.0", path = "crates/monorok-sim" }
-monorok-2d = { version = "0.20.0", path = "crates/monorok-2d" }
-monorok-ecs = { version = "0.20.0", path = "crates/monorok-ecs" }
-monorok-scene = { version = "0.20.0", path = "crates/monorok-scene" }
-monorok-input = { version = "0.20.0", path = "crates/monorok-input" }
-monorok-physics = { version = "0.20.0", path = "crates/monorok-physics" }
-monorok-ai = { version = "0.20.0", path = "crates/monorok-ai" }
-monorok-audio = { version = "0.20.0", path = "crates/monorok-audio" }
-monorok-assets = { version = "0.20.0", path = "crates/monorok-assets" }
-monorok-codecs = { version = "0.20.0", path = "crates/monorok-codecs" }
-monorok-shader = { version = "0.20.0", path = "crates/monorok-shader" }
-monorok-anim = { version = "0.20.0", path = "crates/monorok-anim" }
-monorok-ui = { version = "0.20.0", path = "crates/monorok-ui" }
-monorok-script = { version = "0.20.0", path = "crates/monorok-script" }
-monorok-rhi = { version = "0.20.0", path = "crates/monorok-rhi" }
-monorok-render = { version = "0.20.0", path = "crates/monorok-render" }
-monorok-rhi-dx12 = { version = "0.20.0", path = "crates/monorok-rhi-dx12" }
-monorok-rhi-vk = { version = "0.20.0", path = "crates/monorok-rhi-vk" }
-monorok-rhi-metal = { version = "0.20.0", path = "crates/monorok-rhi-metal" }
-monorok-platform = { version = "0.20.0", path = "crates/monorok-platform" }
-monorok-replay = { version = "0.20.0", path = "crates/monorok-replay" }
-monorok-net = { version = "0.20.0", path = "crates/monorok-net" }
-monorok = { version = "0.20.0", path = "crates/monorok" }
-monorok-studio = { version = "0.20.0", path = "crates/monorok-studio" }
+monorok-math = { version = "0.21.0", path = "crates/monorok-math" }
+monorok-core = { version = "0.21.0", path = "crates/monorok-core" }
+monorok-sim = { version = "0.21.0", path = "crates/monorok-sim" }
+monorok-2d = { version = "0.21.0", path = "crates/monorok-2d" }
+monorok-ecs = { version = "0.21.0", path = "crates/monorok-ecs" }
+monorok-scene = { version = "0.21.0", path = "crates/monorok-scene" }
+monorok-input = { version = "0.21.0", path = "crates/monorok-input" }
+monorok-physics = { version = "0.21.0", path = "crates/monorok-physics" }
+monorok-ai = { version = "0.21.0", path = "crates/monorok-ai" }
+monorok-audio = { version = "0.21.0", path = "crates/monorok-audio" }
+monorok-assets = { version = "0.21.0", path = "crates/monorok-assets" }
+monorok-codecs = { version = "0.21.0", path = "crates/monorok-codecs" }
+monorok-shader = { version = "0.21.0", path = "crates/monorok-shader" }
+monorok-anim = { version = "0.21.0", path = "crates/monorok-anim" }
+monorok-ui = { version = "0.21.0", path = "crates/monorok-ui" }
+monorok-script = { version = "0.21.0", path = "crates/monorok-script" }
+monorok-rhi = { version = "0.21.0", path = "crates/monorok-rhi" }
+monorok-render = { version = "0.21.0", path = "crates/monorok-render" }
+monorok-rhi-dx12 = { version = "0.21.0", path = "crates/monorok-rhi-dx12" }
+monorok-rhi-vk = { version = "0.21.0", path = "crates/monorok-rhi-vk" }
+monorok-rhi-metal = { version = "0.21.0", path = "crates/monorok-rhi-metal" }
+monorok-platform = { version = "0.21.0", path = "crates/monorok-platform" }
+monorok-replay = { version = "0.21.0", path = "crates/monorok-replay" }
+monorok-net = { version = "0.21.0", path = "crates/monorok-net" }
+monorok = { version = "0.21.0", path = "crates/monorok" }
+monorok-studio = { version = "0.21.0", path = "crates/monorok-studio" }
 
 [profile.release]
 opt-level = "z"

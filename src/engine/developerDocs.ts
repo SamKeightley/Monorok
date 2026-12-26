@@ -140,11 +140,11 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-# Engine release v20.0 corresponds to crate version 0.20.0
-monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.20.0" }
+# Engine release v21.0 corresponds to crate version 0.21.0
+monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.21.0" }
 
 # Optional: include the embeddable 3D Studio editor
-# monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.20.0", features = ["studio"] }`,
+# monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.21.0", features = ["studio"] }`,
         },
       },
       {

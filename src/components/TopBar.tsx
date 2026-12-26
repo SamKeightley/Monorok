@@ -82,7 +82,7 @@ export function TopBar({
               color: 'var(--mrk-gold)',
             }}
           >
-            v0.20.0
+            v0.21.0
           </span>
         </div>
 

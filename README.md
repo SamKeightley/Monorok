@@ -8,13 +8,13 @@ Every subsystem is designed in **layers with escape hatches**: high-level gamepl
 
 ---
 
-## At a Glance (`v20.0` / Crates `0.20.0`)
+## At a Glance (`v21.0` / Crates `0.21.0`)
 
 | Dimension | Monorok Baseline |
 | :--- | :--- |
 | **Workspace Footprint** | **29 crates** · **0 external crates** (`100%` standard library) |
 | **Memory Safety (`GEN-002`)** | **25 crates** enforce `#![forbid(unsafe_code)]`; **4 thin OS/GPU HAL crates** isolate audited FFI |
-| **Release Binary (`BUD-001`)** | **`1,884.5 KiB` (`1,929,728` B)** for the full reference game + 10-scene showcase (`target ≤ 2.00 MiB`) |
+| **Release Binary (`BUD-001`)** | **`1,803.5 KiB` (`1,846,784` B via `release-dist`)** for the full reference game + 10-scene showcase (`target ≤ 2.00 MiB`) |
 | **CPU Frame Overhead (`BUD-005`)** | **`3.92 µs`** empty-scene frame · **`35.6 µs`** 100-pass `FrameGraph` compile · `0` steady-state heap allocs |
 | **Hardware GPU Timing (RTX 5070 Ti)** | **`0.869 ms`** (`RenderTier::Modern` `Vis64 + Hi-Z`) · **`6.692 ms`** (`RenderTier::HighEnd` RT+GI+SVGF, 32 lights) |
 | **AI & Scripting Throughput** | **`61.7 µs`** 64-agent `ORCA` + `NavMesh` A* (`0` allocs) · **`0.18 µs`** register-bytecode `LuauVm` tick |
@@ -43,11 +43,11 @@ fn main() { Engine::default().run_windowed::<CubeGame>("Monorok", 1600, 900); }
 
 ```toml
 [dependencies]
-# Engine release v20.0 corresponds to crate version 0.20.0
-monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.20.0" }
+# Engine release v21.0 corresponds to crate version 0.21.0
+monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.21.0" }
 
 # Optional: include the embeddable 3D Studio scene editor
-# monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.20.0", features = ["studio"] }
+# monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.21.0", features = ["studio"] }
 ```
 
 Built-in `.slang` shaders resolve automatically from the Cargo checkout via `monorok::engine_shaders_dir()`. Select a graphics backend in code via `WindowBackendPreference` or at launch via `MONOROK_BACKEND=vulkan|dx12|auto`.
