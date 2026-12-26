@@ -1,14 +1,17 @@
 # Monorok Examples Suite (`2D` & `3D`)
 
-Fifteen idiomatic, `#![forbid(unsafe_code)]`, zero-external-dependency Safe Rust examples inspired by [raylib/examples](https://github.com/raysan5/raylib/tree/master/examples)—pairing **7 2D examples with their direct 3D counterparts** plus the interactive **`monorok_ui_game_editor`** showcase so you can compare 2D, 3D, and immediate-mode UI workflows side by side.
+**15 built-in** `#![forbid(unsafe_code)]`, zero-external-dependency Safe Rust examples inspired by [raylib/examples](https://github.com/raysan5/raylib/tree/master/examples)—**7 2D examples** paired with **7 direct 3D counterparts** plus the interactive **`monorok_ui_game_editor`** (8 3D demos total) so you can compare 2D, 3D, and immediate-mode UI workflows side by side.
 
 ## Quick Start
 
-Launch any example interactively on desktop (`Vulkan 1.3` or `DirectX 12 Ultimate` via `MONOROK_BACKEND=dx12|vulkan` + `WASAPI` audio):
+**Prerequisites:** Rust `1.85+` and a desktop GPU supporting Vulkan `1.3` or DirectX `12` Ultimate (override backend with `MONOROK_BACKEND=dx12|vulkan`). Optional `slangc` compiles `.slang` shaders when running outside cached PSOs.
+
+Launch any example interactively on desktop (with `WASAPI` spatial audio on Windows):
 
 ```powershell
 cargo run --release -p monorok-examples --example shapes_and_splines_2d
 cargo run --release -p monorok-examples --example models_mesh_generation_3d
+cargo run --release -p monorok-examples --example monorok_ui_game_editor
 ```
 
 Every example also accepts `-- --frames N` for bounded headless or CI verification:
@@ -16,6 +19,8 @@ Every example also accepts `-- --frames N` for bounded headless or CI verificati
 ```powershell
 cargo run -p monorok-examples --example collision_arena_2d -- --frames 5
 ```
+
+**Verify / Expected Output:** Interactive runs open a live desktop window at `60+` FPS; headless runs (`-- --frames 5`) execute 5 deterministic frames and exit with code `0`.
 
 ## Paired 2D ↔ 3D Catalog
 
@@ -32,15 +37,15 @@ cargo run -p monorok-examples --example collision_arena_2d -- --frames 5
 
 ---
 
-## Standalone Showcase Scenes & 29 Primitive Examples
+## Standalone Showcase Scenes & 65 Primitive Examples
 
-For standalone external repositories pinned to `Monorok v0.17.0`, see:
+For standalone external repositories targeting `Monorok v0.21.0` (engine release `v21.0`), see [`SamKeightley/monorok-examples`](https://github.com/SamKeightley/monorok-examples):
 
 - **4 Hardware Ray-Traced Showcase Scenes:**
   - [`SamKeightley/monorok-examples` (`showcases/monolith`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/monolith) — Volcanic Basalt Monoliths at Twilight
   - [`SamKeightley/monorok-examples` (`showcases/cathedral`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/cathedral) — Cathedral Hardware RTGI & Wet Speculars
   - [`SamKeightley/monorok-examples` (`showcases/canyon`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/canyon) — Meshlet Basalt Column Canyon & 4-Cascade VSM
   - [`SamKeightley/monorok-examples` (`showcases/foundry`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/foundry) — Brutalist Foundry PBR, `EntropySHARC` Furnace & GPU Sparks
-- **All 29 Industry-First Primitive Examples (`prim_01` – `prim_29`):**
-  - [`SamKeightley/monorok-examples` (`primitives`)](https://github.com/SamKeightley/monorok-examples/tree/main/primitives) — One runnable 3D + HUD & `--headless` example for every primitive in `v14.0`–`v17.0`
+- **65 Standalone First-Principles Primitive Examples (`prim_01` – `prim_65`):**
+  - [`SamKeightley/monorok-examples` (`primitives`)](https://github.com/SamKeightley/monorok-examples/tree/main/primitives) — Walkable 3D + HUD & `--headless` demos covering primitives `#1`–`#65` (`v14.0`–`v20.0`); Wave `v21.0` primitives (`#66`–`#73`) run directly inside `monorok_ui_game_editor` and the workspace test suite.
 

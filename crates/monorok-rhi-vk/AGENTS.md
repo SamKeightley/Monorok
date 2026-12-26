@@ -8,6 +8,14 @@
 - Crate check & lint: `cargo clippy -p monorok-rhi-vk --all-targets --all-features -- -D warnings`
 - Cross-OS headless check (CI parity): `cargo test -p monorok-rhi-vk`
 
+## Module Map
+
+- `src/vk_renderer/{mod,types,resources,xray_vfx,frame_passes}.rs`: `VulkanRenderer` orchestration, frame/init descriptors, VRAM resource allocation, X-ray VFX dispatch, and 6-kernel compute/present passes.
+- `src/vk_atlas.rs`: Mipmapped PBR/sprite atlas and sparse tiled texture upload helpers.
+- `src/vk_pso_cache.rs`: Slang-to-SPIR-V `.mrkpso` pipeline cache compilation and loading.
+- `src/vk_blas.rs`: Persistent bottom-level acceleration structure (`BLAS`) staging and updates.
+- `src/vk_ui_pass.rs`: `16×16` tiled SDF/MSDF UI composite pass.
+
 ## Non-Negotiable Invariants & Landmines
 
 - **Unsafe Quarantine:** Keep `#![deny(unsafe_op_in_unsafe_fn)]` at line 1 of `src/lib.rs`. Every `unsafe` block MUST carry a specific `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks = "deny"`). Never leak raw pointers or `unsafe` requirements to safe callers.
