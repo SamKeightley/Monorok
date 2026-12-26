@@ -67,3 +67,77 @@ jobs:
 
       - name: Test codecs, net, and the Vulkan RHI without a display
         run: cargo test -p monorok-rhi-vk -p monorok-codecs -p monorok-net
+
+  verify-standards-and-web:
+    name: Web Typecheck, Repo Fitness & Interlinked Rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Web Dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck Web Portal and Run Workspace Repo Tests
+        run: |
+          npm run lint
+          node --test src/engine/rustRepo.test.ts
+
+      - name: Enforce .agents/fitness.json & AGENTS.md Line Budget
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re, sys
+
+          cfg = json.loads(pathlib.Path(".agents/fitness.json").read_text(encoding="utf-8"))
+          agents_lines = len(pathlib.Path("AGENTS.md").read_text(encoding="utf-8").splitlines())
+          max_lines = cfg.get("maxAgentLines", 100)
+          errors = []
+          if agents_lines > max_lines:
+              errors.append(f"AGENTS.md has {agents_lines} lines (budget <= {max_lines})")
+
+          def expand_braces(pattern: str):
+              m = re.search(r"\{([^{}]+)\}", pattern)
+              if not m:
+                  return [pattern]
+              out = []
+              for alt in m.group(1).split(","):
+                  out.extend(expand_braces(pattern[:m.start()] + alt + pattern[m.end():]))
+              return out
+
+          root = pathlib.Path(".")
+          for rule in cfg.get("bannedPatterns", []):
+              rx = re.compile(rule["pattern"])
+              matched_files = set()
+              for pat in expand_braces(rule["glob"]):
+                  matched_files.update(p for p in root.glob(pat) if p.is_file())
+              if not matched_files:
+                  errors.append(f"fitness rule '{rule['name']}' matched 0 files for glob '{rule['glob']}'")
+              for path in sorted(matched_files):
+                  for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                      if rx.search(line):
+                          errors.append(f"[{rule['name']}] {path}:{lineno}: {line.strip()}")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"fitness.json PASS (AGENTS.md={agents_lines}/{max_lines}L, rules={len(cfg.get('bannedPatterns', []))})")
+          PY
+
+      - name: Enforce Conventional Commit PR Title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          title = os.environ["PR_TITLE"].strip()
+          rx = re.compile(r"^(feat|fix|refactor|perf|test|docs|chore|ci|build|style|revert)(\([a-z0-9,._/-]+\))?!?: [^\s].*[^.]$")
+          if len(title) > 72 or not rx.match(title):
+              print(f"Invalid Conventional PR title ({len(title)} chars): {title!r}", file=sys.stderr)
+              sys.exit(1)
+          print(f"PR title OK: {title}")
+          PY
