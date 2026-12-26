@@ -40,7 +40,7 @@ fn cmd_new(args: &[String]) -> ExitCode {
         eprintln!("error: missing <project-name>");
         return ExitCode::FAILURE;
     };
-    let root = args.get(2).map_or_else(|| Path::new("games"), Path::new);
+    let root = args.get(2).map_or(Path::new("games"), Path::new);
     match scaffold_project(root, name) {
         Ok(path) => {
             println!("Scaffolded Monorok project at {}", path.display());
@@ -277,7 +277,7 @@ fn main() -> ExitCode {
         "package" => cmd_package(&args),
         "run" | "verify-replay" => cmd_verify_replay(&args),
         "verify-schemas" => {
-            let root = args.get(1).map_or_else(|| Path::new("."), Path::new);
+            let root = args.get(1).map_or(Path::new("."), Path::new);
             match generate_schema_bindings(root) {
                 Ok((luau, docs)) => {
                     println!(
