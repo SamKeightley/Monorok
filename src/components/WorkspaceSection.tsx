@@ -141,7 +141,7 @@ export function WorkspaceSection() {
                     aria-pressed={layerFilter === id}
                     className={`rounded px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       layerFilter === id
-                        ? 'bg-[#E85D2A] text-[#09090B] font-semibold'
+                        ? 'mrk-btn-primary text-white font-semibold'
                         : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
                     }`}
                   >
@@ -161,7 +161,7 @@ export function WorkspaceSection() {
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Filter crates..."
-                  className="w-full rounded-md border border-white/15 bg-[#09090B] py-1.5 pr-3 pl-8 text-xs text-[#F4F4F6] placeholder:text-[#6B7280] focus:border-[#E85D2A] focus:outline-none sm:w-48"
+                  className="w-full rounded-md border border-white/15 bg-[#09090B] py-1.5 pr-3 pl-8 text-xs text-[#F4F4F6] placeholder:text-[#6B7280] focus:border-[#4AA8DE] focus:outline-none sm:w-48"
                 />
               </div>
             </div>
@@ -188,7 +188,7 @@ export function WorkspaceSection() {
                         <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
                           <span
                             className={`font-mono text-xs font-semibold ${
-                              selected ? 'text-[#E85D2A]' : 'text-[#F4F4F6]'
+                              selected ? 'text-[#4AA8DE]' : 'text-[#F4F4F6]'
                             }`}
                           >
                             {crate.name}
@@ -285,7 +285,7 @@ export function WorkspaceSection() {
                         backends: { ...prev.backends, dx12: e.target.checked },
                       }))
                     }
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>DirectX 12</span>
                 </label>
@@ -299,7 +299,7 @@ export function WorkspaceSection() {
                         backends: { ...prev.backends, vulkan: e.target.checked },
                       }))
                     }
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>Vulkan 1.3</span>
                 </label>
@@ -313,7 +313,7 @@ export function WorkspaceSection() {
                         backends: { ...prev.backends, metal: e.target.checked },
                       }))
                     }
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>Apple Metal 3</span>
                 </label>
@@ -334,7 +334,7 @@ export function WorkspaceSection() {
                         subsystems: { ...prev.subsystems, joltPhysics: e.target.checked },
                       }))
                     }
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>monorok-physics (Physics)</span>
                 </label>
@@ -348,7 +348,7 @@ export function WorkspaceSection() {
                         subsystems: { ...prev.subsystems, spatialAudio: e.target.checked },
                       }))
                     }
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>monorok-audio (DSP)</span>
                 </label>
@@ -365,7 +365,7 @@ export function WorkspaceSection() {
                         },
                       }))
                     }
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>monorok-replay (CI)</span>
                 </label>
@@ -379,7 +379,7 @@ export function WorkspaceSection() {
                         subsystems: { ...prev.subsystems, editorTools: e.target.checked },
                       }))
                     }
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>monorok-studio (Tools)</span>
                 </label>
@@ -424,11 +424,11 @@ export function WorkspaceSection() {
                       if (gameNameError) setGameNameError(null);
                     }}
                     placeholder="e.g. game-monolith"
-                    className="min-w-0 flex-1 rounded-md border border-white/15 bg-[#09090B] px-3 py-2 font-mono text-xs text-[#F4F4F6] placeholder:text-[#6B7280] focus:border-[#E85D2A] focus:outline-none"
+                    className="min-w-0 flex-1 rounded-md border border-white/15 bg-[#09090B] px-3 py-2 font-mono text-xs text-[#F4F4F6] placeholder:text-[#6B7280] focus:border-[#4AA8DE] focus:outline-none"
                   />
                   <button
                     type="submit"
-                    className="inline-flex items-center gap-1 rounded-md bg-[#E85D2A] px-3.5 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#F26C3B] whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-md mrk-btn-primary px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Add Game</span>
@@ -470,7 +470,7 @@ export function WorkspaceSection() {
                 <button
                   type="button"
                   onClick={handleDownloadToml}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[#E85D2A] px-3 py-1.5 text-xs font-semibold text-[#09090B] hover:bg-[#F26C3B] whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md mrk-btn-primary px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Download Cargo.toml</span>

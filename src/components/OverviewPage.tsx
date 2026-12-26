@@ -75,7 +75,7 @@ fn main() {
     self.camera.smooth_follow(self.player_pos, 10.0, dt);
 
     ctx.canvas_2d.with_camera(&self.camera, |c| {
-        c.circle_filled(self.player_pos, 18.0, Color::from_hex(0xE85D2A));
+        c.circle_filled(self.player_pos, 18.0, Color::from_hex(0x1888B8));
         c.catmull_rom_spline(&self.patrol_points, 3.0, Color::WHITE);
     });
     ctx.canvas_2d.text("60 Hz Deterministic 2D", Vec2::new(24.0, 24.0), 18.0, Color::WHITE);
@@ -342,7 +342,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
               style={{ fontSize: 'clamp(2.75rem, 5.4vw, 4.75rem)' }}
             >
               Capable Safe Rust{' '}
-              <span className="mrk-editorial-italic text-[var(--mrk-accent)]">
+              <span className="mrk-editorial-italic mrk-editorial-gradient">
                 game engineering,
               </span>{' '}
               built to own.
@@ -367,11 +367,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
               <button
                 type="button"
                 onClick={() => onNavigate('docs', 'quickstart')}
-                className="inline-flex items-center gap-2 rounded-lg px-5 py-3 text-sm font-semibold transition-opacity hover:opacity-90 cursor-pointer"
-                style={{
-                  backgroundColor: 'var(--mrk-accent)',
-                  color: 'var(--mrk-accent-contrast)',
-                }}
+                className="inline-flex items-center gap-2 rounded-lg px-5 py-3 text-sm font-semibold cursor-pointer mrk-btn-primary"
               >
                 <BookOpen className="h-4 w-4" aria-hidden="true" />
                 <span>Start Building</span>
@@ -476,10 +472,12 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                         role="tab"
                         aria-selected={isActive}
                         onClick={() => setActiveSceneId(scene.id)}
-                        className="rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer"
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                          isActive ? 'mrk-btn-primary' : ''
+                        }`}
                         style={{
-                          backgroundColor: isActive ? 'var(--mrk-accent)' : 'rgba(255,255,255,0.04)',
-                          color: isActive ? '#08090C' : '#949CAE',
+                          backgroundColor: isActive ? undefined : 'rgba(255,255,255,0.04)',
+                          color: isActive ? '#FFFFFF' : '#949CAE',
                         }}
                       >
                         {scene.shortLabel}
@@ -591,7 +589,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
             </p>
             <h2 className="mt-2 font-display text-3xl font-bold text-[var(--mrk-ink)] sm:text-4xl">
               Built like native{' '}
-              <span className="mrk-editorial-italic text-[var(--mrk-accent)]">craft tools,</span>{' '}
+              <span className="mrk-editorial-italic mrk-editorial-gradient">craft tools,</span>{' '}
               not a fragile plugin web.
             </h2>
           </div>
@@ -780,10 +778,12 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                       role="tab"
                       aria-selected={active}
                       onClick={() => setStarterTab(tabId)}
-                      className="rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer"
+                      className={`rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                        active ? 'mrk-btn-primary' : ''
+                      }`}
                       style={{
-                        borderColor: active ? 'var(--mrk-accent)' : 'var(--mrk-border)',
-                        backgroundColor: active ? 'var(--mrk-accent)' : 'var(--mrk-surface)',
+                        borderColor: active ? 'var(--mrk-brand-light)' : 'var(--mrk-border)',
+                        backgroundColor: active ? undefined : 'var(--mrk-surface)',
                         color: active ? 'var(--mrk-accent-contrast)' : 'var(--mrk-ink-secondary)',
                       }}
                     >
@@ -1067,7 +1067,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
               style={{ fontSize: 'clamp(1.85rem, 3.4vw, 3rem)' }}
             >
               Own every line from{' '}
-              <span className="mrk-editorial-italic text-[var(--mrk-accent)]">
+              <span className="mrk-editorial-italic mrk-editorial-gradient">
                 Vulkan to physics.
               </span>
             </h2>
@@ -1084,11 +1084,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                 href="https://github.com/SamKeightley/monorok"
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold transition-opacity hover:opacity-90"
-                style={{
-                  backgroundColor: 'var(--mrk-accent)',
-                  color: 'var(--mrk-accent-contrast)',
-                }}
+                className="inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold mrk-btn-primary"
               >
                 <span>Star &amp; Clone on GitHub</span>
                 <ArrowUpRight className="h-4 w-4" aria-hidden="true" />

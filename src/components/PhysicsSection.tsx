@@ -110,8 +110,8 @@ export function PhysicsSection() {
           ctx.fillStyle = '#1E293B';
           ctx.strokeStyle = '#64748B';
         } else if (b.kind === 'heavy') {
-          ctx.fillStyle = 'rgba(232, 93, 42, 0.26)';
-          ctx.strokeStyle = '#E85D2A';
+          ctx.fillStyle = 'rgba(74, 168, 222, 0.26)';
+          ctx.strokeStyle = '#4AA8DE';
         } else {
           ctx.fillStyle = '#242731';
           ctx.strokeStyle = '#D1D5DB';
@@ -123,7 +123,7 @@ export function PhysicsSection() {
 
         // Subtle center mass crosshair for dynamic bodies
         if (b.invMass > 0) {
-          ctx.fillStyle = b.kind === 'heavy' ? '#E85D2A' : 'rgba(244,244,246,0.5)';
+          ctx.fillStyle = b.kind === 'heavy' ? '#4AA8DE' : 'rgba(244,244,246,0.5)';
           ctx.fillRect(b.x - 1.5, b.y - 1.5, 3, 3);
         }
       }
@@ -131,7 +131,7 @@ export function PhysicsSection() {
       // Draw contact manifolds & normals
       if (showContacts) {
         for (const c of world.contacts) {
-          ctx.fillStyle = '#E85D2A';
+          ctx.fillStyle = '#4AA8DE';
           ctx.beginPath();
           ctx.arc(c.x, c.y, 3, 0, Math.PI * 2);
           ctx.fill();
@@ -261,7 +261,7 @@ export function PhysicsSection() {
                 aria-pressed={scenario === item.id}
                 className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   scenario === item.id
-                    ? 'bg-[#E85D2A] text-[#09090B]'
+                    ? 'mrk-btn-primary text-white'
                     : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
                 }`}
               >
@@ -279,7 +279,7 @@ export function PhysicsSection() {
                 <button
                   type="button"
                   onClick={() => setRunning((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[#E85D2A] px-3.5 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#F26C3B] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md mrk-btn-primary px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {running ? (
                     <>
@@ -308,7 +308,7 @@ export function PhysicsSection() {
                   onClick={handleVerifyReplay}
                   className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-[#17191F] px-3 py-2 text-xs font-medium text-[#F4F4F6] hover:bg-white/[0.08] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <ShieldCheck className="h-3.5 w-3.5 text-[#E85D2A]" aria-hidden="true" />
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#4AA8DE]" aria-hidden="true" />
                   <span>Verify Replay Hash</span>
                 </button>
 
@@ -328,7 +328,7 @@ export function PhysicsSection() {
                     type="checkbox"
                     checked={showBroadphase}
                     onChange={(e) => setShowBroadphase(e.target.checked)}
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>Broadphase AABBs</span>
                 </label>
@@ -337,7 +337,7 @@ export function PhysicsSection() {
                     type="checkbox"
                     checked={showContacts}
                     onChange={(e) => setShowContacts(e.target.checked)}
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>Contacts</span>
                 </label>
@@ -346,7 +346,7 @@ export function PhysicsSection() {
                     type="checkbox"
                     checked={showSleepState}
                     onChange={(e) => setShowSleepState(e.target.checked)}
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>Sleep State</span>
                 </label>
@@ -379,7 +379,7 @@ export function PhysicsSection() {
                 </span>
               </div>
               <div>
-                State Digest <strong className="text-[#E85D2A]">0x{hud.stateHash}</strong>
+                State Digest <strong className="text-[#4AA8DE]">0x{hud.stateHash}</strong>
               </div>
             </div>
 

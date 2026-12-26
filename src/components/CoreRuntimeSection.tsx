@@ -42,9 +42,9 @@ export function CoreRuntimeSection() {
                   role="tab"
                   aria-selected={selected}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`rounded px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A] ${
+                  className={`rounded px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4AA8DE] ${
                     selected
-                      ? 'bg-[#E85D2A] text-[#09090B]'
+                      ? 'mrk-btn-primary text-white'
                       : 'text-[#9CA3AF] hover:text-[#F4F4F6]'
                   }`}
                 >
