@@ -120,8 +120,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-# Engine v20.0 == crate version 0.20.0 (zero external crate dependencies)
-monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.20.0" }`,
+# Engine v21.0 == crate version 0.21.0 (zero external crate dependencies)
+monorok = { git = "https://github.com/monorok-org/Monorok.git", tag = "v0.21.0" }`,
   },
 };
 
@@ -279,7 +279,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                     color: 'var(--mrk-accent)',
                   }}
                 >
-                  Monorok v20.0 · Crates 0.20.0
+                  Monorok v21.0 · Crates 0.21.0
                 </span>
                 <span
                   className="mrk-pill border font-mono"
@@ -373,7 +373,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                 <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-5 pt-14 pb-4">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#E5E7EB]">
                     <span className="font-medium">
-                      Monorok v0.20.0 Live Capture — ReSTIR DI/GI · SHARC · SVGF · AgX
+                      Monorok v0.21.0 Live Capture — ReSTIR DI/GI · SHARC · SVGF · AgX
                     </span>
                     <a
                       href="https://github.com/OctoKeights/monorok-showcase-monolith"
@@ -670,7 +670,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                   className="font-mono text-xs font-semibold uppercase tracking-wider"
                   style={{ color: 'var(--mrk-accent)' }}
                 >
-                  Reproducible Reference Projects · Monorok v0.20.0
+                  Reproducible Reference Projects · Monorok v0.21.0
                 </p>
                 <h3 className="mt-1 font-display text-2xl font-bold text-[var(--mrk-ink)]">
                   4 standalone showcase repositories &amp; 65 walkable primitive examples.
