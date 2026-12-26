@@ -99,7 +99,7 @@ export function EcsPanel() {
           <button
             type="button"
             onClick={() => handleStep(1)}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#E85D2A] px-3.5 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#F26C3B] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-md mrk-btn-primary px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Play className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Step Tick (1/60s)</span>
@@ -118,7 +118,7 @@ export function EcsPanel() {
             onClick={handleVerifyParity}
             className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-[#17191F] px-3.5 py-2 text-xs font-medium text-[#F4F4F6] hover:bg-white/[0.08] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <ShieldCheck className="h-3.5 w-3.5 text-[#E85D2A]" aria-hidden="true" />
+            <ShieldCheck className="h-3.5 w-3.5 text-[#4AA8DE]" aria-hidden="true" />
             <span>Verify Determinism</span>
           </button>
 
@@ -146,7 +146,7 @@ export function EcsPanel() {
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            FNV-1a <strong className="text-[#E85D2A]">0x{snap.stateHash}</strong>
+            FNV-1a <strong className="text-[#4AA8DE]">0x{snap.stateHash}</strong>
           </span>
         </div>
       </div>
@@ -176,7 +176,7 @@ export function EcsPanel() {
           >
             <div className="flex items-baseline justify-between gap-2">
               <span className="text-xs font-medium text-[#9CA3AF]">Stage 0{idx + 1}</span>
-              <span className="font-mono text-xs tabular-nums text-[#E85D2A]">
+              <span className="font-mono text-xs tabular-nums text-[#4AA8DE]">
                 {stage.entitiesMatched} matched · {stage.mutatedCount} updated
               </span>
             </div>
@@ -207,7 +207,7 @@ export function EcsPanel() {
                   <>
                     {' '}
                     Last recycled slot:{' '}
-                    <code className="text-[#E85D2A]">{snap.lastRecycledSlot}</code>
+                    <code className="text-[#4AA8DE]">{snap.lastRecycledSlot}</code>
                   </>
                 )}
               </p>
@@ -262,7 +262,7 @@ export function EcsPanel() {
                 <tbody className="divide-y divide-white/[0.06]">
                   {filteredEntities.map((entity) => (
                     <tr key={`${entity.id.index}-${entity.id.generation}`} className="hover:bg-white/[0.02]">
-                      <td className="py-3 pr-3 font-mono tabular-nums text-[#E85D2A] whitespace-nowrap">
+                      <td className="py-3 pr-3 font-mono tabular-nums text-[#4AA8DE] whitespace-nowrap">
                         e{entity.id.index}:g{entity.id.generation}
                       </td>
                       <td className="py-3 pr-3">
@@ -331,7 +331,7 @@ export function EcsPanel() {
                   if (spawnError) setSpawnError(null);
                 }}
                 placeholder="e.g. Obsidian Pillar"
-                className="mt-1.5 w-full rounded-md border border-white/15 bg-[#09090B] px-3 py-2 text-sm text-[#F4F4F6] placeholder:text-[#6B7280] focus:border-[#E85D2A] focus:outline-none"
+                className="mt-1.5 w-full rounded-md border border-white/15 bg-[#09090B] px-3 py-2 text-sm text-[#F4F4F6] placeholder:text-[#6B7280] focus:border-[#4AA8DE] focus:outline-none"
               />
               {spawnError && (
                 <p role="alert" className="mt-1.5 text-xs text-rose-400">
@@ -348,7 +348,7 @@ export function EcsPanel() {
                     type="checkbox"
                     checked={incTransform}
                     onChange={(e) => setIncTransform(e.target.checked)}
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>Transform</span>
                 </label>
@@ -357,7 +357,7 @@ export function EcsPanel() {
                     type="checkbox"
                     checked={incVelocity}
                     onChange={(e) => setIncVelocity(e.target.checked)}
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>Velocity</span>
                 </label>
@@ -366,7 +366,7 @@ export function EcsPanel() {
                     type="checkbox"
                     checked={incPhysics}
                     onChange={(e) => setIncPhysics(e.target.checked)}
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>PhysicsBody</span>
                 </label>
@@ -375,7 +375,7 @@ export function EcsPanel() {
                     type="checkbox"
                     checked={incRenderable}
                     onChange={(e) => setIncRenderable(e.target.checked)}
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>Renderable</span>
                 </label>
@@ -384,7 +384,7 @@ export function EcsPanel() {
                     type="checkbox"
                     checked={incAudio}
                     onChange={(e) => setIncAudio(e.target.checked)}
-                    className="accent-[#E85D2A]"
+                    className="accent-[#1888B8]"
                   />
                   <span>AudioEmitter</span>
                 </label>
@@ -393,7 +393,7 @@ export function EcsPanel() {
 
             <button
               type="submit"
-              className="mt-5 w-full rounded-md bg-[#E85D2A] px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#F26C3B] transition-colors cursor-pointer"
+              className="mt-5 w-full rounded-md mrk-btn-primary px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
             >
               Spawn Entity
             </button>

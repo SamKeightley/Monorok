@@ -66,7 +66,7 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
           </span>
           <h1 className="mt-4 font-display text-3xl font-bold tracking-tight text-[var(--mrk-ink)] sm:text-5xl">
             Capabilities made possible by{' '}
-            <span className="mrk-editorial-italic text-[var(--mrk-accent)]">
+            <span className="mrk-editorial-italic mrk-editorial-gradient">
               unified determinism
             </span>{' '}
             &amp; SI physics.
@@ -100,11 +100,13 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
             <button
               type="button"
               onClick={() => setDomainFilter('all')}
-              className="rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer"
+              className={`rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                domainFilter === 'all' ? 'mrk-btn-primary' : ''
+              }`}
               style={{
-                borderColor: domainFilter === 'all' ? 'var(--mrk-accent)' : 'var(--mrk-border)',
+                borderColor: domainFilter === 'all' ? 'var(--mrk-brand-light)' : 'var(--mrk-border)',
                 backgroundColor:
-                  domainFilter === 'all' ? 'var(--mrk-accent)' : 'var(--mrk-surface)',
+                  domainFilter === 'all' ? undefined : 'var(--mrk-surface)',
                 color:
                   domainFilter === 'all'
                     ? 'var(--mrk-accent-contrast)'
@@ -120,10 +122,12 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
                   key={dom}
                   type="button"
                   onClick={() => setDomainFilter(dom)}
-                  className="rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer"
+                  className={`rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    isSelected ? 'mrk-btn-primary' : ''
+                  }`}
                   style={{
-                    borderColor: isSelected ? 'var(--mrk-accent)' : 'var(--mrk-border)',
-                    backgroundColor: isSelected ? 'var(--mrk-accent)' : 'var(--mrk-surface)',
+                    borderColor: isSelected ? 'var(--mrk-brand-light)' : 'var(--mrk-border)',
+                    backgroundColor: isSelected ? undefined : 'var(--mrk-surface)',
                     color: isSelected ? 'var(--mrk-accent-contrast)' : 'var(--mrk-ink-secondary)',
                   }}
                 >
@@ -180,7 +184,7 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Filter by name, type, or SPEC ID..."
-                className="w-64 rounded-md border py-1.5 pr-3 pl-8 text-xs focus:outline-2 focus:outline-[#E85D2A]"
+                className="w-64 rounded-md border py-1.5 pr-3 pl-8 text-xs focus:outline-2 focus:outline-[var(--mrk-accent)]"
                 style={{
                   borderColor: 'var(--mrk-border-strong)',
                   backgroundColor: 'var(--mrk-surface)',

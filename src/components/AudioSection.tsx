@@ -69,7 +69,7 @@ export function AudioSection() {
         ? Array.from(timeBuf)
         : synthesizePreviewWaveform(paramsRef.current, phase, 128);
 
-      ctx.strokeStyle = hasLiveSignal ? '#E85D2A' : '#D1D5DB';
+      ctx.strokeStyle = hasLiveSignal ? '#4AA8DE' : '#D1D5DB';
       ctx.lineWidth = 2;
       ctx.beginPath();
       for (let i = 0; i < samples.length; i++) {
@@ -149,7 +149,7 @@ export function AudioSection() {
                   Audition Monorok&apos;s DSP routing live in your browser via Web Audio API.
                 </p>
               </div>
-              <span className="font-mono text-xs tabular-nums text-[#E85D2A]">
+              <span className="font-mono text-xs tabular-nums text-[#4AA8DE]">
                 {totalCpuUs} µs / 5.33 ms audio block
               </span>
             </div>
@@ -168,7 +168,7 @@ export function AudioSection() {
                     {node.label}
                   </p>
                   <p className="mt-0.5 text-[11px] text-[#9CA3AF]">{node.stage}</p>
-                  <p className="mt-2 font-mono text-[11px] tabular-nums text-[#E85D2A]">
+                  <p className="mt-2 font-mono text-[11px] tabular-nums text-[#4AA8DE]">
                     {node.metric}
                   </p>
                 </div>
@@ -192,7 +192,7 @@ export function AudioSection() {
                   type="button"
                   onClick={handleToggleDrone}
                   aria-pressed={dronePlaying}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[#E85D2A] px-3.5 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#F26C3B] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md mrk-btn-primary px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {dronePlaying ? (
                     <>
@@ -346,7 +346,7 @@ export function AudioSection() {
                   <thead>
                     <tr className="border-b border-white/[0.1] text-[#9CA3AF]">
                       <th className="py-2.5 pr-3 font-medium">Dimension</th>
-                      <th className="py-2.5 pr-3 font-semibold text-[#E85D2A]">Monorok</th>
+                      <th className="py-2.5 pr-3 font-semibold text-[#4AA8DE]">Monorok</th>
                       <th className="py-2.5 pr-3 font-medium">FMOD</th>
                       <th className="py-2.5 font-medium">Wwise</th>
                     </tr>

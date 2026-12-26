@@ -31,7 +31,7 @@ export function CodeBlock({
       <div className="flex items-center justify-between gap-3 border-b border-white/10 bg-[#10131B] px-3.5 py-2 text-xs">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="inline-flex items-center gap-1.5" aria-hidden="true">
-            <span className="h-2 w-2 rounded-full bg-[#E85D2A]/80" />
+            <span className="h-2 w-2 rounded-full bg-[#4AA8DE]/85" />
             <span className="h-2 w-2 rounded-full bg-[#D6A74F]/70" />
             <span className="h-2 w-2 rounded-full bg-[#2DD4BF]/70" />
           </span>
