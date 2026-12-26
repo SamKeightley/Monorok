@@ -27,32 +27,32 @@ const SHOWCASE_RENDERS: RenderShowcaseItem[] = [
   {
     id: 'rtgi',
     title: 'Hardware RTGI & Wet Speculars',
-    subtitle: 'Captured on Monorok v0.20.0 (Vulkan 1.3 RayQuery, ReSTIR DI/GI, ReBLUR wet slate, stained glass).',
+    subtitle: 'Captured on Monorok v0.21.0 (Vulkan 1.3 RayQuery, ReSTIR DI/GI, ReBLUR wet slate, stained glass).',
     image: cathedralImgUrl,
     repoUrl: 'https://github.com/SamKeightley/monorok-examples/tree/main/showcases/cathedral',
     repoName: 'SamKeightley/monorok-examples (cathedral)',
     metrics: 'RTX 5070 Ti · ReSTIR GI · ReBLUR Speculars',
-    alt: 'Real-time Monorok v0.20.0 cathedral nave illuminated by bounced indirect sunlight and glossy wet slate reflections',
+    alt: 'Real-time Monorok v0.21.0 cathedral nave illuminated by bounced indirect sunlight and glossy wet slate reflections',
   },
   {
     id: 'meshlets',
     title: 'Meshlet Basalt Canyon & Virtual Shadow Maps',
-    subtitle: 'Captured on Monorok v0.20.0 (GPU heightfield terrain, auto-LOD hex basalt cliffs, 4-cascade VSM).',
+    subtitle: 'Captured on Monorok v0.21.0 (GPU heightfield terrain, auto-LOD hex basalt cliffs, 4-cascade VSM).',
     image: canyonImgUrl,
     repoUrl: 'https://github.com/SamKeightley/monorok-examples/tree/main/showcases/canyon',
     repoName: 'SamKeightley/monorok-examples (canyon)',
     metrics: 'RTX 5070 Ti · Auto-LOD Meshlets · 4-Cascade VSM',
-    alt: 'Real-time Monorok v0.20.0 volcanic basalt column canyon with stone arch, meltwater stream, and VSM shadows',
+    alt: 'Real-time Monorok v0.21.0 volcanic basalt column canyon with stone arch, meltwater stream, and VSM shadows',
   },
   {
     id: 'materials',
     title: 'Foundry PBR, ChronoSurfaceHistory & EntropySHARC',
-    subtitle: 'Captured on Monorok v0.20.0 (500–590 K temper-oxide steel billets, 1,340 K blackbody crucible, GPU sparks).',
+    subtitle: 'Captured on Monorok v0.21.0 (500–590 K temper-oxide steel billets, 1,340 K blackbody crucible, GPU sparks).',
     image: forgeImgUrl,
     repoUrl: 'https://github.com/SamKeightley/monorok-examples/tree/main/showcases/foundry',
     repoName: 'SamKeightley/monorok-examples (foundry)',
     metrics: 'RTX 5070 Ti · Airy Iridescence · GPU Compute Sparks',
-    alt: 'Real-time Monorok v0.20.0 industrial foundry showing temper-blued steel billets, glowing crucible, and sparks',
+    alt: 'Real-time Monorok v0.21.0 industrial foundry showing temper-blued steel billets, glowing crucible, and sparks',
   },
 ];
 
@@ -80,7 +80,7 @@ export function RendererSection() {
         <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
           <div className="max-w-2xl">
             <h2 className="font-display text-3xl font-bold tracking-tight text-[#F4F4F6] sm:text-4xl">
-              01. renderer Renderer &amp; Thin RHI
+              01. HighEnd Renderer &amp; Thin RHI
             </h2>
             <p className="mt-3 text-base leading-relaxed text-[#9CA3AF]">
               A single declarative Safe Rust frame-graph compiles barriers, transient aliasing, and

@@ -15,7 +15,9 @@ interface PrimitivesPageProps {
 
 export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
   const [domainFilter, setDomainFilter] = useState<'all' | PrimitiveDomainId>('all');
-  const [waveFilter, setWaveFilter] = useState<'all' | 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0' | 'v18.0' | 'v19.0' | 'v20.0'>('all');
+  const [waveFilter, setWaveFilter] = useState<
+    'all' | 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0' | 'v18.0' | 'v19.0' | 'v20.0' | 'v21.0'
+  >('all');
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string>(
     initialPrimitiveId || 'structural-equilibrium-graph',
@@ -60,10 +62,14 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
             }}
           >
             <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-            65 First-Principles Engine Primitives · v14.0 – v20.0
+            {MONOROK_PRIMITIVES.length} First-Principles Engine Primitives · v14.0 – v21.0
           </span>
           <h1 className="mt-4 font-display text-3xl font-bold tracking-tight text-[var(--mrk-ink)] sm:text-5xl">
-            Capabilities made possible by unified determinism &amp; SI physics.
+            Capabilities made possible by{' '}
+            <span className="mrk-editorial-italic text-[var(--mrk-accent)]">
+              unified determinism
+            </span>{' '}
+            &amp; SI physics.
           </h1>
           <p
             className="mt-4 text-base leading-relaxed"
@@ -73,9 +79,9 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
             <code className="font-mono text-xs">TLAS</code>,{' '}
             <code className="font-mono text-xs">SHARC</code> world-space grids, and real-units{' '}
             <code className="font-mono text-xs">PhysicalSubstance</code> tensors in one clean
-            codebase, subsystems compose naturally—unlocking 65 first-class engine primitives with
-            zero external middleware. Every primitive includes a standalone runnable Safe Rust
-            example in{' '}
+            codebase, subsystems compose naturally—unlocking {MONOROK_PRIMITIVES.length} first-class
+            engine primitives with zero external middleware. Primitives #01–#65 ship standalone
+            runnable Safe Rust examples in{' '}
             <a
               href={PRIMITIVE_EXAMPLES_REPO_URL}
               target="_blank"
@@ -105,7 +111,7 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
                     : 'var(--mrk-ink-secondary)',
               }}
             >
-              All Domains (65)
+              All Domains ({MONOROK_PRIMITIVES.length})
             </button>
             {(Object.keys(PRIMITIVE_DOMAINS) as PrimitiveDomainId[]).map((dom) => {
               const isSelected = domainFilter === dom;
@@ -132,7 +138,18 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
               aria-label="Filter by release wave"
               value={waveFilter}
               onChange={(e) =>
-                setWaveFilter(e.target.value as 'all' | 'v14.0' | 'v15.0' | 'v16.0' | 'v17.0' | 'v18.0' | 'v19.0' | 'v20.0')
+                setWaveFilter(
+                  e.target.value as
+                    | 'all'
+                    | 'v14.0'
+                    | 'v15.0'
+                    | 'v16.0'
+                    | 'v17.0'
+                    | 'v18.0'
+                    | 'v19.0'
+                    | 'v20.0'
+                    | 'v21.0',
+                )
               }
               className="rounded-md border px-3 py-1.5 font-mono text-xs"
               style={{
@@ -141,7 +158,8 @@ export function PrimitivesPage({ initialPrimitiveId }: PrimitivesPageProps) {
                 color: 'var(--mrk-ink)',
               }}
             >
-              <option value="all">All Waves (v14–v20)</option>
+              <option value="all">All Waves (v14–v21)</option>
+              <option value="v21.0">v21.0 (Ballistics &amp; Weather · 8)</option>
               <option value="v20.0">v20.0 (Space Wave · 12)</option>
               <option value="v19.0">v19.0 (Horizon 6 · 12)</option>
               <option value="v18.0">v18.0 (Horizon 5 · 12)</option>

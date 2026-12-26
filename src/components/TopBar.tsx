@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { BrandMark } from './BrandMark';
+import { MONOROK_PRIMITIVES } from '../engine/primitivesCatalog';
 import { buildHashHref, SitePageId } from '../engine/siteNavigation';
 
 export type ThemeMode = 'obsidian' | 'paper';
@@ -28,7 +29,7 @@ interface TopBarProps {
 const PRIMARY_NAV: { id: SitePageId; label: string; icon: typeof Sparkles }[] = [
   { id: 'overview', label: 'Overview', icon: Cpu },
   { id: 'docs', label: 'Developer Docs', icon: BookOpen },
-  { id: 'primitives', label: '65 Primitives', icon: Sparkles },
+  { id: 'primitives', label: `${MONOROK_PRIMITIVES.length} Primitives`, icon: Sparkles },
   { id: 'labs', label: 'Interactive Labs', icon: FlaskConical },
   { id: 'compare', label: 'Compare', icon: Scale },
 ];
