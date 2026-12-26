@@ -17,6 +17,11 @@
       "name": "no-unsafe-blocks-in-safe-crates",
       "glob": "crates/monorok-{math,core,sim,2d,ecs,scene,input,physics,ai,audio,assets,codecs,shader,anim,ui,script,rhi,render,replay,net,studio,cli}/src/**/*.rs",
       "pattern": "^\\s*unsafe\\s*\\{"
+    },
+    {
+      "name": "no-unsafe-blocks-in-facade-game-examples",
+      "glob": "{crates/monorok/src,games/game-bastion/src,examples}/**/*.rs",
+      "pattern": "^\\s*unsafe\\s*\\{"
     }
   ],
   "maxFileLines": []

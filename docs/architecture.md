@@ -29,7 +29,7 @@ Strict downward-only 7-layer Dependency-Inversion (DIP) crate DAG (`DESIGN.md` Â
 - **Zero External Rust Crates (`GEN-004`):** `Cargo.lock` contains only internal workspace packages; `deny.toml` enforces permissive licenses only; Unreal EULA code is strictly prohibited (`GEN-005`).
 - **25/4 Safety Partition (`GEN-002`):** 25/29 workspace members enforce `#![forbid(unsafe_code)]`; every `unsafe` block in the 4 HAL crates requires `// SAFETY:` (`clippy::undocumented_unsafe_blocks = "deny"`).
 - **Determinism & Frame Schedule (`DET-001..011`, `API-006`):** Fixed `Input -> FixedUpdate -> Update -> LateUpdate -> RenderExtract(alpha) -> Render` pipeline; no `HashMap`/`HashSet` iteration in simulation; canonical `Fnv64Hasher` and index-ordered `JobPool` reductions.
-- **Coordinates & Budgets (`MATH-002`, `REN-005`, `BUD-001`, `GEN-008`):** Right-handed `+Y` up / `-Z` forward, Reverse-Z `[1.0, 0.0]`, zero steady-state frame allocations, release `game-bastion.exe <= 2 MiB` with `panic = "unwind"`.
+- **Coordinates & Budgets (`MATH-002`, `REN-005`, `BUD-001`, `GEN-008`):** Right-handed `+Y` up / `-Z` forward, Reverse-Z `[1.0, 0.0]`, zero steady-state frame allocations, `[profile.release-dist]` `game-bastion.exe <= 2 MiB` (`panic = "abort"`; library `[profile.release]` retains `panic = "unwind"`).
 - **Single-Source Schema (`SCR-002`):** `api/engine.schema.toml` drives all generated scripting bindings; CI enforces `verify-schemas .` + zero `git diff` in `api/` and `docs/`.
 
 ## External Integrations & System Interfaces
