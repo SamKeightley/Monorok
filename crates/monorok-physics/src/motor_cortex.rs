@@ -317,22 +317,19 @@ impl PredictiveMotorCortex {
                 )
             });
 
-        evals
-            .into_iter()
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map_or_else(
-                || MotorControlCommand {
-                    optimal_stride_length_m: rig.nominal_stride_length_m,
-                    optimal_stance_width_m: rig.nominal_stance_width_m,
-                    target_spine_lean_rad: [eq_lean_x, eq_lean_z],
-                    arm_windmill_torque_nm: Vec3::ZERO,
-                    healthy_leg_weight_bias: base_right_bias,
-                    ground_reaction_force_n: Vec3::ZERO,
-                    predicted_cost: 0.0,
-                    slip_detected: false,
-                },
-                |(_, cmd)| cmd,
-            )
+        evals.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map_or(
+            MotorControlCommand {
+                optimal_stride_length_m: rig.nominal_stride_length_m,
+                optimal_stance_width_m: rig.nominal_stance_width_m,
+                target_spine_lean_rad: [eq_lean_x, eq_lean_z],
+                arm_windmill_torque_nm: Vec3::ZERO,
+                healthy_leg_weight_bias: base_right_bias,
+                ground_reaction_force_n: Vec3::ZERO,
+                predicted_cost: 0.0,
+                slip_detected: false,
+            },
+            |(_, cmd)| cmd,
+        )
     }
 
     /// Applies the synthesized [`MotorControlCommand`] directly onto a pelvis/character rigid body
