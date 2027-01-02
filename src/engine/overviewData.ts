@@ -15,7 +15,7 @@ export const SHOWCASE_IMG_WIDTH = 320;
 export const SHOWCASE_IMG_HEIGHT = 180;
 
 export const CARGO_QUICK_INSTALL =
-  'monorok = { git = "https://github.com/SamKeightley/monorok.git", tag = "v0.21.0" }';
+  'monorok = { git = "https://github.com/stkeights/monorok.git", tag = "v0.21.0" }';
 
 export interface StarterSnippet {
   label: string;
@@ -122,7 +122,7 @@ edition = "2021"
 
 [dependencies]
 # Engine v21.0 == crate version 0.21.0 (zero external crate dependencies)
-monorok = { git = "https://github.com/SamKeightley/monorok.git", tag = "v0.21.0" }`,
+monorok = { git = "https://github.com/stkeights/monorok.git", tag = "v0.21.0" }`,
   },
 };
 
@@ -147,7 +147,7 @@ export const STUDIO_SHOWCASES: StudioShowcase[] = [
     title: 'Volcanic Basalt Monoliths at Twilight',
     repo: 'showcases/monolith',
     runCmd: 'cargo run --release -p monorok-showcase-monolith',
-    url: 'https://github.com/SamKeightley/monorok-examples/tree/main/showcases/monolith',
+    url: 'https://github.com/stkeights/monorok-examples/tree/main/showcases/monolith',
     imageWebp: heroRenderWebp,
     imagePng: heroRenderPng,
     pipeline: 'HighEnd · ReSTIR DI/GI · Wet-Slate ReBLUR · SVGF',
@@ -160,7 +160,7 @@ export const STUDIO_SHOWCASES: StudioShowcase[] = [
     title: 'Cathedral Hardware RTGI & Wet Speculars',
     repo: 'showcases/cathedral',
     runCmd: 'cargo run --release -p monorok-showcase-cathedral',
-    url: 'https://github.com/SamKeightley/monorok-examples/tree/main/showcases/cathedral',
+    url: 'https://github.com/stkeights/monorok-examples/tree/main/showcases/cathedral',
     imageWebp: cathedralRenderWebp,
     imagePng: cathedralRenderPng,
     pipeline: 'HighEnd · Multi-Bounce SHARC · Stained-Glass Caustics',
@@ -173,7 +173,7 @@ export const STUDIO_SHOWCASES: StudioShowcase[] = [
     title: 'Meshlet Basalt Canyon & 4-Cascade VSM',
     repo: 'showcases/canyon',
     runCmd: 'cargo run --release -p monorok-showcase-canyon',
-    url: 'https://github.com/SamKeightley/monorok-examples/tree/main/showcases/canyon',
+    url: 'https://github.com/stkeights/monorok-examples/tree/main/showcases/canyon',
     imageWebp: canyonRenderWebp,
     imagePng: canyonRenderPng,
     pipeline: 'Modern · GPU Vis64 Meshlets · 4-Cascade 16K VSM',
@@ -186,7 +186,7 @@ export const STUDIO_SHOWCASES: StudioShowcase[] = [
     title: 'Brutalist Foundry PBR & EntropySHARC',
     repo: 'showcases/foundry',
     runCmd: 'cargo run --release -p monorok-showcase-foundry',
-    url: 'https://github.com/SamKeightley/monorok-examples/tree/main/showcases/foundry',
+    url: 'https://github.com/stkeights/monorok-examples/tree/main/showcases/foundry',
     imageWebp: forgeRenderWebp,
     imagePng: forgeRenderPng,
     pipeline: 'HighEnd · ChronoSurfaceHistory · 1,340 K EntropySHARC',

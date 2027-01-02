@@ -1,6 +1,6 @@
 # Monorok Engine
 
-**Official Website & Developer Manual:** [https://samkeightley.github.io/monorok/](https://samkeightley.github.io/monorok/) · **Rustdoc API:** [https://samkeightley.github.io/monorok/rustdoc/monorok/index.html](https://samkeightley.github.io/monorok/rustdoc/monorok/index.html) · **Specification:** [SPEC.md](SPEC.md) · **Design Rationale:** [DESIGN.md](DESIGN.md)
+**Official Website & Developer Manual:** [https://stkeights.github.io/monorok/](https://stkeights.github.io/monorok/) · **Rustdoc API:** [https://stkeights.github.io/monorok/rustdoc/monorok/index.html](https://stkeights.github.io/monorok/rustdoc/monorok/index.html) · **Specification:** [SPEC.md](SPEC.md) · **Design Rationale:** [DESIGN.md](DESIGN.md)
 
 Monorok is a deterministic, desktop-first game engine written in **Safe Rust** directly above **Vulkan 1.3**, **DirectX 12 Ultimate**, and **Apple Metal 3**. It builds every subsystem from first principles to stay small, fast, approachable, and durable—scaling from a 12-line 2D or 3D prototype up to large open-world RPGs, rollback multiplayer, and ray-traced global illumination with **zero external Rust crate dependencies (`std`-only)**.
 
@@ -44,10 +44,10 @@ fn main() { Engine::default().with_title("Monorok").run_windowed::<CubeGame>(tru
 ```toml
 [dependencies]
 # Engine release v21.0 corresponds to crate version 0.21.0
-monorok = { git = "https://github.com/SamKeightley/monorok.git", tag = "v0.21.0" }
+monorok = { git = "https://github.com/stkeights/monorok.git", tag = "v0.21.0" }
 
 # Optional: include the embeddable 3D Studio scene editor
-# monorok = { git = "https://github.com/SamKeightley/monorok.git", tag = "v0.21.0", features = ["studio"] }
+# monorok = { git = "https://github.com/stkeights/monorok.git", tag = "v0.21.0", features = ["studio"] }
 ```
 
 Built-in `.slang` shaders resolve automatically from the Cargo checkout via `monorok::engine_shaders_dir()`. Select a graphics backend in code via `WindowBackendPreference` or at launch via `MONOROK_BACKEND=vulkan|dx12|auto`.
@@ -73,7 +73,7 @@ Built-in `.slang` shaders resolve automatically from the Cargo checkout via `mon
 
 ## 73 First-Principles Engine Primitives (`v14.0` – `v21.0`)
 
-Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI material constants enables **73 built-in primitives** across eight domains (documented interactively on the [Official Website](https://samkeightley.github.io/monorok/#/primitives), paired with [15 Flagship Game & Psychology Specifications](docs/FLAGSHIP_GAMES_AND_DESIGN_PSYCHOLOGY.md)). The companion repository [`SamKeightley/monorok-examples`](https://github.com/SamKeightley/monorok-examples) hosts **4 GPU showcases** and **65 standalone walkable primitive demos** (`prim_01`–`prim_65`), while Wave `v21.0` primitives (`#66`–`#73`) run directly inside `monorok_ui_game_editor` and the workspace test suite:
+Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI material constants enables **73 built-in primitives** across eight domains (documented interactively on the [Official Website](https://stkeights.github.io/monorok/#/primitives), paired with [15 Flagship Game & Psychology Specifications](docs/FLAGSHIP_GAMES_AND_DESIGN_PSYCHOLOGY.md)). The companion repository [`stkeights/monorok-examples`](https://github.com/stkeights/monorok-examples) hosts **4 GPU showcases** and **65 standalone walkable primitive demos** (`prim_01`–`prim_65`), while Wave `v21.0` primitives (`#66`–`#73`) run directly inside `monorok_ui_game_editor` and the workspace test suite:
 
 1. **Causal Time, Relativity, Debugging & Balance Proofs (`10`)**: `MultiverseEngine`, `< 512 KiB` `HolographicFlightRecorder`, `TemporalHotReloadSession`, `InverseTimelineSolver`, `CounterfactualMinimizer` (`ddmin`), `InvariantSwarmProver`, `TransactionalTickSandbox`, `CausalLightconeRelativity` (retarded lightcones & Doppler), `SymplecticContractSynthesizer` (multi-archetype sequence-break prover), and `FeistelStarField` (guaranteed-solvable procedural seed oracle).
 2. **SI Matter, Electromagnetism, Phase Change & Morphogenesis (`15`)**: `PhysicalSubstance`, `EntropySharcGrid`, `PhaseChangeContinuum` (Stefan ice/liquid/steam transitions), `GalvanicCorrosionCell` (seawater rust & sacrificial Zn anodes), `TriboelectricChargeField` (ash static & Paschen arcs), `StructuralEquilibriumGraph`, `ChronoSurfaceHistory`, `SparseBrickCsgVolume`, `KirchhoffGridSolver`, `GeomorphicErosionField` (live storm gullies & talus), `PhototropicBiomeField` (`SHARC` flora & Rothermel wildfire), `LorentzEddyBrakeField` (non-contact eddy braking & Joule heat), `PiezoMechanoElectricCoupler` (impact voltage harvesting & acoustic traps), `GranularJammingVault` (vacuum-jammed morphing cover), and `TuringMorphogenesisShader` (Gray-Scott reaction-diffusion growth).
@@ -88,11 +88,11 @@ Unifying deterministic snapshots, a single `TLAS`, `SHARC` world grids, and SI m
 
 | Repository | Description |
 | :--- | :--- |
-| [`SamKeightley/monorok-examples` (`showcases/monolith`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/monolith) | Volcanic Basalt Monoliths at Twilight — `360°` Walk/Fly, `512²` PBR normal maps, `ReBLUR` wet slate & 3D WASAPI sound |
-| [`SamKeightley/monorok-examples` (`showcases/cathedral`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/cathedral) | Cathedral Hardware RTGI & Wet Speculars — `360°` nave walk, ashlar/slate PBR, stained-glass sunbeams & cathedral reverb |
-| [`SamKeightley/monorok-examples` (`showcases/canyon`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/canyon) | Meshlet Basalt Column Canyon & VSM — terrain-following hike, timber rapids bridge, wind foliage & 4-cascade VSM |
-| [`SamKeightley/monorok-examples` (`showcases/foundry`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/foundry) | Brutalist Foundry PBR & `EntropySHARC` — diamond-plate steel PBR, temper steel, `1,340 K` crucible & 3D forge audio |
-| [`SamKeightley/monorok-examples` (`primitives`)](https://github.com/SamKeightley/monorok-examples/tree/main/primitives) | **65 standalone walkable Safe Rust primitive demos** (`prim_01_multiverse_engine` .. `prim_65_relativistic_deep_space_comms`) paired with the 4 GPU showcases above |
+| [`stkeights/monorok-examples` (`showcases/monolith`)](https://github.com/stkeights/monorok-examples/tree/main/showcases/monolith) | Volcanic Basalt Monoliths at Twilight — `360°` Walk/Fly, `512²` PBR normal maps, `ReBLUR` wet slate & 3D WASAPI sound |
+| [`stkeights/monorok-examples` (`showcases/cathedral`)](https://github.com/stkeights/monorok-examples/tree/main/showcases/cathedral) | Cathedral Hardware RTGI & Wet Speculars — `360°` nave walk, ashlar/slate PBR, stained-glass sunbeams & cathedral reverb |
+| [`stkeights/monorok-examples` (`showcases/canyon`)](https://github.com/stkeights/monorok-examples/tree/main/showcases/canyon) | Meshlet Basalt Column Canyon & VSM — terrain-following hike, timber rapids bridge, wind foliage & 4-cascade VSM |
+| [`stkeights/monorok-examples` (`showcases/foundry`)](https://github.com/stkeights/monorok-examples/tree/main/showcases/foundry) | Brutalist Foundry PBR & `EntropySHARC` — diamond-plate steel PBR, temper steel, `1,340 K` crucible & 3D forge audio |
+| [`stkeights/monorok-examples` (`primitives`)](https://github.com/stkeights/monorok-examples/tree/main/primitives) | **65 standalone walkable Safe Rust primitive demos** (`prim_01_multiverse_engine` .. `prim_65_relativistic_deep_space_comms`) paired with the 4 GPU showcases above |
 
 ---
 

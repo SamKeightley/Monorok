@@ -312,13 +312,13 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                   <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
                 <a
-                  href="https://github.com/SamKeightley/monorok-examples"
+                  href="https://github.com/stkeights/monorok-examples"
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex items-center gap-1 font-mono text-xs font-medium hover:underline"
                   style={{ color: 'var(--mrk-ink-secondary)' }}
                 >
-                  <span>SamKeightley/monorok-examples</span>
+                  <span>stkeights/monorok-examples</span>
                   <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                 </a>
               </div>
@@ -543,7 +543,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
             </p>
             <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
               <a
-                href="https://github.com/SamKeightley/monorok"
+                href="https://github.com/stkeights/monorok"
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold mrk-btn-primary"
@@ -552,7 +552,7 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                 <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
               </a>
               <a
-                href="https://github.com/SamKeightley/monorok-examples"
+                href="https://github.com/stkeights/monorok-examples"
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-semibold transition-colors"

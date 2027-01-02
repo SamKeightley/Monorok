@@ -11,7 +11,7 @@ function readText(relPath: string): string {
 
 test('index.html and public/ satisfy technical SEO, social preview, and security metadata standards', () => {
   const html = readText('index.html');
-  assert.match(html, /<link\s+rel="canonical"\s+href="https:\/\/samkeightley\.github\.io\/monorok\/"/);
+  assert.match(html, /<link\s+rel="canonical"\s+href="https:\/\/stkeights\.github\.io\/monorok\/"/);
   assert.match(html, /<meta\s+name="referrer"\s+content="strict-origin-when-cross-origin"/);
   assert.match(html, /<meta\s+name="theme-color"/);
   assert.match(html, /property="og:url"/);

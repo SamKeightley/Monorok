@@ -147,12 +147,12 @@ export function OverviewRenderTiers({ onNavigate }: OverviewRenderTiersProps) {
               </p>
             </div>
             <a
-              href="https://github.com/SamKeightley/monorok-examples"
+              href="https://github.com/stkeights/monorok-examples"
               target="_blank"
               rel="noreferrer"
               className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[var(--mrk-accent)] hover:underline"
             >
-              <span>SamKeightley/monorok-examples</span>
+              <span>stkeights/monorok-examples</span>
               <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
             </a>
           </div>

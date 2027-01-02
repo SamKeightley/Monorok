@@ -170,7 +170,7 @@ export function Footer({ onNavigate }: FooterProps) {
                 </li>
                 <li>
                   <a
-                    href="https://github.com/SamKeightley/monorok/blob/main/SPEC.md"
+                    href="https://github.com/stkeights/monorok/blob/main/SPEC.md"
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
@@ -181,7 +181,7 @@ export function Footer({ onNavigate }: FooterProps) {
                 </li>
                 <li>
                   <a
-                    href="https://github.com/SamKeightley/monorok/blob/main/DESIGN.md"
+                    href="https://github.com/stkeights/monorok/blob/main/DESIGN.md"
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
@@ -192,7 +192,7 @@ export function Footer({ onNavigate }: FooterProps) {
                 </li>
                 <li>
                   <a
-                    href="https://github.com/SamKeightley/monorok"
+                    href="https://github.com/stkeights/monorok"
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"
@@ -203,7 +203,7 @@ export function Footer({ onNavigate }: FooterProps) {
                 </li>
                 <li>
                   <a
-                    href="https://github.com/SamKeightley/monorok-examples"
+                    href="https://github.com/stkeights/monorok-examples"
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 hover:text-[var(--mrk-ink)] transition-colors"

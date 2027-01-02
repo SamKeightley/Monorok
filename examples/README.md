@@ -39,13 +39,13 @@ cargo run -p monorok-examples --example collision_arena_2d -- --frames 5
 
 ## Standalone Showcase Scenes & 65 Primitive Examples
 
-For standalone external repositories targeting `Monorok v0.21.0` (engine release `v21.0`), see [`SamKeightley/monorok-examples`](https://github.com/SamKeightley/monorok-examples):
+For standalone external repositories targeting `Monorok v0.21.0` (engine release `v21.0`), see [`stkeights/monorok-examples`](https://github.com/stkeights/monorok-examples):
 
 - **4 Hardware Ray-Traced Showcase Scenes:**
-  - [`SamKeightley/monorok-examples` (`showcases/monolith`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/monolith) — Volcanic Basalt Monoliths at Twilight
-  - [`SamKeightley/monorok-examples` (`showcases/cathedral`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/cathedral) — Cathedral Hardware RTGI & Wet Speculars
-  - [`SamKeightley/monorok-examples` (`showcases/canyon`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/canyon) — Meshlet Basalt Column Canyon & 4-Cascade VSM
-  - [`SamKeightley/monorok-examples` (`showcases/foundry`)](https://github.com/SamKeightley/monorok-examples/tree/main/showcases/foundry) — Brutalist Foundry PBR, `EntropySHARC` Furnace & GPU Sparks
+  - [`stkeights/monorok-examples` (`showcases/monolith`)](https://github.com/stkeights/monorok-examples/tree/main/showcases/monolith) — Volcanic Basalt Monoliths at Twilight
+  - [`stkeights/monorok-examples` (`showcases/cathedral`)](https://github.com/stkeights/monorok-examples/tree/main/showcases/cathedral) — Cathedral Hardware RTGI & Wet Speculars
+  - [`stkeights/monorok-examples` (`showcases/canyon`)](https://github.com/stkeights/monorok-examples/tree/main/showcases/canyon) — Meshlet Basalt Column Canyon & 4-Cascade VSM
+  - [`stkeights/monorok-examples` (`showcases/foundry`)](https://github.com/stkeights/monorok-examples/tree/main/showcases/foundry) — Brutalist Foundry PBR, `EntropySHARC` Furnace & GPU Sparks
 - **65 Standalone First-Principles Primitive Examples (`prim_01` – `prim_65`):**
-  - [`SamKeightley/monorok-examples` (`primitives`)](https://github.com/SamKeightley/monorok-examples/tree/main/primitives) — Walkable 3D + HUD & `--headless` demos covering primitives `#1`–`#65` (`v14.0`–`v20.0`); Wave `v21.0` primitives (`#66`–`#73`) run directly inside `monorok_ui_game_editor` and the workspace test suite.
+  - [`stkeights/monorok-examples` (`primitives`)](https://github.com/stkeights/monorok-examples/tree/main/primitives) — Walkable 3D + HUD & `--headless` demos covering primitives `#1`–`#65` (`v14.0`–`v20.0`); Wave `v21.0` primitives (`#66`–`#73`) run directly inside `monorok_ui_game_editor` and the workspace test suite.
 

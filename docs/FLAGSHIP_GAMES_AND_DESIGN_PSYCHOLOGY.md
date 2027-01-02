@@ -1,6 +1,6 @@
 # Monorok Flagship Game Specifications, Human Psychology, Reward Cycles & Level-Design Doctrine (`v21.0` Blueprint)
 
-> **Purpose:** Establish the psychological, neuro-aesthetic, reward-loop, and architectural level-design foundations for **Monorok Engine (`v14.0`–`v21.0`)**, specify **15 original flagship games** (including **5 hard-sci-fi space games**) spanning the **73 First-Principles Engine Primitives (`#01`–`#73`)**, and define the **Kishōtenketsu Interactive Chamber Standard** for runnable examples (`prim_01`–`prim_65` in `SamKeightley/monorok-examples`).
+> **Purpose:** Establish the psychological, neuro-aesthetic, reward-loop, and architectural level-design foundations for **Monorok Engine (`v14.0`–`v21.0`)**, specify **15 original flagship games** (including **5 hard-sci-fi space games**) spanning the **73 First-Principles Engine Primitives (`#01`–`#73`)**, and define the **Kishōtenketsu Interactive Chamber Standard** for runnable examples (`prim_01`–`prim_65` in `stkeights/monorok-examples`).
 
 ---
 
@@ -54,7 +54,7 @@ flowchart LR
 
 ## 2. Spatial & Architectural Level-Design Doctrine
 
-Every showcase scene, flagship game vertical slice, and runnable primitive example (`prim_01`–`prim_65` in `SamKeightley/monorok-examples`, spanning primitives `#01`–`#73`) follows five spatial design rules:
+Every showcase scene, flagship game vertical slice, and runnable primitive example (`prim_01`–`prim_65` in `stkeights/monorok-examples`, spanning primitives `#01`–`#73`) follows five spatial design rules:
 
 1. **Prospect–Refuge Spawn Framing (Appleton):** Always spawn the player in a grounded **Refuge** (vaulted threshold, overlook terrace, laboratory observation bay) looking slightly downward or inward toward an open **Prospect** anchored by a vertical **Focal Landmark ("Weenie")** lit at a `3:1` luminance contrast ratio against its backdrop.
 2. **Kishōtenketsu 4-Beat Spatial Teaching (Nintendo EAD Standard):** Arrange interactive spaces left-to-right or front-to-back in four legible beats without tutorial walls of text:
