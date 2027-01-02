@@ -41,7 +41,9 @@ use monorok_ui::{
     WorkspaceRects,
 };
 
-use crate::{AudioClipId, EngineContext, Game};
+#[cfg(feature = "audio")]
+use crate::AudioClipId;
+use crate::{EngineContext, Game};
 
 /// Operator IDs shared across Toolbar buttons, Hotkeys, `Shift+A` Pie Menu, and `F3` Command Palette.
 const CMD_ADD_PLATFORM: usize = 1;

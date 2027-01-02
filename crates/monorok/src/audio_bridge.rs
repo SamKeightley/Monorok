@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use monorok_audio::{
     evaluate_listener_room_acoustics, evaluate_reverb_zones, synthesize_builtin_sfx_bank,
     synthesize_footstep_pcm, synthesize_modal_impact_pcm, AcousticMaterial, AcousticPortalGraph,
-    AudioBus, AudioListener3d, DynamicRoomAcoustics, ListenerRoomProbe, ReverbZone3D,
-    SpatialAudioGraph, SpatialVoiceDesc,
+    AudioBus, AudioListener3d, DynamicRoomAcoustics, ListenerRoomProbe, LookaheadTruePeakLimiter,
+    OnePoleSmoother, ReverbZone3D, SidechainCompressor, SpatialAudioGraph, SpatialVoiceDesc,
 };
 use monorok_core::Vec3;
 use monorok_ecs::{Entity, World};
@@ -360,6 +360,7 @@ struct FadingStereoLoopVoice {
     target_db: f32,
     rate_db_per_sec: f32,
     stop_at_target: bool,
+    gain_smoother: OnePoleSmoother,
 }
 
 const fn bus_index(bus: AudioBus) -> usize {
@@ -424,6 +425,9 @@ pub struct LiveAudioBridge {
     loop_cmd_queue: Vec<LoopStreamCmd>,
     active_loops: Vec<FadingLoopVoice>,
     active_stereo_loops: Vec<FadingStereoLoopVoice>,
+    stereo_music_ducker: SidechainCompressor,
+    stereo_output_limiter: LookaheadTruePeakLimiter,
+    stereo_duck_scratch: Vec<f32>,
     emitter_slots: BTreeMap<Entity, usize>,
     emitter_acoustics_cache: BTreeMap<Entity, (Vec3, f32, f32, f32, f32, f32)>,
     portal_probe_cursor: usize,
@@ -497,6 +501,9 @@ impl LiveAudioBridge {
             loop_cmd_queue: Vec::new(),
             active_loops: Vec::new(),
             active_stereo_loops: Vec::new(),
+            stereo_music_ducker: SidechainCompressor::new(sr, -20.0, 6.0, 4.0, 120.0),
+            stereo_output_limiter: LookaheadTruePeakLimiter::new(sr, -0.3, 80.0),
+            stereo_duck_scratch: vec![1.0; 9600],
             emitter_slots: BTreeMap::new(),
             emitter_acoustics_cache: BTreeMap::new(),
             portal_probe_cursor: 0,
@@ -521,7 +528,7 @@ impl LiveAudioBridge {
 
     #[must_use]
     pub fn active_loop_stream_count(&self) -> usize {
-        self.active_loops.len()
+        self.active_loops.len() + self.active_stereo_loops.len()
     }
 
     /// Registers a mono 48 kHz PCM buffer into the runtime clip bank and returns its [`AudioClipId`].
@@ -626,6 +633,9 @@ impl LiveAudioBridge {
                         ((target_gain_db - start_db).abs() / fade).max(6.0)
                     };
                     if self.stereo_clips.contains_key(&clip) {
+                        let init_gain = db_to_linear(start_db)
+                            * self.bus_gain_linear[bus_index(bus)]
+                            * self.bus_gain_linear[0];
                         self.active_stereo_loops.push(FadingStereoLoopVoice {
                             clip,
                             bus,
@@ -634,6 +644,7 @@ impl LiveAudioBridge {
                             target_db: target_gain_db,
                             rate_db_per_sec: rate,
                             stop_at_target: false,
+                            gain_smoother: OnePoleSmoother::new(init_gain, self.sample_rate, 6.0),
                         });
                     } else {
                         let reverb_send = if bus == AudioBus::Ambient { 0.28 } else { 0.05 };
@@ -740,11 +751,21 @@ impl LiveAudioBridge {
     }
 
     fn mix_stereo_loops_into(&mut self, frames: usize) {
-        if self.active_stereo_loops.is_empty() {
+        if self.active_stereo_loops.is_empty() || frames == 0 {
             return;
         }
         let master = self.bus_gain_linear[0];
         let out = &mut self.stereo_scratch[..frames * 2];
+        if self.stereo_duck_scratch.len() < frames {
+            self.stereo_duck_scratch.resize(frames, 1.0);
+        }
+        let duck_buf = &mut self.stereo_duck_scratch[..frames];
+        self.stereo_music_ducker.enabled = self.graph.music_ducker.enabled;
+        for (f, duck_slot) in duck_buf.iter_mut().enumerate() {
+            let key_peak = out[f * 2].abs().max(out[f * 2 + 1].abs());
+            *duck_slot = self.stereo_music_ducker.next_duck_gain(key_peak);
+        }
+
         for sv in &mut self.active_stereo_loops {
             let Some(pcm) = self.stereo_clips.get(&sv.clip) else {
                 continue;
@@ -753,16 +774,15 @@ impl LiveAudioBridge {
             if total_frames == 0 {
                 continue;
             }
-            let gain =
+            let target_gain =
                 db_to_linear(sv.current_db) * self.bus_gain_linear[bus_index(sv.bus)] * master;
-            if gain <= 1e-6 {
-                sv.frame_cursor = (sv.frame_cursor + frames) % total_frames;
-                continue;
-            }
+            sv.gain_smoother.set_target(target_gain);
+            let apply_duck = sv.bus == AudioBus::Music;
             let mut cur = sv.frame_cursor % total_frames;
-            for f in 0..frames {
-                out[f * 2] = (out[f * 2] + pcm[cur * 2] * gain).clamp(-1.0, 1.0);
-                out[f * 2 + 1] = (out[f * 2 + 1] + pcm[cur * 2 + 1] * gain).clamp(-1.0, 1.0);
+            for (f, &duck) in duck_buf.iter().enumerate() {
+                let g = sv.gain_smoother.next_value() * if apply_duck { duck } else { 1.0 };
+                out[f * 2] += pcm[cur * 2] * g;
+                out[f * 2 + 1] += pcm[cur * 2 + 1] * g;
                 cur += 1;
                 if cur == total_frames {
                     cur = 0;
@@ -770,6 +790,8 @@ impl LiveAudioBridge {
             }
             sv.frame_cursor = cur;
         }
+
+        self.stereo_output_limiter.limit_block_in_place(out);
     }
 
     #[cfg(feature = "physics")]
@@ -1444,5 +1466,49 @@ mod tests {
             .active_stereo_loops
             .iter()
             .any(|v| v.clip == stereo_id));
+        assert_eq!(fresh_bridge.active_loop_stream_count(), 1);
+
+        // Adding a mono ambient loop increments total active loop count to 2 (1 mono + 1 stereo).
+        fresh_bridge.queue_loop_cmd(LoopStreamCmd::Play {
+            bus: AudioBus::Ambient,
+            clip: AudioClipId::WARM_PAD_LOOP,
+            target_gain_db: -6.0,
+            crossfade_sec: 0.0,
+        });
+        let _ = ring.pop_samples_or_silence(&mut drain_buf);
+        let _ = fresh_bridge.step_and_push_to_ring(
+            world,
+            Vec3::new(0.0, 1.5, 5.0),
+            Vec3::ZERO,
+            1.0 / 60.0,
+            ring,
+        );
+        assert_eq!(fresh_bridge.active_loop_stream_count(), 2);
+
+        // Loud stereo loop is true-peak limited to <= -0.3 dBFS ceiling (~0.966) rather than hard-clipped at 1.0.
+        let mut lim_bridge = LiveAudioBridge::default();
+        let hot_stereo = lim_bridge.register_stereo_clip(vec![1.8, -1.8, 1.8, -1.8]);
+        lim_bridge.queue_loop_cmd(LoopStreamCmd::Play {
+            bus: AudioBus::Music,
+            clip: hot_stereo,
+            target_gain_db: 0.0,
+            crossfade_sec: 0.0,
+        });
+        let _ = ring.pop_samples_or_silence(&mut drain_buf);
+        let pushed = lim_bridge.step_and_push_to_ring(
+            world,
+            Vec3::new(0.0, 1.5, 5.0),
+            Vec3::ZERO,
+            1.0 / 60.0,
+            ring,
+        );
+        assert_eq!(lim_bridge.active_loop_stream_count(), 1);
+        let mut out_samples = vec![0.0_f32; pushed];
+        let _ = ring.pop_samples_or_silence(&mut out_samples);
+        let max_abs = out_samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            max_abs > 0.5 && max_abs <= 0.97,
+            "expected stereo loop to be true-peak limited <= 0.97, got {max_abs}"
+        );
     }
 }

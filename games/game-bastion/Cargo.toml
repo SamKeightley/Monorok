@@ -7,7 +7,22 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-monorok = { workspace = true }
+monorok = { version = "0.21.0", path = "../../crates/monorok", default-features = false, features = [
+  "physics",
+  "ai",
+  "audio",
+  "render",
+  "shaders",
+  "animation",
+  "ui",
+  "assets",
+  "codecs",
+  "scripting",
+  "replay",
+  "net",
+  "backend-vulkan",
+  "backend-dx12",
+] }
 monorok-core = { workspace = true }
 monorok-ecs = { workspace = true }
 monorok-scene = { workspace = true }

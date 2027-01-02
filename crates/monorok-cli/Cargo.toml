@@ -11,7 +11,7 @@ name = "monorok-cli"
 path = "src/main.rs"
 
 [dependencies]
-monorok = { workspace = true }
+monorok = { workspace = true, features = ["editor"] }
 monorok-core = { workspace = true }
 monorok-ecs = { workspace = true }
 monorok-scene = { workspace = true }

@@ -2,7 +2,7 @@
 //! texture, surface interaction stamp, and skeletal animation rig store (`EngineAssetStore`)
 //! (`API-004`, `REN-H02`..`REN-H06`, `ANIM-003`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use monorok_core::{
     ArtStyleMode, CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip,
@@ -1384,9 +1384,11 @@ pub struct DirectGpuInstanceDesc {
 pub struct EngineAssetStore {
     meshes: BTreeMap<u32, RuntimeMeshAsset>,
     mesh_bounding_spheres: BTreeMap<u32, (Vec3, f32)>,
+    mesh_bind_bounding_spheres: BTreeMap<u32, (Vec3, f32)>,
     mesh_lod_chains: BTreeMap<u32, Vec<MeshLodStep>>,
     prev_deformable_positions: BTreeMap<u32, Vec<[f32; 3]>>,
     deformable_vertex_colors: BTreeMap<u32, Vec<u32>>,
+    deformable_color_scratch: Vec<[f32; 4]>,
     materials: Vec<RuntimeMaterialDesc>,
     textures: Vec<RuntimeTextureAsset>,
     ui_textures: Vec<RuntimeTextureAsset>,
@@ -1427,8 +1429,8 @@ pub struct EngineAssetStore {
     skin_model_pose_scratch: Vec<monorok_ecs::Transform>,
     #[cfg(feature = "animation")]
     skin_palette_scratch: Vec<monorok_math::Mat4>,
-    dirty_deformable_meshes: Vec<u32>,
-    dirty_deformable_full_rebuild: Vec<u32>,
+    dirty_deformable_meshes: BTreeSet<u32>,
+    dirty_deformable_full_rebuild: BTreeSet<u32>,
     dirty_textures: Vec<u32>,
     dirty_ui_textures: Vec<u32>,
     dirty_hires_3d_textures: Vec<u32>,
@@ -1463,10 +1465,12 @@ impl Default for EngineAssetStore {
         ];
         Self {
             meshes,
-            mesh_bounding_spheres,
+            mesh_bounding_spheres: mesh_bounding_spheres.clone(),
+            mesh_bind_bounding_spheres: mesh_bounding_spheres,
             mesh_lod_chains: BTreeMap::new(),
             prev_deformable_positions: BTreeMap::new(),
             deformable_vertex_colors: BTreeMap::new(),
+            deformable_color_scratch: Vec::new(),
             materials,
             textures: Vec::new(),
             ui_textures: Vec::new(),
@@ -1507,8 +1511,8 @@ impl Default for EngineAssetStore {
             skin_model_pose_scratch: Vec::new(),
             #[cfg(feature = "animation")]
             skin_palette_scratch: Vec::new(),
-            dirty_deformable_meshes: Vec::new(),
-            dirty_deformable_full_rebuild: Vec::new(),
+            dirty_deformable_meshes: BTreeSet::new(),
+            dirty_deformable_full_rebuild: BTreeSet::new(),
             dirty_textures: Vec::new(),
             dirty_ui_textures: Vec::new(),
             dirty_hires_3d_textures: Vec::new(),
@@ -1767,6 +1771,7 @@ impl EngineAssetStore {
             self.prev_deformable_positions.remove(&mesh_asset_id);
         }
         self.mesh_bounding_spheres.insert(mesh_asset_id, bs);
+        self.mesh_bind_bounding_spheres.insert(mesh_asset_id, bs);
         self.meshes.insert(mesh_asset_id, mesh);
         self.topology_generation = self.topology_generation.wrapping_add(1);
     }
@@ -1787,11 +1792,13 @@ impl EngineAssetStore {
         self.prev_deformable_positions.remove(&mesh_asset_id);
         self.deformable_vertex_colors.remove(&mesh_asset_id);
         self.mesh_bounding_spheres.remove(&mesh_asset_id);
+        self.mesh_bind_bounding_spheres.remove(&mesh_asset_id);
         self.mesh_lod_chains.remove(&mesh_asset_id);
-        self.dirty_deformable_meshes
-            .retain(|&id| id != mesh_asset_id);
-        self.dirty_deformable_full_rebuild
-            .retain(|&id| id != mesh_asset_id);
+        self.gpu_skin_streams.remove(&mesh_asset_id);
+        #[cfg(feature = "animation")]
+        self.skinned_rigs.remove(&mesh_asset_id);
+        self.dirty_deformable_meshes.remove(&mesh_asset_id);
+        self.dirty_deformable_full_rebuild.remove(&mesh_asset_id);
         let existed = self.meshes.remove(&mesh_asset_id).is_some();
         if existed {
             self.topology_generation = self.topology_generation.wrapping_add(1);
@@ -1808,7 +1815,10 @@ impl EngineAssetStore {
         let Some(entry) = self.meshes.get_mut(&mesh_asset_id) else {
             return false;
         };
-        if !entry.deformable || entry.positions.len() != new_positions.len() {
+        if !entry.deformable
+            || entry.positions.len() != new_positions.len()
+            || new_normals.len() != new_positions.len()
+        {
             return false;
         }
         let prev = std::mem::replace(&mut entry.positions, new_positions);
@@ -1816,9 +1826,154 @@ impl EngineAssetStore {
         entry.normals = new_normals;
         let bs = entry.compute_bounding_sphere();
         self.mesh_bounding_spheres.insert(mesh_asset_id, bs);
-        if !self.dirty_deformable_meshes.contains(&mesh_asset_id) {
-            self.dirty_deformable_meshes.push(mesh_asset_id);
+        self.dirty_deformable_meshes.insert(mesh_asset_id);
+        true
+    }
+
+    /// Zero-allocation slice update for deformable mesh positions and normals (`AR-001`, `GEN-008`).
+    ///
+    /// Copies existing positions into `prev_deformable_positions` without reallocating once warmed
+    /// up, copies `new_positions` and `new_normals` in place, updates bounding spheres, and marks
+    /// the mesh dirty for GPU BLAS refit.
+    pub fn update_deformable_mesh_slices(
+        &mut self,
+        id: u32,
+        new_positions: &[[f32; 3]],
+        new_normals: &[[f32; 3]],
+    ) -> bool {
+        let Some(entry) = self.meshes.get_mut(&id) else {
+            return false;
+        };
+        let v_len = new_positions.len();
+        if !entry.deformable || entry.positions.len() != v_len || new_normals.len() != v_len {
+            return false;
         }
+        let prev = self.prev_deformable_positions.entry(id).or_default();
+        prev.clear();
+        prev.extend_from_slice(&entry.positions);
+        entry.positions.copy_from_slice(new_positions);
+        if entry.normals.len() == v_len {
+            entry.normals.copy_from_slice(new_normals);
+        } else {
+            entry.normals.clear();
+            entry.normals.extend_from_slice(new_normals);
+        }
+        let bs = entry.compute_bounding_sphere();
+        self.mesh_bounding_spheres.insert(id, bs);
+        self.dirty_deformable_meshes.insert(id);
+        true
+    }
+
+    /// Zero-allocation slice update for deformable mesh positions, normals, UVs, and linear RGBA
+    /// per-vertex colors (`AR-001`, `GEN-008`).
+    pub fn update_deformable_mesh_with_uvs_and_colors_slices(
+        &mut self,
+        id: u32,
+        new_positions: &[[f32; 3]],
+        new_normals: &[[f32; 3]],
+        new_uvs: &[[f32; 2]],
+        new_colors: &[[f32; 4]],
+    ) -> bool {
+        let Some(entry) = self.meshes.get_mut(&id) else {
+            return false;
+        };
+        let v_len = new_positions.len();
+        if !entry.deformable
+            || entry.positions.len() != v_len
+            || new_normals.len() != v_len
+            || new_uvs.len() != v_len
+            || (!new_colors.is_empty() && new_colors.len() != v_len)
+        {
+            return false;
+        }
+        let prev = self.prev_deformable_positions.entry(id).or_default();
+        prev.clear();
+        prev.extend_from_slice(new_positions);
+        entry.positions.copy_from_slice(new_positions);
+        if entry.normals.len() == v_len {
+            entry.normals.copy_from_slice(new_normals);
+        } else {
+            entry.normals.clear();
+            entry.normals.extend_from_slice(new_normals);
+        }
+        if entry.uvs.len() == v_len {
+            entry.uvs.copy_from_slice(new_uvs);
+        } else {
+            entry.uvs.clear();
+            entry.uvs.extend_from_slice(new_uvs);
+        }
+        if new_colors.is_empty() {
+            self.deformable_vertex_colors.remove(&id);
+        } else {
+            let dst = self.deformable_vertex_colors.entry(id).or_default();
+            dst.clear();
+            dst.extend(
+                new_colors
+                    .iter()
+                    .copied()
+                    .map(Self::pack_linear_rgba_vertex_color),
+            );
+        }
+        let bs = entry.compute_bounding_sphere();
+        self.mesh_bounding_spheres.insert(id, bs);
+        self.dirty_deformable_meshes.insert(id);
+        self.dirty_deformable_full_rebuild.insert(id);
+        true
+    }
+
+    /// Zero-allocation in-place deformable mesh mutator (`AR-001`, `GEN-008`).
+    ///
+    /// Preserves current positions into `prev_deformable_positions` without allocating once warmed
+    /// up, invokes `f(&mut positions, &mut normals, &mut uvs, &mut linear_rgba_colors)`, packs any
+    /// written colors, recomputes bounding spheres, and marks the mesh dirty.
+    pub fn mutate_deformable_mesh_in_place<F>(&mut self, id: u32, f: F) -> bool
+    where
+        F: FnOnce(&mut Vec<[f32; 3]>, &mut Vec<[f32; 3]>, &mut Vec<[f32; 2]>, &mut Vec<[f32; 4]>),
+    {
+        let Some(entry) = self.meshes.get_mut(&id) else {
+            return false;
+        };
+        if !entry.deformable {
+            return false;
+        }
+        let prev = self.prev_deformable_positions.entry(id).or_default();
+        prev.clear();
+        prev.extend_from_slice(&entry.positions);
+
+        self.deformable_color_scratch.clear();
+        f(
+            &mut entry.positions,
+            &mut entry.normals,
+            &mut entry.uvs,
+            &mut self.deformable_color_scratch,
+        );
+
+        let v_len = entry.positions.len();
+        if entry.normals.len() != v_len {
+            entry.normals.resize(v_len, [0.0, 1.0, 0.0]);
+        }
+        if entry.uvs.len() != v_len {
+            entry.uvs.resize(v_len, [0.0, 0.0]);
+        }
+        if prev.len() != v_len {
+            prev.clear();
+            prev.extend_from_slice(&entry.positions);
+        }
+        if !self.deformable_color_scratch.is_empty() && self.deformable_color_scratch.len() == v_len
+        {
+            let dst = self.deformable_vertex_colors.entry(id).or_default();
+            dst.clear();
+            dst.extend(
+                self.deformable_color_scratch
+                    .iter()
+                    .copied()
+                    .map(Self::pack_linear_rgba_vertex_color),
+            );
+            self.dirty_deformable_full_rebuild.insert(id);
+        }
+        let bs = entry.compute_bounding_sphere();
+        self.mesh_bounding_spheres.insert(id, bs);
+        self.dirty_deformable_meshes.insert(id);
         true
     }
 
@@ -1855,6 +2010,7 @@ impl EngineAssetStore {
         let v_len = new_positions.len();
         if !entry.deformable
             || entry.positions.len() != v_len
+            || new_normals.len() != v_len
             || new_uvs.len() != v_len
             || (!packed_colors.is_empty() && packed_colors.len() != v_len)
         {
@@ -1875,12 +2031,8 @@ impl EngineAssetStore {
         }
         let bs = entry.compute_bounding_sphere();
         self.mesh_bounding_spheres.insert(mesh_asset_id, bs);
-        if !self.dirty_deformable_meshes.contains(&mesh_asset_id) {
-            self.dirty_deformable_meshes.push(mesh_asset_id);
-        }
-        if !self.dirty_deformable_full_rebuild.contains(&mesh_asset_id) {
-            self.dirty_deformable_full_rebuild.push(mesh_asset_id);
-        }
+        self.dirty_deformable_meshes.insert(mesh_asset_id);
+        self.dirty_deformable_full_rebuild.insert(mesh_asset_id);
         true
     }
 
@@ -1888,16 +2040,7 @@ impl EngineAssetStore {
     /// repacking, returning `false` when an in-place position/normal refit (`UPDATE`) suffices.
     #[must_use]
     pub fn take_deformable_full_rebuild(&mut self, mesh_asset_id: u32) -> bool {
-        if let Some(pos) = self
-            .dirty_deformable_full_rebuild
-            .iter()
-            .position(|&id| id == mesh_asset_id)
-        {
-            self.dirty_deformable_full_rebuild.swap_remove(pos);
-            true
-        } else {
-            false
-        }
+        self.dirty_deformable_full_rebuild.remove(&mesh_asset_id)
     }
 
     #[must_use]
@@ -1908,13 +2051,16 @@ impl EngineAssetStore {
     }
 
     pub fn take_dirty_deformable_meshes(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.dirty_deformable_meshes)
+        let out: Vec<u32> = self.dirty_deformable_meshes.iter().copied().collect();
+        self.dirty_deformable_meshes.clear();
+        out
     }
 
-    /// Drains dirty deformable mesh IDs into `out` while retaining `self.dirty_deformable_meshes` capacity (`GEN-008`).
+    /// Drains dirty deformable mesh IDs into `out` while retaining caller capacity (`GEN-008`).
     pub fn drain_dirty_deformable_meshes_into(&mut self, out: &mut Vec<u32>) {
         out.clear();
-        out.append(&mut self.dirty_deformable_meshes);
+        out.extend(self.dirty_deformable_meshes.iter().copied());
+        self.dirty_deformable_meshes.clear();
     }
 
     /// Drains dirty texture IDs into `out` while retaining `self.dirty_textures` capacity (`GEN-008`).
@@ -2316,9 +2462,7 @@ impl EngineAssetStore {
         stream.curr_bones.extend_from_slice(curr_bones);
         stream.prev_bones.clear();
         stream.prev_bones.extend_from_slice(prev_bones);
-        if !self.dirty_deformable_meshes.contains(&mesh_asset_id) {
-            self.dirty_deformable_meshes.push(mesh_asset_id);
-        }
+        self.dirty_deformable_meshes.insert(mesh_asset_id);
         true
     }
 
@@ -3107,6 +3251,38 @@ impl EngineAssetStore {
     }
 
     #[cfg(feature = "animation")]
+    fn compute_skinned_bounds_from_palette(
+        bind_sphere: (Vec3, f32),
+        palette: &[monorok_math::Mat4],
+    ) -> (Vec3, f32) {
+        if palette.is_empty() {
+            return bind_sphere;
+        }
+        let (bind_center, bind_radius) = bind_sphere;
+        let mut min_c = Vec3::splat(f32::INFINITY);
+        let mut max_c = Vec3::splat(f32::NEG_INFINITY);
+        for mat in palette {
+            let c = mat.transform_point3(bind_center);
+            min_c = min_c.min(c);
+            max_c = max_c.max(c);
+        }
+        let center = (min_c + max_c) * 0.5;
+        let mut max_r = 0.01_f32;
+        for mat in palette {
+            let c = mat.transform_point3(bind_center);
+            let sx = Vec3::new(mat.cols[0][0], mat.cols[0][1], mat.cols[0][2]).length();
+            let sy = Vec3::new(mat.cols[1][0], mat.cols[1][1], mat.cols[1][2]).length();
+            let sz = Vec3::new(mat.cols[2][0], mat.cols[2][1], mat.cols[2][2]).length();
+            let max_scale = sx.max(sy).max(sz);
+            let r_k = (c - center).length() + bind_radius * max_scale;
+            if r_k > max_r {
+                max_r = r_k;
+            }
+        }
+        (center, max_r)
+    }
+
+    #[cfg(feature = "animation")]
     #[allow(clippy::too_many_lines)]
     pub fn step_all_skinned_rigs(&mut self, dt_sec: f32) -> usize {
         if self.skinned_rigs.is_empty() || dt_sec <= 0.0 {
@@ -3114,8 +3290,11 @@ impl EngineAssetStore {
         }
         let Self {
             ref mut meshes,
+            ref mut mesh_bounding_spheres,
+            ref mesh_bind_bounding_spheres,
             ref mut prev_deformable_positions,
             ref mut gpu_skin_streams,
+            use_gpu_compute_skinning,
             ref mut skinned_rigs,
             ref mut skin_local_pose_scratch,
             ref mut skin_model_pose_scratch,
@@ -3149,10 +3328,7 @@ impl EngineAssetStore {
                 continue;
             }
 
-            rig.dual_buffer
-                .skin_frame(&rig.bind_vertices, skin_palette_scratch);
-
-            if let Some(stream) = gpu_skin_streams.get_mut(&mesh_id) {
+            let has_gpu_stream = if let Some(stream) = gpu_skin_streams.get_mut(&mesh_id) {
                 if stream.curr_bones.is_empty() {
                     stream
                         .prev_bones
@@ -3165,15 +3341,36 @@ impl EngineAssetStore {
                 stream
                     .curr_bones
                     .extend(skin_palette_scratch.iter().map(|m| m.cols));
-            }
+                true
+            } else {
+                false
+            };
 
             let Some(mesh) = meshes.get_mut(&mesh_id) else {
                 continue;
             };
-            let v_count = rig.dual_buffer.current_positions.len();
+            let v_count = rig.bind_vertices.len();
             if !mesh.deformable || mesh.positions.len() != v_count {
                 continue;
             }
+
+            if use_gpu_compute_skinning && has_gpu_stream {
+                let bind_bs = mesh_bind_bounding_spheres
+                    .get(&mesh_id)
+                    .copied()
+                    .unwrap_or_else(|| mesh.compute_bounding_sphere());
+                mesh_bounding_spheres.insert(
+                    mesh_id,
+                    Self::compute_skinned_bounds_from_palette(bind_bs, skin_palette_scratch),
+                );
+                dirty_deformable_meshes.insert(mesh_id);
+                count += 1;
+                continue;
+            }
+
+            rig.dual_buffer
+                .skin_frame(&rig.bind_vertices, skin_palette_scratch);
+
             if mesh.normals.len() != v_count {
                 mesh.normals.resize(v_count, [0.0, 1.0, 0.0]);
             }
@@ -3214,9 +3411,8 @@ impl EngineAssetStore {
                 };
             }
 
-            if !dirty_deformable_meshes.contains(&mesh_id) {
-                dirty_deformable_meshes.push(mesh_id);
-            }
+            mesh_bounding_spheres.insert(mesh_id, mesh.compute_bounding_sphere());
+            dirty_deformable_meshes.insert(mesh_id);
             count += 1;
         }
         count
@@ -3291,5 +3487,222 @@ mod tests {
         assert!(reset_flag);
         assert_eq!(cmds.len(), 1);
         assert!(cmds[0].pool_range[3] >= 50_000);
+    }
+
+    #[test]
+    fn deformable_mesh_slice_and_in_place_mutators_zero_alloc_and_swap_prev() {
+        let mut store = EngineAssetStore::default();
+        let mesh_id = store.register_mesh(RuntimeMeshAsset {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2],
+            deformable: true,
+        });
+
+        // Owned update rejects mismatched normal lengths cleanly.
+        assert!(!store.update_deformable_mesh(
+            mesh_id,
+            vec![[0.0, 0.0, 0.0]; 3],
+            vec![[0.0, 1.0, 0.0]; 2],
+        ));
+        assert!(!store.update_deformable_mesh_slices(
+            mesh_id,
+            &[[0.0, 0.0, 0.0]; 3],
+            &[[0.0, 1.0, 0.0]; 2],
+        ));
+
+        let pos_ptr_0 = store.meshes().get(&mesh_id).unwrap().positions.as_ptr();
+        let prev_ptr_0 = store.prev_deformable_positions(mesh_id).unwrap().as_ptr();
+
+        let p1 = [[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]];
+        let n1 = [[0.0, 1.0, 0.0]; 3];
+        assert!(store.update_deformable_mesh_slices(mesh_id, &p1, &n1));
+        assert_eq!(
+            store.meshes().get(&mesh_id).unwrap().positions.as_ptr(),
+            pos_ptr_0
+        );
+        assert_eq!(
+            store.prev_deformable_positions(mesh_id).unwrap().as_ptr(),
+            prev_ptr_0
+        );
+        assert_eq!(
+            store.prev_deformable_positions(mesh_id).unwrap(),
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        );
+        assert_eq!(store.meshes().get(&mesh_id).unwrap().positions, p1);
+        assert!(store.mesh_bounding_sphere(mesh_id).0.x > 1.5);
+
+        // Repeated slice updates deduplicate dirty IDs and never reallocate.
+        let p2 = [[4.0, 0.0, 0.0], [5.0, 0.0, 0.0], [4.0, 1.0, 0.0]];
+        assert!(store.update_deformable_mesh_slices(mesh_id, &p2, &n1));
+        assert_eq!(store.prev_deformable_positions(mesh_id).unwrap(), &p1);
+        assert_eq!(store.take_dirty_deformable_meshes(), vec![mesh_id]);
+        assert!(!store.take_deformable_full_rebuild(mesh_id));
+    }
+
+    #[test]
+    fn deformable_mesh_in_place_mutator_uv_colors_and_remove_cleanup() {
+        let mut store = EngineAssetStore::default();
+        let p2 = [[4.0, 0.0, 0.0], [5.0, 0.0, 0.0], [4.0, 1.0, 0.0]];
+        let n1 = [[0.0, 1.0, 0.0]; 3];
+        let mesh_id = store.register_mesh(RuntimeMeshAsset {
+            positions: p2.to_vec(),
+            normals: n1.to_vec(),
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2],
+            deformable: true,
+        });
+        let pos_ptr_0 = store.meshes().get(&mesh_id).unwrap().positions.as_ptr();
+        let prev_ptr_0 = store.prev_deformable_positions(mesh_id).unwrap().as_ptr();
+
+        // In-place mutator swaps previous positions, updates bounds, packs colors, and stays zero-alloc once warmed up.
+        assert!(
+            store.mutate_deformable_mesh_in_place(mesh_id, |pos, nrm, uvs, cols| {
+                for p in pos.iter_mut() {
+                    p[0] += 10.0;
+                }
+                nrm.fill([1.0, 0.0, 0.0]);
+                uvs[0] = [0.5, 0.5];
+                cols.extend_from_slice(&[[1.0, 0.25, 0.0, 1.0]; 3]);
+            })
+        );
+        assert_eq!(store.prev_deformable_positions(mesh_id).unwrap(), &p2);
+        assert!((store.meshes().get(&mesh_id).unwrap().positions[0][0] - 14.0).abs() < 1e-5);
+        assert!(store.mesh_bounding_sphere(mesh_id).0.x > 13.0);
+        assert!(store.take_deformable_full_rebuild(mesh_id));
+        let col_ptr_warm = store.deformable_vertex_colors(mesh_id).unwrap().as_ptr();
+
+        // Second in-place mutation reuses positions, prev, and packed color buffers with zero realloc.
+        assert!(
+            store.mutate_deformable_mesh_in_place(mesh_id, |pos, _nrm, _uvs, cols| {
+                for p in pos.iter_mut() {
+                    p[1] += 2.0;
+                }
+                cols.extend_from_slice(&[[0.5, 0.5, 1.0, 1.0]; 3]);
+            })
+        );
+        assert_eq!(
+            store.meshes().get(&mesh_id).unwrap().positions.as_ptr(),
+            pos_ptr_0
+        );
+        assert_eq!(
+            store.prev_deformable_positions(mesh_id).unwrap().as_ptr(),
+            prev_ptr_0
+        );
+        assert_eq!(
+            store.deformable_vertex_colors(mesh_id).unwrap().as_ptr(),
+            col_ptr_warm
+        );
+
+        // Slice UV + linear RGBA update reuses buffers and sets full rebuild flag.
+        let p3 = [[6.0, 0.0, 0.0], [7.0, 0.0, 0.0], [6.0, 1.0, 0.0]];
+        let uv3 = [[0.2, 0.3], [0.4, 0.5], [0.6, 0.7]];
+        let c3 = [[0.2, 0.4, 0.6, 0.8]; 3];
+        assert!(
+            store.update_deformable_mesh_with_uvs_and_colors_slices(mesh_id, &p3, &n1, &uv3, &c3)
+        );
+        assert_eq!(
+            store.deformable_vertex_colors(mesh_id).unwrap().as_ptr(),
+            col_ptr_warm
+        );
+        assert_eq!(
+            store.deformable_vertex_colors(mesh_id).unwrap()[0],
+            EngineAssetStore::pack_linear_rgba_vertex_color(c3[0])
+        );
+        assert!(store.take_deformable_full_rebuild(mesh_id));
+
+        // remove_mesh cleans up gpu_skin_streams without leaking.
+        assert!(store.register_gpu_skin_stream(
+            mesh_id,
+            p3.to_vec(),
+            n1.to_vec(),
+            uv3.to_vec(),
+            vec![[0, 0, 0, 0]; 3],
+            vec![[1.0, 0.0, 0.0, 0.0]; 3],
+        ));
+        assert!(store.gpu_skin_stream(mesh_id).is_some());
+        assert!(store.remove_mesh(mesh_id));
+        assert!(store.gpu_skin_stream(mesh_id).is_none());
+        assert_eq!(store.take_dirty_deformable_meshes(), Vec::<u32>::new());
+    }
+
+    #[cfg(feature = "animation")]
+    #[test]
+    fn gpu_compute_skinning_skips_cpu_vertex_loop_while_updating_palettes_and_bounds() {
+        let mut store = EngineAssetStore::default();
+        let bind_pos = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mesh_id = store.register_mesh(RuntimeMeshAsset {
+            positions: bind_pos.clone(),
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            deformable: true,
+        });
+
+        let mut skel = monorok_anim::Skeleton::new();
+        let root = skel
+            .add_joint(
+                "root",
+                None,
+                monorok_ecs::Transform::IDENTITY,
+                monorok_math::Mat4::IDENTITY,
+            )
+            .unwrap();
+        let mut clip = monorok_anim::AnimationClip::new("slide", 1.0);
+        clip.tracks.push(monorok_anim::BoneTrack {
+            bone: root,
+            translations: vec![
+                monorok_anim::Keyframe {
+                    time_sec: 0.0,
+                    value: Vec3::ZERO,
+                },
+                monorok_anim::Keyframe {
+                    time_sec: 1.0,
+                    value: Vec3::new(10.0, 0.0, 0.0),
+                },
+            ],
+            rotations: Vec::new(),
+        });
+        let bind_vertices: Vec<monorok_anim::SkinVertex> = bind_pos
+            .iter()
+            .map(|&p| monorok_anim::SkinVertex {
+                bind_position: Vec3::new(p[0], p[1], p[2]),
+                bone_indices: [0, 0, 0, 0],
+                bone_weights: [1.0, 0.0, 0.0, 0.0],
+            })
+            .collect();
+        store.register_skinned_rig(RuntimeSkinnedRig {
+            mesh_asset_id: mesh_id,
+            bind_vertices,
+            bind_normals: vec![Vec3::Z; 3],
+            skeleton: skel,
+            clips: vec![clip],
+            active_clip: 0,
+            playback_speed: 1.0,
+            looping: true,
+            playing: true,
+            time_sec: 0.0,
+            dual_buffer: monorok_anim::DualSkinnedMeshBuffer::with_vertex_count(3),
+        });
+
+        // Default `use_gpu_compute_skinning == true` skips CPU vertex mutation while updating palette + bounds.
+        assert!(store.gpu_compute_skinning_enabled());
+        assert_eq!(store.step_all_skinned_rigs(0.5), 1);
+        assert_eq!(store.meshes().get(&mesh_id).unwrap().positions, bind_pos);
+        let stream = store.gpu_skin_stream(mesh_id).unwrap();
+        assert_eq!(stream.curr_bones.len(), 1);
+        assert!((stream.curr_bones[0][3][0] - 5.0).abs() < 1e-4);
+        assert!(store.mesh_bounding_sphere(mesh_id).0.x > 4.5);
+
+        // Disabling GPU compute skinning engages CPU vertex skinning.
+        store.set_gpu_compute_skinning_enabled(false);
+        assert_eq!(store.step_all_skinned_rigs(0.25), 1);
+        assert!((store.meshes().get(&mesh_id).unwrap().positions[0][0] - 7.5).abs() < 1e-4);
+
+        // Removing the mesh cleans up both skinned_rigs and gpu_skin_streams.
+        assert!(store.remove_mesh(mesh_id));
+        assert_eq!(store.skinned_rig_count(), 0);
+        assert!(store.gpu_skin_stream(mesh_id).is_none());
     }
 }

@@ -21,7 +21,9 @@ use super::model::{
     EditorMeshBank, EditorObject, GameplayRole, LuauBehaviorKind, MeshPrimitiveKind,
 };
 use super::studio_docks::SculptTerrainState;
-use crate::{AudioClipId, EngineContext};
+#[cfg(feature = "audio")]
+use crate::AudioClipId;
+use crate::EngineContext;
 
 /// Live in-flight 6-DOF ballistic tracer round fired via `LMB` during `PIE` (`#66`, `#67`).
 #[derive(Clone, Debug)]

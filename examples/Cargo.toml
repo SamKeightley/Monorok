@@ -11,7 +11,7 @@ publish = false
 workspace = true
 
 [dependencies]
-monorok = { workspace = true }
+monorok = { workspace = true, features = ["editor"] }
 
 # 1. Core Input, Easing & Picking (2D & 3D)
 [[example]]

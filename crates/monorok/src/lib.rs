@@ -25,9 +25,10 @@ pub mod adversarial_architect;
 #[cfg(feature = "audio")]
 pub mod audio_bridge;
 pub mod contract_synthesizer;
-#[cfg(all(feature = "ui", feature = "physics"))]
+#[cfg(feature = "editor")]
 pub mod creator_editor;
 pub mod inverse_solver;
+#[cfg(feature = "dev-overlay")]
 pub mod live_overlay;
 pub mod multiverse;
 pub mod plugins;
@@ -57,11 +58,12 @@ pub use contract_synthesizer::{
     ContractSynthesisReport, PlayableVaultContract, PlaystyleArchetype,
     SymplecticContractSynthesizer, VaultSolidBox,
 };
-#[cfg(all(feature = "ui", feature = "physics"))]
+#[cfg(feature = "editor")]
 pub use creator_editor::CreatorEditor;
 #[cfg(feature = "physics")]
 pub use inverse_solver::InverseCausalSolution;
 pub use inverse_solver::{InverseSolverConfig, InverseTimelineSolver};
+#[cfg(feature = "dev-overlay")]
 pub use live_overlay::{LiveGizmoAxis, LiveGizmoMode, LiveInspectorOverlay};
 pub use monorok_2d as gfx2d;
 #[cfg(feature = "ai")]
@@ -362,7 +364,9 @@ pub struct EngineContext {
     #[cfg(feature = "audio")]
     pub audio: audio_bridge::AudioHostQueue,
     pub window_control: WindowHostControl,
+    #[cfg(feature = "dev-overlay")]
     pub live_overlay: LiveInspectorOverlay,
+    gpu_timings: GpuFrameTimings,
     hot_reload_events: Vec<FileChangeEvent>,
     current_input: DeterministicInputFrame,
     raw_input: RawInputState,
@@ -402,7 +406,9 @@ impl Default for EngineContext {
             #[cfg(feature = "audio")]
             audio: audio_bridge::AudioHostQueue::default(),
             window_control: WindowHostControl::default(),
+            #[cfg(feature = "dev-overlay")]
             live_overlay: LiveInspectorOverlay::default(),
+            gpu_timings: GpuFrameTimings::default(),
             hot_reload_events: Vec::new(),
             current_input,
             raw_input: raw,
@@ -434,16 +440,11 @@ pub struct SpawnedGlbSceneHierarchy {
     pub animation_clip_count: usize,
 }
 
-/// Converts a glTF 2.0 `.glb` skin + keyframe animations into [`monorok_anim::Skeleton`] and
-/// [`monorok_anim::AnimationClip`]s (`AST-001`, `ANIM-001`).
 #[cfg(all(feature = "assets", feature = "animation"))]
-#[must_use]
-pub fn convert_glb_skin_and_animations(
+fn topologically_order_glb_skin_joints(
     glb_scene: &crate::assets::ExtractedGlbScene,
-) -> Option<(monorok_anim::Skeleton, Vec<monorok_anim::AnimationClip>)> {
-    let skin = glb_scene.skins.first()?;
-    let mut skel = monorok_anim::Skeleton::new();
-    let mut node_to_bone = std::collections::BTreeMap::new();
+    skin: &crate::assets::GlbSkin,
+) -> Vec<(usize, usize, Option<usize>)> {
     let mut parent_of_node = std::collections::BTreeMap::new();
     for (p_idx, n) in glb_scene.nodes.iter().enumerate() {
         for &c_idx in &n.children {
@@ -451,11 +452,74 @@ pub fn convert_glb_skin_and_animations(
         }
     }
 
+    let mut node_to_orig_ord = std::collections::BTreeMap::new();
     for (j_ord, &node_idx) in skin.joints.iter().enumerate() {
+        node_to_orig_ord.entry(node_idx).or_insert(j_ord);
+    }
+
+    let find_parent_joint = |start: usize| -> Option<usize> {
+        let mut cur = parent_of_node.get(&start).copied();
+        let mut steps = 0usize;
+        while let Some(p) = cur {
+            if node_to_orig_ord.contains_key(&p) {
+                return Some(p);
+            }
+            steps += 1;
+            if steps > glb_scene.nodes.len() {
+                break;
+            }
+            cur = parent_of_node.get(&p).copied();
+        }
+        None
+    };
+
+    // Emit ancestors before descendants while preserving relative input order for roots/siblings.
+    let mut topo_order: Vec<(usize, usize, Option<usize>)> = Vec::with_capacity(skin.joints.len());
+    let mut emitted = std::collections::BTreeSet::new();
+    let mut visiting = std::collections::BTreeSet::new();
+    for (j_ord, &node_idx) in skin.joints.iter().enumerate() {
+        if emitted.contains(&node_idx) {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut cur = Some((node_idx, j_ord));
+        visiting.clear();
+        while let Some((n, ord)) = cur {
+            if emitted.contains(&n) || !visiting.insert(n) {
+                break;
+            }
+            let p_joint = find_parent_joint(n);
+            chain.push((n, ord, p_joint));
+            cur = p_joint.and_then(|pj| node_to_orig_ord.get(&pj).map(|&pord| (pj, pord)));
+        }
+        for (n, ord, p_joint) in chain.into_iter().rev() {
+            if emitted.insert(n) {
+                topo_order.push((n, ord, p_joint));
+            }
+        }
+    }
+    topo_order
+}
+
+/// Internal converter returning `(skeleton, clips, orig_joint_ordinal_to_bone_id)` with
+/// `skin.joints` topologically ordered so parents always precede children (`AST-001`, `ANIM-001`).
+#[cfg(all(feature = "assets", feature = "animation"))]
+fn convert_glb_skin_and_animations_with_remap(
+    glb_scene: &crate::assets::ExtractedGlbScene,
+) -> Option<(
+    monorok_anim::Skeleton,
+    Vec<monorok_anim::AnimationClip>,
+    Vec<u16>,
+)> {
+    let skin = glb_scene.skins.first()?;
+    let topo_order = topologically_order_glb_skin_joints(glb_scene, skin);
+
+    let mut skel = monorok_anim::Skeleton::new();
+    let mut node_to_bone = std::collections::BTreeMap::new();
+    let mut orig_ord_to_bone = vec![0u16; skin.joints.len()];
+    for (node_idx, orig_ord, p_joint) in topo_order {
         let node = glb_scene.nodes.get(node_idx)?;
-        let parent_bone = parent_of_node
-            .get(&node_idx)
-            .and_then(|p_node| node_to_bone.get(p_node).copied());
+        let parent_bone = p_joint.and_then(|pj| node_to_bone.get(&pj).copied());
         let rest_local = Transform {
             position: node.translation,
             rotation: node.rotation,
@@ -463,13 +527,22 @@ pub fn convert_glb_skin_and_animations(
         };
         let ibm = skin
             .inverse_bind_matrices
-            .get(j_ord)
+            .get(orig_ord)
             .copied()
             .unwrap_or(monorok_core::Mat4::IDENTITY);
         let bone_id = skel
             .add_joint(node.name.clone(), parent_bone, rest_local, ibm)
             .ok()?;
         node_to_bone.insert(node_idx, bone_id);
+        if let Some(slot) = orig_ord_to_bone.get_mut(orig_ord) {
+            *slot = bone_id.0;
+        }
+    }
+    // Remap any duplicate node entries in `skin.joints` to their assigned `BoneId`.
+    for (j_ord, &node_idx) in skin.joints.iter().enumerate() {
+        if let Some(&bone_id) = node_to_bone.get(&node_idx) {
+            orig_ord_to_bone[j_ord] = bone_id.0;
+        }
     }
 
     let mut clips = Vec::with_capacity(glb_scene.animations.len());
@@ -505,13 +578,26 @@ pub fn convert_glb_skin_and_animations(
                         });
                     }
                 }
-                crate::assets::GlbAnimPath::Scale => {}
+                crate::assets::GlbAnimPath::Scale => {
+                    // `monorok_anim::BoneTrack` currently tracks translation and rotation keyframes;
+                    // static node scale is preserved on `Joint::rest_local.scale`.
+                }
             }
         }
         clip.tracks.extend(by_bone.into_values());
         clips.push(clip);
     }
-    Some((skel, clips))
+    Some((skel, clips, orig_ord_to_bone))
+}
+
+/// Converts a glTF 2.0 `.glb` skin + keyframe animations into [`monorok_anim::Skeleton`] and
+/// [`monorok_anim::AnimationClip`]s (`AST-001`, `ANIM-001`).
+#[cfg(all(feature = "assets", feature = "animation"))]
+#[must_use]
+pub fn convert_glb_skin_and_animations(
+    glb_scene: &crate::assets::ExtractedGlbScene,
+) -> Option<(monorok_anim::Skeleton, Vec<monorok_anim::AnimationClip>)> {
+    convert_glb_skin_and_animations_with_remap(glb_scene).map(|(skel, clips, _)| (skel, clips))
 }
 
 fn orient_forward_neg_z(direction: Vec3) -> Quat {
@@ -900,7 +986,7 @@ impl EngineContext {
         let extracted = crate::assets::extract_glb_scene(glb_bytes)?;
         let has_skin = !extracted.skins.is_empty();
         #[cfg(feature = "animation")]
-        let converted_anim = convert_glb_skin_and_animations(&extracted);
+        let converted_anim = convert_glb_skin_and_animations_with_remap(&extracted);
 
         for (mi, m) in extracted.meshes.iter().enumerate() {
             let _ = monorok_assets::build_meshlets(&m.positions, &m.indices)?;
@@ -917,7 +1003,7 @@ impl EngineContext {
             );
 
             #[cfg(feature = "animation")]
-            if let Some((ref skel, ref clips)) = converted_anim {
+            if let Some((ref skel, ref clips, ref joint_remap)) = converted_anim {
                 if !clips.is_empty() && !skel.is_empty() {
                     let default_bone = (skel.len() - 1) as u16;
                     let bind_vertices: Vec<monorok_anim::SkinVertex> = m
@@ -925,11 +1011,29 @@ impl EngineContext {
                         .iter()
                         .enumerate()
                         .map(|(vi, &pos)| {
-                            let j =
-                                m.joint_indices
-                                    .get(vi)
-                                    .copied()
-                                    .unwrap_or([default_bone, 0, 0, 0]);
+                            let j = m.joint_indices.get(vi).copied().map_or(
+                                [default_bone, 0, 0, 0],
+                                |raw| {
+                                    [
+                                        joint_remap
+                                            .get(usize::from(raw[0]))
+                                            .copied()
+                                            .unwrap_or(raw[0]),
+                                        joint_remap
+                                            .get(usize::from(raw[1]))
+                                            .copied()
+                                            .unwrap_or(raw[1]),
+                                        joint_remap
+                                            .get(usize::from(raw[2]))
+                                            .copied()
+                                            .unwrap_or(raw[2]),
+                                        joint_remap
+                                            .get(usize::from(raw[3]))
+                                            .copied()
+                                            .unwrap_or(raw[3]),
+                                    ]
+                                },
+                            );
                             let w = m
                                 .joint_weights
                                 .get(vi)
@@ -1224,7 +1328,7 @@ impl EngineContext {
     /// Latest non-blocking GPU pass timestamp breakdown & culling telemetry (`PROF-002`, `TOOL-005`).
     #[must_use]
     pub const fn last_gpu_timings(&self) -> GpuFrameTimings {
-        self.live_overlay.gpu_timings
+        self.gpu_timings
     }
 
     /// Confines and hides the OS cursor inside the active window (`FPS` / `6-DOF` spaceflight).
@@ -1775,6 +1879,7 @@ impl Engine {
         let window = Win32Window::create(&self.window, visible)?;
         let mut session = AppHostSession {
             app,
+            #[cfg(feature = "dev-overlay")]
             overlay: LiveInspectorOverlay::default(),
             clock: FixedClock::new(self.fixed_dt_nanos),
         };
@@ -1818,7 +1923,12 @@ impl Engine {
 
         let mut last_surface_extent = window.client_size();
         #[cfg(feature = "backend-vulkan")]
-        let mut vk_gpu = {
+        let skip_vulkan_init = cfg!(all(feature = "backend-dx12", target_os = "windows"))
+            && backend_pref == WindowBackendPreference::Dx12Ultimate;
+        #[cfg(feature = "backend-vulkan")]
+        let mut vk_gpu = if skip_vulkan_init {
+            None
+        } else {
             let mut dev = monorok_rhi_vk::Vulkan13Device::new_hardware_or_headless(false);
             let _ = dev.attach_surface(&monorok_rhi::SurfaceDesc {
                 hinstance: window.hinstance(),
@@ -1828,14 +1938,16 @@ impl Engine {
                 vsync: true,
                 hdr_scrgb: self.window.hdr_scrgb,
             });
-            dev
+            Some(dev)
         };
         #[cfg(feature = "backend-dx12")]
         let mut dx12_gpu = if backend_pref == WindowBackendPreference::Dx12Ultimate || {
             #[cfg(feature = "backend-vulkan")]
             {
                 backend_pref == WindowBackendPreference::Auto
-                    && !monorok_rhi::GraphicsDevice::capabilities(&vk_gpu).hardware_ray_tracing
+                    && vk_gpu.as_ref().is_none_or(|vk| {
+                        !monorok_rhi::GraphicsDevice::capabilities(vk).hardware_ray_tracing
+                    })
             }
             #[cfg(not(feature = "backend-vulkan"))]
             {
@@ -1866,7 +1978,9 @@ impl Engine {
             feature = "shaders",
             any(target_os = "windows", target_os = "linux")
         ))]
-        let mut gpu_cache = monorok_render::WindowedPersistentGpuCache::initialize(&vk_gpu);
+        let mut gpu_cache = vk_gpu
+            .as_ref()
+            .map(monorok_render::WindowedPersistentGpuCache::initialize);
         if visible {
             window.pump_keepalive();
         }
@@ -1946,7 +2060,9 @@ impl Engine {
                     hdr_scrgb: self.window.hdr_scrgb,
                 };
                 #[cfg(feature = "backend-vulkan")]
-                let _ = vk_gpu.attach_surface(&surf);
+                if let Some(ref mut vk) = vk_gpu {
+                    let _ = vk.attach_surface(&surf);
+                }
                 #[cfg(feature = "backend-dx12")]
                 if let Some(ref mut d12) = dx12_gpu {
                     let _ = d12.attach_surface(&surf);
@@ -1989,7 +2105,9 @@ impl Engine {
                     any(target_os = "windows", target_os = "linux")
                 ))]
                 if slang_modified {
-                    let _ = gpu_cache.reload_shaders(&vk_gpu);
+                    if let (Some(ref vk), Some(ref mut vk_c)) = (&vk_gpu, &mut gpu_cache) {
+                        let _ = vk_c.reload_shaders(vk);
+                    }
                 }
                 #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
                 if slang_modified {
@@ -2013,7 +2131,10 @@ impl Engine {
 
             #[cfg(feature = "backend-vulkan")]
             let viewport_size = if visible {
-                let (sw, sh) = vk_gpu.swapchain_extent().unwrap_or((cw, ch));
+                let (sw, sh) = vk_gpu
+                    .as_ref()
+                    .and_then(monorok_rhi_vk::Vulkan13Device::swapchain_extent)
+                    .unwrap_or((cw, ch));
                 clamp_interactive_render_extent(sw, sh)
             } else {
                 (cw, ch)
@@ -2077,7 +2198,7 @@ impl Engine {
                 match dx12_out {
                     monorok_render::FrameOutcome::PresentedZeroCopy => true,
                     monorok_render::FrameOutcome::ReadbackRgba(rgba) => {
-                        #[cfg(feature = "assets")]
+                        #[cfg(feature = "codecs")]
                         if let Some(ref shot_path) = pending_shot {
                             let _ = save_screenshot_png(shot_path, rw, rh, &rgba);
                         }
@@ -2100,78 +2221,95 @@ impl Engine {
 
             #[cfg(feature = "backend-vulkan")]
             if !handled_by_dx12 {
-                let (rw, rh) = if visible {
-                    let (sw, sh) = vk_gpu.swapchain_extent().unwrap_or((cw, ch));
-                    clamp_interactive_render_extent(sw, sh)
-                } else if cw <= 1600 && ch <= 900 {
-                    (cw.max(64), ch.max(64))
-                } else {
-                    (320, 180)
-                };
-                let want_shot = pending_shot.is_some();
+                if let Some(ref mut vk) = vk_gpu {
+                    let (rw, rh) = if visible {
+                        let (sw, sh) = vk.swapchain_extent().unwrap_or((cw, ch));
+                        clamp_interactive_render_extent(sw, sh)
+                    } else if cw <= 1600 && ch <= 900 {
+                        (cw.max(64), ch.max(64))
+                    } else {
+                        (320, 180)
+                    };
+                    let want_shot = pending_shot.is_some();
 
-                #[cfg(all(feature = "shaders", any(target_os = "windows", target_os = "linux")))]
-                let outcome = {
-                    let out = session.render_frame(
-                        &mut gpu_cache,
-                        &mut vk_gpu,
-                        rw,
-                        rh,
-                        elapsed_sec,
-                        visible,
-                        !visible || want_shot,
-                    );
-                    session.set_gpu_timings(gpu_cache.last_gpu_timings());
-                    out
-                };
-                #[cfg(not(all(
-                    feature = "shaders",
-                    any(target_os = "windows", target_os = "linux")
-                )))]
-                let outcome = false;
+                    #[cfg(all(
+                        feature = "shaders",
+                        any(target_os = "windows", target_os = "linux")
+                    ))]
+                    let outcome = if let Some(ref mut vk_cache) = gpu_cache {
+                        let out = session.render_frame(
+                            vk_cache,
+                            vk,
+                            rw,
+                            rh,
+                            elapsed_sec,
+                            visible,
+                            !visible || want_shot,
+                        );
+                        session.set_gpu_timings(vk_cache.last_gpu_timings());
+                        out
+                    } else {
+                        monorok_render::FrameOutcome::Unavailable
+                    };
+                    #[cfg(not(all(
+                        feature = "shaders",
+                        any(target_os = "windows", target_os = "linux")
+                    )))]
+                    let outcome = false;
 
-                #[cfg(all(feature = "shaders", any(target_os = "windows", target_os = "linux")))]
-                match outcome {
-                    monorok_render::FrameOutcome::PresentedZeroCopy => {}
-                    monorok_render::FrameOutcome::ReadbackRgba(rgba) => {
-                        #[cfg(feature = "assets")]
-                        if let Some(shot_path) = pending_shot {
-                            let _ = save_screenshot_png(&shot_path, rw, rh, &rgba);
+                    #[cfg(all(
+                        feature = "shaders",
+                        any(target_os = "windows", target_os = "linux")
+                    ))]
+                    match outcome {
+                        monorok_render::FrameOutcome::PresentedZeroCopy => {}
+                        monorok_render::FrameOutcome::ReadbackRgba(rgba) => {
+                            #[cfg(feature = "codecs")]
+                            if let Some(shot_path) = pending_shot {
+                                let _ = save_screenshot_png(&shot_path, rw, rh, &rgba);
+                            }
+                            if !visible {
+                                let _ = vk.present_rgba8_frame(rw, rh, &rgba);
+                            }
                         }
-                        if !visible {
-                            let _ = vk_gpu.present_rgba8_frame(rw, rh, &rgba);
+                        monorok_render::FrameOutcome::Unavailable => {
+                            let fb = session.render_software_fallback(rw, rh);
+                            #[cfg(feature = "codecs")]
+                            if let Some(shot_path) = pending_shot {
+                                let _ = save_screenshot_png(&shot_path, rw, rh, &fb);
+                            }
+                            let _ = vk.present_rgba8_frame(rw, rh, &fb);
                         }
                     }
-                    monorok_render::FrameOutcome::Unavailable => {
+                    #[cfg(not(all(
+                        feature = "shaders",
+                        any(target_os = "windows", target_os = "linux")
+                    )))]
+                    {
+                        let _ = (outcome, want_shot);
                         let fb = session.render_software_fallback(rw, rh);
-                        #[cfg(feature = "assets")]
+                        #[cfg(feature = "codecs")]
                         if let Some(shot_path) = pending_shot {
                             let _ = save_screenshot_png(&shot_path, rw, rh, &fb);
                         }
-                        let _ = vk_gpu.present_rgba8_frame(rw, rh, &fb);
+                        let _ = vk.present_rgba8_frame(rw, rh, &fb);
                     }
-                }
-                #[cfg(not(all(
-                    feature = "shaders",
-                    any(target_os = "windows", target_os = "linux")
-                )))]
-                {
-                    let _ = (outcome, want_shot);
-                    let fb = session.render_software_fallback(rw, rh);
-                    #[cfg(feature = "assets")]
+                } else {
+                    #[cfg(feature = "codecs")]
                     if let Some(shot_path) = pending_shot {
+                        let (rw, rh) = (cw.max(64), ch.max(64));
+                        let fb = session.render_software_fallback(rw, rh);
                         let _ = save_screenshot_png(&shot_path, rw, rh, &fb);
                     }
-                    let _ = vk_gpu.present_rgba8_frame(rw, rh, &fb);
                 }
             }
-            #[cfg(all(feature = "assets", not(feature = "backend-vulkan")))]
+            #[cfg(all(feature = "codecs", not(feature = "backend-vulkan")))]
             if !handled_by_dx12 {
                 if let Some(shot_path) = pending_shot {
                     let _ = save_screenshot_png(&shot_path, 2, 2, &[0u8; 16]);
                 }
             }
-            #[cfg(all(not(feature = "assets"), not(feature = "backend-vulkan")))]
+            #[cfg(all(not(feature = "codecs"), not(feature = "backend-vulkan")))]
             let _ = (pending_shot, handled_by_dx12);
 
             if visible && frames_rendered == 0 {
@@ -2294,7 +2432,10 @@ impl WindowedHostSession for GameHostSession<'_> {
         self.ctx.hot_reload_events.clear();
         if !events.is_empty() {
             self.ctx.hot_reload_events.extend_from_slice(events);
-            self.ctx.live_overlay.hot_reloads_applied += events.len() as u64;
+            #[cfg(feature = "dev-overlay")]
+            {
+                self.ctx.live_overlay.hot_reloads_applied += events.len() as u64;
+            }
         }
     }
 
@@ -2309,6 +2450,8 @@ impl WindowedHostSession for GameHostSession<'_> {
         )
     ))]
     fn set_gpu_timings(&mut self, timings: GpuFrameTimings) {
+        self.ctx.gpu_timings = timings;
+        #[cfg(feature = "dev-overlay")]
         self.ctx.live_overlay.set_gpu_timings(timings);
     }
 
@@ -2329,6 +2472,7 @@ impl WindowedHostSession for GameHostSession<'_> {
             .actions
             .sample_frame_stateful(raw_input, frames_rendered);
 
+        #[cfg(feature = "dev-overlay")]
         let pie_paused = self.ctx.live_overlay.step_input_and_gizmos(
             raw_input,
             &mut self.ctx.world,
@@ -2336,6 +2480,8 @@ impl WindowedHostSession for GameHostSession<'_> {
             window_extent,
             frame_dt,
         );
+        #[cfg(not(feature = "dev-overlay"))]
+        let pie_paused = false;
 
         if !pie_paused {
             let fixed_dt = self.clock.dt_seconds();
@@ -2369,7 +2515,7 @@ impl WindowedHostSession for GameHostSession<'_> {
             self.ctx.assets.step_vfx_emitters(frame_dt);
         }
 
-        #[cfg(feature = "ui")]
+        #[cfg(all(feature = "dev-overlay", feature = "ui"))]
         self.ctx.live_overlay.draw_hud_and_gizmos(
             &mut self.ctx.canvas_2d,
             &self.ctx.world,
@@ -2458,6 +2604,7 @@ impl WindowedHostSession for GameHostSession<'_> {
             present_to_swapchain,
             readback_rgba,
         );
+        #[cfg(feature = "dev-overlay")]
         if self.ctx.live_overlay.visible {
             let cx = self.ctx.raw_input.cursor_position.0.max(0.0) as u32;
             let cy = self.ctx.raw_input.cursor_position.1.max(0.0) as u32;
@@ -2546,6 +2693,7 @@ impl WindowedHostSession for GameHostSession<'_> {
 
 struct AppHostSession<'a> {
     app: &'a mut AppBuilder,
+    #[cfg(feature = "dev-overlay")]
     overlay: LiveInspectorOverlay,
     clock: FixedClock,
 }
@@ -2567,7 +2715,10 @@ impl WindowedHostSession for AppHostSession<'_> {
 
     fn deliver_hot_reload_events(&mut self, events: &[FileChangeEvent]) {
         if !events.is_empty() {
-            self.overlay.hot_reloads_applied += events.len() as u64;
+            #[cfg(feature = "dev-overlay")]
+            {
+                self.overlay.hot_reloads_applied += events.len() as u64;
+            }
             for ev in events {
                 self.app.world.send_event(ev.clone());
             }
@@ -2585,7 +2736,10 @@ impl WindowedHostSession for AppHostSession<'_> {
         )
     ))]
     fn set_gpu_timings(&mut self, timings: GpuFrameTimings) {
+        #[cfg(feature = "dev-overlay")]
         self.overlay.set_gpu_timings(timings);
+        #[cfg(not(feature = "dev-overlay"))]
+        let _ = timings;
     }
 
     fn step_frame(
@@ -2604,6 +2758,7 @@ impl WindowedHostSession for AppHostSession<'_> {
             .sample_frame_stateful(raw_input, frames_rendered);
         self.app.world.insert_resource(raw_input.clone());
         self.app.world.insert_resource(det_input);
+        #[cfg(feature = "dev-overlay")]
         let pie_paused = self.overlay.step_input_and_gizmos(
             raw_input,
             &mut self.app.world,
@@ -2611,6 +2766,11 @@ impl WindowedHostSession for AppHostSession<'_> {
             window_extent,
             frame_dt,
         );
+        #[cfg(not(feature = "dev-overlay"))]
+        let pie_paused = {
+            let _ = window_extent;
+            false
+        };
         if !pie_paused {
             // Same fixed-step accumulator as headless and `Game` hosts. Each tick is `fixed_dt`.
             let accum_nanos = if visible {
@@ -2626,7 +2786,7 @@ impl WindowedHostSession for AppHostSession<'_> {
             }
             let _ = (frame_dt, visible);
         }
-        #[cfg(feature = "ui")]
+        #[cfg(all(feature = "dev-overlay", feature = "ui"))]
         self.overlay.draw_hud_and_gizmos(
             &mut self.app.canvas_2d,
             &self.app.world,
@@ -2713,13 +2873,14 @@ impl WindowedHostSession for AppHostSession<'_> {
             ui_opt,
             sb_opt,
             c2d_opt,
-            1.0,
+            self.clock.alpha(),
             width,
             height,
             elapsed_sec,
             present_to_swapchain,
             readback_rgba,
         );
+        #[cfg(feature = "dev-overlay")]
         if self.overlay.visible {
             let (cx, cy) = self
                 .app
@@ -2766,7 +2927,7 @@ impl WindowedHostSession for AppHostSession<'_> {
             ui_opt,
             sb_opt,
             c2d_opt,
-            1.0,
+            self.clock.alpha(),
             width,
             height,
             frame_index,
@@ -2807,6 +2968,200 @@ impl WindowedHostSession for AppHostSession<'_> {
             world_state_hash: self.app.world.state_hash(),
         }
     }
+}
+
+#[cfg(feature = "shaders")]
+fn parse_slang_entry_points_from_source(
+    source: &str,
+) -> Vec<(String, monorok_shader::ShaderStage)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::new();
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let line = raw_line.trim();
+        let Some(pos) = line.find("[shader(\"") else {
+            continue;
+        };
+        let rest = &line[pos + 9..];
+        let Some(end_quote) = rest.find("\")]") else {
+            continue;
+        };
+        let stage = match &rest[..end_quote] {
+            "compute" => monorok_shader::ShaderStage::Compute,
+            "vertex" => monorok_shader::ShaderStage::Vertex,
+            "fragment" => monorok_shader::ShaderStage::Fragment,
+            "mesh" => monorok_shader::ShaderStage::Mesh,
+            "raygeneration" => monorok_shader::ShaderStage::RayGen,
+            _ => continue,
+        };
+        let end_scan = (idx + 8).min(lines.len());
+        for cand_raw in &lines[idx + 1..end_scan] {
+            let cand = cand_raw.trim();
+            if cand.is_empty() || cand.starts_with("//") || cand.starts_with('[') {
+                continue;
+            }
+            if let Some(paren) = cand.find('(') {
+                let before_paren = cand[..paren].trim_end();
+                if let Some(name) = before_paren.split_whitespace().last() {
+                    let clean = name.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                    if !clean.is_empty() {
+                        out.push((clean.to_owned(), stage));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(feature = "shaders")]
+fn known_slang_entry_points(file_name: &str) -> &'static [&'static str] {
+    match file_name {
+        "chemosensory_plume.slang" => &["csStepChemosensoryPlumeQ16"],
+        "dag_lod_select.slang" => &["csSelectDagLod"],
+        "dx12_dxr_rayquery.slang" => &["csDx12RayQuery"],
+        "dx12_rt.slang" => &["csDx12PrimaryPbrGiPost"],
+        "dx12_ui_composite.slang" => &["csDx12CompositeUiAndMsdf"],
+        "dx12_vfx_indirect.slang" => &[
+            "csDx12ClassifyMeshletsPhase1",
+            "csDx12RetestDisoccludedPhase2",
+            "csDx12ClearVfxTiles",
+            "csDx12StepAndBinVfxParticles",
+            "csDx12CompositeVfxTiles",
+        ],
+        "entropy_sharc.slang" => &["csStepEntropySharcContinuum"],
+        "froxel_fog.slang" => &[
+            "csInjectAndTemporalFroxelFog",
+            "csMarchFroxelRayTransmittance",
+            "csCompositeFroxelAerialPerspective",
+        ],
+        "fsr_post_stack.slang" => &["csFsrAndPostProcess"],
+        "gpu_bcn_compress.slang" => &[
+            "csCompressRgba8ToBc1",
+            "csCompressRgba8ToBc7Mode6",
+            "csCompressRgba16fToBc6hUf16",
+        ],
+        "gpu_decals.slang" => &["csProjectDbufferDecals"],
+        "gpu_skinning.slang" => &[
+            "csSkinVertices",
+            "csSkinVerticesBatch",
+            "csDownsampleHiZMip",
+            "csDualBufferSkinning",
+            "csSkinModernVerticesBatch",
+        ],
+        "hiz_downsample.slang" => &["csBuildHiZMip"],
+        "isomorphic_q16_field.slang" => &["csStepIsomorphicQ16Field"],
+        "modern_vis64_pbr_raster.slang" => &[
+            "csClearModernVisBuffers",
+            "csClearPhase2TileBins",
+            "csClassifyMeshletsPhase1",
+            "csBinCompactedPhase1",
+            "csRetestAndBinPhase2",
+            "csRasterDepthPrepass",
+            "csRasterVis64Write",
+            "csRasterVis64MergePhase2",
+            "csBuildModernHiZMip",
+            "csShadeModernVis64PbrAndPost",
+        ],
+        "pbr_gi_post.slang" => &[
+            "csEmitCausticPhotons",
+            "csBuildClusteredLightGrid",
+            "csPrimaryReStirGiVolumetrics",
+            "csBuildLuminanceHistogram",
+            "csResolveLuminanceHistogram",
+            "csSvgfAtrousWavelet",
+            "csSvgfTemporalAndCinematicPost",
+        ],
+        "pbr_lighting.slang" => &["csShadePbr"],
+        "restir_di_gi.slang" => &["csRestirResample"],
+        "sky_post.slang" => &["csSkyAndTonemap"],
+        "solari_fullscreen_rt.slang" => &["csSolariFullscreenRt"],
+        "solari_rayquery.slang" => &["csSolariRayQuery"],
+        "solari_svgf_denoise.slang" => &["csSvgfAtrousDenoise"],
+        "sparse_brick_csg.slang" => &["csEvaluateSparseBrickSdf"],
+        "spectrum_transport.slang" => &["csEvaluateSpectrumLinks"],
+        "temporal_upscale_fsr.slang" => &["csFsrEasuRcasUpscale"],
+        "terrain_foliage.slang" => &["csEvaluateTerrainAndFoliage"],
+        "tof_nlos_lidar.slang" => &["csBackprojectNlosTransientGrid"],
+        "ui_msdf_composite.slang" => &[
+            "csCompositeUiAndMsdf",
+            "csBinUiTiles",
+            "csCompositeUiSpritesAndMsdf",
+        ],
+        "vfx_particles.slang" => &[
+            "csSimulateVfxParticles",
+            "csClearGpuVfxBins",
+            "csStepAndCollideGpuVfxPool",
+            "csCompositeGpuVfxTiled",
+        ],
+        "visbuffer_cull.slang" => &["csCullMeshlets"],
+        "visbuffer_motion.slang" => &["csResolveMotionVectors"],
+        "vsm_shadow.slang" => &[
+            "csResetVsmPageTable",
+            "csMarkNeededVsmPages",
+            "csClearAllocatedVsmPages",
+            "csRasterVsmShadowTris",
+            "csEvaluateVsmDirectionalMask",
+        ],
+        "wave_field_probes.slang" => &["csEvaluateWaveFieldProbes"],
+        "xray_particles_gpu.slang" => &[
+            "csParticleWrite",
+            "csParticlePlayer",
+            "csParticleFinish",
+            "csParticleEffectMain",
+            "csParticleEffectChild",
+            "csParticleExpandQuads",
+            "csParticleClearTailQuads",
+        ],
+        _ => &[],
+    }
+}
+
+#[cfg(feature = "shaders")]
+fn resolve_slang_entry_points(
+    full_path: &std::path::Path,
+    relative_path: &str,
+) -> (
+    monorok_shader::ShaderTarget,
+    Vec<(String, monorok_shader::ShaderStage)>,
+) {
+    let file_name = relative_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(relative_path);
+    let target = if file_name.starts_with("dx12_") {
+        monorok_shader::ShaderTarget::DxilSm6_6
+    } else {
+        monorok_shader::ShaderTarget::Spirv1_5
+    };
+    if file_name == "common.slang" {
+        return (target, Vec::new());
+    }
+    if let Ok(src) = std::fs::read_to_string(full_path) {
+        let parsed = parse_slang_entry_points_from_source(&src);
+        if !parsed.is_empty() {
+            return (target, parsed);
+        }
+    }
+    let known = known_slang_entry_points(file_name);
+    if !known.is_empty() {
+        return (
+            target,
+            known
+                .iter()
+                .map(|&e| (e.to_owned(), monorok_shader::ShaderStage::Compute))
+                .collect(),
+        );
+    }
+    let fallback = if file_name.contains("cull") {
+        "csCullMeshlets"
+    } else {
+        "csShadePbr"
+    };
+    (
+        target,
+        vec![(fallback.to_owned(), monorok_shader::ShaderStage::Compute)],
+    )
 }
 
 /// Telemetry returned by [`HotReloadCoordinator::poll_and_apply`] (`BUD-006`, `BUD-007`).
@@ -2874,22 +3229,21 @@ impl HotReloadCoordinator {
                     #[cfg(feature = "shaders")]
                     if let Some(compiler) = slang.as_deref_mut() {
                         if compiler.is_available() && !ev.relative_path.ends_with("common.slang") {
-                            let entry = if ev.relative_path.contains("cull") {
-                                "csCullMeshlets"
-                            } else {
-                                "csShadePbr"
-                            };
-                            if compiler
-                                .compile_file(
-                                    &ev.full_path,
-                                    ev.full_path.parent(),
-                                    entry,
-                                    monorok_shader::ShaderStage::Compute,
-                                    monorok_shader::ShaderTarget::Spirv1_5,
-                                )
-                                .is_ok()
-                            {
-                                report.shaders_recompiled += 1;
+                            let (target, entries) =
+                                resolve_slang_entry_points(&ev.full_path, &ev.relative_path);
+                            for (entry, stage) in entries {
+                                if compiler
+                                    .compile_file(
+                                        &ev.full_path,
+                                        ev.full_path.parent(),
+                                        &entry,
+                                        stage,
+                                        target,
+                                    )
+                                    .is_ok()
+                                {
+                                    report.shaders_recompiled += 1;
+                                }
                             }
                         }
                     }
@@ -3291,5 +3645,150 @@ mod tests {
         let weather: monorok_core::WeatherMode = WeatherMode::SnowBlizzard;
         assert_eq!(weather.next().prev(), weather);
         assert!(engine_shaders_dir().join("pbr_gi_post.slang").is_file());
+    }
+
+    #[cfg(all(feature = "assets", feature = "animation"))]
+    #[test]
+    fn convert_glb_skin_and_animations_topologically_sorts_out_of_order_joints() {
+        use crate::assets::{
+            ExtractedGlbScene, GlbAnimChannel, GlbAnimPath, GlbAnimation, GlbNode, GlbSkin,
+        };
+
+        // Construct a 3-joint hierarchy where `skin.joints` lists grandchild -> child -> root
+        // (strictly reversed relative to topological parent < child order).
+        let scene = ExtractedGlbScene {
+            nodes: vec![
+                GlbNode {
+                    name: "root".to_owned(),
+                    translation: Vec3::new(0.0, 1.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                    children: vec![1],
+                    mesh_index: None,
+                    skin_index: None,
+                    material_index: None,
+                },
+                GlbNode {
+                    name: "child".to_owned(),
+                    translation: Vec3::new(0.0, 2.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                    children: vec![2],
+                    mesh_index: None,
+                    skin_index: None,
+                    material_index: None,
+                },
+                GlbNode {
+                    name: "grandchild".to_owned(),
+                    translation: Vec3::new(0.0, 3.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                    children: Vec::new(),
+                    mesh_index: None,
+                    skin_index: None,
+                    material_index: None,
+                },
+            ],
+            root_nodes: vec![0],
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            skins: vec![GlbSkin {
+                name: "ReversedSkin".to_owned(),
+                joints: vec![2, 1, 0],
+                inverse_bind_matrices: vec![
+                    Mat4::from_scale_rotation_translation(
+                        Vec3::ONE,
+                        Quat::IDENTITY,
+                        Vec3::new(0.0, -6.0, 0.0),
+                    ),
+                    Mat4::from_scale_rotation_translation(
+                        Vec3::ONE,
+                        Quat::IDENTITY,
+                        Vec3::new(0.0, -3.0, 0.0),
+                    ),
+                    Mat4::from_scale_rotation_translation(
+                        Vec3::ONE,
+                        Quat::IDENTITY,
+                        Vec3::new(0.0, -1.0, 0.0),
+                    ),
+                ],
+            }],
+            animations: vec![GlbAnimation {
+                name: "Wave".to_owned(),
+                duration_sec: 1.0,
+                channels: vec![GlbAnimChannel {
+                    target_node: 2,
+                    path: GlbAnimPath::Translation,
+                    timestamps: vec![0.0, 1.0],
+                    translations: vec![Vec3::new(0.0, 3.0, 0.0), Vec3::new(1.0, 3.0, 0.0)],
+                    rotations: Vec::new(),
+                    scales: Vec::new(),
+                }],
+            }],
+        };
+
+        let (skel, clips, remap) =
+            convert_glb_skin_and_animations_with_remap(&scene).expect("topological sort succeeds");
+        assert_eq!(skel.len(), 3);
+        let joints = skel.joints();
+        assert_eq!(joints[0].name, "root");
+        assert_eq!(joints[0].parent, None);
+        assert!((joints[0].inverse_bind.cols[3][1] - (-1.0)).abs() < 1e-5);
+        assert_eq!(joints[1].name, "child");
+        assert_eq!(joints[1].parent, Some(monorok_anim::BoneId(0)));
+        assert!((joints[1].inverse_bind.cols[3][1] - (-3.0)).abs() < 1e-5);
+        assert_eq!(joints[2].name, "grandchild");
+        assert_eq!(joints[2].parent, Some(monorok_anim::BoneId(1)));
+        assert!((joints[2].inverse_bind.cols[3][1] - (-6.0)).abs() < 1e-5);
+
+        // Original ordinals [grandchild=0, child=1, root=2] remap to [2, 1, 0].
+        assert_eq!(remap, vec![2, 1, 0]);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].tracks.len(), 1);
+        assert_eq!(clips[0].tracks[0].bone, monorok_anim::BoneId(2));
+
+        // Forward kinematics evaluation succeeds cleanly on the topologically sorted skeleton.
+        let mut local = Vec::new();
+        let mut model = Vec::new();
+        let mut palette = Vec::new();
+        clips[0].sample(&skel, 1.0, false, &mut local);
+        skel.evaluate_skinning_palette(&local, &mut model, &mut palette)
+            .expect("palette evaluation succeeds");
+        assert!((model[2].position.x - 1.0).abs() < 1e-5);
+        assert!((model[2].position.y - 6.0).abs() < 1e-5);
+    }
+
+    #[cfg(feature = "shaders")]
+    #[test]
+    fn hot_reload_recognizes_all_active_slang_shader_entry_points() {
+        let dir = engine_shaders_dir();
+        let (_, common_entries) =
+            resolve_slang_entry_points(&dir.join("common.slang"), "common.slang");
+        assert_eq!(common_entries.len(), 0);
+
+        for shader_file in [
+            "pbr_gi_post.slang",
+            "modern_vis64_pbr_raster.slang",
+            "gpu_skinning.slang",
+            "froxel_fog.slang",
+            "vsm_shadow.slang",
+            "vfx_particles.slang",
+            "ui_msdf_composite.slang",
+            "xray_particles_gpu.slang",
+            "dx12_rt.slang",
+            "dx12_vfx_indirect.slang",
+        ] {
+            let path = dir.join(shader_file);
+            let (target, entries) = resolve_slang_entry_points(&path, shader_file);
+            assert!(
+                !entries.is_empty(),
+                "expected active entry points for {shader_file}"
+            );
+            if shader_file.starts_with("dx12_") {
+                assert_eq!(target, monorok_shader::ShaderTarget::DxilSm6_6);
+            } else {
+                assert_eq!(target, monorok_shader::ShaderTarget::Spirv1_5);
+            }
+        }
     }
 }
