@@ -1840,6 +1840,64 @@ mod tests {
         );
     }
 
+    fn collect_rs_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_rs_files_sorted(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn assert_hal_safety_proofs(member: &str, src_dir: &Path) {
+        let mut rs_files = Vec::new();
+        collect_rs_files_sorted(src_dir, &mut rs_files);
+        assert!(
+            !rs_files.is_empty(),
+            "{member} must contain Rust source files under src/"
+        );
+
+        let mut total_safety_comments = 0usize;
+        for file in &rs_files {
+            let src = fs::read_to_string(file).unwrap();
+            let lines: Vec<&str> = src.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.contains("// SAFETY:") {
+                    total_safety_comments += 1;
+                }
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                let has_unsafe_site =
+                    trimmed.contains("unsafe {") || trimmed.starts_with("unsafe impl ");
+                if has_unsafe_site {
+                    let start = idx.saturating_sub(8);
+                    let has_proof = lines[start..=idx]
+                        .iter()
+                        .any(|prev| prev.contains("// SAFETY:"));
+                    assert!(
+                        has_proof,
+                        "Undocumented unsafe in {}:{} — expected // SAFETY: within 8 preceding lines",
+                        file.display(),
+                        idx + 1
+                    );
+                }
+            }
+        }
+        assert!(
+            total_safety_comments > 0,
+            "{member} must document // SAFETY: invariants across its src/ files"
+        );
+    }
+
     #[test]
     fn workspace_enforces_29_crates_safety_boundaries_layer_dag_zero_external_deps_and_ts_sync() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1894,10 +1952,7 @@ mod tests {
                     Some("#![deny(unsafe_op_in_unsafe_fn)]"),
                     "{member} must start with #![deny(unsafe_op_in_unsafe_fn)]"
                 );
-                assert!(
-                    src.contains("// SAFETY:"),
-                    "{member} must document // SAFETY:"
-                );
+                assert_hal_safety_proofs(member, &repo_root.join(member).join("src"));
             } else {
                 safe_count += 1;
                 let entry = if member.starts_with("games/") {
@@ -1931,13 +1986,12 @@ mod tests {
         }
         let ts_ws_gen =
             fs::read_to_string(repo_root.join("src/engine/workspaceGenerator.ts")).unwrap();
-        for crate_name in [
-            "monorok-math",
-            "monorok-sim",
-            "monorok-2d",
-            "monorok-codecs",
-            "monorok-examples",
-        ] {
+        assert_eq!(
+            workspace_pkgs.len(),
+            29,
+            "Expected 29 unique workspace package names"
+        );
+        for crate_name in &workspace_pkgs {
             assert!(
                 ts_ws_gen.contains(&format!("name: '{crate_name}'")),
                 "Missing '{crate_name}' in src/engine/workspaceGenerator.ts"

@@ -4,6 +4,7 @@ import {
   computeSafetyMetrics,
   DEFAULT_WORKSPACE_CONFIG,
   generateCargoWorkspaceToml,
+  MONOROK_CRATES,
   validateCrateName,
 } from './workspaceGenerator';
 
@@ -48,4 +49,13 @@ test('generateCargoWorkspaceToml outputs selected backends and game crates', () 
   assert.ok(toml.includes('crates/monorok-studio'));
   assert.ok(toml.includes('games/game-monolith'));
   assert.ok(toml.includes('unsafe_code = "forbid"'));
+});
+
+test('MONOROK_CRATES records monorok-assets depending on monorok-codecs (not inverted)', () => {
+  const codecs = MONOROK_CRATES.find((c) => c.name === 'monorok-codecs');
+  const assets = MONOROK_CRATES.find((c) => c.name === 'monorok-assets');
+  assert.ok(codecs, 'monorok-codecs entry missing');
+  assert.ok(assets, 'monorok-assets entry missing');
+  assert.equal(codecs.deps.includes('monorok-assets'), false);
+  assert.equal(assets.deps.includes('monorok-codecs'), true);
 });

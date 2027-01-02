@@ -47,7 +47,7 @@ export function buildDspPipelineNodes(params: AudioDspParams): DspNodeInfo[] {
     {
       id: 'source-bus',
       label: 'Voice Arena',
-      stage: '128 Lock-Free Voices',
+      stage: '32 Lock-Free Voices',
       metric: '48 kHz · f32',
       cpuBudgetUs: 92,
     },
@@ -68,7 +68,7 @@ export function buildDspPipelineNodes(params: AudioDspParams): DspNodeInfo[] {
     {
       id: 'reverb',
       label: 'FDN Room Reverb',
-      stage: '8-Line Hadamard',
+      stage: '4-Line Hadamard',
       metric: `${params.reverbMix}% Wet`,
       cpuBudgetUs: 185,
     },

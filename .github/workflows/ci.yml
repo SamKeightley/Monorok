@@ -6,6 +6,9 @@ on:
     branches: ["main"]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -14,10 +17,12 @@ jobs:
     name: Format, Pedantic Clippy, Licenses, Tests & Budgets
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Pinned Stable Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -57,13 +62,15 @@ jobs:
     name: Linux headless crate tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Stable Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Enforce Permissive License Policy via cargo-deny (GEN-004)
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
 
       - name: Test codecs, net, and the Vulkan RHI without a display
         run: cargo test -p monorok-rhi-vk -p monorok-codecs -p monorok-net
@@ -72,12 +79,17 @@ jobs:
     name: Web Typecheck, Repo Fitness & Interlinked Rules
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+
+      - name: Install Stable Rust Toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install Web Dependencies
         run: npm ci --no-audit --no-fund
@@ -87,45 +99,11 @@ jobs:
           npm run lint
           node --test src/engine/rustRepo.test.ts src/engine/webPlatform.test.ts
 
-      - name: Enforce .agents/fitness.json & AGENTS.md Line Budget
+      - name: Install interlinked-cli & Enforce Repo Fitness
         run: |
-          python3 - <<'PY'
-          import json, pathlib, re, sys
-
-          cfg = json.loads(pathlib.Path(".agents/fitness.json").read_text(encoding="utf-8"))
-          agents_lines = len(pathlib.Path("AGENTS.md").read_text(encoding="utf-8").splitlines())
-          max_lines = cfg.get("maxAgentLines", 100)
-          errors = []
-          if agents_lines > max_lines:
-              errors.append(f"AGENTS.md has {agents_lines} lines (budget <= {max_lines})")
-
-          def expand_braces(pattern: str):
-              m = re.search(r"\{([^{}]+)\}", pattern)
-              if not m:
-                  return [pattern]
-              out = []
-              for alt in m.group(1).split(","):
-                  out.extend(expand_braces(pattern[:m.start()] + alt + pattern[m.end():]))
-              return out
-
-          root = pathlib.Path(".")
-          for rule in cfg.get("bannedPatterns", []):
-              rx = re.compile(rule["pattern"])
-              matched_files = set()
-              for pat in expand_braces(rule["glob"]):
-                  matched_files.update(p for p in root.glob(pat) if p.is_file())
-              if not matched_files:
-                  errors.append(f"fitness rule '{rule['name']}' matched 0 files for glob '{rule['glob']}'")
-              for path in sorted(matched_files):
-                  for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                      if rx.search(line):
-                          errors.append(f"[{rule['name']}] {path}:{lineno}: {line.strip()}")
-
-          if errors:
-              print("\n".join(errors), file=sys.stderr)
-              sys.exit(1)
-          print(f"fitness.json PASS (AGENTS.md={agents_lines}/{max_lines}L, rules={len(cfg.get('bannedPatterns', []))})")
-          PY
+          cargo install --locked --git https://github.com/stkeights/interlinked.git interlinked-cli
+          interlinked doctor --target .
+          interlinked verify --target .
 
       - name: Enforce Conventional Commit PR Title
         if: github.event_name == 'pull_request'

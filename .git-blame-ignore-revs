@@ -1,0 +1,5 @@
+# Revisions to ignore in `git blame` (mechanical formatting, mass renames, and
+# non-behavioral refactor sweeps). Configure locally via:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+#
+# Format: full 40-character commit SHA preceded by a short comment explaining the sweep.

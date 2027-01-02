@@ -107,7 +107,7 @@ pub struct Canvas2D {
     safetyPolicy: '#![forbid(unsafe_code)]',
     estimatedLoc: 4800,
     unsafeLines: 0,
-    deps: ['monorok-math', 'monorok-core', 'monorok-assets'],
+    deps: ['monorok-math', 'monorok-core'],
     responsibility:
       'Clean-room PNG, glTF 2.0 / GLB (meshes, PBR materials, skins, animations), Wavefront OBJ, and RIFF PCM WAV importers & exporters.',
     invariantNote: '100% Safe Rust clean-room parsers rejecting malformed buffers without panics.',
@@ -338,7 +338,7 @@ pub struct AudioStreamConfig {
     safetyPolicy: '#![forbid(unsafe_code)]',
     estimatedLoc: 5600,
     unsafeLines: 0,
-    deps: ['monorok-core'],
+    deps: ['monorok-core', 'monorok-codecs'],
     responsibility:
       'Offline meshlet clusterizer, virtual texture baker, shader cross-compiler driver (DXIL/SPIR-V/MSL), and deterministic asset packager.',
     invariantNote: 'Pure Safe Rust build pipeline producing deterministic content-addressed .mrk asset packs.',
