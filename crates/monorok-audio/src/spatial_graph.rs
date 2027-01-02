@@ -13,15 +13,16 @@
 use monorok_core::Vec3;
 
 use crate::{
-    db_to_linear, spatialize_emitter_3d_full, AcousticMaterial, AudioBus, BinauralPanner,
-    BiquadLowpass, HadamardFdnReverb, OnePoleSmoother, PinnaHrtfFilter, DEFAULT_SAMPLE_RATE,
-    MAX_HARDWARE_VOICES,
+    db_to_linear, flush_denormal_or_nan, spatialize_emitter_3d_full, AcousticMaterial, AudioBus,
+    BinauralPanner, BiquadLowpass, HadamardFdnReverb, OnePoleSmoother, PinnaHrtfFilter,
+    DEFAULT_SAMPLE_RATE, MAX_HARDWARE_VOICES,
 };
 
 /// Speed of sound in dry air at 20 °C (`m/s`).
 pub const SPEED_OF_SOUND_MPS: f32 = 343.0;
 const LIMITER_LOOKAHEAD_FRAMES: usize = 64;
 const MAX_BLOCK_FRAMES: usize = 512;
+const VOICE_DECLICK_FADE_SEC: f32 = 0.003;
 
 /// 4-point Hermite / Catmull-Rom cubic interpolation of `pcm` at fractional frame `cursor`.
 ///
@@ -30,7 +31,7 @@ const MAX_BLOCK_FRAMES: usize = 512;
 #[must_use]
 pub fn sample_hermite_4pt(pcm: &[f32], cursor: f64, looping: bool) -> Option<f32> {
     let len = pcm.len();
-    if len == 0 {
+    if len == 0 || !cursor.is_finite() {
         return None;
     }
     if !looping && cursor < 0.0 {
@@ -56,11 +57,12 @@ pub fn sample_hermite_4pt(pcm: &[f32], cursor: f64, looping: bool) -> Option<f32
 
     let fetch = |offset: isize| -> f32 {
         let raw = (idx0 as isize) + offset;
-        if looping {
+        let s = if looping {
             pcm[raw.rem_euclid(len as isize) as usize]
         } else {
             pcm[raw.clamp(0, (len - 1) as isize) as usize]
-        }
+        };
+        flush_denormal_or_nan(s)
     };
 
     let ym1 = fetch(-1);
@@ -72,7 +74,9 @@ pub fn sample_hermite_4pt(pcm: &[f32], cursor: f64, looping: bool) -> Option<f32
     let c1 = 0.5 * (y1 - ym1);
     let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
     let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
-    Some(((c3 * frac + c2) * frac + c1) * frac + c0)
+    Some(flush_denormal_or_nan(
+        ((c3 * frac + c2) * frac + c1) * frac + c0,
+    ))
 }
 
 /// Computes physical 3D Doppler pitch ratio `(c + v_listener_radial) / (c + v_emitter_radial)`,
@@ -383,13 +387,18 @@ impl SidechainCompressor {
 }
 
 /// Zero-allocation stereo lateral wall early-reflection / tunnel slapback delay (`AUD-009`, `AUD-010`)
-/// supporting dynamic geometry-probed left/right delay tap times before `HadamardFdnReverb`.
+/// supporting smoothly interpolated dynamic geometry-probed left/right delay tap times before `HadamardFdnReverb`.
 #[derive(Clone, Debug)]
 pub struct TunnelSlapbackDelay {
     ring_l: Vec<f32>,
     ring_r: Vec<f32>,
-    tap_l: usize,
-    tap_r: usize,
+    cur_tap_l: f32,
+    cur_tap_r: f32,
+    target_tap_l: f32,
+    target_tap_r: f32,
+    tap_smooth_coeff: f32,
+    cur_mix: f32,
+    cur_feedback: f32,
     cursor: usize,
     pub mix: f32,
     pub feedback: f32,
@@ -398,22 +407,36 @@ pub struct TunnelSlapbackDelay {
 impl TunnelSlapbackDelay {
     #[must_use]
     pub fn new(sample_rate: f32, mix: f32) -> Self {
-        let sr = sample_rate.max(8_000.0);
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(8_000.0)
+        } else {
+            DEFAULT_SAMPLE_RATE
+        };
         let cap = ((sr * 0.065) as usize).max(256);
-        let tap_l = ((sr * 0.019) as usize).clamp(32, cap - 1);
-        let tap_r = ((sr * 0.028) as usize).clamp(48, cap - 1);
+        let max_tap = (cap.saturating_sub(2)) as f32;
+        let tap_l = (sr * 0.019).clamp(32.0, max_tap);
+        let tap_r = (sr * 0.028).clamp(48.0, max_tap);
+        // ~20 ms smoothing time prevents zipper clicks when listener moves between walls.
+        let tap_smooth_coeff = 1.0 - (-1.0 / (sr * 0.020)).exp();
+        let clamped_mix = mix.clamp(0.0, 0.85);
         Self {
             ring_l: vec![0.0; cap],
             ring_r: vec![0.0; cap],
-            tap_l,
-            tap_r,
+            cur_tap_l: tap_l,
+            cur_tap_r: tap_r,
+            target_tap_l: tap_l,
+            target_tap_r: tap_r,
+            tap_smooth_coeff,
+            cur_mix: clamped_mix,
+            cur_feedback: 0.34,
             cursor: 0,
-            mix: mix.clamp(0.0, 0.85),
+            mix: clamped_mix,
             feedback: 0.34,
         }
     }
 
-    /// Updates left/right wall reflection tap delays (`sec`), `mix`, and cross-wall `feedback` dynamically.
+    /// Updates target left/right wall reflection tap delays (`sec`), `mix`, and cross-wall `feedback`
+    /// dynamically; `process_stereo` slews fractional tap positions smoothly without zipper clicks.
     pub fn set_dynamic_taps(
         &mut self,
         sample_rate: f32,
@@ -422,34 +445,93 @@ impl TunnelSlapbackDelay {
         mix: f32,
         feedback: f32,
     ) {
-        let sr = sample_rate.max(8_000.0);
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(8_000.0)
+        } else {
+            DEFAULT_SAMPLE_RATE
+        };
         let cap = self.ring_l.len().max(64);
-        self.tap_l = ((sr * left_sec.clamp(0.003, 0.060)).round() as usize).clamp(16, cap - 1);
-        self.tap_r = ((sr * right_sec.clamp(0.003, 0.060)).round() as usize).clamp(16, cap - 1);
+        let max_tap = (cap.saturating_sub(2)) as f32;
+        let l_sec = if left_sec.is_finite() {
+            left_sec.clamp(0.003, 0.060)
+        } else {
+            0.019
+        };
+        let r_sec = if right_sec.is_finite() {
+            right_sec.clamp(0.003, 0.060)
+        } else {
+            0.028
+        };
+        self.target_tap_l = (sr * l_sec).clamp(16.0, max_tap);
+        self.target_tap_r = (sr * r_sec).clamp(16.0, max_tap);
+        self.tap_smooth_coeff = 1.0 - (-1.0 / (sr * 0.020)).exp();
         self.mix = mix.clamp(0.0, 0.85);
         self.feedback = feedback.clamp(0.0, 0.65);
     }
 
     #[must_use]
     pub fn tap_times_ms(&self, sample_rate: f32) -> (f32, f32) {
-        let sr = sample_rate.max(8_000.0);
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(8_000.0)
+        } else {
+            DEFAULT_SAMPLE_RATE
+        };
         (
-            (self.tap_l as f32 / sr) * 1_000.0,
-            (self.tap_r as f32 / sr) * 1_000.0,
+            (self.target_tap_l / sr) * 1_000.0,
+            (self.target_tap_r / sr) * 1_000.0,
         )
     }
 
     #[inline]
+    fn read_fractional(ring: &[f32], cursor: usize, delay: f32) -> f32 {
+        let cap = ring.len();
+        let d = delay.clamp(1.0, (cap.saturating_sub(2)) as f32);
+        let d0 = d.floor() as usize;
+        let frac = d - (d0 as f32);
+        let idx0 = (cursor + cap - d0) % cap;
+        let idx1 = (cursor + cap - (d0 + 1)) % cap;
+        ring[idx0] * (1.0 - frac) + ring[idx1] * frac
+    }
+
+    #[inline]
     pub fn process_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let clean_l = flush_denormal_or_nan(in_l);
+        let clean_r = flush_denormal_or_nan(in_r);
+
+        let k = self.tap_smooth_coeff;
+        self.cur_tap_l += (self.target_tap_l - self.cur_tap_l) * k;
+        self.cur_tap_r += (self.target_tap_r - self.cur_tap_r) * k;
+        let target_mix = if self.mix.is_finite() {
+            self.mix.clamp(0.0, 0.85)
+        } else {
+            0.0
+        };
+        let target_fb = if self.feedback.is_finite() {
+            self.feedback.clamp(0.0, 0.65)
+        } else {
+            0.0
+        };
+        self.cur_mix += (target_mix - self.cur_mix) * k;
+        self.cur_feedback += (target_fb - self.cur_feedback) * k;
+
         let cap = self.ring_l.len();
-        let idx_l = (self.cursor + cap - self.tap_l) % cap;
-        let idx_r = (self.cursor + cap - self.tap_r) % cap;
-        let dl = self.ring_l[idx_l];
-        let dr = self.ring_r[idx_r];
-        self.ring_l[self.cursor] = in_l + dr * self.feedback;
-        self.ring_r[self.cursor] = in_r + dl * self.feedback;
+        let dl = flush_denormal_or_nan(Self::read_fractional(
+            &self.ring_l,
+            self.cursor,
+            self.cur_tap_l,
+        ));
+        let dr = flush_denormal_or_nan(Self::read_fractional(
+            &self.ring_r,
+            self.cursor,
+            self.cur_tap_r,
+        ));
+        self.ring_l[self.cursor] = flush_denormal_or_nan(clean_l + dr * self.cur_feedback);
+        self.ring_r[self.cursor] = flush_denormal_or_nan(clean_r + dl * self.cur_feedback);
         self.cursor = (self.cursor + 1) % cap;
-        (in_l + dl * self.mix, in_r + dr * self.mix)
+        (
+            flush_denormal_or_nan(clean_l + dl * self.cur_mix),
+            flush_denormal_or_nan(clean_r + dr * self.cur_mix),
+        )
     }
 }
 
@@ -457,6 +539,7 @@ impl TunnelSlapbackDelay {
 #[derive(Clone, Debug)]
 pub struct LookaheadTruePeakLimiter {
     ceiling: f32,
+    attack_coeff: f32,
     release_coeff: f32,
     gain: f32,
     delay_l: [f32; LIMITER_LOOKAHEAD_FRAMES],
@@ -467,9 +550,15 @@ pub struct LookaheadTruePeakLimiter {
 impl LookaheadTruePeakLimiter {
     #[must_use]
     pub fn new(sample_rate: f32, ceiling_db: f32, release_ms: f32) -> Self {
-        let sr = sample_rate.max(8_000.0);
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(8_000.0)
+        } else {
+            DEFAULT_SAMPLE_RATE
+        };
         Self {
             ceiling: db_to_linear(ceiling_db).clamp(0.1, 0.995),
+            // Smooth exponential attack reaching >99% of target attenuation across the 64-frame lookahead window.
+            attack_coeff: (-5.0 / (LIMITER_LOOKAHEAD_FRAMES as f32)).exp(),
             release_coeff: (-1.0 / (sr * release_ms.max(10.0) * 0.001)).exp(),
             gain: 1.0,
             delay_l: [0.0; LIMITER_LOOKAHEAD_FRAMES],
@@ -480,45 +569,54 @@ impl LookaheadTruePeakLimiter {
 
     #[inline]
     pub fn process_stereo_frame(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
-        let delayed_l = self.delay_l[self.cursor];
-        let delayed_r = self.delay_r[self.cursor];
-        self.delay_l[self.cursor] = in_l;
-        self.delay_r[self.cursor] = in_r;
+        let clean_l = flush_denormal_or_nan(in_l);
+        let clean_r = flush_denormal_or_nan(in_r);
+
+        let delayed_l = flush_denormal_or_nan(self.delay_l[self.cursor]);
+        let delayed_r = flush_denormal_or_nan(self.delay_r[self.cursor]);
+        self.delay_l[self.cursor] = clean_l;
+        self.delay_r[self.cursor] = clean_r;
         self.cursor = (self.cursor + 1) % LIMITER_LOOKAHEAD_FRAMES;
 
-        let peak = in_l.abs().max(in_r.abs());
-        let target_gain = if peak > self.ceiling {
-            self.ceiling / peak
+        let mut window_peak = 0.0_f32;
+        for i in 0..LIMITER_LOOKAHEAD_FRAMES {
+            window_peak = window_peak
+                .max(self.delay_l[i].abs())
+                .max(self.delay_r[i].abs());
+        }
+        let target_gain = if window_peak > self.ceiling {
+            self.ceiling / window_peak
         } else {
             1.0
         };
-        if target_gain < self.gain {
-            self.gain = target_gain;
-        } else {
-            self.gain = 1.0 + self.release_coeff * (self.gain - 1.0);
+        if !self.gain.is_finite() {
+            self.gain = 1.0;
         }
+        if target_gain < self.gain {
+            self.gain = target_gain + self.attack_coeff * (self.gain - target_gain);
+        } else {
+            self.gain = target_gain + self.release_coeff * (self.gain - target_gain);
+        }
+
+        // Brickwall guarantee on the exact delayed frame exiting the lookahead ring.
+        let delayed_peak = delayed_l.abs().max(delayed_r.abs());
+        if delayed_peak > self.ceiling {
+            self.gain = self.gain.min(self.ceiling / delayed_peak);
+        }
+        self.gain = self.gain.clamp(0.0, 1.0);
+
         (
-            (delayed_l * self.gain).clamp(-self.ceiling, self.ceiling),
-            (delayed_r * self.gain).clamp(-self.ceiling, self.ceiling),
+            flush_denormal_or_nan((delayed_l * self.gain).clamp(-self.ceiling, self.ceiling)),
+            flush_denormal_or_nan((delayed_r * self.gain).clamp(-self.ceiling, self.ceiling)),
         )
     }
 
-    /// Processes a block directly without lookahead latency when immediate zero-delay limiting is desired.
+    /// Processes an interleaved stereo block in-place through the 64-frame lookahead limiter ring.
     pub fn limit_block_in_place(&mut self, stereo: &mut [f32]) {
         for pair in stereo.chunks_exact_mut(2) {
-            let peak = pair[0].abs().max(pair[1].abs());
-            let target = if peak > self.ceiling {
-                self.ceiling / peak
-            } else {
-                1.0
-            };
-            if target < self.gain {
-                self.gain = target;
-            } else {
-                self.gain = 1.0 + self.release_coeff * (self.gain - 1.0);
-            }
-            pair[0] = (pair[0] * self.gain).clamp(-self.ceiling, self.ceiling);
-            pair[1] = (pair[1] * self.gain).clamp(-self.ceiling, self.ceiling);
+            let (l, r) = self.process_stereo_frame(pair[0], pair[1]);
+            pair[0] = l;
+            pair[1] = r;
         }
     }
 }
@@ -588,9 +686,39 @@ impl Default for SpatialVoiceDesc {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DeclickTail {
+    left: f32,
+    right: f32,
+    bus: AudioBus,
+    reverb_send: f32,
+    remaining: u32,
+    total: u32,
+}
+
+impl Default for DeclickTail {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            right: 0.0,
+            bus: AudioBus::Sfx,
+            reverb_send: 0.0,
+            remaining: 0,
+            total: 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SpatialVoiceSlot {
     active: bool,
+    stopping: bool,
+    fade_out_remaining: u32,
+    fade_out_total: u32,
+    has_rendered: bool,
+    last_l: f32,
+    last_r: f32,
+    spawn_seq: u64,
     desc: SpatialVoiceDesc,
     cutoff_override_hz: Option<f32>,
     transmission_gain: f32,
@@ -606,6 +734,13 @@ impl SpatialVoiceSlot {
     fn new_inactive(sample_rate: f32) -> Self {
         Self {
             active: false,
+            stopping: false,
+            fade_out_remaining: 0,
+            fade_out_total: 1,
+            has_rendered: false,
+            last_l: 0.0,
+            last_r: 0.0,
+            spawn_seq: 0,
             desc: SpatialVoiceDesc::default(),
             cutoff_override_hz: None,
             transmission_gain: 1.0,
@@ -616,6 +751,13 @@ impl SpatialVoiceSlot {
             lowpass: BiquadLowpass::new(sample_rate, 18_000.0),
             effective_pitch: 1.0,
         }
+    }
+
+    #[inline]
+    fn audibility(&self) -> f32 {
+        self.gain_smoother
+            .current_value()
+            .max(self.gain_smoother.target_value())
     }
 }
 
@@ -628,6 +770,7 @@ pub struct SpatialAudioGraph {
     sample_rate: f32,
     listener: AudioListener3d,
     voices: Vec<SpatialVoiceSlot>,
+    declick_tails: [DeclickTail; MAX_HARDWARE_VOICES],
     bus_gains: [f32; 5],
     pub music_ducker: SidechainCompressor,
     pub slapback: TunnelSlapbackDelay,
@@ -635,9 +778,10 @@ pub struct SpatialAudioGraph {
     pub master_limiter: LookaheadTruePeakLimiter,
     bus_scratch_l: [[f32; MAX_BLOCK_FRAMES]; 5],
     bus_scratch_r: [[f32; MAX_BLOCK_FRAMES]; 5],
-    reverb_send_l: [f32; MAX_BLOCK_FRAMES],
-    reverb_send_r: [f32; MAX_BLOCK_FRAMES],
+    bus_reverb_l: [[f32; MAX_BLOCK_FRAMES]; 5],
+    bus_reverb_r: [[f32; MAX_BLOCK_FRAMES]; 5],
     stolen_voices: u64,
+    next_spawn_seq: u64,
 }
 
 impl Default for SpatialAudioGraph {
@@ -649,7 +793,11 @@ impl Default for SpatialAudioGraph {
 impl SpatialAudioGraph {
     #[must_use]
     pub fn new(sample_rate: f32) -> Self {
-        let sr = sample_rate.max(8_000.0);
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(8_000.0)
+        } else {
+            DEFAULT_SAMPLE_RATE
+        };
         let voices = (0..MAX_HARDWARE_VOICES)
             .map(|_| SpatialVoiceSlot::new_inactive(sr))
             .collect();
@@ -657,53 +805,102 @@ impl SpatialAudioGraph {
             sample_rate: sr,
             listener: AudioListener3d::default(),
             voices,
+            declick_tails: [DeclickTail::default(); MAX_HARDWARE_VOICES],
             bus_gains: [1.0; 5],
             music_ducker: SidechainCompressor::new(sr, -20.0, 6.0, 4.0, 120.0),
             slapback: TunnelSlapbackDelay::new(sr, 0.24),
-            reverb: HadamardFdnReverb::new(0.32, 0.78),
+            reverb: HadamardFdnReverb::with_sample_rate(sr, 0.32, 0.78),
             master_limiter: LookaheadTruePeakLimiter::new(sr, -0.3, 80.0),
             bus_scratch_l: [[0.0; MAX_BLOCK_FRAMES]; 5],
             bus_scratch_r: [[0.0; MAX_BLOCK_FRAMES]; 5],
-            reverb_send_l: [0.0; MAX_BLOCK_FRAMES],
-            reverb_send_r: [0.0; MAX_BLOCK_FRAMES],
+            bus_reverb_l: [[0.0; MAX_BLOCK_FRAMES]; 5],
+            bus_reverb_r: [[0.0; MAX_BLOCK_FRAMES]; 5],
             stolen_voices: 0,
+            next_spawn_seq: 1,
         }
+    }
+
+    #[inline]
+    fn declick_fade_frames(&self) -> u32 {
+        (self.sample_rate * VOICE_DECLICK_FADE_SEC).round().max(1.0) as u32
+    }
+
+    fn push_declick_tail(&mut self, left: f32, right: f32, bus: AudioBus, reverb_send: f32) {
+        let clean_l = flush_denormal_or_nan(left);
+        let clean_r = flush_denormal_or_nan(right);
+        if clean_l.abs() < 1.0e-5 && clean_r.abs() < 1.0e-5 {
+            return;
+        }
+        let fade_frames = self.declick_fade_frames();
+        let target_idx = self
+            .declick_tails
+            .iter()
+            .position(|t| t.remaining == 0)
+            .unwrap_or_else(|| {
+                self.declick_tails
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, t)| t.remaining)
+                    .map_or(0, |(idx, _)| idx)
+            });
+        self.declick_tails[target_idx] = DeclickTail {
+            left: clean_l,
+            right: clean_r,
+            bus,
+            reverb_send: reverb_send.clamp(0.0, 1.0),
+            remaining: fade_frames,
+            total: fade_frames,
+        };
     }
 
     pub fn set_listener(&mut self, listener: AudioListener3d) {
         self.listener = listener;
         for idx in 0..self.voices.len() {
-            if self.voices[idx].active {
+            if self.voices[idx].active && !self.voices[idx].stopping {
                 self.refresh_voice_spatial_params(idx);
             }
         }
     }
 
     pub fn set_bus_gain_db(&mut self, bus: AudioBus, gain_db: f32) {
-        self.bus_gains[bus as usize] = db_to_linear(gain_db);
+        self.bus_gains[bus as usize] = if !gain_db.is_finite() || gain_db <= -99.5 {
+            0.0
+        } else {
+            db_to_linear(gain_db)
+        };
     }
 
     #[must_use]
     pub fn active_voice_count(&self) -> usize {
-        self.voices.iter().filter(|v| v.active).count()
+        self.voices
+            .iter()
+            .filter(|v| v.active && !v.stopping)
+            .count()
+    }
+
+    #[must_use]
+    pub const fn stolen_voice_count(&self) -> u64 {
+        self.stolen_voices
     }
 
     #[must_use]
     pub fn voice_effective_pitch(&self, slot: usize) -> Option<f32> {
         self.voices
             .get(slot)
-            .and_then(|v| v.active.then_some(v.effective_pitch))
+            .and_then(|v| (v.active && !v.stopping).then_some(v.effective_pitch))
     }
 
     #[must_use]
     pub fn is_voice_active(&self, slot: usize) -> bool {
-        self.voices.get(slot).is_some_and(|v| v.active)
+        self.voices
+            .get(slot)
+            .is_some_and(|v| v.active && !v.stopping)
     }
 
     /// Smoothly updates a live voice's target gain in decibels (`OnePoleSmoother`, click-free).
     pub fn set_voice_gain_db(&mut self, slot: usize, gain_db: f32) {
         if let Some(v) = self.voices.get_mut(slot) {
-            if v.active {
+            if v.active && !v.stopping {
                 v.desc.gain_db = gain_db;
                 self.refresh_voice_spatial_params(slot);
             }
@@ -713,7 +910,7 @@ impl SpatialAudioGraph {
     /// Smoothly updates both target `gain_db` and 3D `falloff_scale` on a live voice (`OnePoleSmoother`, click-free).
     pub fn set_voice_gain_and_falloff(&mut self, slot: usize, gain_db: f32, falloff_scale: f32) {
         if let Some(v) = self.voices.get_mut(slot) {
-            if v.active {
+            if v.active && !v.stopping {
                 v.desc.gain_db = gain_db;
                 v.desc.falloff_scale = falloff_scale.max(0.01);
                 self.refresh_voice_spatial_params(slot);
@@ -721,10 +918,21 @@ impl SpatialAudioGraph {
         }
     }
 
-    /// Immediately deactivates `slot` so it stops mixing and becomes reusable.
+    /// Begins a short ~3 ms de-click fade-out on `slot` (or deactivates immediately if silent)
+    /// and marks the slot stopped and reusable.
     pub fn stop_voice(&mut self, slot: usize) {
+        let fade_frames = self.declick_fade_frames();
         if let Some(v) = self.voices.get_mut(slot) {
-            v.active = false;
+            if v.active && !v.stopping {
+                if v.has_rendered && (v.last_l.abs() > 1.0e-5 || v.last_r.abs() > 1.0e-5) {
+                    v.stopping = true;
+                    v.fade_out_remaining = fade_frames;
+                    v.fade_out_total = fade_frames;
+                } else {
+                    v.active = false;
+                    v.stopping = false;
+                }
+            }
         }
     }
 
@@ -736,7 +944,7 @@ impl SpatialAudioGraph {
         obstruction: f32,
     ) {
         if let Some(v) = self.voices.get_mut(slot) {
-            if v.active {
+            if v.active && !v.stopping {
                 v.desc.position = position;
                 v.desc.velocity = velocity;
                 v.desc.obstruction = obstruction.clamp(0.0, 1.0);
@@ -786,7 +994,7 @@ impl SpatialAudioGraph {
         stereo_spread: f32,
     ) {
         if let Some(v) = self.voices.get_mut(slot) {
-            if v.active {
+            if v.active && !v.stopping {
                 v.desc.position = apparent_position;
                 v.desc.velocity = velocity;
                 v.desc.obstruction = obstruction.clamp(0.0, 1.0);
@@ -838,26 +1046,57 @@ impl SpatialAudioGraph {
         }
     }
 
-    /// Spawns a 3D or 2D voice, stealing the lowest-priority quietest voice if all 32 slots are full.
+    /// Spawns a 3D or 2D voice, reusing stopping slots first or stealing the lowest-priority
+    /// (tie-broken by lowest audibility, then oldest) voice with a smooth ~3 ms de-click tail.
     pub fn spawn_voice(&mut self, desc: SpatialVoiceDesc) -> Option<usize> {
-        let slot_idx = if let Some(free) = self.voices.iter().position(|v| !v.active) {
-            free
-        } else {
-            let (victim_idx, victim) = self
+        let (slot_idx, declick_handoff) =
+            if let Some(free) = self.voices.iter().position(|v| !v.active) {
+                (free, None)
+            } else if let Some((stopping_idx, _)) = self
                 .voices
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, v)| v.desc.priority)?;
-            if desc.priority <= victim.desc.priority {
-                return None;
-            }
-            self.stolen_voices += 1;
-            victim_idx
-        };
+                .filter(|(_, v)| v.stopping)
+                .min_by_key(|(_, v)| v.fade_out_remaining)
+            {
+                let v = &self.voices[stopping_idx];
+                (
+                    stopping_idx,
+                    v.has_rendered
+                        .then_some((v.last_l, v.last_r, v.desc.bus, v.desc.reverb_send)),
+                )
+            } else {
+                let (victim_idx, victim) =
+                    self.voices.iter().enumerate().min_by(|(_, a), (_, b)| {
+                        a.desc
+                            .priority
+                            .cmp(&b.desc.priority)
+                            .then_with(|| a.audibility().total_cmp(&b.audibility()))
+                            .then_with(|| a.spawn_seq.cmp(&b.spawn_seq))
+                    })?;
+                if desc.priority < victim.desc.priority {
+                    return None;
+                }
+                self.stolen_voices += 1;
+                let handoff = victim.has_rendered.then_some((
+                    victim.last_l,
+                    victim.last_r,
+                    victim.desc.bus,
+                    victim.desc.reverb_send,
+                ));
+                (victim_idx, handoff)
+            };
+
+        if let Some((last_l, last_r, bus, rev_send)) = declick_handoff {
+            self.push_declick_tail(last_l, last_r, bus, rev_send);
+        }
 
         let sr = self.sample_rate;
+        let seq = self.next_spawn_seq;
+        self.next_spawn_seq = self.next_spawn_seq.wrapping_add(1);
         let mut slot = SpatialVoiceSlot::new_inactive(sr);
         slot.active = true;
+        slot.spawn_seq = seq;
         slot.desc = desc;
         if !desc.looping && desc.spawn_delay_ms > 0.0 {
             let delay_frames = f64::from(desc.spawn_delay_ms.clamp(0.0, 2_500.0) * 0.001 * sr);
@@ -881,13 +1120,40 @@ impl SpatialAudioGraph {
         }
     }
 
+    fn mix_declick_tails(&mut self, frames: usize) {
+        for tail in &mut self.declick_tails {
+            if tail.remaining == 0 {
+                continue;
+            }
+            let bus_idx = tail.bus as usize;
+            let rev_send = tail.reverb_send;
+            let inv_total = 1.0 / (tail.total.max(1) as f32);
+            for f in 0..frames {
+                if tail.remaining == 0 {
+                    break;
+                }
+                tail.remaining -= 1;
+                let env = (tail.remaining as f32) * inv_total;
+                let l = tail.left * env;
+                let r = tail.right * env;
+                self.bus_scratch_l[bus_idx][f] += l;
+                self.bus_scratch_r[bus_idx][f] += r;
+                self.bus_reverb_l[bus_idx][f] += l * rev_send;
+                self.bus_reverb_r[bus_idx][f] += r * rev_send;
+            }
+        }
+    }
+
     fn render_chunk<C: AsRef<[f32]>>(&mut self, clips: &[C], out: &mut [f32], frames: usize) {
         for b in 0..5 {
             self.bus_scratch_l[b][..frames].fill(0.0);
             self.bus_scratch_r[b][..frames].fill(0.0);
+            self.bus_reverb_l[b][..frames].fill(0.0);
+            self.bus_reverb_r[b][..frames].fill(0.0);
         }
-        self.reverb_send_l[..frames].fill(0.0);
-        self.reverb_send_r[..frames].fill(0.0);
+
+        // Mix ~3 ms de-click fade-out tails from stolen or rapidly reused voices.
+        self.mix_declick_tails(frames);
 
         for voice in &mut self.voices {
             if !voice.active {
@@ -895,11 +1161,13 @@ impl SpatialAudioGraph {
             }
             let Some(pcm_ref) = clips.get(voice.desc.clip_id as usize) else {
                 voice.active = false;
+                voice.stopping = false;
                 continue;
             };
             let pcm = pcm_ref.as_ref();
             if pcm.is_empty() {
                 voice.active = false;
+                voice.stopping = false;
                 continue;
             }
 
@@ -911,9 +1179,21 @@ impl SpatialAudioGraph {
                 let Some(mono) = sample_hermite_4pt(pcm, voice.cursor_frames, voice.desc.looping)
                 else {
                     voice.active = false;
+                    voice.stopping = false;
                     break;
                 };
-                let g = voice.gain_smoother.next_value();
+                let fade_env = if voice.stopping {
+                    if voice.fade_out_remaining == 0 {
+                        voice.active = false;
+                        voice.stopping = false;
+                        break;
+                    }
+                    voice.fade_out_remaining -= 1;
+                    (voice.fade_out_remaining as f32) / (voice.fade_out_total.max(1) as f32)
+                } else {
+                    1.0
+                };
+                let g = voice.gain_smoother.next_value() * fade_env;
                 let (pan_l, pan_r) = voice.panner.pan_mono(mono * g);
                 let (hrtf_l, hrtf_r) = if voice.desc.spatialized {
                     voice.pinna.process_stereo(pan_l, pan_r)
@@ -923,12 +1203,24 @@ impl SpatialAudioGraph {
                 let (flt_l, flt_r) = voice.lowpass.process_stereo(hrtf_l, hrtf_r);
                 self.bus_scratch_l[bus_idx][f] += flt_l;
                 self.bus_scratch_r[bus_idx][f] += flt_r;
-                self.reverb_send_l[f] += flt_l * rev_send;
-                self.reverb_send_r[f] += flt_r * rev_send;
+                self.bus_reverb_l[bus_idx][f] += flt_l * rev_send;
+                self.bus_reverb_r[bus_idx][f] += flt_r * rev_send;
+                voice.last_l = flt_l;
+                voice.last_r = flt_r;
+                voice.has_rendered = true;
                 voice.cursor_frames += step;
+                if voice.stopping && voice.fade_out_remaining == 0 {
+                    voice.active = false;
+                    voice.stopping = false;
+                    break;
+                }
             }
         }
 
+        self.mix_buses_and_master(out, frames);
+    }
+
+    fn mix_buses_and_master(&mut self, out: &mut [f32], frames: usize) {
         let master_g = self.bus_gains[AudioBus::Master as usize];
         let music_g = self.bus_gains[AudioBus::Music as usize];
         let sfx_g = self.bus_gains[AudioBus::Sfx as usize];
@@ -936,6 +1228,8 @@ impl SpatialAudioGraph {
         let amb_g = self.bus_gains[AudioBus::Ambient as usize];
 
         for f in 0..frames {
+            let mast_l = self.bus_scratch_l[AudioBus::Master as usize][f];
+            let mast_r = self.bus_scratch_r[AudioBus::Master as usize][f];
             let sfx_l = self.bus_scratch_l[AudioBus::Sfx as usize][f] * sfx_g;
             let sfx_r = self.bus_scratch_r[AudioBus::Sfx as usize][f] * sfx_g;
             let vox_l = self.bus_scratch_l[AudioBus::Voice as usize][f] * voice_g;
@@ -948,13 +1242,23 @@ impl SpatialAudioGraph {
             let mus_l = self.bus_scratch_l[AudioBus::Music as usize][f] * music_g * duck;
             let mus_r = self.bus_scratch_r[AudioBus::Music as usize][f] * music_g * duck;
 
-            let (slap_l, slap_r) = self
-                .slapback
-                .process_stereo(self.reverb_send_l[f], self.reverb_send_r[f]);
+            // Post-bus-gain reverb sends ensure muting any submix bus cannot leak wet reverb!
+            let rev_send_l = self.bus_reverb_l[AudioBus::Master as usize][f]
+                + self.bus_reverb_l[AudioBus::Sfx as usize][f] * sfx_g
+                + self.bus_reverb_l[AudioBus::Voice as usize][f] * voice_g
+                + self.bus_reverb_l[AudioBus::Ambient as usize][f] * amb_g
+                + self.bus_reverb_l[AudioBus::Music as usize][f] * music_g * duck;
+            let rev_send_r = self.bus_reverb_r[AudioBus::Master as usize][f]
+                + self.bus_reverb_r[AudioBus::Sfx as usize][f] * sfx_g
+                + self.bus_reverb_r[AudioBus::Voice as usize][f] * voice_g
+                + self.bus_reverb_r[AudioBus::Ambient as usize][f] * amb_g
+                + self.bus_reverb_r[AudioBus::Music as usize][f] * music_g * duck;
+
+            let (slap_l, slap_r) = self.slapback.process_stereo(rev_send_l, rev_send_r);
             let (rev_l, rev_r) = self.reverb.process_stereo(slap_l, slap_r);
 
-            let sum_l = (mus_l + sfx_l + vox_l + amb_l + rev_l * 0.42) * master_g;
-            let sum_r = (mus_r + sfx_r + vox_r + amb_r + rev_r * 0.42) * master_g;
+            let sum_l = (mast_l + mus_l + sfx_l + vox_l + amb_l + rev_l * 0.42) * master_g;
+            let sum_r = (mast_r + mus_r + sfx_r + vox_r + amb_r + rev_r * 0.42) * master_g;
             out[f * 2] = sum_l;
             out[f * 2 + 1] = sum_r;
         }
@@ -1231,5 +1535,158 @@ mod tests {
         assert!(room.estimated_rt60_sec > 0.45);
         assert!(room.reverb_wet > 0.20);
         assert!((vault_wave.radar_nearest_distance_m() - 4.0).abs() < 0.15);
+    }
+
+    #[test]
+    fn muted_bus_does_not_leak_wet_reverb_into_master() {
+        let mut graph = SpatialAudioGraph::new(48_000.0);
+        graph.reverb.set_room_params(0.95, 0.90);
+        graph.slapback.mix = 0.75;
+        graph.set_bus_gain_db(AudioBus::Sfx, -100.0);
+
+        let loud_tone: Vec<f32> = (0..2048)
+            .map(|i| (std::f32::consts::TAU * 440.0 * (i as f32) / 48_000.0).sin())
+            .collect();
+        let clips = [loud_tone.as_slice()];
+
+        let slot = graph.spawn_voice(SpatialVoiceDesc {
+            clip_id: 0,
+            bus: AudioBus::Sfx,
+            gain_db: 0.0,
+            reverb_send: 1.0,
+            spatialized: false,
+            looping: true,
+            ..SpatialVoiceDesc::default()
+        });
+        assert!(slot.is_some());
+
+        let mut out = vec![0.0_f32; 2048 * 2];
+        graph.render_stereo_block(&clips, &mut out);
+        let peak = out.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            peak < 1.0e-5,
+            "muted SFX bus leaked reverb/dry signal into master: peak={peak}"
+        );
+    }
+
+    #[test]
+    fn equal_priority_voice_stealing_and_declick_fadeout_work() {
+        let mut graph = SpatialAudioGraph::new(48_000.0);
+        let tone = vec![0.6_f32; 2048];
+        let clips = [tone.as_slice()];
+
+        // Fill all 32 slots with equal-priority (10) SFX; slot 7 is quietest (-24 dB).
+        for i in 0..MAX_HARDWARE_VOICES {
+            let slot = graph.spawn_voice(SpatialVoiceDesc {
+                clip_id: 0,
+                bus: AudioBus::Sfx,
+                gain_db: if i == 7 { -24.0 } else { -3.0 },
+                spatialized: false,
+                looping: true,
+                reverb_send: 0.0,
+                priority: 10,
+                ..SpatialVoiceDesc::default()
+            });
+            assert_eq!(slot, Some(i));
+        }
+        assert_eq!(graph.active_voice_count(), MAX_HARDWARE_VOICES);
+
+        // Render a block so voices are actively outputting audio before stealing.
+        let mut warmup = vec![0.0_f32; 512 * 2];
+        graph.render_stereo_block(&clips, &mut warmup);
+
+        // Equal-priority (10) voice must steal the quietest equal-priority voice (slot 7)!
+        let stolen = graph.spawn_voice(SpatialVoiceDesc {
+            clip_id: 0,
+            bus: AudioBus::Sfx,
+            gain_db: -3.0,
+            spatialized: false,
+            looping: true,
+            reverb_send: 0.0,
+            priority: 10,
+            ..SpatialVoiceDesc::default()
+        });
+        assert_eq!(stolen, Some(7));
+        assert_eq!(graph.stolen_voice_count(), 1);
+
+        // Now all 32 voices have equal priority (10) and equal audibility (-3 dB): next equal-priority
+        // spawn steals the oldest (slot 0), while strictly lower priority (5) is rejected.
+        let oldest_stolen = graph.spawn_voice(SpatialVoiceDesc {
+            clip_id: 0,
+            bus: AudioBus::Sfx,
+            gain_db: -3.0,
+            spatialized: false,
+            looping: true,
+            reverb_send: 0.0,
+            priority: 10,
+            ..SpatialVoiceDesc::default()
+        });
+        assert_eq!(oldest_stolen, Some(0));
+        assert_eq!(graph.stolen_voice_count(), 2);
+
+        let rejected = graph.spawn_voice(SpatialVoiceDesc {
+            clip_id: 0,
+            bus: AudioBus::Sfx,
+            gain_db: 0.0,
+            spatialized: false,
+            looping: true,
+            reverb_send: 0.0,
+            priority: 5,
+            ..SpatialVoiceDesc::default()
+        });
+        assert_eq!(rejected, None);
+
+        // Verify `stop_voice` applies a smooth ~3 ms fade-out de-click envelope before silencing.
+        let mut fade_graph = SpatialAudioGraph::new(48_000.0);
+        fade_graph.reverb.set_room_params(0.0, 0.0);
+        fade_graph.slapback.mix = 0.0;
+        let dc = vec![0.5_f32; 2048];
+        let dc_clips = [dc.as_slice()];
+        let s = fade_graph
+            .spawn_voice(SpatialVoiceDesc {
+                clip_id: 0,
+                bus: AudioBus::Sfx,
+                gain_db: 0.0,
+                spatialized: false,
+                looping: true,
+                reverb_send: 0.0,
+                ..SpatialVoiceDesc::default()
+            })
+            .unwrap();
+        let mut steady = vec![0.0_f32; 1024 * 2];
+        fade_graph.render_stereo_block(&dc_clips, &mut steady);
+        let pre_stop = steady[steady.len() - 2];
+        assert!(pre_stop > 0.25);
+
+        fade_graph.stop_voice(s);
+        assert!(!fade_graph.is_voice_active(s));
+        let mut tail = vec![0.0_f32; 512 * 2];
+        fade_graph.render_stereo_block(&dc_clips, &mut tail);
+        // After 64 frames lookahead + 144 frames fade-out (~208 frames), output decays smoothly to 0.
+        let mid_fade = tail[110 * 2].abs();
+        let post_fade = tail[300 * 2].abs();
+        assert!(
+            mid_fade > 0.02 && mid_fade < pre_stop,
+            "mid_fade={mid_fade}"
+        );
+        assert!(post_fade < 1.0e-5, "post_fade={post_fade}");
+    }
+
+    #[test]
+    fn lookahead_limiter_uses_delay_ring_and_bounds_hot_transients() {
+        let mut lim = LookaheadTruePeakLimiter::new(48_000.0, -0.3, 60.0);
+        let ceiling = db_to_linear(-0.3);
+        let mut block = vec![0.0_f32; 256 * 2];
+        // Place a loud 4.0 impulse at frame 10; with 64-frame lookahead it emerges at frame 74.
+        block[10 * 2] = 4.0;
+        block[10 * 2 + 1] = -4.0;
+        lim.limit_block_in_place(&mut block);
+
+        // Before frame 64, the impulse is still inside the lookahead ring.
+        assert!(block[10 * 2].abs() < 1.0e-6);
+        // At frame 74 (`10 + 64`), the delayed impulse exits cleanly limited at <= ceiling.
+        assert!(block[74 * 2] > 0.5 && block[74 * 2] <= ceiling + 1.0e-4);
+        let max_peak = block.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(max_peak <= ceiling + 1.0e-4, "max_peak={max_peak}");
     }
 }

@@ -103,6 +103,7 @@ struct ActiveCrossfade {
     from_playhead: f32,
     elapsed: f32,
     duration: f32,
+    use_frozen_from: bool,
 }
 
 /// Declarative animation state machine supporting clips, 1D/2D blend spaces, parameter predicates,
@@ -116,6 +117,7 @@ pub struct AnimStateMachine {
     playhead_sec: f32,
     state_elapsed_sec: f32,
     crossfade: Option<ActiveCrossfade>,
+    frozen_crossfade_from: Vec<Transform>,
     active_half_life_sec: f32,
     inertial_pose: Vec<Transform>,
     scratch_a: Vec<Transform>,
@@ -135,6 +137,7 @@ impl AnimStateMachine {
             playhead_sec: 0.0,
             state_elapsed_sec: 0.0,
             crossfade: None,
+            frozen_crossfade_from: Vec::new(),
             active_half_life_sec: 0.0,
             inertial_pose: Vec::new(),
             scratch_a: Vec::new(),
@@ -268,11 +271,21 @@ impl AnimStateMachine {
                 }
             }
             if tr.blend_duration_sec > 1e-4 {
+                // If interrupting an in-flight crossfade, freeze the live blended pose so the new
+                // crossfade continues seamlessly instead of snapping to 100% `from_state`.
+                let use_frozen_from =
+                    if self.crossfade.is_some() && self.scratch_target.len() == skeleton.len() {
+                        self.frozen_crossfade_from.clone_from(&self.scratch_target);
+                        true
+                    } else {
+                        false
+                    };
                 self.crossfade = Some(ActiveCrossfade {
                     from_state: self.current_state,
                     from_playhead: self.playhead_sec,
                     elapsed: 0.0,
                     duration: tr.blend_duration_sec,
+                    use_frozen_from,
                 });
             } else {
                 self.crossfade = None;
@@ -288,19 +301,29 @@ impl AnimStateMachine {
         let dur = active_node.motion.duration_sec();
         let looping = active_node.motion.is_looping();
         let prev_t = self.playhead_sec;
+        let at_state_start = self.state_elapsed_sec == 0.0 && prev_t == 0.0;
         let raw_next = prev_t + dt;
         self.state_elapsed_sec += dt;
 
-        for marker in &active_node.notifies {
-            let mt = marker.time_sec.clamp(0.0, dur);
-            let crossed = if looping && raw_next >= dur {
-                let wrapped = raw_next.rem_euclid(dur);
-                (mt > prev_t && mt <= dur) || (mt >= 0.0 && mt <= wrapped)
-            } else {
-                mt > prev_t && mt <= raw_next.min(dur)
-            };
-            if crossed {
-                self.fired_notifies.push(marker.tag.clone());
+        if dt > 0.0 {
+            for marker in &active_node.notifies {
+                let mt = marker.time_sec.clamp(0.0, dur);
+                let crossed = if looping && raw_next >= dur {
+                    let wrapped = raw_next.rem_euclid(dur);
+                    let before_wrap = if at_state_start {
+                        mt >= prev_t && mt <= dur
+                    } else {
+                        mt > prev_t && mt <= dur
+                    };
+                    before_wrap || (mt >= 0.0 && mt <= wrapped)
+                } else if at_state_start {
+                    mt >= prev_t && mt <= raw_next.min(dur)
+                } else {
+                    mt > prev_t && mt <= raw_next.min(dur)
+                };
+                if crossed {
+                    self.fired_notifies.push(marker.tag.clone());
+                }
             }
         }
         self.playhead_sec = if looping {
@@ -326,19 +349,28 @@ impl AnimStateMachine {
                 self.scratch_target.clone_from(&self.scratch_b);
             } else {
                 let w = (cf.elapsed / cf.duration).clamp(0.0, 1.0);
-                Self::sample_state_into(
-                    &self.states[cf.from_state],
-                    &self.params,
-                    skeleton,
-                    cf.from_playhead,
-                    &mut self.scratch_a,
-                );
-                blend_local_poses(
-                    &self.scratch_a,
-                    &self.scratch_b,
-                    w,
-                    &mut self.scratch_target,
-                );
+                if cf.use_frozen_from && self.frozen_crossfade_from.len() == skeleton.len() {
+                    blend_local_poses(
+                        &self.frozen_crossfade_from,
+                        &self.scratch_b,
+                        w,
+                        &mut self.scratch_target,
+                    );
+                } else {
+                    Self::sample_state_into(
+                        &self.states[cf.from_state],
+                        &self.params,
+                        skeleton,
+                        cf.from_playhead,
+                        &mut self.scratch_a,
+                    );
+                    blend_local_poses(
+                        &self.scratch_a,
+                        &self.scratch_b,
+                        w,
+                        &mut self.scratch_target,
+                    );
+                }
                 self.crossfade = Some(cf);
             }
         } else {
@@ -433,8 +465,15 @@ pub fn solve_fabrik_chain(
                     let cos_ang = parent_dir.dot(dir).clamp(-1.0, 1.0);
                     let ang = cos_ang.acos();
                     if ang > max_rad {
-                        let axis = parent_dir.cross(dir);
-                        if axis.length_sq() > 1e-8 {
+                        let raw_axis = parent_dir.cross(dir);
+                        let axis = if raw_axis.length_sq() > 1e-8 {
+                            raw_axis.normalize_or_zero()
+                        } else if parent_dir.y.abs() < 0.9 {
+                            parent_dir.cross(Vec3::Y).normalize_or_zero()
+                        } else {
+                            parent_dir.cross(Vec3::X).normalize_or_zero()
+                        };
+                        if axis != Vec3::ZERO {
                             dir = (monorok_core::Quat::from_axis_angle(axis, max_rad) * parent_dir)
                                 .normalize_or_zero();
                         }
@@ -582,5 +621,99 @@ mod tests {
         for seg in chain.windows(2) {
             assert!((seg[0].distance(seg[1]) - 1.0).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn state_machine_fires_zero_time_notify_and_blends_interrupted_crossfade_smoothly() {
+        let mut skel = Skeleton::new();
+        let root = skel
+            .add_joint("Root", None, Transform::IDENTITY, Mat4::IDENTITY)
+            .unwrap();
+
+        let make_const_clip = |name: &str, x: f32| {
+            let mut c = AnimationClip::new(name, 0.5);
+            c.tracks.push(BoneTrack {
+                bone: root,
+                translations: vec![
+                    Keyframe {
+                        time_sec: 0.0,
+                        value: Vec3::new(x, 0.0, 0.0),
+                    },
+                    Keyframe {
+                        time_sec: 0.5,
+                        value: Vec3::new(x, 0.0, 0.0),
+                    },
+                ],
+                rotations: Vec::new(),
+            });
+            c
+        };
+
+        let mut sm = AnimStateMachine::new();
+        let st_a = sm.add_state(AnimStateNode {
+            name: "A".to_string(),
+            motion: AnimStateMotion::Clip {
+                clip: make_const_clip("A", 0.0),
+                looping: true,
+            },
+            notifies: vec![AnimNotifyMarker {
+                time_sec: 0.0,
+                tag: "on_start".to_string(),
+            }],
+        });
+        let st_b = sm.add_state(AnimStateNode {
+            name: "B".to_string(),
+            motion: AnimStateMotion::Clip {
+                clip: make_const_clip("B", 10.0),
+                looping: true,
+            },
+            notifies: Vec::new(),
+        });
+        let st_c = sm.add_state(AnimStateNode {
+            name: "C".to_string(),
+            motion: AnimStateMotion::Clip {
+                clip: make_const_clip("C", 20.0),
+                looping: true,
+            },
+            notifies: Vec::new(),
+        });
+        sm.add_transition(AnimTransition {
+            from_state: st_a,
+            to_state: st_b,
+            conditions: vec![TransitionCondition::TriggerSet("go_b".to_string())],
+            blend_duration_sec: 0.5,
+            inertialize_half_life_sec: 0.0,
+        });
+        sm.add_transition(AnimTransition {
+            from_state: st_b,
+            to_state: st_c,
+            conditions: vec![TransitionCondition::TriggerSet("go_c".to_string())],
+            blend_duration_sec: 0.5,
+            inertialize_half_life_sec: 0.0,
+        });
+
+        // First step from t=0.0 must emit `time_sec == 0.0` notify once (not miss or double-fire).
+        let mut pose = Vec::new();
+        sm.step(&skel, 0.1, &mut pose);
+        let first_notifies: Vec<_> = sm.drain_notifies().collect();
+        assert_eq!(first_notifies, vec!["on_start".to_string()]);
+        sm.step(&skel, 0.1, &mut pose);
+        assert!(sm.drain_notifies().next().is_none());
+
+        // Start crossfade A(0.0) -> B(10.0) over 0.5s, advance 0.1s (20% -> x = 2.0).
+        sm.fire_trigger("go_b");
+        sm.step(&skel, 0.1, &mut pose);
+        let x_before_interrupt = pose[0].position.x;
+        assert!((x_before_interrupt - 2.0).abs() < 1e-3);
+
+        // Interrupt crossfade into C(20.0) over 0.5s and step 0.05s (10%):
+        // Smooth blend from frozen 2.0 -> 20.0 gives ~3.8 (whereas snapping to B=10.0 would jump to 11.0!).
+        sm.fire_trigger("go_c");
+        sm.step(&skel, 0.05, &mut pose);
+        let x_after_interrupt = pose[0].position.x;
+        assert!(
+            (x_after_interrupt - 3.8).abs() < 0.25,
+            "interrupted crossfade snapped instead of blending smoothly: x={x_after_interrupt}"
+        );
     }
 }

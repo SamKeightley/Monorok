@@ -47,7 +47,55 @@ const MAX_ITD_DELAY_SAMPLES: usize = 64;
 
 #[inline]
 #[must_use]
+pub(crate) fn flush_denormal_or_nan(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < 1.0e-20 {
+        0.0
+    } else {
+        x
+    }
+}
+
+#[inline]
+#[must_use]
+fn sanitize_sample_rate(sample_rate: f32) -> f32 {
+    if sample_rate.is_finite() {
+        sample_rate.max(8_000.0)
+    } else {
+        DEFAULT_SAMPLE_RATE
+    }
+}
+
+#[must_use]
+fn next_prime(mut n: usize) -> usize {
+    if n <= 2 {
+        return 2;
+    }
+    if n % 2 == 0 {
+        n += 1;
+    }
+    loop {
+        let mut is_prime = true;
+        let mut d = 3usize;
+        while d * d <= n {
+            if n % d == 0 {
+                is_prime = false;
+                break;
+            }
+            d += 2;
+        }
+        if is_prime {
+            return n;
+        }
+        n += 2;
+    }
+}
+
+#[inline]
+#[must_use]
 pub fn db_to_linear(db: f32) -> f32 {
+    if !db.is_finite() {
+        return 0.0;
+    }
     10.0_f32.powf(db / 20.0)
 }
 
@@ -62,22 +110,37 @@ pub struct OnePoleSmoother {
 impl OnePoleSmoother {
     #[must_use]
     pub fn new(initial: f32, sample_rate: f32, time_ms: f32) -> Self {
-        let tau_samples = (sample_rate * (time_ms.max(0.1) * 0.001)).max(1.0);
+        let sr = sanitize_sample_rate(sample_rate);
+        let init = flush_denormal_or_nan(initial);
+        let tau_samples = (sr * (time_ms.max(0.1) * 0.001)).max(1.0);
         let coeff = (-1.0 / tau_samples).exp();
         Self {
-            current: initial,
-            target: initial,
+            current: init,
+            target: init,
             coeff,
         }
     }
 
     pub fn set_target(&mut self, target: f32) {
-        self.target = target;
+        self.target = flush_denormal_or_nan(target);
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn current_value(&self) -> f32 {
+        self.current
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn target_value(&self) -> f32 {
+        self.target
     }
 
     #[inline]
     pub fn next_value(&mut self) -> f32 {
-        self.current = self.target + self.coeff * (self.current - self.target);
+        self.current =
+            flush_denormal_or_nan(self.target + self.coeff * (self.current - self.target));
         self.current
     }
 }
@@ -111,8 +174,14 @@ impl BiquadLowpass {
     }
 
     pub fn set_cutoff(&mut self, sample_rate: f32, cutoff_hz: f32) {
-        let fc = cutoff_hz.clamp(80.0, sample_rate * 0.45);
-        let omega = 2.0 * PI * fc / sample_rate;
+        let sr = sanitize_sample_rate(sample_rate);
+        let fc_in = if cutoff_hz.is_finite() {
+            cutoff_hz
+        } else {
+            1_000.0
+        };
+        let fc = fc_in.clamp(80.0, sr * 0.45);
+        let omega = 2.0 * PI * fc / sr;
         let cos_w = omega.cos();
         let alpha = omega.sin() / std::f32::consts::SQRT_2;
         let a0_inv = 1.0 / (1.0 + alpha);
@@ -126,13 +195,16 @@ impl BiquadLowpass {
 
     #[inline]
     pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
-        let out_l = self.b0 * left + self.z1[0];
-        self.z1[0] = self.b1 * left - self.a1 * out_l + self.z2[0];
-        self.z2[0] = self.b2 * left - self.a2 * out_l;
+        let in_l = flush_denormal_or_nan(left);
+        let in_r = flush_denormal_or_nan(right);
 
-        let out_r = self.b0 * right + self.z1[1];
-        self.z1[1] = self.b1 * right - self.a1 * out_r + self.z2[1];
-        self.z2[1] = self.b2 * right - self.a2 * out_r;
+        let out_l = flush_denormal_or_nan(self.b0 * in_l + self.z1[0]);
+        self.z1[0] = flush_denormal_or_nan(self.b1 * in_l - self.a1 * out_l + self.z2[0]);
+        self.z2[0] = flush_denormal_or_nan(self.b2 * in_l - self.a2 * out_l);
+
+        let out_r = flush_denormal_or_nan(self.b0 * in_r + self.z1[1]);
+        self.z1[1] = flush_denormal_or_nan(self.b1 * in_r - self.a1 * out_r + self.z2[1]);
+        self.z2[1] = flush_denormal_or_nan(self.b2 * in_r - self.a2 * out_r);
 
         (out_l, out_r)
     }
@@ -307,8 +379,14 @@ impl PinnaHrtfFilter {
 
     /// Updates pinna spectral notch from `elevation_deg` (`-90..=+90`) and `front_dot` (`-1..=+1`).
     pub fn set_direction_cues(&mut self, sample_rate: f32, elevation_deg: f32, front_dot: f32) {
-        let sr = sample_rate.max(8_000.0);
-        let elev_sin = elevation_deg.clamp(-85.0, 85.0).to_radians().sin();
+        let sr = sanitize_sample_rate(sample_rate);
+        self.rear_lp_coeff = (-2.0 * PI * 2_900.0 / sr).exp();
+        let elev_in = if elevation_deg.is_finite() {
+            elevation_deg
+        } else {
+            0.0
+        };
+        let elev_sin = elev_in.clamp(-85.0, 85.0).to_radians().sin();
         // Human concha pinna notch sweeps from ~5.6 kHz below horizon up to ~9.6 kHz overhead!
         let notch_hz = (7_400.0 + 2_100.0 * elev_sin).clamp(4_200.0, sr * 0.42);
         let notch_db = -2.2 - 4.8 * elev_sin.abs();
@@ -332,24 +410,34 @@ impl PinnaHrtfFilter {
         self.a2 = a2 * inv_a0;
 
         // Rear pinna rim shadows frequencies > 2.9 kHz by up to 48% when `front_dot < 0` (behind head).
-        let behind = (-front_dot).clamp(0.0, 1.0);
+        let front_in = if front_dot.is_finite() {
+            front_dot
+        } else {
+            1.0
+        };
+        let behind = (-front_in).clamp(0.0, 1.0);
         self.rear_hf_atten = behind * 0.48;
     }
 
     #[inline]
     pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
-        self.rear_lp_state[0] = left + self.rear_lp_coeff * (self.rear_lp_state[0] - left);
-        self.rear_lp_state[1] = right + self.rear_lp_coeff * (self.rear_lp_state[1] - right);
-        let sh_l = left - (left - self.rear_lp_state[0]) * self.rear_hf_atten;
-        let sh_r = right - (right - self.rear_lp_state[1]) * self.rear_hf_atten;
+        let in_l = flush_denormal_or_nan(left);
+        let in_r = flush_denormal_or_nan(right);
 
-        let out_l = self.b0 * sh_l + self.z1[0];
-        self.z1[0] = self.b1 * sh_l - self.a1 * out_l + self.z2[0];
-        self.z2[0] = self.b2 * sh_l - self.a2 * out_l;
+        self.rear_lp_state[0] =
+            flush_denormal_or_nan(in_l + self.rear_lp_coeff * (self.rear_lp_state[0] - in_l));
+        self.rear_lp_state[1] =
+            flush_denormal_or_nan(in_r + self.rear_lp_coeff * (self.rear_lp_state[1] - in_r));
+        let sh_l = in_l - (in_l - self.rear_lp_state[0]) * self.rear_hf_atten;
+        let sh_r = in_r - (in_r - self.rear_lp_state[1]) * self.rear_hf_atten;
 
-        let out_r = self.b0 * sh_r + self.z1[1];
-        self.z1[1] = self.b1 * sh_r - self.a1 * out_r + self.z2[1];
-        self.z2[1] = self.b2 * sh_r - self.a2 * out_r;
+        let out_l = flush_denormal_or_nan(self.b0 * sh_l + self.z1[0]);
+        self.z1[0] = flush_denormal_or_nan(self.b1 * sh_l - self.a1 * out_l + self.z2[0]);
+        self.z2[0] = flush_denormal_or_nan(self.b2 * sh_l - self.a2 * out_l);
+
+        let out_r = flush_denormal_or_nan(self.b0 * sh_r + self.z1[1]);
+        self.z1[1] = flush_denormal_or_nan(self.b1 * sh_r - self.a1 * out_r + self.z2[1]);
+        self.z2[1] = flush_denormal_or_nan(self.b2 * sh_r - self.a2 * out_r);
 
         (out_l, out_r)
     }
@@ -362,6 +450,7 @@ impl PinnaHrtfFilter {
 #[derive(Clone, Copy, Debug)]
 pub struct BinauralPanner {
     sample_rate: f32,
+    smooth_coeff: f32,
     gain_l: f32,
     gain_r: f32,
     cur_gain_l: f32,
@@ -384,8 +473,12 @@ impl BinauralPanner {
 
     #[must_use]
     pub fn with_sample_rate(sample_rate: f32, azimuth_deg: f32) -> Self {
+        let sr = sanitize_sample_rate(sample_rate);
+        // Sample-rate-invariant ~2.6 ms parameter smoothing (~0.008 per sample at 48 kHz).
+        let smooth_coeff = 1.0 - (-1.0 / (sr * 0.0026)).exp();
         let mut p = Self {
-            sample_rate: sample_rate.max(8_000.0),
+            sample_rate: sr,
+            smooth_coeff,
             gain_l: std::f32::consts::FRAC_1_SQRT_2,
             gain_r: std::f32::consts::FRAC_1_SQRT_2,
             cur_gain_l: std::f32::consts::FRAC_1_SQRT_2,
@@ -467,16 +560,18 @@ impl BinauralPanner {
     /// Processes a mono sample with smoothed fractional contralateral ear delay and equal-power ILD.
     #[inline]
     pub fn pan_mono(&mut self, sample: f32) -> (f32, f32) {
-        const SMOOTH: f32 = 0.008;
+        let smooth = self.smooth_coeff;
         self.primed = true;
-        self.cur_delay_l += (self.delay_samples_l - self.cur_delay_l) * SMOOTH;
-        self.cur_delay_r += (self.delay_samples_r - self.cur_delay_r) * SMOOTH;
-        self.cur_gain_l += (self.gain_l - self.cur_gain_l) * SMOOTH;
-        self.cur_gain_r += (self.gain_r - self.cur_gain_r) * SMOOTH;
+        self.cur_delay_l += (self.delay_samples_l - self.cur_delay_l) * smooth;
+        self.cur_delay_r += (self.delay_samples_r - self.cur_delay_r) * smooth;
+        self.cur_gain_l += (self.gain_l - self.cur_gain_l) * smooth;
+        self.cur_gain_r += (self.gain_r - self.cur_gain_r) * smooth;
 
-        self.delay_ring[self.write_cursor] = sample;
-        let out_l = self.sample_ring_fractional(self.cur_delay_l) * self.cur_gain_l;
-        let out_r = self.sample_ring_fractional(self.cur_delay_r) * self.cur_gain_r;
+        self.delay_ring[self.write_cursor] = flush_denormal_or_nan(sample);
+        let out_l =
+            flush_denormal_or_nan(self.sample_ring_fractional(self.cur_delay_l) * self.cur_gain_l);
+        let out_r =
+            flush_denormal_or_nan(self.sample_ring_fractional(self.cur_delay_r) * self.cur_gain_r);
         self.write_cursor = (self.write_cursor + 1) % MAX_ITD_DELAY_SAMPLES;
         (out_l, out_r)
     }
@@ -526,11 +621,14 @@ pub fn spatialize_emitter_3d_full(
     (azimuth_deg, elevation_deg, front_dot, attenuation)
 }
 
-/// 4-delay-line Feedback Delay Network (FDN) reverb with orthogonal Hadamard mixing.
+/// 4-delay-line Feedback Delay Network (FDN) reverb with orthogonal Hadamard mixing
+/// and gentle high-frequency air/wall absorption damping in the feedback loop.
 #[derive(Clone, Debug)]
 pub struct HadamardFdnReverb {
     lines: [Vec<f32>; 4],
     cursors: [usize; 4],
+    damp_state: [f32; 4],
+    damp_coeff: f32,
     feedback: f32,
     pub wet_mix: f32,
 }
@@ -538,7 +636,27 @@ pub struct HadamardFdnReverb {
 impl HadamardFdnReverb {
     #[must_use]
     pub fn new(wet_mix: f32, feedback: f32) -> Self {
-        let lengths = [1103usize, 1381, 1733, 2207];
+        Self::with_sample_rate(DEFAULT_SAMPLE_RATE, wet_mix, feedback)
+    }
+
+    /// Constructs a sample-rate-scaled 4-line Hadamard FDN reverb with mutually prime delay lengths
+    /// and a ~6.5 kHz 1-pole high-frequency damping filter inside the feedback matrix.
+    #[must_use]
+    pub fn with_sample_rate(sample_rate: f32, wet_mix: f32, feedback: f32) -> Self {
+        let sr = sanitize_sample_rate(sample_rate);
+        let scale = sr / DEFAULT_SAMPLE_RATE;
+        let base_lengths = [1103usize, 1381, 1733, 2207];
+        let mut lengths = [0usize; 4];
+        for i in 0..4 {
+            let scaled = ((base_lengths[i] as f32 * scale).round() as usize).max(64);
+            let mut prime = next_prime(scaled);
+            while lengths[..i].contains(&prime) {
+                prime = next_prime(prime + 2);
+            }
+            lengths[i] = prime;
+        }
+        // Gentle 1-pole HF damping (~6.5 kHz corner) modeling realistic air/surface absorption.
+        let damp_coeff = (-2.0 * PI * 6_500.0 / sr).exp();
         Self {
             lines: [
                 vec![0.0; lengths[0]],
@@ -547,6 +665,8 @@ impl HadamardFdnReverb {
                 vec![0.0; lengths[3]],
             ],
             cursors: [0; 4],
+            damp_state: [0.0; 4],
+            damp_coeff,
             feedback: feedback.clamp(0.0, 0.94),
             wet_mix: wet_mix.clamp(0.0, 1.0),
         }
@@ -564,9 +684,12 @@ impl HadamardFdnReverb {
 
     #[inline]
     pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let in_l = flush_denormal_or_nan(left);
+        let in_r = flush_denormal_or_nan(right);
+
         let mut delayed = [0.0f32; 4];
         for (i, slot) in delayed.iter_mut().enumerate() {
-            *slot = self.lines[i][self.cursors[i]];
+            *slot = flush_denormal_or_nan(self.lines[i][self.cursors[i]]);
         }
 
         let h0 = 0.5 * (delayed[0] + delayed[1] + delayed[2] + delayed[3]);
@@ -575,9 +698,12 @@ impl HadamardFdnReverb {
         let h3 = f32::midpoint(delayed[0] - delayed[1] - delayed[2], delayed[3]);
         let mixed = [h0, h1, h2, h3];
 
-        let inputs = [left, right, left * 0.7, right * 0.7];
+        let inputs = [in_l, in_r, in_l * 0.7, in_r * 0.7];
         for i in 0..4 {
-            self.lines[i][self.cursors[i]] = inputs[i] + mixed[i] * self.feedback;
+            let fb = mixed[i] * self.feedback;
+            let damped = fb + self.damp_coeff * (self.damp_state[i] - fb);
+            self.damp_state[i] = flush_denormal_or_nan(damped);
+            self.lines[i][self.cursors[i]] = flush_denormal_or_nan(inputs[i] + self.damp_state[i]);
             self.cursors[i] = (self.cursors[i] + 1) % self.lines[i].len();
         }
 
@@ -585,8 +711,8 @@ impl HadamardFdnReverb {
         let wet_r = f32::midpoint(delayed[1], delayed[3]);
         let dry = 1.0 - self.wet_mix * 0.45;
         (
-            left * dry + wet_l * self.wet_mix,
-            right * dry + wet_r * self.wet_mix,
+            flush_denormal_or_nan(in_l * dry + wet_l * self.wet_mix),
+            flush_denormal_or_nan(in_r * dry + wet_r * self.wet_mix),
         )
     }
 }
@@ -624,7 +750,7 @@ impl SpatialAudioMixer {
         Self {
             occlusion: BiquadLowpass::new(sample_rate, cutoff_hz),
             panner: BinauralPanner::with_sample_rate(sample_rate, azimuth_deg),
-            reverb: HadamardFdnReverb::new(wet_mix, 0.78),
+            reverb: HadamardFdnReverb::with_sample_rate(sample_rate, wet_mix, 0.78),
             gain_smoother: OnePoleSmoother::new(linear, sample_rate, 8.0),
             bus_gains: [1.0; 5],
         }
@@ -887,5 +1013,83 @@ mod tests {
             total_mixed += n;
         }
         assert!(total_mixed >= total_source_frames - 2);
+    }
+
+    #[test]
+    fn biquad_low_sr_no_panic_nan_recovery_and_fdn_sr_scaling_hf_damping() {
+        // 1. Low / zero / NaN sample rates must never panic in `BiquadLowpass::set_cutoff`.
+        let mut lp = BiquadLowpass::new(100.0, 500.0);
+        lp.set_cutoff(0.0, 10_000.0);
+        lp.set_cutoff(-48_000.0, 1_000.0);
+        lp.set_cutoff(f32::NAN, f32::INFINITY);
+        let (l0, r0) = lp.process_stereo(0.5, -0.5);
+        assert!(l0.is_finite() && r0.is_finite());
+
+        // 2. NaN/Inf injection into `BiquadLowpass`, `OnePoleSmoother`, `PinnaHrtfFilter`,
+        //    `HadamardFdnReverb`, `LookaheadTruePeakLimiter`, and `sample_hermite_4pt` recovers cleanly!
+        let mut lp_rec = BiquadLowpass::new(48_000.0, 2_000.0);
+        let _ = lp_rec.process_stereo(f32::NAN, f32::INFINITY);
+        let mut out_l = 0.0;
+        let mut out_r = 0.0;
+        for _ in 0..32 {
+            (out_l, out_r) = lp_rec.process_stereo(0.5, -0.25);
+            assert!(out_l.is_finite() && out_r.is_finite());
+        }
+        assert!(out_l > 0.1 && out_r < -0.05);
+
+        let mut sm = OnePoleSmoother::new(f32::NAN, 48_000.0, 5.0);
+        sm.set_target(f32::INFINITY);
+        assert_eq!(sm.next_value(), 0.0);
+        sm.set_target(1.0);
+        assert!(sm.next_value().is_finite() && sm.next_value() > 0.0);
+
+        let mut pinna = PinnaHrtfFilter::new(48_000.0);
+        let _ = pinna.process_stereo(f32::NAN, f32::NEG_INFINITY);
+        let (pl, pr) = pinna.process_stereo(0.4, 0.4);
+        assert!(pl.is_finite() && pr.is_finite());
+
+        let mut fdn_48 = HadamardFdnReverb::with_sample_rate(48_000.0, 0.6, 0.82);
+        let fdn_96 = HadamardFdnReverb::with_sample_rate(96_000.0, 0.6, 0.82);
+        assert!(fdn_96.lines[0].len() > fdn_48.lines[0].len() + 900);
+        let _ = fdn_48.process_stereo(f32::NAN, f32::INFINITY);
+        let (fl, fr) = fdn_48.process_stereo(0.5, 0.5);
+        assert!(fl.is_finite() && fr.is_finite());
+
+        // 3. FDN HF damping decays high-frequency impulse tails faster than low-frequency tones.
+        let mut fdn_lf = HadamardFdnReverb::with_sample_rate(48_000.0, 1.0, 0.86);
+        let mut fdn_hf = HadamardFdnReverb::with_sample_rate(48_000.0, 1.0, 0.86);
+        let mut lf_tail = 0.0_f32;
+        let mut hf_tail = 0.0_f32;
+        for i in 0..8_000 {
+            let exc_lf = if i < 512 {
+                (2.0 * PI * 300.0 * (i as f32) / 48_000.0).sin()
+            } else {
+                0.0
+            };
+            let exc_hf = if i < 512 {
+                (2.0 * PI * 14_000.0 * (i as f32) / 48_000.0).sin()
+            } else {
+                0.0
+            };
+            let (ll, _) = fdn_lf.process_stereo(exc_lf, exc_lf);
+            let (hl, _) = fdn_hf.process_stereo(exc_hf, exc_hf);
+            if i >= 4_000 {
+                lf_tail += ll * ll;
+                hf_tail += hl * hl;
+            }
+        }
+        assert!(
+            lf_tail > hf_tail * 2.0,
+            "expected HF damping in FDN tail: lf={lf_tail} hf={hf_tail}"
+        );
+
+        let mut lim = LookaheadTruePeakLimiter::new(48_000.0, -0.3, 50.0);
+        let mut block = [f32::NAN, f32::INFINITY, 2.0, -2.0, 0.5, 0.5];
+        lim.limit_block_in_place(&mut block);
+        assert!(block.iter().all(|s| s.is_finite()));
+
+        assert!(sample_hermite_4pt(&[0.5, f32::NAN, 0.5, 0.5], f64::NAN, false).is_none());
+        let s = sample_hermite_4pt(&[0.5, f32::NAN, 0.5, 0.5], 1.5, false).unwrap();
+        assert!(s.is_finite());
     }
 }

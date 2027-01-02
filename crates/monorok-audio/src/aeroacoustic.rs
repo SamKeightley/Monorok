@@ -16,6 +16,8 @@ use std::f32::consts::TAU;
 
 use monorok_core::Vec3;
 
+use crate::{flush_denormal_or_nan, DEFAULT_SAMPLE_RATE};
+
 const KINEMATIC_VISCOSITY_AIR_M2_S: f32 = 1.51e-5;
 const AIR_SPEED_OF_SOUND_MPS: f32 = 343.0;
 
@@ -82,8 +84,13 @@ pub struct AeroAcousticSynth {
 impl AeroAcousticSynth {
     #[must_use]
     pub fn new(sample_rate: f32, seed: u32) -> Self {
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(8_000.0)
+        } else {
+            DEFAULT_SAMPLE_RATE
+        };
         Self {
-            sample_rate: sample_rate.max(8_000.0),
+            sample_rate: sr,
             phase_primary: 0.0,
             phase_secondary: 0.0,
             bp_z1: 0.0,
@@ -207,16 +214,19 @@ impl AeroAcousticSynth {
 
         for sample in out_mono_pcm.iter_mut() {
             let white = self.next_white_noise();
-            let bp = b0 * (white - self.bp_z2) - a1 * self.bp_z1 - a2 * self.bp_z2;
-            self.bp_z2 = self.bp_z1;
-            self.bp_z1 = bp.clamp(-4.0, 4.0);
+            // Direct Form II Transposed RBJ bandpass (`b1 = 0`, `b2 = -b0`):
+            // H(z) = b0 * (1 - z^-2) / (1 + a1*z^-1 + a2*z^-2), exact 0 dB peak at f0 and zeros at DC/Nyquist.
+            let bp = flush_denormal_or_nan(b0 * white + self.bp_z1);
+            self.bp_z1 = flush_denormal_or_nan(-a1 * bp + self.bp_z2);
+            self.bp_z2 = flush_denormal_or_nan(-b0 * white - a2 * bp);
 
             self.phase_primary = (self.phase_primary + dphi_0) % TAU;
             self.phase_secondary = (self.phase_secondary + dphi_h) % TAU;
             let vortex_wave = self.phase_primary.sin() * 0.78 + self.phase_secondary.sin() * 0.22;
 
-            *sample =
-                tone.linear_amplitude * ((1.0 - tonal_mix) * bp * 2.4 + tonal_mix * vortex_wave);
+            *sample = flush_denormal_or_nan(
+                tone.linear_amplitude * ((1.0 - tonal_mix) * bp * 2.4 + tonal_mix * vortex_wave),
+            );
         }
     }
 
@@ -288,5 +298,28 @@ mod tests {
         synth.render_into(&katana, &mut buf);
         let rms = (buf.iter().map(|s| s * s).sum::<f32>() / 512.0).sqrt();
         assert!(rms > 0.01 && rms.is_finite());
+    }
+
+    #[test]
+    fn aeroacoustic_bandpass_stays_finite_bounded_and_resonant_across_high_q_renders() {
+        let mut synth = AeroAcousticSynth::new(48_000.0, 0x1337);
+        let tone = AeroToneAnalysis {
+            reynolds_number: 12_000.0,
+            strouhal_freq_hz: 1_200.0,
+            helmholtz_freq_hz: 0.0,
+            linear_amplitude: 0.8,
+            resonance_q: 26.0,
+        };
+        let mut buf = vec![0.0_f32; 4_096];
+        synth.render_into(&tone, &mut buf);
+        assert!(buf.iter().all(|s| s.is_finite()));
+
+        let peak = buf.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        let mean = buf.iter().sum::<f32>() / (buf.len() as f32);
+        let rms = (buf.iter().map(|s| s * s).sum::<f32>() / (buf.len() as f32)).sqrt();
+        // Bandpass output must be finite, bounded (no runaway IIR blow-up), non-zero, and DC-free.
+        assert!(rms > 0.05, "rms={rms}");
+        assert!(peak < 4.0, "peak={peak}");
+        assert!(mean.abs() < 0.05, "DC bias too large: mean={mean}");
     }
 }

@@ -108,6 +108,41 @@ impl CrowdSimulator {
         }
     }
 
+    fn collect_neighbors(&mut self, idx: usize, search_range: f32, inv_cell: f32) {
+        let count = self.agents.len();
+        self.neighbors_scratch.clear();
+        let cell_rad = ((search_range * inv_cell).ceil() as i32).max(1);
+        let span = i64::from(cell_rad).saturating_mul(2).saturating_add(1);
+        let grid_cells = span.saturating_mul(span);
+
+        if grid_cells >= count as i64 {
+            // Direct deterministic scan avoids capping `cell_rad` for fast agents while staying O(N).
+            for other_idx in 0..count {
+                if other_idx != idx {
+                    self.neighbors_scratch.push(other_idx);
+                }
+            }
+            return;
+        }
+
+        let (cx, cz) = self.agent_cells[idx];
+        for dz in -cell_rad..=cell_rad {
+            for dx in -cell_rad..=cell_rad {
+                let qx = cx + dx;
+                let qz = cz + dz;
+                let mut cur = self.bucket_heads[hash_cell(qx, qz)];
+                while cur != EMPTY_LINK {
+                    let other_idx = cur as usize;
+                    if other_idx != idx && self.agent_cells[other_idx] == (qx, qz) {
+                        self.neighbors_scratch.push(other_idx);
+                    }
+                    cur = self.agent_next[other_idx];
+                }
+            }
+        }
+        self.neighbors_scratch.sort_unstable();
+    }
+
     /// Computes collision-free ORCA velocities for all agents and integrates positions over `dt`
     /// with **zero** steady-state heap allocations (`GEN-008`).
     pub fn step(&mut self, dt: f32) {
@@ -123,7 +158,9 @@ impl CrowdSimulator {
         self.next_vels_scratch.clear();
         self.next_vels_scratch.reserve(count);
 
+        let mut max_agent_radius = 0.0_f32;
         for ag in &self.agents {
+            max_agent_radius = max_agent_radius.max(ag.radius);
             let cx = (ag.position.x * inv_cell).floor() as i32;
             let cz = (ag.position.z * inv_cell).floor() as i32;
             self.agent_cells.push((cx, cz));
@@ -139,43 +176,21 @@ impl CrowdSimulator {
         for idx in 0..count {
             let ag = self.agents[idx];
             self.lines_scratch.clear();
-            self.neighbors_scratch.clear();
-            let search_range = ag.max_speed * ag.time_horizon + ag.radius * 4.0;
-            let cell_rad = ((search_range * inv_cell).ceil() as i32).clamp(1, 6);
-            let (cx, cz) = self.agent_cells[idx];
-
-            for dz in -cell_rad..=cell_rad {
-                for dx in -cell_rad..=cell_rad {
-                    let qx = cx + dx;
-                    let qz = cz + dz;
-                    let mut cur = self.bucket_heads[hash_cell(qx, qz)];
-                    while cur != EMPTY_LINK {
-                        let other_idx = cur as usize;
-                        if other_idx != idx && self.agent_cells[other_idx] == (qx, qz) {
-                            self.neighbors_scratch.push(other_idx);
-                        }
-                        cur = self.agent_next[other_idx];
-                    }
-                }
-            }
-            self.neighbors_scratch.sort_unstable();
+            let search_range = ag.max_speed * ag.time_horizon + ag.radius * 3.0 + max_agent_radius;
+            self.collect_neighbors(idx, search_range, inv_cell);
 
             let pos_a = Vec2::new(ag.position.x, ag.position.z);
             let vel_a = Vec2::new(ag.velocity.x, ag.velocity.z);
             let mut pref_a = Vec2::new(ag.preferred_velocity.x, ag.preferred_velocity.z);
-            if !self.neighbors_scratch.is_empty() && pref_a.length_sq() > 1e-4 {
-                let h = ((ag.id.wrapping_mul(0x9E37_79B9)) & 0xFF) as f32 / 255.0;
-                let angle = 0.28 + 0.05 * h;
-                let (s, c) = angle.sin_cos();
-                pref_a = Vec2::new(pref_a.x * c - pref_a.y * s, pref_a.x * s + pref_a.y * c)
-                    * (0.94 + 0.06 * h);
-            }
+            let horizon = ag.time_horizon.max(dt);
+            let mut has_collision_threat = false;
 
             for ni in 0..self.neighbors_scratch.len() {
                 let other_idx = self.neighbors_scratch[ni];
                 let other = &self.agents[other_idx];
                 let pos_b = Vec2::new(other.position.x, other.position.z);
                 let vel_b = Vec2::new(other.velocity.x, other.velocity.z);
+                let pref_b = Vec2::new(other.preferred_velocity.x, other.preferred_velocity.z);
                 let rel_pos = pos_b - pos_a;
                 let dist_sq = rel_pos.length_sq();
                 let combined_r = ag.radius + other.radius;
@@ -183,15 +198,32 @@ impl CrowdSimulator {
                 if dist_sq > max_r * max_r {
                     continue;
                 }
+
+                if !has_collision_threat
+                    && is_collision_threat(rel_pos, pref_a, vel_b, pref_b, combined_r, horizon)
+                {
+                    has_collision_threat = true;
+                }
+
                 self.lines_scratch.push(build_orca_halfplane(
                     rel_pos,
                     vel_a,
                     vel_b,
                     combined_r,
-                    ag.time_horizon.max(dt),
+                    horizon,
                     dt,
                     idx < other_idx,
                 ));
+            }
+
+            if has_collision_threat && pref_a.length_sq() > 1e-4 {
+                // Only apply deterministic symmetry-breaking nudge when a neighbor actually poses
+                // a collision threat (prevents symmetric head-on deadlocks without causing veer!).
+                let h = ((ag.id.wrapping_mul(0x9E37_79B9)) & 0xFF) as f32 / 255.0;
+                let angle = 0.22 + 0.05 * h;
+                let (s, c) = angle.sin_cos();
+                pref_a = Vec2::new(pref_a.x * c - pref_a.y * s, pref_a.x * s + pref_a.y * c)
+                    * (0.95 + 0.05 * h);
             }
 
             let solved_2d = solve_orca_2d(
@@ -217,6 +249,39 @@ impl CrowdSimulator {
 #[inline]
 fn det2(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
+}
+
+/// Returns `true` iff neighbor at `rel_pos = pos_b - pos_a` is already overlapping or projected
+/// to enter the collision disc within `time_horizon` under approaching relative velocity.
+#[inline]
+fn is_collision_threat(
+    rel_pos: Vec2,
+    pref_a: Vec2,
+    vel_b: Vec2,
+    pref_b: Vec2,
+    combined_r: f32,
+    time_horizon: f32,
+) -> bool {
+    let dist_sq = rel_pos.length_sq();
+    let threat_r = combined_r * 1.15;
+    let threat_r_sq = threat_r * threat_r;
+    if dist_sq <= combined_r * combined_r {
+        return true;
+    }
+
+    for rel_v in [pref_a - vel_b, pref_a - pref_b] {
+        let closing = rel_v.dot(rel_pos);
+        if closing <= 1e-5 {
+            continue;
+        }
+        let v_sq = rel_v.length_sq();
+        let t_cpa = (closing / v_sq.max(1e-6)).clamp(0.0, time_horizon);
+        let cpa_sep_sq = (rel_pos - rel_v * t_cpa).length_sq();
+        if cpa_sep_sq < threat_r_sq {
+            return true;
+        }
+    }
+    false
 }
 
 fn build_orca_halfplane(
@@ -392,4 +457,54 @@ fn solve_orca_2d(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crowd_agent_walks_straight_with_non_colliding_rear_neighbor() {
+        let mut crowd = CrowdSimulator::new(4.0);
+        // Agent 0 at origin moving straight along +X; Agent 1 behind at (-2, 0, 0) standing still.
+        crowd.add_agent(None, Vec3::ZERO, 0.4, 3.0);
+        crowd.add_agent(None, Vec3::new(-2.0, 0.0, 0.0), 0.4, 3.0);
+
+        for _ in 0..60 {
+            crowd.set_agent_goal(0, Vec3::new(20.0, 0.0, 0.0), 0.1);
+            crowd.set_agent_goal(1, Vec3::new(-2.0, 0.0, 0.0), 0.1);
+            crowd.step(1.0 / 60.0);
+        }
+
+        let pos0 = crowd.agents[0].position;
+        assert!(
+            pos0.x > 2.5,
+            "agent 0 should advance along +X, got {pos0:?}"
+        );
+        assert!(
+            pos0.z.abs() < 1.0e-4,
+            "agent 0 veered laterally despite non-colliding rear neighbor: {pos0:?}"
+        );
+    }
+
+    #[test]
+    fn fast_crowd_agent_detects_oncoming_neighbor_beyond_six_cells() {
+        // Small cell_size=1.0 with fast agent (max_speed=20, time_horizon=1.5 -> search_range > 30 cells).
+        let mut crowd = CrowdSimulator::new(1.0);
+        crowd.add_agent(None, Vec3::new(0.0, 0.0, 0.0), 0.5, 20.0);
+        crowd.add_agent(None, Vec3::new(15.0, 0.0, 0.0), 0.5, 20.0);
+
+        let mut min_sep = f32::INFINITY;
+        for _ in 0..120 {
+            crowd.set_agent_goal(0, Vec3::new(30.0, 0.0, 0.0), 0.2);
+            crowd.set_agent_goal(1, Vec3::new(-15.0, 0.0, 0.0), 0.2);
+            crowd.step(1.0 / 60.0);
+            let sep = (crowd.agents[0].position - crowd.agents[1].position).length();
+            min_sep = min_sep.min(sep);
+        }
+        assert!(
+            min_sep > 0.85,
+            "fast agents collided across >6 cells: min_sep={min_sep}"
+        );
+    }
 }

@@ -597,12 +597,19 @@ impl NavMesh {
         }
         let qgen = scratch.cur_gen;
 
+        // Scale A* heuristic by minimum off-mesh link cost multiplier (<= 1.0) while guarding
+        // polygon `area_cost.max(1.0)` so `h(v)` remains strictly admissible.
+        let h_scale = self
+            .off_mesh_links
+            .iter()
+            .fold(1.0_f32, |acc, l| acc.min(l.cost_multiplier.clamp(0.1, 1.0)));
+
         scratch.open.clear();
         let s_idx = start_poly as usize;
         scratch.seen_gen[s_idx] = qgen;
         scratch.g_scores[s_idx] = 0.0;
         scratch.came_from[s_idx] = None;
-        let h0 = (goal_clamped - self.polys[s_idx].center).length();
+        let h0 = (goal_clamped - self.polys[s_idx].center).length() * h_scale;
         scratch.open.push(AStarNode {
             poly_id: start_poly,
             f_score_bits: h0.to_bits(),
@@ -622,6 +629,11 @@ impl NavMesh {
             }
 
             let u_poly = &self.polys[u];
+            let u_cost = if u_poly.area_cost.is_finite() {
+                u_poly.area_cost.max(1.0)
+            } else {
+                1.0
+            };
             for (edge_idx, maybe_nb) in u_poly.neighbors.iter().enumerate() {
                 let Some(nb_id) = *maybe_nb else {
                     continue;
@@ -631,7 +643,12 @@ impl NavMesh {
                     continue;
                 }
                 let step_dist = (self.polys[v].center - u_poly.center).length();
-                let cost_scale = f32::midpoint(u_poly.area_cost, self.polys[v].area_cost);
+                let v_cost = if self.polys[v].area_cost.is_finite() {
+                    self.polys[v].area_cost.max(1.0)
+                } else {
+                    1.0
+                };
+                let cost_scale = f32::midpoint(u_cost, v_cost);
                 let tentative_g = curr.g_score + step_dist * cost_scale;
                 let prev_g = if scratch.seen_gen[v] == qgen {
                     scratch.g_scores[v]
@@ -642,7 +659,7 @@ impl NavMesh {
                     scratch.seen_gen[v] = qgen;
                     scratch.g_scores[v] = tentative_g;
                     scratch.came_from[v] = Some((curr.poly_id, StepEdge::Portal { edge_idx }));
-                    let f = tentative_g + (goal_clamped - self.polys[v].center).length();
+                    let f = tentative_g + (goal_clamped - self.polys[v].center).length() * h_scale;
                     scratch.open.push(AStarNode {
                         poly_id: nb_id,
                         f_score_bits: f.to_bits(),
@@ -667,7 +684,7 @@ impl NavMesh {
                     continue;
                 }
                 let link_len = (link.end_pos - link.start_pos).length().max(0.1);
-                let tentative_g = curr.g_score + link_len * link.cost_multiplier;
+                let tentative_g = curr.g_score + link_len * link.cost_multiplier.max(0.1);
                 let prev_g = if scratch.seen_gen[v] == qgen {
                     scratch.g_scores[v]
                 } else {
@@ -678,7 +695,7 @@ impl NavMesh {
                     scratch.g_scores[v] = tentative_g;
                     scratch.came_from[v] =
                         Some((curr.poly_id, StepEdge::OffMesh { link_idx, forward }));
-                    let f = tentative_g + (goal_clamped - self.polys[v].center).length();
+                    let f = tentative_g + (goal_clamped - self.polys[v].center).length() * h_scale;
                     scratch.open.push(AStarNode {
                         poly_id: nb_id,
                         f_score_bits: f.to_bits(),
@@ -988,5 +1005,24 @@ mod tests {
             .iter()
             .any(|w| w.off_mesh_link_id == Some(link)));
         assert!(path.total_cost > 0.0);
+    }
+
+    #[test]
+    fn navmesh_guards_sub_unit_area_cost_for_admissible_astar() {
+        let hf = HeightFieldCollider::new(5, 5, 2.0, &[0.0; 25]);
+        let mut mesh = NavMesh::build_from_heightfield(&hf, &NavMeshBuildConfig::default());
+        for poly in &mut mesh.polys {
+            poly.area_cost = 0.25; // Would make unweighted Euclidean heuristic inadmissible if unguarded!
+        }
+        let start = Vec3::new(-3.5, 0.0, -3.5);
+        let goal = Vec3::new(3.5, 0.0, 3.5);
+        let path = mesh.find_path(start, goal).expect("path");
+        let euclid = (goal - start).length();
+        // Guarded `area_cost.max(1.0)` guarantees total_cost >= Euclidean distance between polygon centers.
+        assert!(
+            path.total_cost >= euclid * 0.8,
+            "unexpected sub-unit cost {} for dist {euclid}",
+            path.total_cost
+        );
     }
 }

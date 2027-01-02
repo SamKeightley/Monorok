@@ -298,6 +298,29 @@ impl MotionMatchingDatabase {
         }
     }
 
+    /// Finds the indexed frame in `clip_index` whose `sample_time_sec` is closest to `playhead_sec`
+    /// using cyclic wrap distance across the clip duration.
+    #[must_use]
+    pub fn find_nearest_entry_in_clip(&self, clip_index: u32, playhead_sec: f32) -> Option<usize> {
+        let dur = self
+            .clips
+            .get(clip_index as usize)
+            .map_or(1.0, |c| c.duration_sec.max(1e-4));
+        let t = playhead_sec.rem_euclid(dur);
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.clip_index != clip_index {
+                continue;
+            }
+            let diff = (entry.sample_time_sec.rem_euclid(dur) - t).abs();
+            let dist = diff.min(dur - diff);
+            if best.is_none_or(|(_, best_d)| dist < best_d) {
+                best = Some((idx, dist));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
     /// Searches all normalized motion frames using `2 × F32x8` 256-bit SIMD squared Euclidean cost,
     /// returning `(best_entry_index, cost)` (`ANIM-005`).
     #[must_use]
@@ -388,12 +411,29 @@ impl InertializedMotionMatcher {
             self.rot_offsets_axis_angle.resize(joint_count, Vec3::ZERO);
         }
 
-        self.search_timer_sec += dt_sec.max(0.0);
+        let dt = dt_sec.max(0.0);
+        if self.current_entry >= db.entry_count() {
+            self.current_entry = 0;
+        }
+
+        // Compute the live pose entry corresponding to advancing the current clip by `dt`
+        // so `switch_hysteresis_bias` tracks the live pose frame rather than the clip's initial frame.
+        let cur_clip_u32 = db.entries[self.current_entry].clip_index;
+        let cur_dur = db.clips[cur_clip_u32 as usize].duration_sec.max(1e-4);
+        let next_playhead = (self.playhead_sec + dt).rem_euclid(cur_dur);
+        let live_entry = if self.last_pose.is_empty() {
+            self.current_entry
+        } else {
+            db.find_nearest_entry_in_clip(cur_clip_u32, next_playhead)
+                .unwrap_or(self.current_entry)
+        };
+
+        self.search_timer_sec += dt;
         let mut switched_to: Option<usize> = None;
         if self.search_timer_sec >= self.search_interval_sec {
             self.search_timer_sec = 0.0;
-            if let Some((best_idx, _)) = db.find_best_frame(query, Some(self.current_entry), 0.15) {
-                if best_idx != self.current_entry || self.last_pose.is_empty() {
+            if let Some((best_idx, _)) = db.find_best_frame(query, Some(live_entry), 0.15) {
+                if best_idx != live_entry || self.last_pose.is_empty() {
                     switched_to = Some(best_idx);
                 }
             }
@@ -430,9 +470,9 @@ impl InertializedMotionMatcher {
             self.current_entry = target_entry;
             self.playhead_sec = entry.sample_time_sec;
         } else {
-            let clip_idx = db.entries[self.current_entry].clip_index as usize;
-            let dur = db.clips[clip_idx].duration_sec.max(1e-4);
-            self.playhead_sec = (self.playhead_sec + dt_sec.max(0.0)).rem_euclid(dur);
+            let clip_idx = cur_clip_u32 as usize;
+            self.playhead_sec = next_playhead;
+            self.current_entry = live_entry;
             db.clips[clip_idx].sample(skeleton, self.playhead_sec, true, out_local_pose);
         }
 
@@ -827,6 +867,48 @@ mod tests {
                 .position
                 .distance(target.right_hand_world)
                 < 0.03
+        );
+    }
+
+    #[test]
+    fn inertialized_motion_matcher_advances_current_entry_with_playhead() {
+        let (skel, pelvis, _l_sh, _l_el, l_hd, _r_sh, _r_el, r_hd) = build_climb_test_skeleton();
+        let mut walk_clip = AnimationClip::new("Walk", 1.0);
+        walk_clip.tracks.push(BoneTrack {
+            bone: pelvis,
+            translations: vec![
+                Keyframe {
+                    time_sec: 0.0,
+                    value: Vec3::new(0.0, 1.0, 0.0),
+                },
+                Keyframe {
+                    time_sec: 1.0,
+                    value: Vec3::new(0.0, 1.0, 2.0),
+                },
+            ],
+            rotations: Vec::new(),
+        });
+
+        let mut db = MotionMatchingDatabase::new();
+        db.add_clip_auto_extract(&skel, walk_clip, pelvis, l_hd, r_hd, 30.0, true);
+        let start_feat = db.entry(0).unwrap().raw_feature;
+
+        // Large search interval so playhead advances along the clip without switching.
+        let mut matcher = InertializedMotionMatcher::new(0.08, 10.0);
+        let mut pose = Vec::new();
+        matcher.step_pose(&db, &skel, &start_feat, 0.0, &mut pose);
+        let initial_entry = matcher.current_entry;
+        let initial_time = db.entry(initial_entry).unwrap().sample_time_sec;
+
+        for _ in 0..10 {
+            matcher.step_pose(&db, &skel, &start_feat, 1.0 / 30.0, &mut pose);
+        }
+        let advanced_time = db.entry(matcher.current_entry).unwrap().sample_time_sec;
+        assert_ne!(matcher.current_entry, initial_entry);
+        assert!(
+            (advanced_time - (initial_time + 10.0 / 30.0).rem_euclid(1.0)).abs() < 0.05,
+            "current_entry time ({advanced_time}) did not track playhead ({})",
+            matcher.playhead_sec
         );
     }
 }

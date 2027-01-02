@@ -513,6 +513,9 @@ impl BlendSpace2D {
 }
 
 /// Extracts root-joint (`BoneId(0)`) translation and rotation delta between `prev_time_sec` and `curr_time_sec` (`ANIM-002`).
+///
+/// When `curr_time_sec < prev_time_sec` (looping clip wrap across `[duration_sec -> 0.0]`),
+/// computes `(end - prev) + (curr - start)` instead of a negative backward teleport delta.
 #[must_use]
 pub fn extract_root_motion_delta(
     clip: &AnimationClip,
@@ -522,6 +525,40 @@ pub fn extract_root_motion_delta(
 ) -> (Vec3, Quat) {
     let mut prev_pose = Vec::new();
     let mut curr_pose = Vec::new();
+    let dur = clip.duration_sec;
+
+    if curr_time_sec < prev_time_sec {
+        let mut end_pose = Vec::new();
+        let mut start_pose = Vec::new();
+        clip.sample(
+            skeleton,
+            prev_time_sec.clamp(0.0, dur),
+            false,
+            &mut prev_pose,
+        );
+        clip.sample(skeleton, dur, false, &mut end_pose);
+        clip.sample(skeleton, 0.0, false, &mut start_pose);
+        clip.sample(
+            skeleton,
+            curr_time_sec.clamp(0.0, dur),
+            false,
+            &mut curr_pose,
+        );
+        let (Some(p_prev), Some(p_end), Some(p_start), Some(p_curr)) = (
+            prev_pose.first(),
+            end_pose.first(),
+            start_pose.first(),
+            curr_pose.first(),
+        ) else {
+            return (Vec3::ZERO, Quat::IDENTITY);
+        };
+        let delta_pos = (p_end.position - p_prev.position) + (p_curr.position - p_start.position);
+        let rot_a = (p_end.rotation * p_prev.rotation.conjugate()).normalize();
+        let rot_b = (p_curr.rotation * p_start.rotation.conjugate()).normalize();
+        let delta_rot = (rot_b * rot_a).normalize();
+        return (delta_pos, delta_rot);
+    }
+
     clip.sample(skeleton, prev_time_sec, false, &mut prev_pose);
     clip.sample(skeleton, curr_time_sec, false, &mut curr_pose);
     let (Some(p0), Some(p1)) = (prev_pose.first(), curr_pose.first()) else {
@@ -960,12 +997,14 @@ pub struct SkinVertex {
     pub bone_weights: [f32; 4],
 }
 
-/// Maintains both `current_positions` and `previous_positions` so TAA/FSR/RTGI shaders compute
-/// exact per-vertex motion vectors on deforming characters (`ANIM-003`, `REN-008`).
+/// Maintains both `current_positions` and `previous_positions` (plus optional `current_normals`)
+/// so TAA/FSR/RTGI shaders compute exact per-vertex motion vectors on deforming characters
+/// (`ANIM-003`, `REN-008`).
 #[derive(Clone, Debug, Default)]
 pub struct DualSkinnedMeshBuffer {
     pub current_positions: Vec<Vec3>,
     pub previous_positions: Vec<Vec3>,
+    pub current_normals: Vec<Vec3>,
 }
 
 impl DualSkinnedMeshBuffer {
@@ -974,10 +1013,14 @@ impl DualSkinnedMeshBuffer {
         Self {
             current_positions: vec![Vec3::ZERO; vertex_count],
             previous_positions: vec![Vec3::ZERO; vertex_count],
+            current_normals: vec![Vec3::Y; vertex_count],
         }
     }
 
     /// Rotates `current_positions -> previous_positions` and skins `vertices` using `skin_matrices`.
+    ///
+    /// Normalizes positive bone weights and preserves `bind_position` on zero-weight vertices
+    /// instead of collapsing them to `Vec3::ZERO`.
     pub fn skin_frame(&mut self, vertices: &[SkinVertex], skin_matrices: &[Mat4]) {
         if self.current_positions.len() == vertices.len() {
             self.previous_positions
@@ -989,17 +1032,92 @@ impl DualSkinnedMeshBuffer {
 
         for (out_pos, vtx) in self.current_positions.iter_mut().zip(vertices.iter()) {
             let mut accum = Vec3::ZERO;
+            let mut weight_sum = 0.0_f32;
             for lane in 0..4 {
                 let w = vtx.bone_weights[lane];
-                if w > 0.0 {
+                if w > 0.0 && w.is_finite() {
                     let mat = skin_matrices
                         .get(vtx.bone_indices[lane] as usize)
                         .copied()
                         .unwrap_or(Mat4::IDENTITY);
                     accum += mat.transform_point3(vtx.bind_position) * w;
+                    weight_sum += w;
                 }
             }
-            *out_pos = accum;
+            *out_pos = if weight_sum > 1.0e-6 {
+                accum / weight_sum
+            } else {
+                vtx.bind_position
+            };
+        }
+    }
+
+    /// Skins both positions (via [`Self::skin_frame`]) and `bind_normals` using the cofactor
+    /// (inverse-transpose) of each vertex's blended 3×3 linear skin transform so non-uniform bone
+    /// scales and rotations preserve outward unit normals, while zero-weight vertices keep their
+    /// normalized bind normal.
+    pub fn skin_frame_with_normals(
+        &mut self,
+        vertices: &[SkinVertex],
+        bind_normals: &[Vec3],
+        skin_matrices: &[Mat4],
+    ) {
+        self.skin_frame(vertices, skin_matrices);
+        if self.current_normals.len() != vertices.len() {
+            self.current_normals.resize(vertices.len(), Vec3::Y);
+        }
+
+        for (vi, (out_nrm, vtx)) in self
+            .current_normals
+            .iter_mut()
+            .zip(vertices.iter())
+            .enumerate()
+        {
+            let bind_n = bind_normals.get(vi).copied().unwrap_or(Vec3::Y);
+            let mut c0 = Vec3::ZERO;
+            let mut c1 = Vec3::ZERO;
+            let mut c2 = Vec3::ZERO;
+            let mut weight_sum = 0.0_f32;
+            for lane in 0..4 {
+                let w = vtx.bone_weights[lane];
+                if w > 0.0 && w.is_finite() {
+                    let mat = skin_matrices
+                        .get(vtx.bone_indices[lane] as usize)
+                        .copied()
+                        .unwrap_or(Mat4::IDENTITY);
+                    c0 += Vec3::new(mat.cols[0][0], mat.cols[0][1], mat.cols[0][2]) * w;
+                    c1 += Vec3::new(mat.cols[1][0], mat.cols[1][1], mat.cols[1][2]) * w;
+                    c2 += Vec3::new(mat.cols[2][0], mat.cols[2][1], mat.cols[2][2]) * w;
+                    weight_sum += w;
+                }
+            }
+            if weight_sum <= 1.0e-6 {
+                let n = bind_n.normalize_or_zero();
+                *out_nrm = if n == Vec3::ZERO { Vec3::Y } else { n };
+                continue;
+            }
+            // Cofactor matrix columns (`det * M^-T`) transform surface normals accurately under non-uniform scale.
+            let cof0 = c1.cross(c2);
+            let cof1 = c2.cross(c0);
+            let cof2 = c0.cross(c1);
+            let det = c0.dot(cof0);
+            let transformed = if det.abs() > 1.0e-8 {
+                let sign = det.signum();
+                (cof0 * bind_n.x + cof1 * bind_n.y + cof2 * bind_n.z) * sign
+            } else {
+                c0 * bind_n.x + c1 * bind_n.y + c2 * bind_n.z
+            };
+            let n = transformed.normalize_or_zero();
+            *out_nrm = if n == Vec3::ZERO {
+                let fallback = bind_n.normalize_or_zero();
+                if fallback == Vec3::ZERO {
+                    Vec3::Y
+                } else {
+                    fallback
+                }
+            } else {
+                n
+            };
         }
     }
 }
@@ -1287,5 +1405,89 @@ mod tests {
         skel.evaluate_skinning_palette(&pose, &mut model_pose, &mut skin_mats)
             .unwrap();
         assert!(model_pose[knee_r.0 as usize].position.x > 0.20);
+    }
+
+    #[test]
+    fn looping_root_motion_wrap_and_zero_weight_skinning_with_normals_work() {
+        let mut skel = Skeleton::new();
+        let root = skel
+            .add_joint("Root", None, Transform::IDENTITY, Mat4::IDENTITY)
+            .unwrap();
+
+        let mut clip = AnimationClip::new("RunLoop", 1.0);
+        clip.tracks.push(BoneTrack {
+            bone: root,
+            translations: vec![
+                Keyframe {
+                    time_sec: 0.0,
+                    value: Vec3::ZERO,
+                },
+                Keyframe {
+                    time_sec: 1.0,
+                    value: Vec3::new(0.0, 0.0, -4.0),
+                },
+            ],
+            rotations: vec![
+                Keyframe {
+                    time_sec: 0.0,
+                    value: Quat::IDENTITY,
+                },
+                Keyframe {
+                    time_sec: 1.0,
+                    value: Quat::from_rotation_y(1.0),
+                },
+            ],
+        });
+
+        // Wrap from t=0.85s -> t=0.15s (0.30s forward across loop boundary):
+        // expected delta_z = -0.30 * 4.0 = -1.2 (NOT +2.8 backward teleport!).
+        let (delta_pos, delta_rot) = extract_root_motion_delta(&clip, &skel, 0.85, 0.15);
+        assert!(
+            (delta_pos.z + 1.2).abs() < 1e-4,
+            "expected wrapped root delta_z=-1.2, got {}",
+            delta_pos.z
+        );
+        let rot_angle = 2.0 * delta_rot.w.abs().clamp(0.0, 1.0).acos();
+        assert!(
+            (rot_angle - 0.30).abs() < 1e-3,
+            "expected wrapped yaw delta ~0.30 rad, got {rot_angle}"
+        );
+
+        // Zero-weight vertex preserves bind pose instead of collapsing to Vec3::ZERO,
+        // and non-uniform scaled/rotated normal is transformed via inverse-transpose cofactor.
+        let mut buf = DualSkinnedMeshBuffer::with_vertex_count(2);
+        let verts = [
+            SkinVertex {
+                bind_position: Vec3::new(1.5, 2.5, -3.5),
+                bone_indices: [0, 0, 0, 0],
+                bone_weights: [0.0, 0.0, 0.0, 0.0],
+            },
+            SkinVertex {
+                bind_position: Vec3::new(1.0, 0.0, 0.0),
+                bone_indices: [0, 0, 0, 0],
+                bone_weights: [1.0, 0.0, 0.0, 0.0],
+            },
+        ];
+        let bind_normals = [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 1.0, 0.0).normalize_or_zero(),
+        ];
+        // Scale X by 2.0, Y by 1.0: normal (1, 1, 0)/sqrt(2) -> M^-T * n ~ (0.5, 1.0, 0) normalized!
+        let skin_mat = Mat4::from_scale_rotation_translation(
+            Vec3::new(2.0, 1.0, 1.0),
+            Quat::IDENTITY,
+            Vec3::new(5.0, 0.0, 0.0),
+        );
+        buf.skin_frame_with_normals(&verts, &bind_normals, &[skin_mat]);
+
+        assert!(buf.current_positions[0].distance(Vec3::new(1.5, 2.5, -3.5)) < 1e-5);
+        assert!(buf.current_normals[0].distance(Vec3::new(0.0, 0.0, 1.0)) < 1e-5);
+        assert!(buf.current_positions[1].distance(Vec3::new(7.0, 0.0, 0.0)) < 1e-5);
+        let expected_n = Vec3::new(0.5, 1.0, 0.0).normalize_or_zero();
+        assert!(
+            buf.current_normals[1].distance(expected_n) < 1e-4,
+            "expected cofactor normal {expected_n:?}, got {:?}",
+            buf.current_normals[1]
+        );
     }
 }
