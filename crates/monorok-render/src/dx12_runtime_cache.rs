@@ -2,9 +2,38 @@
 //! providing cross-backend hardware ray-tracing parity (`GPU-002`).
 
 #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-use crate::frustum_cull::transform_local_sphere;
+use crate::frame_prep::{
+    FramePrepConfig, MeshCullMetaTable, PreparedCameraBasis, PreparedFrameScene,
+    DEFAULT_PARALLEL_PREP_THRESHOLD,
+};
 #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
 use crate::gpu_runtime::{engine_shaders_dir, FrameOutcome};
+
+#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
+fn fill_dx12_gpu_mesh_scratch(
+    scratch: &mut Vec<monorok_rhi_dx12::GpuRtMeshAsset>,
+    slot_idx: usize,
+    m: &monorok_scene::RuntimeMeshAsset,
+) {
+    if slot_idx < scratch.len() {
+        let dst = &mut scratch[slot_idx];
+        dst.positions.clear();
+        dst.positions.extend_from_slice(&m.positions);
+        dst.normals.clear();
+        dst.normals.extend_from_slice(&m.normals);
+        dst.uvs.clear();
+        dst.uvs.extend_from_slice(&m.uvs);
+        dst.indices.clear();
+        dst.indices.extend_from_slice(&m.indices);
+    } else {
+        scratch.push(monorok_rhi_dx12::GpuRtMeshAsset {
+            positions: m.positions.clone(),
+            normals: m.normals.clone(),
+            uvs: m.uvs.clone(),
+            indices: m.indices.clone(),
+        });
+    }
+}
 
 /// Persistent DirectX 12 Ultimate + DXR 1.1 renderer GPU pipeline cache (`Dx12Renderer` + SM 6.6 `DXIL`)
 /// providing cross-backend renderer hardware ray-tracing parity with `WindowedPersistentGpuCache` (`GPU-002`).
@@ -20,10 +49,13 @@ pub struct Dx12PersistentGpuCache {
     msdf_atlas: monorok_2d::MsdfGlyphAtlas,
     pipeline: Option<monorok_rhi_dx12::Dx12Renderer>,
     mesh_id_to_slot: std::collections::BTreeMap<u32, u32>,
+    mesh_cull_meta: MeshCullMetaTable,
     mesh_id_meta: std::collections::BTreeMap<u32, (usize, usize)>,
     tex_uploaded_count: usize,
     ui_tex_uploaded_count: usize,
-    instances_scratch: Vec<monorok_rhi_dx12::GpuRtMeshInstance>,
+    prepared_scene: PreparedFrameScene,
+    gpu_meshes_scratch: Vec<monorok_rhi_dx12::GpuRtMeshAsset>,
+    new_ids_scratch: Vec<(u32, (usize, usize))>,
     lights_scratch: Vec<monorok_rhi_dx12::GpuPunctualLight>,
     materials_scratch: Vec<monorok_rhi_dx12::GpuMaterial>,
     ui_quads_scratch: Vec<monorok_2d::GpuUiQuadCmd>,
@@ -33,8 +65,6 @@ pub struct Dx12PersistentGpuCache {
     dirty_ids_scratch: Vec<u32>,
     gpu_vfx_cmds_scratch: Vec<monorok_rhi_dx12::GpuVfxEmitterCmd>,
     prev_view_proj: Option<monorok_math::Mat4>,
-    prev_time_seconds: Option<f32>,
-    direct_instances_scratch: Vec<monorok_scene::DirectGpuInstanceDesc>,
     built_generation: u64,
     built_extent: (u32, u32),
 }
@@ -153,10 +183,13 @@ impl Dx12PersistentGpuCache {
             msdf_atlas,
             pipeline: None,
             mesh_id_to_slot: std::collections::BTreeMap::new(),
+            mesh_cull_meta: MeshCullMetaTable::default(),
             mesh_id_meta: std::collections::BTreeMap::new(),
             tex_uploaded_count: 0,
             ui_tex_uploaded_count: 0,
-            instances_scratch: Vec::with_capacity(256),
+            prepared_scene: PreparedFrameScene::with_capacity(256),
+            gpu_meshes_scratch: Vec::new(),
+            new_ids_scratch: Vec::new(),
             lights_scratch: Vec::with_capacity(32),
             materials_scratch: Vec::with_capacity(32),
             ui_quads_scratch: Vec::with_capacity(256),
@@ -166,20 +199,21 @@ impl Dx12PersistentGpuCache {
             dirty_ids_scratch: Vec::with_capacity(16),
             gpu_vfx_cmds_scratch: Vec::new(),
             prev_view_proj: None,
-            prev_time_seconds: None,
-            direct_instances_scratch: Vec::with_capacity(256),
             built_generation: 0,
             built_extent: (0, 0),
         }
     }
 
-    /// Returns the most recent non-blocking DirectX 12 GPU pass timestamp breakdown (`PROF-002`, `TOOL-005`).
+    /// Returns the most recent non-blocking DirectX 12 GPU pass timestamp breakdown + culling/LOD telemetry (`PROF-002`, `TOOL-005`).
     #[must_use]
     pub fn last_gpu_timings(&self) -> monorok_core::GpuFrameTimings {
-        self.pipeline.as_ref().map_or_else(
+        let mut t = self.pipeline.as_ref().map_or_else(
             monorok_core::GpuFrameTimings::default,
             monorok_rhi_dx12::Dx12Renderer::last_gpu_timings,
-        )
+        );
+        t.culled_primitives = self.prepared_scene.culled_instances;
+        t.lod_switches = self.prepared_scene.lod_switches;
+        t
     }
 
     /// Recompiles `shaders/dx12_rt.slang` and `shaders/dx12_ui_composite.slang` to SM 6.6
@@ -368,25 +402,28 @@ impl Dx12PersistentGpuCache {
         let Some(ref mut pipe) = self.pipeline else {
             return false;
         };
-        let mut new_ids = Vec::new();
-        let mut new_meshes = Vec::new();
+        self.new_ids_scratch.clear();
+        let mut appended_len = 0usize;
         for (&mesh_id, m) in store.meshes() {
             if !self.mesh_id_to_slot.contains_key(&mesh_id) {
-                new_ids.push((mesh_id, (m.positions.len(), m.indices.len())));
-                new_meshes.push(monorok_rhi_dx12::GpuRtMeshAsset {
-                    positions: m.positions.clone(),
-                    normals: m.normals.clone(),
-                    uvs: m.uvs.clone(),
-                    indices: m.indices.clone(),
-                });
+                self.new_ids_scratch
+                    .push((mesh_id, (m.positions.len(), m.indices.len())));
+                fill_dx12_gpu_mesh_scratch(&mut self.gpu_meshes_scratch, appended_len, m);
+                appended_len += 1;
             }
         }
         let base_slot = pipe.mesh_count() as u32;
-        if !new_meshes.is_empty() && pipe.append_meshes(&new_meshes).is_err() {
+        if appended_len > 0
+            && pipe
+                .append_meshes(&self.gpu_meshes_scratch[..appended_len])
+                .is_err()
+        {
             return false;
         }
-        for (idx, (mesh_id, meta)) in new_ids.into_iter().enumerate() {
-            self.mesh_id_to_slot.insert(mesh_id, base_slot + idx as u32);
+        for (idx, (mesh_id, meta)) in self.new_ids_scratch.drain(..).enumerate() {
+            let slot = base_slot + idx as u32;
+            self.mesh_id_to_slot.insert(mesh_id, slot);
+            self.mesh_cull_meta.insert_from_store(mesh_id, slot, store);
             self.mesh_id_meta.insert(mesh_id, meta);
         }
         self.built_generation = store.topology_generation();
@@ -403,20 +440,18 @@ impl Dx12PersistentGpuCache {
         let Some(dxil) = self.dxil_bytecode.as_deref() else {
             return Err(monorok_rhi::RhiError::BackendInitFailed);
         };
-        let mut gpu_meshes = Vec::with_capacity(store.mesh_count());
         self.mesh_id_to_slot.clear();
+        self.mesh_cull_meta.clear();
         self.mesh_id_meta.clear();
+        let mut mesh_count = 0usize;
         for (&mesh_id, m) in store.meshes() {
-            let slot = gpu_meshes.len() as u32;
+            let slot = mesh_count as u32;
             self.mesh_id_to_slot.insert(mesh_id, slot);
+            self.mesh_cull_meta.insert_from_store(mesh_id, slot, store);
             self.mesh_id_meta
                 .insert(mesh_id, (m.positions.len(), m.indices.len()));
-            gpu_meshes.push(monorok_rhi_dx12::GpuRtMeshAsset {
-                positions: m.positions.clone(),
-                normals: m.normals.clone(),
-                uvs: m.uvs.clone(),
-                indices: m.indices.clone(),
-            });
+            fill_dx12_gpu_mesh_scratch(&mut self.gpu_meshes_scratch, mesh_count, m);
+            mesh_count += 1;
         }
         let mut new_pipe = dx12_gpu.create_renderer_with_ui(
             dxil,
@@ -426,7 +461,7 @@ impl Dx12PersistentGpuCache {
             &self.msdf_atlas_rgba,
             width,
             height,
-            &gpu_meshes,
+            &self.gpu_meshes_scratch[..mesh_count],
         )?;
         if let Some(ref fsr_dxil) = self.fsr_dxil_bytecode {
             let _ = new_pipe.enable_fsr_upscaler(fsr_dxil);
@@ -567,10 +602,11 @@ impl Dx12PersistentGpuCache {
         }
         store_mut.drain_dirty_deformable_meshes_into(&mut self.dirty_ids_scratch);
         for &dirty_id in &self.dirty_ids_scratch {
-            if let (Some(&slot), Some(m)) = (
-                self.mesh_id_to_slot.get(&dirty_id),
+            if let (Some(slot), Some(m)) = (
+                self.mesh_cull_meta.get_slot(dirty_id),
                 store_mut.meshes().get(&dirty_id),
             ) {
+                self.mesh_cull_meta.refresh_from_store(dirty_id, store_mut);
                 let prev_pos = store_mut
                     .prev_deformable_positions(dirty_id)
                     .unwrap_or(&m.positions);
@@ -661,96 +697,28 @@ impl Dx12PersistentGpuCache {
         store: &monorok_scene::EngineAssetStore,
         world: &monorok_ecs::World,
         env: &monorok_scene::SceneEnvironment,
-        safe_fwd: monorok_math::Vec3,
+        basis: &PreparedCameraBasis,
         interpolation_alpha: f32,
         time_seconds: f32,
     ) {
-        let alpha = interpolation_alpha.clamp(0.0, 1.0);
-        let max_mat = (self.materials_scratch.len().saturating_sub(1)) as u32;
-        self.instances_scratch.clear();
-        let wind_shears = world.custom_column::<monorok_ecs::WindShear>();
-        for (e, r) in world.renderables.iter() {
-            if !r.visible || r.culled {
-                continue;
-            }
-            let Some(&curr_tr) = world.transforms.get(e) else {
-                continue;
-            };
-            let prev_tr = world.previous_transforms.get(e).map_or(curr_tr, |pt| pt.0);
-            let interp = if alpha >= 0.999_9 {
-                curr_tr
-            } else {
-                prev_tr.interpolate(&curr_tr, alpha)
-            };
-            let (local_c, local_r) = store.mesh_bounding_sphere(r.meshlet_asset_id);
-            let sph = transform_local_sphere(&interp, local_c, local_r);
-            let world_r = sph[3];
-            let rel = monorok_math::Vec3::new(sph[0], sph[1], sph[2]) - env.camera_eye;
-            let cam_dist = rel.length();
-            if (!r.cast_shadows || cam_dist > 160.0 + world_r) && rel.dot(safe_fwd) + world_r < 0.04
-            {
-                continue;
-            }
-            let resolved_id =
-                store.resolve_mesh_lod(r.meshlet_asset_id, (cam_dist - world_r).max(0.0));
-            let m = interp.to_matrix();
-            let pm = prev_tr.to_matrix();
-            let mut transform_3x4 = [
-                [m.cols[0][0], m.cols[1][0], m.cols[2][0], m.cols[3][0]],
-                [m.cols[0][1], m.cols[1][1], m.cols[2][1], m.cols[3][1]],
-                [m.cols[0][2], m.cols[1][2], m.cols[2][2], m.cols[3][2]],
-            ];
-            let mut prev_transform_3x4 = [
-                [pm.cols[0][0], pm.cols[1][0], pm.cols[2][0], pm.cols[3][0]],
-                [pm.cols[0][1], pm.cols[1][1], pm.cols[2][1], pm.cols[3][1]],
-                [pm.cols[0][2], pm.cols[1][2], pm.cols[2][2], pm.cols[3][2]],
-            ];
-            if let Some(&ws) = wind_shears.and_then(|col| col.get(e)) {
-                transform_3x4 = ws.apply_to_3x4(transform_3x4, ws.shear_xz);
-                prev_transform_3x4 = ws.apply_to_3x4(prev_transform_3x4, ws.prev_shear_xz);
-            }
-            let slot = self
-                .mesh_id_to_slot
-                .get(&resolved_id)
-                .or_else(|| self.mesh_id_to_slot.get(&r.meshlet_asset_id))
-                .copied()
-                .unwrap_or(0);
-            self.instances_scratch
-                .push(monorok_rhi_dx12::GpuRtMeshInstance {
-                    mesh_index: slot,
-                    material_index: r.material_slot.min(max_mat),
-                    custom_id: e.index.saturating_add(1),
-                    cast_shadows: r.cast_shadows,
-                    force_opaque: true,
-                    transform_3x4,
-                    prev_transform_3x4,
-                });
-        }
-
-        let prev_time = self.prev_time_seconds.unwrap_or(time_seconds);
-        self.prev_time_seconds = Some(time_seconds);
-        store.emit_terrain_and_foliage_instances(
-            env.camera_eye,
-            safe_fwd,
-            time_seconds,
-            prev_time,
-            8_192usize.saturating_sub(self.instances_scratch.len()),
-            &mut self.direct_instances_scratch,
+        self.prepared_scene.prepare(
+            store,
+            world,
+            &self.mesh_cull_meta,
+            env,
+            basis,
+            FramePrepConfig {
+                interpolation_alpha,
+                time_seconds,
+                max_instances: 8_192,
+                reserved_terrain_capacity: 2_048,
+                keep_rt_shadow_casters: true,
+                rt_shadow_cull_distance_m: 160.0,
+                near_z: 0.04,
+                parallel_threshold: DEFAULT_PARALLEL_PREP_THRESHOLD,
+                compute_normal_matrices: true,
+            },
         );
-        for d in &self.direct_instances_scratch {
-            if let Some(&mesh_slot) = self.mesh_id_to_slot.get(&d.mesh_asset_id) {
-                let mat_idx = d.material_slot.min(max_mat);
-                self.instances_scratch.push(monorok_rhi::GpuRtMeshInstance {
-                    mesh_index: mesh_slot,
-                    material_index: mat_idx,
-                    custom_id: d.custom_id,
-                    cast_shadows: d.cast_shadows,
-                    force_opaque: true,
-                    transform_3x4: d.transform_3x4,
-                    prev_transform_3x4: d.prev_transform_3x4,
-                });
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -814,15 +782,8 @@ impl Dx12PersistentGpuCache {
         readback_rgba: bool,
     ) -> Result<Option<Vec<u8>>, monorok_rhi::RhiError> {
         self.pack_dx12_materials(store);
-        let basis = crate::frame_prep::PreparedCameraBasis::from_env(env, width, height);
-        self.extract_dx12_instances(
-            store,
-            world,
-            env,
-            basis.forward,
-            interpolation_alpha,
-            time_seconds,
-        );
+        let basis = PreparedCameraBasis::from_env(env, width, height);
+        self.extract_dx12_instances(store, world, env, &basis, interpolation_alpha, time_seconds);
         let uni = self.pack_dx12_uniforms_and_lights(
             world,
             env,
@@ -838,7 +799,7 @@ impl Dx12PersistentGpuCache {
             .ok_or(monorok_rhi::RhiError::BackendInitFailed)?
             .render_frame_with_ui(
                 &uni,
-                &self.instances_scratch,
+                &self.prepared_scene.instances,
                 &self.materials_scratch,
                 &self.lights_scratch,
                 ui_desc,

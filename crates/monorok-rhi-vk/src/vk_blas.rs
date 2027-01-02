@@ -1,14 +1,13 @@
-//! Vulkan 1.3 ray-tracing bottom-level acceleration structure (`BLAS`) preparation and build helpers
-//! (`REN-H05`, `REN-H06`).
+//! Vulkan 1.3 ray-tracing bottom-level acceleration structure (`BLAS`) preparation, async mesh
+//! staging (`VkStagingRing` + `transfer_queue`), and build helpers (`REN-H05`, `REN-H06`).
 
 use std::ptr::{addr_of, addr_of_mut, null, null_mut};
 
 use monorok_rhi::RhiError;
 
 use crate::vk_hal::imp::{
-    VkBuffer, VkCommandBufferBeginInfo, VkPooledAlloc, VkSubmitInfo, VulkanHardwareRuntime,
-    STYPE_COMMAND_BUFFER_BEGIN_INFO, STYPE_SUBMIT_INFO, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_SUCCESS,
+    VkBuffer, VkBufferCopy, VkPooledAlloc, VulkanHardwareRuntime,
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SUCCESS,
 };
 use crate::vk_rt::{
     RtExtensionFns, VkAccelerationStructureKHR, VkAsBuildGeometryInfoKHR, VkAsBuildRangeInfoKHR,
@@ -54,6 +53,63 @@ pub(crate) struct UnbuiltBlasBuildDesc {
     pub(crate) deformable: bool,
     pub(crate) opaque_geometry: bool,
     pub(crate) build_scratch_size: u64,
+}
+
+/// Asynchronously stages mesh vertex/index bytes into `dst_buf` at `dst_offset` via the
+/// persistent 32 MiB [`crate::vk_common::VkStagingRing`] on `transfer_queue`, returning the
+/// transfer timeline semaphore value (`0` `vkQueueWaitIdle` stalls, `0` temporary host buffers).
+#[allow(dead_code)]
+pub(crate) fn upload_mesh_staging_async(
+    hw: &VulkanHardwareRuntime,
+    dst_buf: VkBuffer,
+    dst_offset: u64,
+    bytes: &[u8],
+) -> Result<u64, RhiError> {
+    if dst_buf == 0 || bytes.is_empty() {
+        return Ok(0);
+    }
+    hw.stage_and_submit_transfer(bytes, 16, |cmd, src_buf, src_off, _is_ded| {
+        let region = VkBufferCopy {
+            src_offset: src_off,
+            dst_offset,
+            size: bytes.len() as u64,
+        };
+        // SAFETY: Copies staged mesh payload from persistent ring into `dst_buf` on transfer queue.
+        unsafe {
+            (hw.dev_fns.cmd_copy_buffer)(cmd, src_buf, dst_buf, 1, addr_of!(region));
+        }
+    })
+}
+
+fn make_blas_triangle_geometry(
+    vtx_addr: u64,
+    idx_addr: u64,
+    vertex_count: u32,
+    opaque_geometry: bool,
+) -> VkAsGeometryKHR {
+    VkAsGeometryKHR {
+        s_type: STYPE_AS_GEOMETRY_KHR,
+        p_next: null(),
+        geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+        geometry: VkAsGeometryDataKHR {
+            triangles: VkAsGeometryTrianglesDataKHR {
+                s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
+                p_next: null(),
+                vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
+                vertex_data: vtx_addr,
+                vertex_stride: 12,
+                max_vertex: vertex_count.saturating_sub(1),
+                index_type: VK_INDEX_TYPE_UINT32,
+                index_data: idx_addr,
+                transform_data: 0,
+            },
+        },
+        flags: if opaque_geometry {
+            VK_GEOMETRY_OPAQUE_BIT_KHR
+        } else {
+            0
+        },
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -108,30 +164,9 @@ pub(crate) fn prepare_unbuilt_persistent_blas_ex(
         }
     };
 
+    let vertex_count = mesh.positions.len() as u32;
     let prim_count = (mesh.indices.len() / 3) as u32;
-    let geom = VkAsGeometryKHR {
-        s_type: STYPE_AS_GEOMETRY_KHR,
-        p_next: null(),
-        geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-        geometry: VkAsGeometryDataKHR {
-            triangles: VkAsGeometryTrianglesDataKHR {
-                s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
-                p_next: null(),
-                vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
-                vertex_data: vtx_addr,
-                vertex_stride: 12,
-                max_vertex: (mesh.positions.len() - 1) as u32,
-                index_type: VK_INDEX_TYPE_UINT32,
-                index_data: idx_addr,
-                transform_data: 0,
-            },
-        },
-        flags: if opaque_geometry {
-            VK_GEOMETRY_OPAQUE_BIT_KHR
-        } else {
-            0
-        },
-    };
+    let geom = make_blas_triangle_geometry(vtx_addr, idx_addr, vertex_count, opaque_geometry);
     let build_flags = if deformable {
         VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR
     } else {
@@ -237,7 +272,7 @@ pub(crate) fn prepare_unbuilt_persistent_blas_ex(
             update_scratch_size: sizes.update_scratch_size.max(256),
             first_vtx,
             first_tri,
-            vertex_count: mesh.positions.len() as u32,
+            vertex_count,
             prim_count,
             deformable,
             uvs,
@@ -246,7 +281,7 @@ pub(crate) fn prepare_unbuilt_persistent_blas_ex(
             blas,
             vtx_addr,
             idx_addr,
-            vertex_count: mesh.positions.len() as u32,
+            vertex_count,
             prim_count,
             deformable,
             opaque_geometry,
@@ -255,7 +290,9 @@ pub(crate) fn prepare_unbuilt_persistent_blas_ex(
     ))
 }
 
-#[allow(dead_code, clippy::too_many_lines)]
+/// Allocates and immediately builds a persistent `BLAS` via [`VulkanHardwareRuntime::submit_oneshot`]
+/// (centralizing one-shot submission without `vkQueueWaitIdle` stalls).
+#[allow(dead_code)]
 pub(crate) fn build_persistent_blas_ex(
     hw: &VulkanHardwareRuntime,
     rt: &RtExtensionFns,
@@ -265,198 +302,94 @@ pub(crate) fn build_persistent_blas_ex(
     first_vtx: u32,
     first_tri: u32,
 ) -> Result<PersistentBlasEntry, RhiError> {
-    if mesh.positions.len() < 3 || mesh.indices.len() < 3 || mesh.indices.len() % 3 != 0 {
-        return Err(RhiError::InvalidDescriptorSlot);
-    }
-    // SAFETY: `mesh.positions` and `mesh.indices` are contiguous `#[repr(C)]` POD slices.
-    let (vtx_bytes, idx_bytes) = unsafe {
-        (
-            std::slice::from_raw_parts(
-                mesh.positions.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(mesh.positions.as_slice()),
-            ),
-            std::slice::from_raw_parts(
-                mesh.indices.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(mesh.indices.as_slice()),
-            ),
-        )
-    };
-    let vtx_usage = if deformable {
-        VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR
-            | VK_BUFFER_USAGE_TRANSFER_DST_BIT
-            | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-    } else {
-        VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR
-    };
-    let (vtx_buf, vtx_alloc, vtx_addr) =
-        hw.create_pooled_bda_buffer(rt, vtx_bytes.len() as u64, vtx_usage, Some(vtx_bytes))?;
-    let (idx_buf, idx_alloc, idx_addr) = hw.create_pooled_bda_buffer(
+    let (entry, desc) = prepare_unbuilt_persistent_blas_ex(
+        hw,
         rt,
-        idx_bytes.len() as u64,
-        VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
-        Some(idx_bytes),
+        mesh,
+        deformable,
+        opaque_geometry,
+        first_vtx,
+        first_tri,
     )?;
 
-    let prim_count = (mesh.indices.len() / 3) as u32;
-    let geom = VkAsGeometryKHR {
-        s_type: STYPE_AS_GEOMETRY_KHR,
-        p_next: null(),
-        geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-        geometry: VkAsGeometryDataKHR {
-            triangles: VkAsGeometryTrianglesDataKHR {
-                s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
-                p_next: null(),
-                vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
-                vertex_data: vtx_addr,
-                vertex_stride: 12,
-                max_vertex: (mesh.positions.len() - 1) as u32,
-                index_type: VK_INDEX_TYPE_UINT32,
-                index_data: idx_addr,
-                transform_data: 0,
-            },
-        },
-        flags: if opaque_geometry {
-            VK_GEOMETRY_OPAQUE_BIT_KHR
-        } else {
-            0
-        },
+    let (scratch_buf, scratch_mem, scratch_raw) = match hw.create_bda_buffer(
+        rt,
+        desc.build_scratch_size.max(256) + 256,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        None,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            // SAFETY: Releases prepared BLAS and vertex/index allocations on scratch OOM.
+            unsafe {
+                (rt.destroy_as)(hw.device, entry.blas, null());
+                (hw.dev_fns.destroy_buffer)(hw.device, entry.blas_buf, null());
+                (hw.dev_fns.destroy_buffer)(hw.device, entry.vtx_buf, null());
+                (hw.dev_fns.destroy_buffer)(hw.device, entry.idx_buf, null());
+            }
+            hw.free_pooled_memory(entry.blas_alloc);
+            hw.free_pooled_memory(entry.vtx_alloc);
+            hw.free_pooled_memory(entry.idx_alloc);
+            return Err(err);
+        }
     };
-    let build_flags = if deformable {
+
+    let geom = make_blas_triangle_geometry(
+        desc.vtx_addr,
+        desc.idx_addr,
+        desc.vertex_count,
+        desc.opaque_geometry,
+    );
+    let build_flags = if desc.deformable {
         VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR
     } else {
         VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
     };
-    let mut build_info = VkAsBuildGeometryInfoKHR {
+    let build_info = VkAsBuildGeometryInfoKHR {
         s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
         p_next: null(),
         ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
         flags: build_flags,
         mode: VK_BUILD_AS_MODE_BUILD_KHR,
         src_as: 0,
-        dst_as: 0,
+        dst_as: desc.blas,
         geometry_count: 1,
         p_geometries: addr_of!(geom),
         pp_geometries: null(),
-        scratch_data: 0,
+        scratch_data: (scratch_raw + 255) & !255,
     };
-    let mut sizes = VkAsBuildSizesInfoKHR {
-        s_type: STYPE_AS_BUILD_SIZES_INFO_KHR,
-        p_next: null_mut(),
-        acceleration_structure_size: 0,
-        update_scratch_size: 0,
-        build_scratch_size: 0,
+    let range = VkAsBuildRangeInfoKHR {
+        primitive_count: desc.prim_count,
+        primitive_offset: 0,
+        first_vertex: 0,
+        transform_offset: 0,
     };
-    // SAFETY: Queries BLAS storage + build/update scratch sizes.
-    unsafe {
-        (rt.get_build_sizes)(
-            hw.device,
-            VK_AS_BUILD_TYPE_DEVICE_KHR,
-            addr_of!(build_info),
-            addr_of!(prim_count),
-            addr_of_mut!(sizes),
-        );
-    }
+    let range_ptr: *const VkAsBuildRangeInfoKHR = addr_of!(range);
 
-    let (blas_buf, blas_alloc, _) = hw.create_pooled_bda_buffer(
-        rt,
-        sizes.acceleration_structure_size.max(256),
-        VK_BUFFER_USAGE_AS_STORAGE_BIT_KHR,
-        None,
-    )?;
-    let as_ci = VkAsCreateInfoKHR {
-        s_type: STYPE_AS_CREATE_INFO_KHR,
-        p_next: null(),
-        create_flags: 0,
-        buffer: blas_buf,
-        offset: 0,
-        size: sizes.acceleration_structure_size.max(256),
-        ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
-        device_address: 0,
-    };
-    let mut blas: VkAccelerationStructureKHR = 0;
-    // SAFETY: Creates persistent `BLAS` and executes GPU BVH build.
-    unsafe {
-        if (rt.create_as)(hw.device, addr_of!(as_ci), null(), addr_of_mut!(blas)) != VK_SUCCESS {
-            return Err(RhiError::BackendInitFailed);
+    let submit_res = hw.submit_oneshot(|cmd| {
+        // SAFETY: Executes GPU BVH build on `cmd` using aligned scratch buffer.
+        unsafe {
+            (rt.cmd_build_as)(cmd, 1, addr_of!(build_info), addr_of!(range_ptr));
         }
-        let (scratch_buf, scratch_mem, scratch_raw) = hw.create_bda_buffer(
-            rt,
-            sizes.build_scratch_size.max(256) + 256,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            None,
-        )?;
-        build_info.dst_as = blas;
-        build_info.scratch_data = (scratch_raw + 255) & !255;
-        let range = VkAsBuildRangeInfoKHR {
-            primitive_count: prim_count,
-            primitive_offset: 0,
-            first_vertex: 0,
-            transform_offset: 0,
-        };
-        let range_ptr: *const VkAsBuildRangeInfoKHR = addr_of!(range);
-
-        let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
-        let begin = VkCommandBufferBeginInfo {
-            s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-            p_next: null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            p_inheritance_info: null(),
-        };
-        let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
-        (rt.cmd_build_as)(
-            hw.command_buffer,
-            1,
-            addr_of!(build_info),
-            addr_of!(range_ptr),
-        );
-        let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
-        let submit = VkSubmitInfo {
-            s_type: STYPE_SUBMIT_INFO,
-            p_next: null(),
-            wait_semaphore_count: 0,
-            p_wait_semaphores: null(),
-            p_wait_dst_stage_mask: null(),
-            command_buffer_count: 1,
-            p_command_buffers: addr_of!(hw.command_buffer),
-            signal_semaphore_count: 0,
-            p_signal_semaphores: null(),
-        };
-        let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
-        let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
+    });
+    // SAFETY: `submit_oneshot` synchronized via fence before returning; scratch buffer is safe to free.
+    unsafe {
         (hw.dev_fns.destroy_buffer)(hw.device, scratch_buf, null());
         (hw.dev_fns.free_memory)(hw.device, scratch_mem, null());
     }
+    if let Err(err) = submit_res {
+        // SAFETY: Releases BLAS and pooled memory on submit failure.
+        unsafe {
+            (rt.destroy_as)(hw.device, entry.blas, null());
+            (hw.dev_fns.destroy_buffer)(hw.device, entry.blas_buf, null());
+            (hw.dev_fns.destroy_buffer)(hw.device, entry.vtx_buf, null());
+            (hw.dev_fns.destroy_buffer)(hw.device, entry.idx_buf, null());
+        }
+        hw.free_pooled_memory(entry.blas_alloc);
+        hw.free_pooled_memory(entry.vtx_alloc);
+        hw.free_pooled_memory(entry.idx_alloc);
+        return Err(err);
+    }
 
-    let addr_info = VkAsDeviceAddressInfoKHR {
-        s_type: STYPE_AS_DEVICE_ADDRESS_INFO_KHR,
-        p_next: null(),
-        acceleration_structure: blas,
-    };
-    // SAFETY: Queries GPU virtual address of built BLAS.
-    let blas_addr = unsafe { (rt.get_as_addr)(hw.device, addr_of!(addr_info)) };
-
-    let uvs: Vec<[f32; 2]> = (0..mesh.positions.len())
-        .map(|i| mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]))
-        .collect();
-
-    Ok(PersistentBlasEntry {
-        blas,
-        blas_buf,
-        blas_alloc,
-        blas_addr,
-        vtx_buf,
-        vtx_alloc,
-        vtx_addr,
-        idx_buf,
-        idx_alloc,
-        idx_addr,
-        build_scratch_size: sizes.build_scratch_size.max(256),
-        update_scratch_size: sizes.update_scratch_size.max(256),
-        first_vtx,
-        first_tri,
-        vertex_count: mesh.positions.len() as u32,
-        prim_count,
-        deformable,
-        uvs,
-    })
+    Ok(entry)
 }

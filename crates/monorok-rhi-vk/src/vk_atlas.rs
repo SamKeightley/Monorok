@@ -6,26 +6,23 @@ use std::ptr::{addr_of, addr_of_mut, null};
 use monorok_rhi::{CompressedTextureAsset, CompressedTextureFormat, RhiError};
 
 use crate::vk_hal::imp::{
-    VkCommandBufferBeginInfo, VkDeviceMemory, VkExtent3D, VkImage, VkImageCreateInfo,
-    VkImageMemoryBarrier, VkImageSubresourceRange, VkImageView, VkImageViewCreateInfo,
-    VkMemoryAllocateInfo, VkMemoryRequirements, VkPooledAlloc, VkSampler, VkSamplerCreateInfo,
-    VkSubmitInfo, VulkanHardwareRuntime, STYPE_COMMAND_BUFFER_BEGIN_INFO, STYPE_IMAGE_CREATE_INFO,
-    STYPE_IMAGE_MEMORY_BARRIER, STYPE_IMAGE_VIEW_CREATE_INFO, STYPE_MEMORY_ALLOCATE_INFO,
-    STYPE_SAMPLER_CREATE_INFO, STYPE_SUBMIT_INFO, VK_ACCESS_SHADER_READ_BIT,
-    VK_ACCESS_TRANSFER_WRITE_BIT, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_BC1_RGBA_SRGB_BLOCK,
-    VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC2_SRGB_BLOCK, VK_FORMAT_BC2_UNORM_BLOCK,
-    VK_FORMAT_BC3_SRGB_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC4_UNORM_BLOCK,
-    VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK,
-    VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM,
-    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VkDeviceMemory, VkExtent3D, VkImage, VkImageCreateInfo, VkImageMemoryBarrier,
+    VkImageSubresourceRange, VkImageView, VkImageViewCreateInfo, VkMemoryAllocateInfo,
+    VkMemoryRequirements, VkPooledAlloc, VkSampler, VkSamplerCreateInfo, VulkanHardwareRuntime,
+    STYPE_IMAGE_CREATE_INFO, STYPE_IMAGE_MEMORY_BARRIER, STYPE_IMAGE_VIEW_CREATE_INFO,
+    STYPE_MEMORY_ALLOCATE_INFO, STYPE_SAMPLER_CREATE_INFO, VK_ACCESS_SHADER_READ_BIT,
+    VK_ACCESS_TRANSFER_WRITE_BIT, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM,
+    VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC2_SRGB_BLOCK,
+    VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK,
+    VK_FORMAT_BC4_UNORM_BLOCK, VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_BC6H_UFLOAT_BLOCK,
+    VK_FORMAT_BC7_SRGB_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_R8G8B8A8_SRGB,
+    VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_USAGE_SAMPLED_BIT,
-    VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SUCCESS,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SUCCESS,
 };
-use crate::vk_rt::{
-    VkBufferImageCopy, VkImageSubresourceLayers, VkOffset3D, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-};
+use crate::vk_rt::{VkBufferImageCopy, VkImageSubresourceLayers, VkOffset3D};
 
 /// Synthesizes a `64x64` 4-quadrant procedural `RGBA8` PBR texture atlas:
 /// - Tile `0` `(0,0)`: Warm beveled stone albedo
@@ -252,12 +249,6 @@ pub(crate) fn upload_rgba8_sampled_atlas(
         return Err(RhiError::InvalidDescriptorSlot);
     }
 
-    let (stage_buf, stage_mem) = hw.create_host_buffer(
-        expected_bytes as u64,
-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        Some(&atlas_rgba8[..expected_bytes]),
-    )?;
-
     let img_ci = VkImageCreateInfo {
         s_type: STYPE_IMAGE_CREATE_INFO,
         p_next: null(),
@@ -285,22 +276,18 @@ pub(crate) fn upload_rgba8_sampled_atlas(
     let mut view: VkImageView = 0;
     let mut sampler: VkSampler = 0;
 
-    // SAFETY: Allocates optimal 2D `VkImage`, uploads staging texels, transitions to `SHADER_READ_ONLY_OPTIMAL`,
-    // and creates `VkImageView` + bilinear `VkSampler`.
+    // SAFETY: Allocates optimal 2D `VkImage`, uploads staging texels via persistent staging ring,
+    // transitions to `SHADER_READ_ONLY_OPTIMAL`, and creates `VkImageView` + bilinear `VkSampler`.
     unsafe {
         if (hw.dev_fns.create_image)(hw.device, addr_of!(img_ci), null(), addr_of_mut!(img))
             != VK_SUCCESS
         {
-            (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-            (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
             return Err(RhiError::OutOfDeviceMemory);
         }
         let mut reqs = VkMemoryRequirements::default();
         (hw.dev_fns.get_image_memory_requirements)(hw.device, img, addr_of_mut!(reqs));
         let Some(mem_ty) = hw.find_device_or_host_mem_type(reqs.memory_type_bits) else {
             (hw.dev_fns.destroy_image)(hw.device, img, null());
-            (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-            (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
             return Err(RhiError::OutOfDeviceMemory);
         };
         let alloc_ci = VkMemoryAllocateInfo {
@@ -317,8 +304,6 @@ pub(crate) fn upload_rgba8_sampled_atlas(
         ) != VK_SUCCESS
         {
             (hw.dev_fns.destroy_image)(hw.device, img, null());
-            (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-            (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
             return Err(RhiError::OutOfDeviceMemory);
         }
         let _ = (hw.dev_fns.bind_image_memory)(hw.device, img, img_mem, 0);
@@ -342,23 +327,6 @@ pub(crate) fn upload_rgba8_sampled_atlas(
             image: img,
             subresource_range: range,
         };
-        let copy_region = VkBufferImageCopy {
-            buffer_offset: 0,
-            buffer_row_length: 0,
-            buffer_image_height: 0,
-            image_subresource: VkImageSubresourceLayers {
-                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-            image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
-            image_extent: VkExtent3D {
-                width: atlas_w,
-                height: atlas_h,
-                depth: 1,
-            },
-        };
         let to_shader = VkImageMemoryBarrier {
             s_type: STYPE_IMAGE_MEMORY_BARRIER,
             p_next: null(),
@@ -372,63 +340,65 @@ pub(crate) fn upload_rgba8_sampled_atlas(
             subresource_range: range,
         };
 
-        let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
-        let begin = VkCommandBufferBeginInfo {
-            s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-            p_next: null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            p_inheritance_info: null(),
-        };
-        let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
-        (hw.dev_fns.cmd_pipeline_barrier)(
-            hw.command_buffer,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0,
-            0,
-            null(),
-            0,
-            null(),
-            1,
-            addr_of!(to_dst),
-        );
-        (hw.dev_fns.cmd_copy_buffer_to_image)(
-            hw.command_buffer,
-            stage_buf,
-            img,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            1,
-            addr_of!(copy_region),
-        );
-        (hw.dev_fns.cmd_pipeline_barrier)(
-            hw.command_buffer,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0,
-            0,
-            null(),
-            0,
-            null(),
-            1,
-            addr_of!(to_shader),
-        );
-        let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
-        let submit = VkSubmitInfo {
-            s_type: STYPE_SUBMIT_INFO,
-            p_next: null(),
-            wait_semaphore_count: 0,
-            p_wait_semaphores: null(),
-            p_wait_dst_stage_mask: null(),
-            command_buffer_count: 1,
-            p_command_buffers: addr_of!(hw.command_buffer),
-            signal_semaphore_count: 0,
-            p_signal_semaphores: null(),
-        };
-        let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
-        let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
-
-        (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-        (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
+        if let Err(err) = hw.stage_and_submit_oneshot(
+            &atlas_rgba8[..expected_bytes],
+            16,
+            |cmd, stage_buf, stage_off| {
+                let copy_region = VkBufferImageCopy {
+                    buffer_offset: stage_off,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: VkImageSubresourceLayers {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+                    image_extent: VkExtent3D {
+                        width: atlas_w,
+                        height: atlas_h,
+                        depth: 1,
+                    },
+                };
+                (hw.dev_fns.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_dst),
+                );
+                (hw.dev_fns.cmd_copy_buffer_to_image)(
+                    cmd,
+                    stage_buf,
+                    img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    addr_of!(copy_region),
+                );
+                (hw.dev_fns.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_shader),
+                );
+            },
+        ) {
+            (hw.dev_fns.destroy_image)(hw.device, img, null());
+            (hw.dev_fns.free_memory)(hw.device, img_mem, null());
+            return Err(err);
+        }
 
         let view_ci = VkImageViewCreateInfo {
             s_type: STYPE_IMAGE_VIEW_CREATE_INFO,
@@ -549,12 +519,6 @@ pub(crate) fn upload_mipmapped_rgba8_sampled_atlas(
         });
     }
 
-    let (stage_buf, stage_mem) = hw.create_host_buffer(
-        packed_stage.len() as u64,
-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        Some(&packed_stage),
-    )?;
-
     let img_ci = VkImageCreateInfo {
         s_type: STYPE_IMAGE_CREATE_INFO,
         p_next: null(),
@@ -582,22 +546,18 @@ pub(crate) fn upload_mipmapped_rgba8_sampled_atlas(
     let mut view: VkImageView = 0;
     let mut sampler: VkSampler = 0;
 
-    // SAFETY: Creates multi-mip `DEVICE_LOCAL` 2D `VkImage`, uploads all mip levels in one transfer,
-    // transitions to `SHADER_READ_ONLY_OPTIMAL`, and creates trilinear `VkSampler`.
+    // SAFETY: Creates multi-mip `DEVICE_LOCAL` 2D `VkImage`, uploads all mip levels via persistent
+    // staging ring, transitions to `SHADER_READ_ONLY_OPTIMAL`, and creates trilinear `VkSampler`.
     unsafe {
         if (hw.dev_fns.create_image)(hw.device, addr_of!(img_ci), null(), addr_of_mut!(img))
             != VK_SUCCESS
         {
-            (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-            (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
             return Err(RhiError::OutOfDeviceMemory);
         }
         let mut reqs = VkMemoryRequirements::default();
         (hw.dev_fns.get_image_memory_requirements)(hw.device, img, addr_of_mut!(reqs));
         let Some(mem_ty) = hw.find_device_or_host_mem_type(reqs.memory_type_bits) else {
             (hw.dev_fns.destroy_image)(hw.device, img, null());
-            (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-            (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
             return Err(RhiError::OutOfDeviceMemory);
         };
         let alloc_ci = VkMemoryAllocateInfo {
@@ -614,8 +574,6 @@ pub(crate) fn upload_mipmapped_rgba8_sampled_atlas(
         ) != VK_SUCCESS
         {
             (hw.dev_fns.destroy_image)(hw.device, img, null());
-            (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-            (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
             return Err(RhiError::OutOfDeviceMemory);
         }
         let _ = (hw.dev_fns.bind_image_memory)(hw.device, img, img_mem, 0);
@@ -652,63 +610,51 @@ pub(crate) fn upload_mipmapped_rgba8_sampled_atlas(
             subresource_range: range,
         };
 
-        let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
-        let begin = VkCommandBufferBeginInfo {
-            s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-            p_next: null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            p_inheritance_info: null(),
-        };
-        let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
-        (hw.dev_fns.cmd_pipeline_barrier)(
-            hw.command_buffer,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0,
-            0,
-            null(),
-            0,
-            null(),
-            1,
-            addr_of!(to_dst),
-        );
-        (hw.dev_fns.cmd_copy_buffer_to_image)(
-            hw.command_buffer,
-            stage_buf,
-            img,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            copy_regions.len() as u32,
-            copy_regions.as_ptr(),
-        );
-        (hw.dev_fns.cmd_pipeline_barrier)(
-            hw.command_buffer,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0,
-            0,
-            null(),
-            0,
-            null(),
-            1,
-            addr_of!(to_shader),
-        );
-        let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
-        let submit = VkSubmitInfo {
-            s_type: STYPE_SUBMIT_INFO,
-            p_next: null(),
-            wait_semaphore_count: 0,
-            p_wait_semaphores: null(),
-            p_wait_dst_stage_mask: null(),
-            command_buffer_count: 1,
-            p_command_buffers: addr_of!(hw.command_buffer),
-            signal_semaphore_count: 0,
-            p_signal_semaphores: null(),
-        };
-        let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
-        let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
-
-        (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-        (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
+        if let Err(err) =
+            hw.stage_and_submit_oneshot(&packed_stage, 16, |cmd, stage_buf, stage_off| {
+                if stage_off != 0 {
+                    for reg in &mut copy_regions {
+                        reg.buffer_offset += stage_off;
+                    }
+                }
+                (hw.dev_fns.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_dst),
+                );
+                (hw.dev_fns.cmd_copy_buffer_to_image)(
+                    cmd,
+                    stage_buf,
+                    img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    copy_regions.len() as u32,
+                    copy_regions.as_ptr(),
+                );
+                (hw.dev_fns.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_shader),
+                );
+            })
+        {
+            (hw.dev_fns.destroy_image)(hw.device, img, null());
+            (hw.dev_fns.free_memory)(hw.device, img_mem, null());
+            return Err(err);
+        }
 
         let view_ci = VkImageViewCreateInfo {
             s_type: STYPE_IMAGE_VIEW_CREATE_INFO,
@@ -769,7 +715,7 @@ pub(crate) fn upload_sparse_tiled_rgba8_atlas(
     requested_mips: u32,
     initial_tiles: &[Vec<u8>],
 ) -> Result<(VkImage, VkDeviceMemory, VkImageView, VkSampler, u32), RhiError> {
-    const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
     if atlas_w == 0 || atlas_h == 0 {
         return Err(RhiError::InvalidDescriptorSlot);
     }
@@ -792,6 +738,11 @@ pub(crate) fn upload_sparse_tiled_rgba8_atlas(
     }
     let mip_levels = max_mips;
 
+    let concurrent_families = [
+        hw.queue_family_index,
+        hw.transfer_queue_family.unwrap_or(hw.queue_family_index),
+    ];
+    let use_concurrent = hw.has_dedicated_transfer_family();
     let img_ci = VkImageCreateInfo {
         s_type: STYPE_IMAGE_CREATE_INFO,
         p_next: null(),
@@ -808,9 +759,13 @@ pub(crate) fn upload_sparse_tiled_rgba8_atlas(
         samples: 1,
         tiling: 0,
         usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-        sharing_mode: 0,
-        queue_family_index_count: 0,
-        p_queue_family_indices: null(),
+        sharing_mode: u32::from(use_concurrent),
+        queue_family_index_count: if use_concurrent { 2 } else { 0 },
+        p_queue_family_indices: if use_concurrent {
+            concurrent_families.as_ptr()
+        } else {
+            null()
+        },
         initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
     };
 
@@ -888,55 +843,40 @@ pub(crate) fn upload_sparse_tiled_rgba8_atlas(
         let capped_tiles = &initial_tiles[..initial_tiles.len().min(max_tiles)];
 
         if capped_tiles.is_empty() {
-            let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
-            let begin = VkCommandBufferBeginInfo {
-                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-                p_next: null(),
-                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                p_inheritance_info: null(),
-            };
-            let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
-            (hw.dev_fns.cmd_pipeline_barrier)(
-                hw.command_buffer,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0,
-                0,
-                null(),
-                0,
-                null(),
-                1,
-                addr_of!(to_dst),
-            );
-            (hw.dev_fns.cmd_pipeline_barrier)(
-                hw.command_buffer,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0,
-                0,
-                null(),
-                0,
-                null(),
-                1,
-                addr_of!(to_shader),
-            );
-            let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
-            let submit = VkSubmitInfo {
-                s_type: STYPE_SUBMIT_INFO,
-                p_next: null(),
-                wait_semaphore_count: 0,
-                p_wait_semaphores: null(),
-                p_wait_dst_stage_mask: null(),
-                command_buffer_count: 1,
-                p_command_buffers: addr_of!(hw.command_buffer),
-                signal_semaphore_count: 0,
-                p_signal_semaphores: null(),
-            };
-            let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
-            let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
+            if let Err(err) = hw.submit_oneshot(|cmd| {
+                (hw.dev_fns.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_dst),
+                );
+                (hw.dev_fns.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    addr_of!(to_shader),
+                );
+            }) {
+                (hw.dev_fns.destroy_image)(hw.device, img, null());
+                (hw.dev_fns.free_memory)(hw.device, img_mem, null());
+                return Err(err);
+            }
         } else {
             let mut tile_cursor = 0usize;
             let mut first_batch = true;
+            let mut last_transfer_tl = 0u64;
             while tile_cursor < capped_tiles.len() {
                 let mut batch_stage: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
                 let mut batch_regions: Vec<VkBufferImageCopy> = Vec::with_capacity(128);
@@ -966,79 +906,83 @@ pub(crate) fn upload_sparse_tiled_rgba8_atlas(
                     tile_cursor += 1;
                 }
                 let is_last = tile_cursor >= capped_tiles.len();
-                let Ok((stage_buf, stage_mem)) = hw.create_host_buffer(
-                    batch_stage.len().max(16) as u64,
-                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                    Some(&batch_stage),
-                ) else {
-                    (hw.dev_fns.destroy_image)(hw.device, img, null());
-                    (hw.dev_fns.free_memory)(hw.device, img_mem, null());
-                    return Err(RhiError::OutOfDeviceMemory);
-                };
-
-                let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
-                let begin = VkCommandBufferBeginInfo {
-                    s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-                    p_next: null(),
-                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                    p_inheritance_info: null(),
-                };
-                let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
-                if first_batch {
-                    (hw.dev_fns.cmd_pipeline_barrier)(
-                        hw.command_buffer,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        0,
-                        0,
-                        null(),
-                        0,
-                        null(),
-                        1,
-                        addr_of!(to_dst),
-                    );
-                    first_batch = false;
+                let do_first = first_batch;
+                first_batch = false;
+                let tl_res = hw.stage_and_submit_transfer(
+                    &batch_stage,
+                    16,
+                    |cmd, stage_buf, stage_off, is_ded| {
+                        if stage_off != 0 {
+                            for reg in &mut batch_regions {
+                                reg.buffer_offset += stage_off;
+                            }
+                        }
+                        if do_first {
+                            (hw.dev_fns.cmd_pipeline_barrier)(
+                                cmd,
+                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                0,
+                                0,
+                                null(),
+                                0,
+                                null(),
+                                1,
+                                addr_of!(to_dst),
+                            );
+                        }
+                        if !batch_regions.is_empty() {
+                            (hw.dev_fns.cmd_copy_buffer_to_image)(
+                                cmd,
+                                stage_buf,
+                                img,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                batch_regions.len() as u32,
+                                batch_regions.as_ptr(),
+                            );
+                        }
+                        if is_last {
+                            let (dst_stage, dst_access) = if is_ded {
+                                (VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0)
+                            } else {
+                                (
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT,
+                                )
+                            };
+                            let final_barrier = VkImageMemoryBarrier {
+                                dst_access_mask: dst_access,
+                                ..to_shader
+                            };
+                            (hw.dev_fns.cmd_pipeline_barrier)(
+                                cmd,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                dst_stage,
+                                0,
+                                0,
+                                null(),
+                                0,
+                                null(),
+                                1,
+                                addr_of!(final_barrier),
+                            );
+                        }
+                    },
+                );
+                match tl_res {
+                    Ok(tl) => last_transfer_tl = tl,
+                    Err(err) => {
+                        let _ = hw.wait_transfer_timeline(last_transfer_tl);
+                        (hw.dev_fns.destroy_image)(hw.device, img, null());
+                        (hw.dev_fns.free_memory)(hw.device, img_mem, null());
+                        return Err(err);
+                    }
                 }
-                if !batch_regions.is_empty() {
-                    (hw.dev_fns.cmd_copy_buffer_to_image)(
-                        hw.command_buffer,
-                        stage_buf,
-                        img,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        batch_regions.len() as u32,
-                        batch_regions.as_ptr(),
-                    );
-                }
-                if is_last {
-                    (hw.dev_fns.cmd_pipeline_barrier)(
-                        hw.command_buffer,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0,
-                        0,
-                        null(),
-                        0,
-                        null(),
-                        1,
-                        addr_of!(to_shader),
-                    );
-                }
-                let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
-                let submit = VkSubmitInfo {
-                    s_type: STYPE_SUBMIT_INFO,
-                    p_next: null(),
-                    wait_semaphore_count: 0,
-                    p_wait_semaphores: null(),
-                    p_wait_dst_stage_mask: null(),
-                    command_buffer_count: 1,
-                    p_command_buffers: addr_of!(hw.command_buffer),
-                    signal_semaphore_count: 0,
-                    p_signal_semaphores: null(),
-                };
-                let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
-                let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
-                (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-                (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
+            }
+            if let Err(err) = hw.wait_transfer_timeline(last_transfer_tl) {
+                (hw.dev_fns.destroy_image)(hw.device, img, null());
+                (hw.dev_fns.free_memory)(hw.device, img_mem, null());
+                return Err(err);
             }
         }
 
@@ -1188,14 +1132,8 @@ pub(crate) fn update_mipmapped_rgba8_atlas_tile(
     if atlas_img == 0 {
         return Err(RhiError::InvalidDescriptorSlot);
     }
-    let (packed_stage, copy_regions) = pack_mipmapped_atlas_tile_stage(
+    let (packed_stage, mut copy_regions) = pack_mipmapped_atlas_tile_stage(
         atlas_w, atlas_h, tile_px, mip_levels, tile_index, src_w, src_h, rgba8, 0,
-    )?;
-
-    let (stage_buf, stage_mem) = hw.create_host_buffer(
-        packed_stage.len() as u64,
-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        Some(&packed_stage),
     )?;
 
     let range = VkImageSubresourceRange {
@@ -1230,66 +1168,48 @@ pub(crate) fn update_mipmapped_rgba8_atlas_tile(
         subresource_range: range,
     };
 
-    // SAFETY: Submits sub-rectangle mipmap transfer into `atlas_img` and restores `SHADER_READ_ONLY_OPTIMAL`.
-    unsafe {
-        let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
-        let begin = VkCommandBufferBeginInfo {
-            s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-            p_next: null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            p_inheritance_info: null(),
-        };
-        let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
-        (hw.dev_fns.cmd_pipeline_barrier)(
-            hw.command_buffer,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0,
-            0,
-            null(),
-            0,
-            null(),
-            1,
-            addr_of!(to_dst),
-        );
-        (hw.dev_fns.cmd_copy_buffer_to_image)(
-            hw.command_buffer,
-            stage_buf,
-            atlas_img,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            copy_regions.len() as u32,
-            copy_regions.as_ptr(),
-        );
-        (hw.dev_fns.cmd_pipeline_barrier)(
-            hw.command_buffer,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0,
-            0,
-            null(),
-            0,
-            null(),
-            1,
-            addr_of!(to_shader),
-        );
-        let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
-        let submit = VkSubmitInfo {
-            s_type: STYPE_SUBMIT_INFO,
-            p_next: null(),
-            wait_semaphore_count: 0,
-            p_wait_semaphores: null(),
-            p_wait_dst_stage_mask: null(),
-            command_buffer_count: 1,
-            p_command_buffers: addr_of!(hw.command_buffer),
-            signal_semaphore_count: 0,
-            p_signal_semaphores: null(),
-        };
-        let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
-        let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
-        (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-        (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
-    }
-    Ok(())
+    hw.stage_and_submit_oneshot(&packed_stage, 16, |cmd, stage_buf, stage_off| {
+        if stage_off != 0 {
+            for reg in &mut copy_regions {
+                reg.buffer_offset += stage_off;
+            }
+        }
+        // SAFETY: Submits sub-rectangle mipmap transfer into `atlas_img` and restores `SHADER_READ_ONLY_OPTIMAL`.
+        unsafe {
+            (hw.dev_fns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0,
+                null(),
+                0,
+                null(),
+                1,
+                addr_of!(to_dst),
+            );
+            (hw.dev_fns.cmd_copy_buffer_to_image)(
+                cmd,
+                stage_buf,
+                atlas_img,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                copy_regions.len() as u32,
+                copy_regions.as_ptr(),
+            );
+            (hw.dev_fns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                0,
+                null(),
+                0,
+                null(),
+                1,
+                addr_of!(to_shader),
+            );
+        }
+    })
 }
 
 /// Allocates a sparse/empty `VK_IMAGE_VIEW_TYPE_2D_ARRAY` (`VK_FORMAT_R8G8B8A8_UNORM`) of
@@ -1384,40 +1304,24 @@ pub(crate) fn create_sparse_rgba8_2d_array(
             subresource_range: range,
         };
 
-        let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
-        let begin = VkCommandBufferBeginInfo {
-            s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-            p_next: null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            p_inheritance_info: null(),
-        };
-        let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
-        (hw.dev_fns.cmd_pipeline_barrier)(
-            hw.command_buffer,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0,
-            0,
-            null(),
-            0,
-            null(),
-            1,
-            addr_of!(to_shader),
-        );
-        let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
-        let submit = VkSubmitInfo {
-            s_type: STYPE_SUBMIT_INFO,
-            p_next: null(),
-            wait_semaphore_count: 0,
-            p_wait_semaphores: null(),
-            p_wait_dst_stage_mask: null(),
-            command_buffer_count: 1,
-            p_command_buffers: addr_of!(hw.command_buffer),
-            signal_semaphore_count: 0,
-            p_signal_semaphores: null(),
-        };
-        let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
-        let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
+        if let Err(err) = hw.submit_oneshot(|cmd| {
+            (hw.dev_fns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                0,
+                null(),
+                0,
+                null(),
+                1,
+                addr_of!(to_shader),
+            );
+        }) {
+            (hw.dev_fns.destroy_image)(hw.device, img, null());
+            (hw.dev_fns.free_memory)(hw.device, img_mem, null());
+            return Err(err);
+        }
 
         let view_ci = VkImageViewCreateInfo {
             s_type: STYPE_IMAGE_VIEW_CREATE_INFO,
@@ -1581,11 +1485,6 @@ pub(crate) fn update_rgba8_2d_image_in_place(
         return Err(RhiError::InvalidDescriptorSlot);
     }
     let stage = resample_rgba8_rect(src_w, src_h, rgba8, dst_w, dst_h);
-    let (stage_buf, stage_mem) = hw.create_host_buffer(
-        stage.len() as u64,
-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        Some(&stage),
-    )?;
     let range = VkImageSubresourceRange {
         aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
         base_mip_level: 0,
@@ -1605,23 +1504,6 @@ pub(crate) fn update_rgba8_2d_image_in_place(
         image: img,
         subresource_range: range,
     };
-    let copy_region = VkBufferImageCopy {
-        buffer_offset: 0,
-        buffer_row_length: 0,
-        buffer_image_height: 0,
-        image_subresource: VkImageSubresourceLayers {
-            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        },
-        image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
-        image_extent: VkExtent3D {
-            width: dst_w,
-            height: dst_h,
-            depth: 1,
-        },
-    };
     let to_shader = VkImageMemoryBarrier {
         s_type: STYPE_IMAGE_MEMORY_BARRIER,
         p_next: null(),
@@ -1635,66 +1517,60 @@ pub(crate) fn update_rgba8_2d_image_in_place(
         subresource_range: range,
     };
 
-    // SAFETY: Copies `stage` into `img` and transitions back to `SHADER_READ_ONLY_OPTIMAL`.
-    unsafe {
-        let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
-        let begin = VkCommandBufferBeginInfo {
-            s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-            p_next: null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            p_inheritance_info: null(),
+    hw.stage_and_submit_oneshot(&stage, 16, |cmd, stage_buf, stage_off| {
+        let copy_region = VkBufferImageCopy {
+            buffer_offset: stage_off,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: VkImageSubresourceLayers {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+            image_extent: VkExtent3D {
+                width: dst_w,
+                height: dst_h,
+                depth: 1,
+            },
         };
-        let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
-        (hw.dev_fns.cmd_pipeline_barrier)(
-            hw.command_buffer,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0,
-            0,
-            null(),
-            0,
-            null(),
-            1,
-            addr_of!(to_dst),
-        );
-        (hw.dev_fns.cmd_copy_buffer_to_image)(
-            hw.command_buffer,
-            stage_buf,
-            img,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            1,
-            addr_of!(copy_region),
-        );
-        (hw.dev_fns.cmd_pipeline_barrier)(
-            hw.command_buffer,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0,
-            0,
-            null(),
-            0,
-            null(),
-            1,
-            addr_of!(to_shader),
-        );
-        let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
-        let submit = VkSubmitInfo {
-            s_type: STYPE_SUBMIT_INFO,
-            p_next: null(),
-            wait_semaphore_count: 0,
-            p_wait_semaphores: null(),
-            p_wait_dst_stage_mask: null(),
-            command_buffer_count: 1,
-            p_command_buffers: addr_of!(hw.command_buffer),
-            signal_semaphore_count: 0,
-            p_signal_semaphores: null(),
-        };
-        let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
-        let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
-        (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-        (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
-    }
-    Ok(())
+        // SAFETY: Copies `stage` into `img` and transitions back to `SHADER_READ_ONLY_OPTIMAL`.
+        unsafe {
+            (hw.dev_fns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0,
+                null(),
+                0,
+                null(),
+                1,
+                addr_of!(to_dst),
+            );
+            (hw.dev_fns.cmd_copy_buffer_to_image)(
+                cmd,
+                stage_buf,
+                img,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1,
+                addr_of!(copy_region),
+            );
+            (hw.dev_fns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                0,
+                null(),
+                0,
+                null(),
+                1,
+                addr_of!(to_shader),
+            );
+        }
+    })
 }
 
 fn map_compressed_vk_format(fmt: CompressedTextureFormat) -> u32 {
@@ -1717,20 +1593,32 @@ fn map_compressed_vk_format(fmt: CompressedTextureFormat) -> u32 {
     }
 }
 
-/// Uploads a slice of variable-resolution, multi-mip (`BC1`–`BC7`, `RGBA8`, `BGRA8`) 2D bindless
-/// textures into `DEVICE_LOCAL` VRAM in bounded `<= 32 MiB` staging submissions.
+/// Uploaded bindless 2D texture handles `(VkImage, VkPooledAlloc, VkImageView)`.
+pub(crate) type BindlessImageHandle = (VkImage, VkPooledAlloc, VkImageView);
+
+/// Asynchronously uploads a slice of variable-resolution, multi-mip (`BC1`–`BC7`, `RGBA8`, `BGRA8`)
+/// 2D bindless textures into `DEVICE_LOCAL` VRAM through the persistent 32 MiB [`crate::vk_common::VkStagingRing`]
+/// on the dedicated DMA `transfer_queue` (falling back seamlessly to graphics queue when no separate
+/// transfer family exists), returning `(handles, final_transfer_timeline_value)` with ZERO
+/// `vkQueueWaitIdle` stalls.
 #[allow(clippy::too_many_lines, clippy::if_not_else)]
-pub(crate) fn upload_bindless_2d_images_batch(
+pub(crate) fn upload_bindless_2d_images_batch_async(
     hw: &VulkanHardwareRuntime,
     assets: &[&CompressedTextureAsset],
-) -> Result<Vec<(VkImage, VkPooledAlloc, VkImageView)>, RhiError> {
-    const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+) -> Result<(Vec<BindlessImageHandle>, u64), RhiError> {
+    const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
     if assets.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
 
+    let concurrent_families = [
+        hw.queue_family_index,
+        hw.transfer_queue_family.unwrap_or(hw.queue_family_index),
+    ];
+    let use_concurrent = hw.has_dedicated_transfer_family();
     let mut out: Vec<(VkImage, VkPooledAlloc, VkImageView)> = Vec::with_capacity(assets.len());
     let mut cursor = 0usize;
+    let mut last_transfer_tl = 0u64;
 
     while cursor < assets.len() {
         let mut stage_bytes: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
@@ -1798,9 +1686,13 @@ pub(crate) fn upload_bindless_2d_images_batch(
                 samples: 1,
                 tiling: 0,
                 usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                sharing_mode: 0,
-                queue_family_index_count: 0,
-                p_queue_family_indices: null(),
+                sharing_mode: u32::from(use_concurrent),
+                queue_family_index_count: if use_concurrent { 2 } else { 0 },
+                p_queue_family_indices: if use_concurrent {
+                    concurrent_families.as_ptr()
+                } else {
+                    null()
+                },
                 initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
             };
             let mut img: VkImage = 0;
@@ -1875,6 +1767,7 @@ pub(crate) fn upload_bindless_2d_images_batch(
             };
 
             if let Err(err) = alloc_res {
+                let _ = hw.wait_transfer_timeline(last_transfer_tl);
                 // SAFETY: Cleans up any previously allocated images in the failed batch + `out`.
                 unsafe {
                     for (i, m, v) in batch_handles.into_iter().chain(out) {
@@ -1945,26 +1838,6 @@ pub(crate) fn upload_bindless_2d_images_batch(
             cursor += 1;
         }
 
-        let Ok((stage_buf, stage_mem)) = hw.create_host_buffer(
-            stage_bytes.len().max(16) as u64,
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            Some(&stage_bytes),
-        ) else {
-            // SAFETY: Releases batch + previously uploaded images on staging OOM.
-            unsafe {
-                for (i, m, v) in batch_handles.into_iter().chain(out) {
-                    if v != 0 {
-                        (hw.dev_fns.destroy_image_view)(hw.device, v, null());
-                    }
-                    if i != 0 {
-                        (hw.dev_fns.destroy_image)(hw.device, i, null());
-                    }
-                    hw.free_pooled_memory(m);
-                }
-            }
-            return Err(RhiError::OutOfDeviceMemory);
-        };
-
         let to_dst_barriers: Vec<VkImageMemoryBarrier> = copy_cmds
             .iter()
             .map(|&(img, mips, _)| VkImageMemoryBarrier {
@@ -1986,93 +1859,119 @@ pub(crate) fn upload_bindless_2d_images_batch(
                 },
             })
             .collect();
-        let to_shader_barriers: Vec<VkImageMemoryBarrier> = copy_cmds
-            .iter()
-            .map(|&(img, mips, _)| VkImageMemoryBarrier {
-                s_type: STYPE_IMAGE_MEMORY_BARRIER,
-                p_next: null(),
-                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
-                old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                src_queue_family_index: u32::MAX,
-                dst_queue_family_index: u32::MAX,
-                image: img,
-                subresource_range: VkImageSubresourceRange {
-                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    base_mip_level: 0,
-                    level_count: mips,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-            })
-            .collect();
 
-        // SAFETY: Records batched `UNDEFINED -> TRANSFER_DST`, `vkCmdCopyBufferToImage` across all
-        // images in the batch, and `TRANSFER_DST -> SHADER_READ_ONLY_OPTIMAL` in one DMA submission.
-        unsafe {
-            let _ = (hw.dev_fns.reset_command_pool)(hw.device, hw.command_pool, 0);
-            let begin = VkCommandBufferBeginInfo {
-                s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-                p_next: null(),
-                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                p_inheritance_info: null(),
-            };
-            let _ = (hw.dev_fns.begin_command_buffer)(hw.command_buffer, addr_of!(begin));
-            (hw.dev_fns.cmd_pipeline_barrier)(
-                hw.command_buffer,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0,
-                0,
-                null(),
-                0,
-                null(),
-                to_dst_barriers.len() as u32,
-                to_dst_barriers.as_ptr(),
-            );
-            for (img, _, regs) in &copy_cmds {
-                (hw.dev_fns.cmd_copy_buffer_to_image)(
-                    hw.command_buffer,
-                    stage_buf,
-                    *img,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    regs.len() as u32,
-                    regs.as_ptr(),
-                );
+        let tl_res =
+            hw.stage_and_submit_transfer(&stage_bytes, 16, |cmd, stage_buf, stage_off, is_ded| {
+                let (dst_stage, dst_access) = if is_ded {
+                    (VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0)
+                } else {
+                    (
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT,
+                    )
+                };
+                let to_shader_barriers: Vec<VkImageMemoryBarrier> = copy_cmds
+                    .iter()
+                    .map(|&(img, mips, _)| VkImageMemoryBarrier {
+                        s_type: STYPE_IMAGE_MEMORY_BARRIER,
+                        p_next: null(),
+                        src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                        dst_access_mask: dst_access,
+                        old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        src_queue_family_index: u32::MAX,
+                        dst_queue_family_index: u32::MAX,
+                        image: img,
+                        subresource_range: VkImageSubresourceRange {
+                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                            base_mip_level: 0,
+                            level_count: mips,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                    })
+                    .collect();
+                // SAFETY: Records batched `UNDEFINED -> TRANSFER_DST`, `vkCmdCopyBufferToImage`
+                // across all images in the batch, and `TRANSFER_DST -> SHADER_READ_ONLY_OPTIMAL`
+                // on the dedicated DMA transfer queue (or graphics fallback) with zero `vkQueueWaitIdle`.
+                unsafe {
+                    (hw.dev_fns.cmd_pipeline_barrier)(
+                        cmd,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0,
+                        0,
+                        null(),
+                        0,
+                        null(),
+                        to_dst_barriers.len() as u32,
+                        to_dst_barriers.as_ptr(),
+                    );
+                    for (img, _, regs) in &mut copy_cmds {
+                        if stage_off != 0 {
+                            for r in regs.iter_mut() {
+                                r.buffer_offset += stage_off;
+                            }
+                        }
+                        (hw.dev_fns.cmd_copy_buffer_to_image)(
+                            cmd,
+                            stage_buf,
+                            *img,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            regs.len() as u32,
+                            regs.as_ptr(),
+                        );
+                    }
+                    (hw.dev_fns.cmd_pipeline_barrier)(
+                        cmd,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        dst_stage,
+                        0,
+                        0,
+                        null(),
+                        0,
+                        null(),
+                        to_shader_barriers.len() as u32,
+                        to_shader_barriers.as_ptr(),
+                    );
+                }
+            });
+        match tl_res {
+            Ok(tl) => last_transfer_tl = tl,
+            Err(err) => {
+                let _ = hw.wait_transfer_timeline(last_transfer_tl);
+                // SAFETY: Releases batch + previously uploaded images on staging/submit error.
+                unsafe {
+                    for (i, m, v) in batch_handles.into_iter().chain(out) {
+                        if v != 0 {
+                            (hw.dev_fns.destroy_image_view)(hw.device, v, null());
+                        }
+                        if i != 0 {
+                            (hw.dev_fns.destroy_image)(hw.device, i, null());
+                        }
+                        hw.free_pooled_memory(m);
+                    }
+                }
+                return Err(err);
             }
-            (hw.dev_fns.cmd_pipeline_barrier)(
-                hw.command_buffer,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0,
-                0,
-                null(),
-                0,
-                null(),
-                to_shader_barriers.len() as u32,
-                to_shader_barriers.as_ptr(),
-            );
-            let _ = (hw.dev_fns.end_command_buffer)(hw.command_buffer);
-            let submit = VkSubmitInfo {
-                s_type: STYPE_SUBMIT_INFO,
-                p_next: null(),
-                wait_semaphore_count: 0,
-                p_wait_semaphores: null(),
-                p_wait_dst_stage_mask: null(),
-                command_buffer_count: 1,
-                p_command_buffers: addr_of!(hw.command_buffer),
-                signal_semaphore_count: 0,
-                p_signal_semaphores: null(),
-            };
-            let _ = (hw.dev_fns.queue_submit)(hw.queue, 1, addr_of!(submit), 0);
-            let _ = (hw.dev_fns.queue_wait_idle)(hw.queue);
-            (hw.dev_fns.destroy_buffer)(hw.device, stage_buf, null());
-            (hw.dev_fns.free_memory)(hw.device, stage_mem, null());
         }
 
         out.extend(batch_handles);
     }
 
-    Ok(out)
+    Ok((out, last_transfer_tl))
+}
+
+/// Uploads a slice of variable-resolution, multi-mip (`BC1`–`BC7`, `RGBA8`, `BGRA8`) 2D bindless
+/// textures into `DEVICE_LOCAL` VRAM in bounded `<= 16 MiB` staging ring submissions on
+/// `transfer_queue`, waiting only on `transfer_timeline_semaphore` (`0` graphics `vkQueueWaitIdle`!).
+pub(crate) fn upload_bindless_2d_images_batch(
+    hw: &VulkanHardwareRuntime,
+    assets: &[&CompressedTextureAsset],
+) -> Result<Vec<(VkImage, VkPooledAlloc, VkImageView)>, RhiError> {
+    let (handles, last_tl) = upload_bindless_2d_images_batch_async(hw, assets)?;
+    if last_tl > 0 {
+        hw.wait_transfer_timeline(last_tl)?;
+    }
+    Ok(handles)
 }

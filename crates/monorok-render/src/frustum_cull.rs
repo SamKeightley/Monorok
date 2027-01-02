@@ -3,17 +3,9 @@
 
 /// Transforms a mesh's local bounding sphere `(local_c, local_r)` by `tr` into world space
 /// `[wx, wy, wz, world_radius]`.
-#[cfg(all(
-    feature = "shaders",
-    any(
-        all(
-            feature = "backend-vulkan",
-            any(target_os = "windows", target_os = "linux")
-        ),
-        all(feature = "backend-dx12", target_os = "windows")
-    )
-))]
-pub(crate) fn transform_local_sphere(
+#[inline]
+#[must_use]
+pub fn transform_local_sphere(
     tr: &monorok_ecs::Transform,
     local_c: monorok_math::Vec3,
     local_r: f32,

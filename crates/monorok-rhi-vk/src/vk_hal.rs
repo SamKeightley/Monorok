@@ -1273,6 +1273,148 @@ pub(crate) mod imp {
         slabs: Vec<VkMemorySlab>,
     }
 
+    pub(crate) const ASYNC_QUEUE_SLOTS: usize = 2;
+
+    struct VkAsyncQueueState {
+        queue: VkQueue,
+        #[allow(dead_code)]
+        queue_family_index: u32,
+        is_dedicated: bool,
+        command_pools: [VkCommandPool; ASYNC_QUEUE_SLOTS],
+        command_buffers: [VkCommandBuffer; ASYNC_QUEUE_SLOTS],
+        slot_timelines: [u64; ASYNC_QUEUE_SLOTS],
+        next_slot: usize,
+        timeline_semaphore: VkSemaphore,
+        last_signaled: u64,
+    }
+
+    unsafe fn create_async_queue_state(
+        device: VkDevice,
+        dev_fns: &VkDeviceFns,
+        queue: VkQueue,
+        queue_family_index: u32,
+        is_dedicated: bool,
+    ) -> Option<VkAsyncQueueState> {
+        let sem_type = VkSemaphoreTypeCreateInfo {
+            s_type: STYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            p_next: null(),
+            semaphore_type: VK_SEMAPHORE_TYPE_TIMELINE,
+            initial_value: 0,
+        };
+        let sem_ci = VkSemaphoreCreateInfo {
+            s_type: STYPE_SEMAPHORE_CREATE_INFO,
+            p_next: addr_of!(sem_type).cast::<c_void>(),
+            flags: 0,
+        };
+        let mut timeline_semaphore: VkSemaphore = 0;
+        // SAFETY: Creates dedicated hardware timeline semaphore for async queue pipelining.
+        if unsafe {
+            (dev_fns.create_semaphore)(
+                device,
+                addr_of!(sem_ci),
+                null(),
+                addr_of_mut!(timeline_semaphore),
+            )
+        } != VK_SUCCESS
+            || timeline_semaphore == 0
+        {
+            return None;
+        }
+
+        let mut command_pools = [0u64; ASYNC_QUEUE_SLOTS];
+        let mut command_buffers = [0usize; ASYNC_QUEUE_SLOTS];
+        let pool_ci = VkCommandPoolCreateInfo {
+            s_type: STYPE_COMMAND_POOL_CREATE_INFO,
+            p_next: null(),
+            flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            queue_family_index,
+        };
+        for slot in 0..ASYNC_QUEUE_SLOTS {
+            // SAFETY: Allocates one resettable command pool + primary command buffer per in-flight slot.
+            let pool_ok = unsafe {
+                (dev_fns.create_command_pool)(
+                    device,
+                    addr_of!(pool_ci),
+                    null(),
+                    addr_of_mut!(command_pools[slot]),
+                )
+            } == VK_SUCCESS
+                && command_pools[slot] != 0;
+            if !pool_ok {
+                // SAFETY: Cleans up partially created pools and timeline semaphore on error.
+                unsafe {
+                    for &p in &command_pools[..slot] {
+                        if p != 0 {
+                            (dev_fns.destroy_command_pool)(device, p, null());
+                        }
+                    }
+                    (dev_fns.destroy_semaphore)(device, timeline_semaphore, null());
+                }
+                return None;
+            }
+            let cb_ai = VkCommandBufferAllocateInfo {
+                s_type: STYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                p_next: null(),
+                command_pool: command_pools[slot],
+                level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                command_buffer_count: 1,
+            };
+            // SAFETY: Allocates primary command buffer from `command_pools[slot]`.
+            let cb_ok = unsafe {
+                (dev_fns.allocate_command_buffers)(
+                    device,
+                    addr_of!(cb_ai),
+                    addr_of_mut!(command_buffers[slot]),
+                )
+            } == VK_SUCCESS
+                && command_buffers[slot] != 0;
+            if !cb_ok {
+                // SAFETY: Cleans up created pools and timeline semaphore on error.
+                unsafe {
+                    for &p in &command_pools[..=slot] {
+                        if p != 0 {
+                            (dev_fns.destroy_command_pool)(device, p, null());
+                        }
+                    }
+                    (dev_fns.destroy_semaphore)(device, timeline_semaphore, null());
+                }
+                return None;
+            }
+        }
+
+        Some(VkAsyncQueueState {
+            queue,
+            queue_family_index,
+            is_dedicated,
+            command_pools,
+            command_buffers,
+            slot_timelines: [0; ASYNC_QUEUE_SLOTS],
+            next_slot: 0,
+            timeline_semaphore,
+            last_signaled: 0,
+        })
+    }
+
+    unsafe fn destroy_async_queue_state(
+        device: VkDevice,
+        dev_fns: &VkDeviceFns,
+        state: &mut VkAsyncQueueState,
+    ) {
+        // SAFETY: Called during `Drop` after `vkDeviceWaitIdle`.
+        unsafe {
+            for p in &mut state.command_pools {
+                if *p != 0 {
+                    (dev_fns.destroy_command_pool)(device, *p, null());
+                    *p = 0;
+                }
+            }
+            if state.timeline_semaphore != 0 {
+                (dev_fns.destroy_semaphore)(device, state.timeline_semaphore, null());
+                state.timeline_semaphore = 0;
+            }
+        }
+    }
+
     #[allow(clippy::struct_excessive_bools)]
     pub(crate) struct VulkanHardwareRuntime {
         module: Hmodule,
@@ -1289,8 +1431,14 @@ pub(crate) mod imp {
         slab_pool: std::sync::Mutex<VkSlabPool>,
         pub(crate) command_pool: VkCommandPool,
         pub(crate) command_buffer: VkCommandBuffer,
+        oneshot_fence: VkFence,
         pub(crate) timeline_semaphore: VkSemaphore,
         pub(crate) last_signaled_timeline: u64,
+        transfer_timeline_sem: VkSemaphore,
+        async_compute_timeline_sem: VkSemaphore,
+        transfer_state: std::sync::Mutex<VkAsyncQueueState>,
+        async_compute_state: std::sync::Mutex<VkAsyncQueueState>,
+        staging_ring: std::sync::Mutex<Option<crate::vk_common::VkStagingRing>>,
         timestamp_pool: VkQueryPool,
         pub(crate) swapchain: Option<SwapchainState>,
         pub(crate) inst_fns: VkInstanceFns,
@@ -2144,6 +2292,72 @@ pub(crate) mod imp {
                 return None;
             }
 
+            let fence_ci = VkFenceCreateInfo {
+                s_type: STYPE_FENCE_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+            };
+            let mut oneshot_fence: VkFence = 0;
+            // SAFETY: Creates reusable fence for `submit_oneshot` (avoiding `vkQueueWaitIdle`).
+            if unsafe {
+                (dev_fns.create_fence)(
+                    device,
+                    addr_of!(fence_ci),
+                    null(),
+                    addr_of_mut!(oneshot_fence),
+                )
+            } != VK_SUCCESS
+            {
+                oneshot_fence = 0;
+            }
+
+            let (tx_q, tx_fam, tx_ded) = match (transfer_queue, transfer_queue_family) {
+                (Some(q), Some(fam)) => (q, fam, true),
+                _ => (queue, queue_family_index, false),
+            };
+            let (ac_q, ac_fam, ac_ded) = match (async_compute_queue, async_compute_queue_family) {
+                (Some(q), Some(fam)) => (q, fam, true),
+                _ => (queue, queue_family_index, false),
+            };
+            // SAFETY: Creates dedicated per-slot command pools and timeline semaphores for async transfer/compute.
+            let Some(transfer_state) =
+                (unsafe { create_async_queue_state(device, &dev_fns, tx_q, tx_fam, tx_ded) })
+            else {
+                // SAFETY: Cleans up previously created Vulkan objects on failure.
+                unsafe {
+                    if oneshot_fence != 0 {
+                        (dev_fns.destroy_fence)(device, oneshot_fence, null());
+                    }
+                    (dev_fns.destroy_command_pool)(device, command_pool, null());
+                    (dev_fns.destroy_semaphore)(device, timeline_semaphore, null());
+                    (dev_fns.destroy_device)(device, null());
+                    (inst_fns.destroy_instance)(instance, null());
+                }
+                close_vulkan_library(module);
+                return None;
+            };
+            // SAFETY: Creates dedicated per-slot command pools and timeline semaphores for async compute.
+            let Some(async_compute_state) =
+                (unsafe { create_async_queue_state(device, &dev_fns, ac_q, ac_fam, ac_ded) })
+            else {
+                let mut tx_cleanup = transfer_state;
+                // SAFETY: Cleans up transfer queue state and core Vulkan objects on failure.
+                unsafe {
+                    destroy_async_queue_state(device, &dev_fns, &mut tx_cleanup);
+                    if oneshot_fence != 0 {
+                        (dev_fns.destroy_fence)(device, oneshot_fence, null());
+                    }
+                    (dev_fns.destroy_command_pool)(device, command_pool, null());
+                    (dev_fns.destroy_semaphore)(device, timeline_semaphore, null());
+                    (dev_fns.destroy_device)(device, null());
+                    (inst_fns.destroy_instance)(instance, null());
+                }
+                close_vulkan_library(module);
+                return None;
+            };
+            let transfer_timeline_sem = transfer_state.timeline_semaphore;
+            let async_compute_timeline_sem = async_compute_state.timeline_semaphore;
+
             let mut timestamp_pool: VkQueryPool = 0;
             if capabilities.timestamp_queries {
                 let qp_ci = VkQueryPoolCreateInfo {
@@ -2183,8 +2397,14 @@ pub(crate) mod imp {
                 slab_pool: std::sync::Mutex::new(VkSlabPool::default()),
                 command_pool,
                 command_buffer,
+                oneshot_fence,
                 timeline_semaphore,
                 last_signaled_timeline: 0,
+                transfer_timeline_sem,
+                async_compute_timeline_sem,
+                transfer_state: std::sync::Mutex::new(transfer_state),
+                async_compute_state: std::sync::Mutex::new(async_compute_state),
+                staging_ring: std::sync::Mutex::new(None),
                 timestamp_pool,
                 swapchain: None,
                 inst_fns,
@@ -2729,62 +2949,84 @@ pub(crate) mod imp {
             if let Some(bytes) = init_data {
                 if !bytes.is_empty() {
                     let copy_len = (bytes.len() as u64).min(aligned_size);
-                    let (stage_buf, stage_mem) = self.create_host_buffer(
-                        copy_len,
-                        crate::vk_rt::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                        Some(&bytes[..copy_len as usize]),
+                    self.stage_and_submit_oneshot(
+                        &bytes[..copy_len as usize],
+                        16,
+                        |cmd, src_buf, src_off| {
+                            let region = VkBufferCopy {
+                                src_offset: src_off,
+                                dst_offset: 0,
+                                size: copy_len,
+                            };
+                            // SAFETY: Uploads staged bytes into `DEVICE_LOCAL` VRAM buffer via `vkCmdCopyBuffer`.
+                            unsafe {
+                                (self.dev_fns.cmd_copy_buffer)(
+                                    cmd,
+                                    src_buf,
+                                    buf,
+                                    1,
+                                    addr_of!(region),
+                                );
+                            }
+                        },
                     )?;
-                    let region = VkBufferCopy {
-                        src_offset: 0,
-                        dst_offset: 0,
-                        size: copy_len,
-                    };
-                    let begin = VkCommandBufferBeginInfo {
-                        s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-                        p_next: null(),
-                        flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                        p_inheritance_info: null(),
-                    };
-                    let submit = VkSubmitInfo {
-                        s_type: STYPE_SUBMIT_INFO,
-                        p_next: null(),
-                        wait_semaphore_count: 0,
-                        p_wait_semaphores: null(),
-                        p_wait_dst_stage_mask: null(),
-                        command_buffer_count: 1,
-                        p_command_buffers: addr_of!(self.command_buffer),
-                        signal_semaphore_count: 0,
-                        p_signal_semaphores: null(),
-                    };
-                    // SAFETY: Uploads staging buffer into `DEVICE_LOCAL` VRAM buffer via `vkCmdCopyBuffer`.
-                    unsafe {
-                        let _ =
-                            (self.dev_fns.reset_command_pool)(self.device, self.command_pool, 0);
-                        let _ = (self.dev_fns.begin_command_buffer)(
-                            self.command_buffer,
-                            addr_of!(begin),
-                        );
-                        (self.dev_fns.cmd_copy_buffer)(
-                            self.command_buffer,
-                            stage_buf,
-                            buf,
-                            1,
-                            addr_of!(region),
-                        );
-                        let _ = (self.dev_fns.end_command_buffer)(self.command_buffer);
-                        let _ = (self.dev_fns.queue_submit)(self.queue, 1, addr_of!(submit), 0);
-                        let _ = (self.dev_fns.queue_wait_idle)(self.queue);
-                        (self.dev_fns.destroy_buffer)(self.device, stage_buf, null());
-                        (self.dev_fns.free_memory)(self.device, stage_mem, null());
-                    }
                 }
             } else if zero_fill_if_none {
+                self.submit_oneshot(|cmd| {
+                    // SAFETY: Zeroes `DEVICE_LOCAL` VRAM buffer via `vkCmdFillBuffer` with zero CPU heap allocation.
+                    unsafe {
+                        (self.dev_fns.cmd_fill_buffer)(cmd, buf, 0, aligned_size, 0);
+                    }
+                })?;
+            }
+            Ok((buf, mem))
+        }
+
+        /// Returns `true` when the GPU exposes a dedicated DMA transfer queue family distinct from
+        /// the primary graphics/compute family.
+        #[must_use]
+        pub(crate) const fn has_dedicated_transfer_family(&self) -> bool {
+            self.transfer_queue.is_some() && self.transfer_queue_family.is_some()
+        }
+
+        /// Hardware timeline semaphore signaled by [`Self::submit_transfer_timeline`].
+        #[allow(dead_code)]
+        #[must_use]
+        pub(crate) const fn transfer_timeline_semaphore(&self) -> VkSemaphore {
+            self.transfer_timeline_sem
+        }
+
+        /// Hardware timeline semaphore signaled by [`Self::submit_async_compute_timeline`].
+        #[allow(dead_code)]
+        #[must_use]
+        pub(crate) const fn async_compute_timeline_semaphore(&self) -> VkSemaphore {
+            self.async_compute_timeline_sem
+        }
+
+        /// Centralized init/sync one-shot command buffer helper on `self.queue` synchronized with
+        /// `self.oneshot_fence` (avoiding repeated command-pool boilerplate and `vkQueueWaitIdle` stalls).
+        pub(crate) fn submit_oneshot<F>(&self, record: F) -> Result<(), RhiError>
+        where
+            F: FnOnce(VkCommandBuffer),
+        {
+            // SAFETY: Resets `self.command_pool`, records `record`, submits to `self.queue`, and waits on `self.oneshot_fence`.
+            unsafe {
+                let _ = (self.dev_fns.reset_command_pool)(self.device, self.command_pool, 0);
                 let begin = VkCommandBufferBeginInfo {
                     s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
                     p_next: null(),
                     flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
                     p_inheritance_info: null(),
                 };
+                if (self.dev_fns.begin_command_buffer)(self.command_buffer, addr_of!(begin))
+                    != VK_SUCCESS
+                {
+                    return Err(RhiError::BackendInitFailed);
+                }
+                record(self.command_buffer);
+                if (self.dev_fns.end_command_buffer)(self.command_buffer) != VK_SUCCESS {
+                    return Err(RhiError::BackendInitFailed);
+                }
                 let submit = VkSubmitInfo {
                     s_type: STYPE_SUBMIT_INFO,
                     p_next: null(),
@@ -2796,18 +3038,321 @@ pub(crate) mod imp {
                     signal_semaphore_count: 0,
                     p_signal_semaphores: null(),
                 };
-                // SAFETY: Zeroes `DEVICE_LOCAL` VRAM buffer via `vkCmdFillBuffer` with zero CPU heap allocation.
-                unsafe {
-                    let _ = (self.dev_fns.reset_command_pool)(self.device, self.command_pool, 0);
+                let sub_res = (self.dev_fns.queue_submit)(
+                    self.queue,
+                    1,
+                    addr_of!(submit),
+                    self.oneshot_fence,
+                );
+                if sub_res == VK_ERROR_DEVICE_LOST {
+                    return Err(RhiError::DeviceLost);
+                }
+                if sub_res != VK_SUCCESS {
+                    return Err(RhiError::BackendInitFailed);
+                }
+                if self.oneshot_fence != 0 {
+                    let wait_res = (self.dev_fns.wait_for_fences)(
+                        self.device,
+                        1,
+                        addr_of!(self.oneshot_fence),
+                        1,
+                        15_000_000_000,
+                    );
                     let _ =
-                        (self.dev_fns.begin_command_buffer)(self.command_buffer, addr_of!(begin));
-                    (self.dev_fns.cmd_fill_buffer)(self.command_buffer, buf, 0, aligned_size, 0);
-                    let _ = (self.dev_fns.end_command_buffer)(self.command_buffer);
-                    let _ = (self.dev_fns.queue_submit)(self.queue, 1, addr_of!(submit), 0);
+                        (self.dev_fns.reset_fences)(self.device, 1, addr_of!(self.oneshot_fence));
+                    if wait_res == VK_ERROR_DEVICE_LOST {
+                        return Err(RhiError::DeviceLost);
+                    }
+                    if wait_res != VK_SUCCESS {
+                        return Err(RhiError::BackendInitFailed);
+                    }
+                } else {
                     let _ = (self.dev_fns.queue_wait_idle)(self.queue);
                 }
             }
-            Ok((buf, mem))
+            Ok(())
+        }
+
+        fn submit_async_queue_timeline<F>(
+            &self,
+            queue_state: &std::sync::Mutex<VkAsyncQueueState>,
+            wait_sem: Option<(VkSemaphore, u64, u32)>,
+            record: F,
+        ) -> Result<(u64, bool), RhiError>
+        where
+            F: FnOnce(VkCommandBuffer, bool),
+        {
+            let mut state = queue_state
+                .lock()
+                .map_err(|_| RhiError::BackendInitFailed)?;
+            let slot = state.next_slot;
+            let prev_tl = state.slot_timelines[slot];
+            if prev_tl > 0 {
+                let wait = VkSemaphoreWaitInfo {
+                    s_type: STYPE_SEMAPHORE_WAIT_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    semaphore_count: 1,
+                    p_semaphores: addr_of!(state.timeline_semaphore),
+                    p_values: addr_of!(prev_tl),
+                };
+                // SAFETY: Waits only for the recycled slot's prior submission (zero `vkQueueWaitIdle`).
+                let wres = unsafe {
+                    (self.dev_fns.wait_semaphores)(self.device, addr_of!(wait), 15_000_000_000)
+                };
+                if wres == VK_ERROR_DEVICE_LOST {
+                    return Err(RhiError::DeviceLost);
+                }
+                if wres != VK_SUCCESS {
+                    return Err(RhiError::BackendInitFailed);
+                }
+            }
+
+            let pool = state.command_pools[slot];
+            let cmd = state.command_buffers[slot];
+            let is_dedicated = state.is_dedicated;
+            // SAFETY: Resets recycled slot command pool, records caller commands, and submits with timeline semaphore.
+            unsafe {
+                let _ = (self.dev_fns.reset_command_pool)(self.device, pool, 0);
+                let begin = VkCommandBufferBeginInfo {
+                    s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    p_inheritance_info: null(),
+                };
+                if (self.dev_fns.begin_command_buffer)(cmd, addr_of!(begin)) != VK_SUCCESS {
+                    return Err(RhiError::BackendInitFailed);
+                }
+                record(cmd, is_dedicated);
+                if (self.dev_fns.end_command_buffer)(cmd) != VK_SUCCESS {
+                    return Err(RhiError::BackendInitFailed);
+                }
+            }
+
+            let sig_val = state.last_signaled + 1;
+            let (wait_sem_handle, wait_val, wait_stage) = wait_sem.unwrap_or((0, 0, 0));
+            let has_wait = wait_sem_handle != 0;
+            let tl_submit = VkTimelineSemaphoreSubmitInfo {
+                s_type: STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_value_count: u32::from(has_wait),
+                p_wait_semaphore_values: if has_wait { addr_of!(wait_val) } else { null() },
+                signal_semaphore_value_count: 1,
+                p_signal_semaphore_values: addr_of!(sig_val),
+            };
+            let submit = VkSubmitInfo {
+                s_type: STYPE_SUBMIT_INFO,
+                p_next: addr_of!(tl_submit).cast::<c_void>(),
+                wait_semaphore_count: u32::from(has_wait),
+                p_wait_semaphores: if has_wait {
+                    addr_of!(wait_sem_handle)
+                } else {
+                    null()
+                },
+                p_wait_dst_stage_mask: if has_wait {
+                    addr_of!(wait_stage)
+                } else {
+                    null()
+                },
+                command_buffer_count: 1,
+                p_command_buffers: addr_of!(cmd),
+                signal_semaphore_count: 1,
+                p_signal_semaphores: addr_of!(state.timeline_semaphore),
+            };
+            // SAFETY: Submits recorded async transfer/compute command buffer signaling timeline semaphore.
+            let sub_res =
+                unsafe { (self.dev_fns.queue_submit)(state.queue, 1, addr_of!(submit), 0) };
+            if sub_res == VK_ERROR_DEVICE_LOST {
+                return Err(RhiError::DeviceLost);
+            }
+            if sub_res != VK_SUCCESS {
+                return Err(RhiError::BackendInitFailed);
+            }
+            state.last_signaled = sig_val;
+            state.slot_timelines[slot] = sig_val;
+            state.next_slot = (slot + 1) % ASYNC_QUEUE_SLOTS;
+            Ok((sig_val, is_dedicated))
+        }
+
+        fn wait_timeline_semaphore(&self, sem: VkSemaphore, value: u64) -> Result<(), RhiError> {
+            if value == 0 || sem == 0 {
+                return Ok(());
+            }
+            let wait = VkSemaphoreWaitInfo {
+                s_type: STYPE_SEMAPHORE_WAIT_INFO,
+                p_next: null(),
+                flags: 0,
+                semaphore_count: 1,
+                p_semaphores: addr_of!(sem),
+                p_values: addr_of!(value),
+            };
+            // SAFETY: Thread-safe hardware `vkWaitSemaphores` on immutable timeline semaphore handle.
+            let res = unsafe {
+                (self.dev_fns.wait_semaphores)(self.device, addr_of!(wait), 15_000_000_000)
+            };
+            if res == VK_ERROR_DEVICE_LOST {
+                return Err(RhiError::DeviceLost);
+            }
+            if res != VK_SUCCESS {
+                return Err(RhiError::BackendInitFailed);
+            }
+            Ok(())
+        }
+
+        /// Records and asynchronously submits transfer work on the dedicated DMA `transfer_queue`
+        /// (falling back seamlessly to `self.queue` when no separate transfer family exists),
+        /// signaling `transfer_timeline_semaphore` with zero `vkQueueWaitIdle` stalls.
+        ///
+        /// Returns `(signaled_timeline_value, used_dedicated_transfer_queue)`.
+        pub(crate) fn submit_transfer_timeline<F>(
+            &self,
+            wait_sem: Option<(VkSemaphore, u64, u32)>,
+            record: F,
+        ) -> Result<(u64, bool), RhiError>
+        where
+            F: FnOnce(VkCommandBuffer, bool),
+        {
+            self.submit_async_queue_timeline(&self.transfer_state, wait_sem, record)
+        }
+
+        /// Waits strictly on `transfer_timeline_semaphore >= value` without stalling the graphics queue.
+        pub(crate) fn wait_transfer_timeline(&self, value: u64) -> Result<(), RhiError> {
+            self.wait_timeline_semaphore(self.transfer_timeline_sem, value)
+        }
+
+        /// Records and asynchronously submits compute work on the dedicated `async_compute_queue`
+        /// (falling back seamlessly to `self.queue` when no separate compute family exists),
+        /// signaling `async_compute_timeline_semaphore` with zero `vkQueueWaitIdle` stalls.
+        #[allow(dead_code)]
+        pub(crate) fn submit_async_compute_timeline<F>(
+            &self,
+            wait_sem: Option<(VkSemaphore, u64, u32)>,
+            record: F,
+        ) -> Result<(u64, bool), RhiError>
+        where
+            F: FnOnce(VkCommandBuffer, bool),
+        {
+            self.submit_async_queue_timeline(&self.async_compute_state, wait_sem, record)
+        }
+
+        /// Waits strictly on `async_compute_timeline_semaphore >= value` without stalling the graphics queue.
+        #[allow(dead_code)]
+        pub(crate) fn wait_async_compute_timeline(&self, value: u64) -> Result<(), RhiError> {
+            self.wait_timeline_semaphore(self.async_compute_timeline_sem, value)
+        }
+
+        /// Sub-allocates an aligned slice from the lazily initialized 32 MiB persistent
+        /// [`crate::vk_common::VkStagingRing`] and copies `data` into mapped `HOST_COHERENT` memory.
+        pub(crate) fn stage_upload_bytes(
+            &self,
+            data: &[u8],
+            align: usize,
+        ) -> Result<Option<crate::vk_common::VkStagingSlice>, RhiError> {
+            let mut guard = self
+                .staging_ring
+                .lock()
+                .map_err(|_| RhiError::BackendInitFailed)?;
+            if guard.is_none() {
+                *guard = Some(crate::vk_common::VkStagingRing::new_default(self)?);
+            }
+            if let Some(ring) = guard.as_mut() {
+                ring.stage_bytes(self, data, align)
+            } else {
+                Ok(None)
+            }
+        }
+
+        /// Marks a [`crate::vk_common::VkStagingRing`] slot as referenced by `timeline_val` on the
+        /// transfer timeline so wraparound recycles it only after DMA completion.
+        pub(crate) fn mark_staging_slot_submitted(&self, slot_idx: usize, timeline_val: u64) {
+            if let Ok(mut guard) = self.staging_ring.lock() {
+                if let Some(ring) = guard.as_mut() {
+                    ring.mark_submitted(slot_idx, timeline_val);
+                }
+            }
+        }
+
+        /// Stages `data` via the persistent 32 MiB [`crate::vk_common::VkStagingRing`] (falling
+        /// back to a temporary staging buffer only for `> 16 MiB` payloads) and asynchronously
+        /// submits on `transfer_queue` via [`Self::submit_transfer_timeline`].
+        pub(crate) fn stage_and_submit_transfer<F>(
+            &self,
+            data: &[u8],
+            align: usize,
+            record: F,
+        ) -> Result<u64, RhiError>
+        where
+            F: FnOnce(VkCommandBuffer, VkBuffer, u64, bool),
+        {
+            if let Some(slice) = self.stage_upload_bytes(data, align)? {
+                let (tl_val, _) = self.submit_transfer_timeline(None, |cmd, is_ded| {
+                    record(cmd, slice.buffer, slice.offset, is_ded);
+                })?;
+                self.mark_staging_slot_submitted(slice.slot_idx, tl_val);
+                return Ok(tl_val);
+            }
+
+            let (stage_buf, stage_mem) = self.create_host_buffer(
+                data.len().max(16) as u64,
+                crate::vk_rt::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                Some(data),
+            )?;
+            let submit_res = self.submit_transfer_timeline(None, |cmd, is_ded| {
+                record(cmd, stage_buf, 0, is_ded);
+            });
+            match submit_res {
+                Ok((tl_val, _)) => {
+                    let wait_res = self.wait_transfer_timeline(tl_val);
+                    // SAFETY: Oversized one-shot staging buffer completed on transfer timeline.
+                    unsafe {
+                        (self.dev_fns.destroy_buffer)(self.device, stage_buf, null());
+                        (self.dev_fns.free_memory)(self.device, stage_mem, null());
+                    }
+                    wait_res?;
+                    Ok(tl_val)
+                }
+                Err(err) => {
+                    // SAFETY: Cleans up temporary staging buffer on submit failure.
+                    unsafe {
+                        (self.dev_fns.destroy_buffer)(self.device, stage_buf, null());
+                        (self.dev_fns.free_memory)(self.device, stage_mem, null());
+                    }
+                    Err(err)
+                }
+            }
+        }
+
+        /// Stages `data` via the persistent [`crate::vk_common::VkStagingRing`] (or temporary buffer
+        /// if `> 16 MiB`) and executes `record` via [`Self::submit_oneshot`] on `self.queue`.
+        pub(crate) fn stage_and_submit_oneshot<F>(
+            &self,
+            data: &[u8],
+            align: usize,
+            record: F,
+        ) -> Result<(), RhiError>
+        where
+            F: FnOnce(VkCommandBuffer, VkBuffer, u64),
+        {
+            if let Some(slice) = self.stage_upload_bytes(data, align)? {
+                return self.submit_oneshot(|cmd| {
+                    record(cmd, slice.buffer, slice.offset);
+                });
+            }
+
+            let (stage_buf, stage_mem) = self.create_host_buffer(
+                data.len().max(16) as u64,
+                crate::vk_rt::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                Some(data),
+            )?;
+            let res = self.submit_oneshot(|cmd| {
+                record(cmd, stage_buf, 0);
+            });
+            // SAFETY: `submit_oneshot` waited on `self.oneshot_fence` before returning.
+            unsafe {
+                (self.dev_fns.destroy_buffer)(self.device, stage_buf, null());
+                (self.dev_fns.free_memory)(self.device, stage_mem, null());
+            }
+            res
         }
 
         /// Allocates a persistently mapped `HOST_VISIBLE | HOST_COHERENT` ring upload buffer (optionally
@@ -4011,6 +4556,17 @@ pub(crate) mod imp {
             // SAFETY: Waits for GPU idle and destroys Vulkan resources in strict reverse creation order.
             unsafe {
                 let _ = (self.dev_fns.device_wait_idle)(self.device);
+                if let Ok(mut ring_guard) = self.staging_ring.lock() {
+                    if let Some(mut ring) = ring_guard.take() {
+                        ring.destroy(self);
+                    }
+                }
+                if let Ok(mut tx_state) = self.transfer_state.lock() {
+                    destroy_async_queue_state(self.device, &self.dev_fns, &mut tx_state);
+                }
+                if let Ok(mut ac_state) = self.async_compute_state.lock() {
+                    destroy_async_queue_state(self.device, &self.dev_fns, &mut ac_state);
+                }
                 if let Ok(mut pool) = self.slab_pool.lock() {
                     for slab in pool.slabs.drain(..) {
                         if slab.host_mapped != 0 && slab.memory != 0 {
@@ -4020,6 +4576,9 @@ pub(crate) mod imp {
                             (self.dev_fns.free_memory)(self.device, slab.memory, null());
                         }
                     }
+                }
+                if self.oneshot_fence != 0 {
+                    (self.dev_fns.destroy_fence)(self.device, self.oneshot_fence, null());
                 }
                 if self.timestamp_pool != 0 {
                     (self.dev_fns.destroy_query_pool)(self.device, self.timestamp_pool, null());
