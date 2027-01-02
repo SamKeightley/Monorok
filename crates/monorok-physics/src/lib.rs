@@ -82,7 +82,12 @@ pub(crate) use types::{CachedContactPoint, CachedManifold};
 use monorok_core::{Arena, Quat, Vec3};
 
 use dynamics6dof::{JointLambdaState, JointRestFrame};
-use narrowphase::{cast_ray_oriented_shape, collide_oriented_shapes, compute_world_aabb};
+#[cfg(test)]
+use narrowphase::collide_oriented_shapes;
+use narrowphase::{
+    cast_ray_oriented_shape, collide_oriented_shapes_multi, compute_world_aabb,
+    NarrowphaseManifoldList,
+};
 
 /// Deterministic Safe Rust 6-DOF physics world (`monorok-physics`) with dual `NonMoving`/`Moving`
 /// broadphase BVHs, `IslandBuilder` connected-component sleeping & parallel solving, multi-point
@@ -131,13 +136,24 @@ pub struct PhysicsWorld {
     par_manifolds_scratch: Vec<(usize, ContactManifold, usize, usize)>,
     par_joints_scratch: Vec<(usize, usize, usize)>,
     par_island_ranges: Vec<(usize, usize, usize, usize, usize, usize, usize)>,
-    narrowphase_hits_scratch: Vec<Option<NarrowphaseManifold>>,
+    narrowphase_hits_scratch: Vec<NarrowphaseManifoldList>,
     solver_slot_map: Vec<u32>,
     solver_slot_gen: Vec<u32>,
+    grounded_flags: Vec<u32>,
+    grounded_gen: u32,
     prev_contacts: Vec<(BodyHandle, BodyHandle)>,
     curr_contacts: Vec<(BodyHandle, BodyHandle)>,
     events: Vec<CollisionEvent>,
     pub(crate) ecs_entity_links: Vec<(monorok_ecs::Entity, BodyHandle)>,
+    pub(crate) kinematic_prev_poses_scratch: Vec<(BodyHandle, Vec3, Quat)>,
+    pub(crate) ecs_sync_orphans_scratch: Vec<(monorok_ecs::Entity, BodyHandle)>,
+    pub(crate) ecs_sync_stale_handles_scratch: Vec<BodyHandle>,
+    pub(crate) ecs_sync_unlink_scratch: Vec<monorok_ecs::Entity>,
+    pub(crate) ecs_sync_pending_scratch:
+        Vec<(monorok_ecs::Entity, monorok_ecs::RigidBodyMode, f32, f32)>,
+    pub(crate) ecs_sync_linked_scratch: Vec<(monorok_ecs::Entity, BodyHandle)>,
+    pub(crate) ecs_sync_tracked: Vec<(u32, u32, BodyHandle)>,
+    pub(crate) ecs_sync_seen_stamp: u32,
 }
 
 impl Default for PhysicsWorld {
@@ -208,16 +224,29 @@ impl PhysicsWorld {
             narrowphase_hits_scratch: Vec::with_capacity(128),
             solver_slot_map: Vec::new(),
             solver_slot_gen: Vec::new(),
+            grounded_flags: Vec::new(),
+            grounded_gen: 1,
             prev_contacts: Vec::with_capacity(64),
             curr_contacts: Vec::with_capacity(64),
             events: Vec::new(),
             ecs_entity_links: Vec::new(),
+            kinematic_prev_poses_scratch: Vec::with_capacity(16),
+            ecs_sync_orphans_scratch: Vec::with_capacity(16),
+            ecs_sync_stale_handles_scratch: Vec::with_capacity(16),
+            ecs_sync_unlink_scratch: Vec::with_capacity(16),
+            ecs_sync_pending_scratch: Vec::with_capacity(16),
+            ecs_sync_linked_scratch: Vec::with_capacity(64),
+            ecs_sync_tracked: Vec::new(),
+            ecs_sync_seen_stamp: 1,
         }
     }
 
     /// Applies a world-space angular torque impulse to `handle` through its world inverse inertia tensor,
     /// respecting `locked_axes` and waking the body.
     pub fn apply_angular_impulse(&mut self, handle: BodyHandle, torque_impulse: Vec3) -> bool {
+        if !vec3_is_finite(torque_impulse) {
+            return false;
+        }
         let Some(b) = self.bodies.get_mut(handle) else {
             return false;
         };
@@ -279,6 +308,31 @@ impl PhysicsWorld {
         self.trimeshes
             .push(TriMeshCollider::build(vertices, indices));
         ColliderShape::TriMesh { mesh_id }
+    }
+
+    /// Registers a single-sided BVH-accelerated static triangle mesh collider (`PHY-001`) whose
+    /// front face follows CCW winding `(v1 - v0) × (v2 - v0)` without backside pull.
+    pub fn register_single_sided_trimesh(
+        &mut self,
+        vertices: Vec<Vec3>,
+        indices: &[u32],
+    ) -> ColliderShape {
+        let mesh_id = self.trimeshes.len() as u32;
+        self.trimeshes
+            .push(TriMeshCollider::build_single_sided(vertices, indices));
+        ColliderShape::TriMesh { mesh_id }
+    }
+
+    /// Returns `true` if `handle` had an upward-supporting contact (`normal.y > 0.5`) during the
+    /// most recent simulation step (`O(1)` lookup).
+    #[must_use]
+    pub fn is_body_grounded(&self, handle: BodyHandle) -> bool {
+        if self.bodies.get(handle).is_none() {
+            return false;
+        }
+        self.grounded_flags
+            .get(handle.index as usize)
+            .is_some_and(|&stamp| stamp == self.grounded_gen)
     }
 
     /// Registers a terrain heightfield collider and returns its `ColliderShape::HeightField` (`PHY-001`).
@@ -509,7 +563,7 @@ impl PhysicsWorld {
         )
     }
 
-    fn collide_shapes_full(
+    pub(crate) fn collide_shapes_full_multi(
         &self,
         shape_a: ColliderShape,
         pos_a: Vec3,
@@ -517,63 +571,26 @@ impl PhysicsWorld {
         shape_b: ColliderShape,
         pos_b: Vec3,
         rot_b: Quat,
-    ) -> Option<NarrowphaseManifold> {
+    ) -> NarrowphaseManifoldList {
         match (shape_a, shape_b) {
             (ColliderShape::Compound { compound_id }, other) => {
-                let comp = self.compounds.get(compound_id as usize)?;
-                let mut merged: Option<NarrowphaseManifold> = None;
-                let mut normal_accum = Vec3::ZERO;
+                let Some(comp) = self.compounds.get(compound_id as usize) else {
+                    return NarrowphaseManifoldList::new();
+                };
+                let mut out = NarrowphaseManifoldList::new();
                 for child in &comp.children {
                     let cp = pos_a + rot_a * child.local_position;
                     let cr = (rot_a * child.local_rotation).normalize();
-                    if let Some(m) =
-                        self.collide_shapes_full(child.shape, cp, cr, other, pos_b, rot_b)
-                    {
-                        let child_max_p = m.penetrations[..m.point_count]
-                            .iter()
-                            .copied()
-                            .fold(0.0_f32, f32::max);
-                        normal_accum += m.normal * child_max_p.max(0.001);
-                        if let Some(ref mut acc) = merged {
-                            for k in 0..m.point_count {
-                                let pt = m.points[k];
-                                let pen = m.penetrations[k];
-                                let dup = (0..acc.point_count)
-                                    .any(|i| (acc.points[i] - pt).length_sq() < 0.0025);
-                                if dup {
-                                    continue;
-                                }
-                                if acc.point_count < 4 {
-                                    let slot = acc.point_count;
-                                    acc.points[slot] = pt;
-                                    acc.penetrations[slot] = pen;
-                                    acc.point_count += 1;
-                                } else if let Some((min_idx, &min_pen)) = acc.penetrations[..4]
-                                    .iter()
-                                    .enumerate()
-                                    .min_by(|(_, x), (_, y)| x.total_cmp(y))
-                                {
-                                    if pen > min_pen {
-                                        acc.points[min_idx] = pt;
-                                        acc.penetrations[min_idx] = pen;
-                                    }
-                                }
-                            }
-                        } else {
-                            merged = Some(m);
-                        }
+                    let child_hits =
+                        self.collide_shapes_full_multi(child.shape, cp, cr, other, pos_b, rot_b);
+                    for &m in child_hits.as_slice() {
+                        out.push_clustered(m);
                     }
                 }
-                if let Some(ref mut acc) = merged {
-                    let n = normal_accum.normalize_or_zero();
-                    if n != Vec3::ZERO {
-                        acc.normal = n;
-                    }
-                }
-                merged
+                out
             }
             (other, ColliderShape::Compound { compound_id }) => self
-                .collide_shapes_full(
+                .collide_shapes_full_multi(
                     ColliderShape::Compound { compound_id },
                     pos_b,
                     rot_b,
@@ -581,8 +598,8 @@ impl PhysicsWorld {
                     pos_a,
                     rot_a,
                 )
-                .map(NarrowphaseManifold::flipped),
-            _ => collide_oriented_shapes(
+                .flipped(),
+            _ => collide_oriented_shapes_multi(
                 shape_a,
                 pos_a,
                 rot_a,
@@ -594,6 +611,19 @@ impl PhysicsWorld {
                 &self.heightfields,
             ),
         }
+    }
+
+    fn collide_shapes_full(
+        &self,
+        shape_a: ColliderShape,
+        pos_a: Vec3,
+        rot_a: Quat,
+        shape_b: ColliderShape,
+        pos_b: Vec3,
+        rot_b: Quat,
+    ) -> Option<NarrowphaseManifold> {
+        self.collide_shapes_full_multi(shape_a, pos_a, rot_a, shape_b, pos_b, rot_b)
+            .first()
     }
 
     /// Updates Dual `BroadPhase` (`NonMoving` static BVH rebuilt ONLY when static geometry
@@ -689,7 +719,11 @@ impl PhysicsWorld {
     /// and dirties both broadphase BVHs whenever the body transitions between static
     /// (`inv_mass == 0.0`) and dynamic (`inv_mass > 0.0`).
     pub fn set_body_inv_mass(&mut self, handle: BodyHandle, inv_mass: f32) {
-        let clamped = inv_mass.max(0.0);
+        let clamped = if inv_mass.is_finite() {
+            inv_mass.max(0.0)
+        } else {
+            0.0
+        };
         let Some((was_static, shape)) = self
             .bodies
             .get(handle)
@@ -796,6 +830,7 @@ impl PhysicsWorld {
             q_ref,
             anchor_a,
             anchor_b: Vec3::ZERO,
+            continuous_angle: 0.0,
         });
     }
 
@@ -818,6 +853,7 @@ impl PhysicsWorld {
             q_ref: rest_q.normalize(),
             anchor_a,
             anchor_b,
+            continuous_angle: 0.0,
         });
     }
 
@@ -865,6 +901,8 @@ impl PhysicsWorld {
         if self.warm_cache.len() != prev_warm_len {
             self.rebuild_warm_hash_index();
         }
+        self.prev_contacts
+            .retain(|&(a, b)| a != handle && b != handle);
         self.ecs_entity_links.retain(|&(_, h)| h != handle);
         true
     }
@@ -907,12 +945,18 @@ impl PhysicsWorld {
     }
 
     pub fn set_gravity_scale(&mut self, handle: BodyHandle, gravity_scale: f32) {
+        if !gravity_scale.is_finite() {
+            return;
+        }
         if let Some(b) = self.bodies.get_mut(handle) {
             b.gravity_scale = gravity_scale;
         }
     }
 
     pub fn apply_force(&mut self, handle: BodyHandle, force: Vec3) {
+        if !vec3_is_finite(force) {
+            return;
+        }
         if let Some(b) = self.bodies.get_mut(handle) {
             if b.inv_mass > 0.0 {
                 b.external_force += force;
@@ -923,6 +967,9 @@ impl PhysicsWorld {
     }
 
     pub fn apply_torque(&mut self, handle: BodyHandle, torque: Vec3) {
+        if !vec3_is_finite(torque) {
+            return;
+        }
         if let Some(b) = self.bodies.get_mut(handle) {
             if b.inv_mass > 0.0 {
                 b.external_torque += torque;
@@ -935,6 +982,9 @@ impl PhysicsWorld {
     /// Applies an instantaneous impulse at `world_point`, inducing both linear velocity and
     /// lever-arm angular velocity `I_world^-1 * ((world_point - pos) × impulse)` (`PHY-004`).
     pub fn apply_impulse_at_point(&mut self, handle: BodyHandle, impulse: Vec3, world_point: Vec3) {
+        if !vec3_is_finite(impulse) || !vec3_is_finite(world_point) {
+            return;
+        }
         if let Some(b) = self.bodies.get_mut(handle) {
             if b.inv_mass <= 0.0 {
                 return;

@@ -4,7 +4,7 @@
 use monorok_core::{Quat, Vec3};
 
 use crate::dynamics6dof::{manifold_tangent_basis, SpatialQueryFilter};
-use crate::narrowphase::cast_ray_oriented_shape;
+use crate::narrowphase::{cast_ray_gjk_support, cast_ray_oriented_shape, shape_support_world};
 use crate::types::{
     ray_intersect_triangle, safe_clamp, Aabb, BodyHandle, ColliderShape, RayHit, RigidBodyState,
 };
@@ -311,9 +311,199 @@ impl PhysicsWorld {
         best
     }
 
-    /// Filtered BVH-accelerated convex shape-cast (`Box`, `Sphere`, `Capsule`) via Minkowski sum (`PHY-006`).
+    /// Transforms world-space query half-extents into a target body's local frame (`|R^T| * query_ext`),
+    /// preserving rotational invariance for spheres and vertical-axis projection for capsules.
+    #[inline]
+    fn local_query_extents(shape: ColliderShape, query_ext: Vec3, target_rot: Quat) -> Vec3 {
+        match shape {
+            ColliderShape::Sphere { radius } => Vec3::splat(radius),
+            ColliderShape::Capsule {
+                half_height,
+                radius,
+            } => {
+                let ax = target_rot * Vec3::X;
+                let ay = target_rot * Vec3::Y;
+                let az = target_rot * Vec3::Z;
+                Vec3::new(
+                    ax.y.abs() * half_height + radius,
+                    ay.y.abs() * half_height + radius,
+                    az.y.abs() * half_height + radius,
+                )
+            }
+            _ => {
+                let ax = (target_rot * Vec3::X).abs();
+                let ay = (target_rot * Vec3::Y).abs();
+                let az = (target_rot * Vec3::Z).abs();
+                Vec3::new(ax.dot(query_ext), ay.dot(query_ext), az.dot(query_ext))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn cast_shape_against_target(
+        &self,
+        origin: Vec3,
+        shape: ColliderShape,
+        query_ext: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        target_shape: ColliderShape,
+        target_pos: Vec3,
+        target_rot: Quat,
+    ) -> Option<(f32, Vec3)> {
+        if let ColliderShape::Compound { compound_id } = target_shape {
+            let comp = self.compounds.get(compound_id as usize)?;
+            let mut best: Option<(f32, Vec3)> = None;
+            let mut limit = max_dist;
+            for child in &comp.children {
+                let cp = target_pos + target_rot * child.local_position;
+                let cr = (target_rot * child.local_rotation).normalize();
+                if let Some((t, n)) = self.cast_shape_against_target(
+                    origin,
+                    shape,
+                    query_ext,
+                    dir,
+                    limit,
+                    child.shape,
+                    cp,
+                    cr,
+                ) {
+                    if t <= limit && best.is_none_or(|(bt, _)| t < bt) {
+                        limit = t;
+                        best = Some((t, n));
+                    }
+                }
+            }
+            return best;
+        }
+
+        if let (ColliderShape::Sphere { radius: r }, ColliderShape::Sphere { radius: br }) =
+            (shape, target_shape)
+        {
+            let sum_r = br + r;
+            let oc = origin - target_pos;
+            let b = oc.dot(dir);
+            let c = oc.dot(oc) - sum_r * sum_r;
+            if c < 0.0 {
+                let out_n = if oc.length_sq() > 1e-10 {
+                    oc.normalize_or_zero()
+                } else {
+                    -dir
+                };
+                return (out_n.dot(dir) < -1e-5).then_some((0.0, out_n));
+            }
+            let disc = b * b - c;
+            if disc >= 0.0 {
+                let t = -b - disc.sqrt();
+                return (0.0..=max_dist).contains(&t).then(|| {
+                    let center_at_hit = origin + dir * t;
+                    (t, (center_at_hit - target_pos).normalize_or_zero())
+                });
+            }
+            return None;
+        }
+
+        let target_aabb = self.shape_world_aabb(target_shape, target_pos, target_rot);
+        let expanded = Aabb {
+            min: target_aabb.min - query_ext,
+            max: target_aabb.max + query_ext,
+        };
+        let aabb_hit = expanded.cast_ray(origin, dir, max_dist);
+        if !expanded.contains_point(origin) && aabb_hit.is_none() {
+            return None;
+        }
+
+        let local_ext = Self::local_query_extents(shape, query_ext, target_rot);
+        match target_shape {
+            ColliderShape::Box { half_extents } => cast_ray_oriented_shape(
+                origin,
+                dir,
+                max_dist,
+                ColliderShape::Box {
+                    half_extents: half_extents + local_ext,
+                },
+                target_pos,
+                target_rot,
+                &self.convex_hulls,
+                &self.trimeshes,
+                &self.heightfields,
+            ),
+            ColliderShape::Cylinder {
+                half_height,
+                radius,
+            } => cast_ray_oriented_shape(
+                origin,
+                dir,
+                max_dist,
+                ColliderShape::Cylinder {
+                    half_height: half_height + local_ext.y,
+                    radius: radius + local_ext.x.max(local_ext.z),
+                },
+                target_pos,
+                target_rot,
+                &self.convex_hulls,
+                &self.trimeshes,
+                &self.heightfields,
+            ),
+            ColliderShape::Capsule {
+                half_height,
+                radius,
+            } => {
+                let r_add = local_ext.x.max(local_ext.z);
+                cast_ray_oriented_shape(
+                    origin,
+                    dir,
+                    max_dist,
+                    ColliderShape::Capsule {
+                        half_height: half_height + (local_ext.y - r_add).max(0.0),
+                        radius: radius + r_add,
+                    },
+                    target_pos,
+                    target_rot,
+                    &self.convex_hulls,
+                    &self.trimeshes,
+                    &self.heightfields,
+                )
+            }
+            ColliderShape::ConvexHull { hull_id } => {
+                let hull = self.convex_hulls.get(hull_id as usize)?;
+                if hull.points.is_empty() {
+                    return None;
+                }
+                let initial_pt = target_pos + target_rot * hull.points[0];
+                cast_ray_gjk_support(
+                    origin,
+                    dir,
+                    max_dist,
+                    |d| {
+                        hull.support_world(target_pos, target_rot, d)
+                            - shape_support_world(
+                                shape,
+                                Vec3::ZERO,
+                                Quat::IDENTITY,
+                                -d,
+                                &self.convex_hulls,
+                            )
+                    },
+                    initial_pt,
+                )
+            }
+            ColliderShape::TriMesh { .. } | ColliderShape::HeightField { .. } => self
+                .sweep_shape_against_surface(
+                    origin,
+                    shape,
+                    dir,
+                    max_dist,
+                    target_shape,
+                    target_pos,
+                    target_rot,
+                ),
+            _ => aabb_hit,
+        }
+    }
+
+    /// Filtered BVH-accelerated convex shape-cast (`Box`, `Sphere`, `Capsule`, `ConvexHull`, `Compound`) via Minkowski sum (`PHY-006`).
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn cast_shape_filtered(
         &self,
         origin: Vec3,
@@ -323,7 +513,7 @@ impl PhysicsWorld {
         filter: SpatialQueryFilter,
     ) -> Option<RayHit> {
         let dir = direction.normalize_or_zero();
-        if dir == Vec3::ZERO || max_distance <= 0.0 {
+        if dir == Vec3::ZERO || max_distance.is_nan() || max_distance <= 0.0 {
             return None;
         }
         let query_ext = self.shape_half_extents(shape);
@@ -334,101 +524,24 @@ impl PhysicsWorld {
             if !filter.matches_body(handle, body.layers, body.is_sensor) {
                 return;
             }
-            let candidate = if let (
-                ColliderShape::Sphere { radius: r },
-                ColliderShape::Sphere { radius: br },
-            ) = (shape, body.shape)
-            {
-                let sum_r = br + r;
-                let oc = origin - body.position;
-                let b = oc.dot(dir);
-                let c = oc.dot(oc) - sum_r * sum_r;
-                let disc = b * b - c;
-                if disc >= 0.0 {
-                    let t = -b - disc.sqrt();
-                    (0.0..=best_dist).contains(&t).then(|| {
-                        let center_at_hit = origin + dir * t;
-                        (t, (center_at_hit - body.position).normalize_or_zero())
-                    })
-                } else {
-                    None
-                }
-            } else {
-                let target_aabb = self.body_world_aabb(body);
-                let expanded = Aabb {
-                    min: target_aabb.min - query_ext,
-                    max: target_aabb.max + query_ext,
-                };
-                let aabb_hit = expanded.cast_ray(origin, dir, best_dist);
-                if !expanded.contains_point(origin) && aabb_hit.is_none() {
-                    return;
-                }
-                match body.shape {
-                    ColliderShape::Box { .. } => cast_ray_oriented_shape(
-                        origin,
-                        dir,
-                        best_dist + query_ext.length(),
-                        ColliderShape::Box {
-                            half_extents: body.half_extents + query_ext,
-                        },
-                        body.position,
-                        body.orientation,
-                        &self.convex_hulls,
-                        &self.trimeshes,
-                        &self.heightfields,
-                    ),
-                    ColliderShape::Cylinder {
-                        half_height,
-                        radius,
-                    } => cast_ray_oriented_shape(
-                        origin,
-                        dir,
-                        best_dist + query_ext.length(),
-                        ColliderShape::Cylinder {
-                            half_height: half_height + query_ext.y,
-                            radius: radius + query_ext.x.max(query_ext.z),
-                        },
-                        body.position,
-                        body.orientation,
-                        &self.convex_hulls,
-                        &self.trimeshes,
-                        &self.heightfields,
-                    ),
-                    ColliderShape::Capsule {
-                        half_height,
-                        radius,
-                    } => {
-                        let r_add = query_ext.x.max(query_ext.z);
-                        cast_ray_oriented_shape(
-                            origin,
-                            dir,
-                            best_dist + query_ext.length(),
-                            ColliderShape::Capsule {
-                                half_height: half_height + (query_ext.y - r_add).max(0.0),
-                                radius: radius + r_add,
-                            },
-                            body.position,
-                            body.orientation,
-                            &self.convex_hulls,
-                            &self.trimeshes,
-                            &self.heightfields,
-                        )
-                    }
-                    ColliderShape::TriMesh { .. } | ColliderShape::HeightField { .. } => self
-                        .sweep_shape_against_surface(
-                            origin,
-                            shape,
-                            dir,
-                            best_dist,
-                            body.shape,
-                            body.position,
-                            body.orientation,
-                        ),
-                    _ => aabb_hit,
-                }
-            };
-            if let Some((dist, normal)) = candidate {
-                if dist <= best_dist {
+            if let Some((dist, normal)) = self.cast_shape_against_target(
+                origin,
+                shape,
+                query_ext,
+                dir,
+                best_dist,
+                body.shape,
+                body.position,
+                body.orientation,
+            ) {
+                if dist <= max_distance
+                    && (dist < best_dist - 1e-6
+                        || ((dist - best_dist).abs() <= 1e-6
+                            && closest.is_none_or(|c| {
+                                (handle.index, handle.generation)
+                                    < (c.body.index, c.body.generation)
+                            })))
+                {
                     best_dist = dist;
                     let contact_offset = self.shape_support_extent(shape, -normal);
                     closest = Some(RayHit {
@@ -619,14 +732,15 @@ impl PhysicsWorld {
                 if b.is_sensor {
                     continue;
                 }
-                if let Some(m) = self.collide_shapes_full(
+                let hits = self.collide_shapes_full_multi(
                     cap,
                     pos,
                     Quat::IDENTITY,
                     b.shape,
                     b.position,
                     b.orientation,
-                ) {
+                );
+                for &m in hits.as_slice() {
                     let max_p = m.penetrations[..m.point_count]
                         .iter()
                         .copied()
@@ -639,10 +753,6 @@ impl PhysicsWorld {
                         || (b.locked_axes.0 & 0b111_111) == 0b111_111
                         || (b.locked_axes.0 & 0b000_111) == 0b000_111;
                     if immovable {
-                        // `m.normal` points from `capsule -> surface`, so `-m.normal` is the surface
-                        // outward normal. On walkable floors (`floor_n.y >= slope_cos`), separate
-                        // purely vertically (`dy = max_p / floor_n.y`) so uneven terrain never pushes
-                        // the character sideways/downhill!
                         let floor_ny = -m.normal.y;
                         if floor_ny >= slope_cos {
                             pos.y += max_p / floor_ny;
@@ -650,8 +760,6 @@ impl PhysicsWorld {
                             pos -= m.normal * max_p;
                         }
                     } else {
-                        // Split separation: push dynamic crate along `+m.normal` (`capsule -> crate`)
-                        // and push character back along `-m.normal` so neither ever intersects!
                         let crate_share = 0.45;
                         if let Some(bm) = self.bodies.get_mut(h) {
                             let shift = bm

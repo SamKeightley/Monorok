@@ -18,10 +18,10 @@ pub use jobs::{
     global_job_pool, ComponentAccess, JobPool, PersistentJobPool, TaskGraph, TaskGraphError, TaskId,
 };
 pub use monorok_math::{
-    det_cos, det_sin, fixed_math, point_in_triangle_2d, segment_intersection_2d, simd4, simd8,
-    spatial2d, world_pos, world_to_screen_px, Camera2D, CameraRig3D, CameraRigMode3D, Circle,
-    Color, Ease, F32x4, F32x8, Fix32, FixVec2, Mat4, Quat, Quatx4, Rect, Vec2, Vec3, Vec3x4,
-    Vec3x8, Vec4, ViewportRay, WorldPos64,
+    det_atan2, det_cos, det_sin, fixed_math, point_in_triangle_2d, segment_intersection_2d, simd4,
+    simd8, spatial2d, world_pos, world_to_screen_px, Camera2D, CameraRig3D, CameraRigMode3D,
+    Circle, Color, Ease, F32x4, F32x8, Fix32, FixVec2, Mat4, Quat, Quatx4, Rect, Vec2, Vec3,
+    Vec3x4, Vec3x8, Vec4, ViewportRay, WorldPos64,
 };
 pub use profiler::{
     FrameTelemetrySummary, GpuFrameTimings, MemoryBudgetTracker, ProfileSpan, Profiler,
@@ -30,7 +30,7 @@ pub use profiler::{
 pub use substance::{PhysicalSubstance, SubstanceMechanicalProps, SubstanceOpticalProps};
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -361,7 +361,7 @@ impl FixedClock {
             self.tick += 1;
             steps += 1;
         }
-        if steps == max_steps && self.accumulator_nanos >= self.dt_nanos {
+        if max_steps > 0 && steps == max_steps && self.accumulator_nanos >= self.dt_nanos {
             self.accumulator_nanos %= self.dt_nanos;
         }
         steps
@@ -862,9 +862,15 @@ impl FrameArena {
 
     /// Sub-allocates an aligned zeroed byte slice from the pre-allocated arena without touching the OS heap.
     pub fn alloc_aligned(&mut self, size: usize, align: usize) -> Option<&mut [u8]> {
-        let effective_align = align.max(1).next_power_of_two();
+        if align == 0 || align > (usize::MAX >> 1) + 1 {
+            return None;
+        }
+        let effective_align = align.next_power_of_two();
         let mask = effective_align - 1;
-        let aligned_start = self.cursor.checked_add(mask)? & !mask;
+        let base_addr = self.buffer.as_ptr() as usize;
+        let cur_addr = base_addr.checked_add(self.cursor)?;
+        let aligned_addr = cur_addr.checked_add(mask)? & !mask;
+        let aligned_start = aligned_addr - base_addr;
         let end = aligned_start.checked_add(size)?;
         if end > self.buffer.len() {
             return None;
@@ -1101,11 +1107,15 @@ impl Fnv64Hasher {
         self.write_bytes(&v.to_le_bytes());
     }
 
-    /// Quantizes `f32` to `1/1024` fixed-point integer units before hashing, canonicalizing `NaN` and `-0.0`.
+    /// Quantizes `f32` to `1/1024` fixed-point integer units before hashing, canonicalizing `-0.0`
+    /// and tagging `NaN`, `+inf`, and `-inf` distinctly from saturated finite values.
     pub fn write_quantized_f32(&mut self, v: f32) {
         if v.is_nan() {
-            self.write_i32(i32::MIN);
+            self.write_bytes(&[1]);
+        } else if v.is_infinite() {
+            self.write_bytes(&[if v.is_sign_positive() { 2 } else { 3 }]);
         } else {
+            self.write_bytes(&[0]);
             let q = (v * 1024.0).round() as i32;
             self.write_i32(q);
         }
@@ -1118,8 +1128,18 @@ impl Fnv64Hasher {
     }
 
     pub fn write_quat(&mut self, q: Quat) {
-        // Canonicalize quaternion hemisphere (`q` and `-q` represent the same 3D rotation).
-        let sign = if q.w < 0.0 { -1.0 } else { 1.0 };
+        // Canonicalize quaternion hemisphere (`q` and `-q` represent the same 3D rotation),
+        // breaking ties when `w == 0.0` via the first non-zero component (`x`, then `y`, then `z`).
+        let neg = if q.w != 0.0 {
+            q.w < 0.0
+        } else if q.x != 0.0 {
+            q.x < 0.0
+        } else if q.y != 0.0 {
+            q.y < 0.0
+        } else {
+            q.z < 0.0
+        };
+        let sign = if neg { -1.0 } else { 1.0 };
         self.write_quantized_f32(q.x * sign);
         self.write_quantized_f32(q.y * sign);
         self.write_quantized_f32(q.z * sign);
@@ -1155,7 +1175,7 @@ pub struct LogEntry {
 pub struct StructuredLogger {
     pub min_level: LogLevel,
     max_entries: usize,
-    entries: Vec<LogEntry>,
+    entries: VecDeque<LogEntry>,
 }
 
 impl Default for StructuredLogger {
@@ -1167,10 +1187,11 @@ impl Default for StructuredLogger {
 impl StructuredLogger {
     #[must_use]
     pub fn new(min_level: LogLevel, max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
         Self {
             min_level,
-            max_entries: max_entries.max(1),
-            entries: Vec::with_capacity(max_entries.min(64)),
+            max_entries: cap,
+            entries: VecDeque::with_capacity(cap.min(64)),
         }
     }
 
@@ -1179,9 +1200,9 @@ impl StructuredLogger {
             return;
         }
         if self.entries.len() >= self.max_entries {
-            self.entries.remove(0);
+            self.entries.pop_front();
         }
-        self.entries.push(LogEntry {
+        self.entries.push_back(LogEntry {
             level,
             subsystem,
             message: message.into(),
@@ -1189,8 +1210,22 @@ impl StructuredLogger {
     }
 
     #[must_use]
-    pub fn entries(&self) -> &[LogEntry] {
+    pub fn entries(&self) -> &VecDeque<LogEntry> {
         &self.entries
+    }
+
+    #[must_use]
+    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, LogEntry> {
+        self.entries.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a StructuredLogger {
+    type Item = &'a LogEntry;
+    type IntoIter = std::collections::vec_deque::Iter<'a, LogEntry>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 
@@ -1244,16 +1279,74 @@ mod tests {
         let mut arena = FrameArena::with_capacity(SubsystemTag::Render, 1024);
         let initial_cap = arena.capacity_bytes();
 
+        assert!(arena.alloc_aligned(16, 0).is_none());
+        assert!(arena.alloc_aligned(16, (usize::MAX >> 1) + 2).is_none());
+
         let a = arena.alloc_aligned(13, 16).unwrap();
         assert_eq!(a.len(), 13);
+        assert_eq!((a.as_ptr() as usize) % 16, 0);
         let b = arena.alloc_aligned(64, 32).unwrap();
         assert_eq!(b.len(), 64);
-        assert_eq!(arena.used_bytes(), 96);
+        assert_eq!((b.as_ptr() as usize) % 32, 0);
+        let used = arena.used_bytes();
+        assert!((77..=128).contains(&used));
 
         arena.reset();
         assert_eq!(arena.used_bytes(), 0);
-        assert_eq!(arena.high_water_bytes(), 96);
+        assert_eq!(arena.high_water_bytes(), used);
         assert_eq!(arena.capacity_bytes(), initial_cap);
+    }
+
+    #[test]
+    fn fnv64_special_floats_quat_hemisphere_fixed_clock_and_logger_ring_work() {
+        let hash_val = |v: f32| {
+            let mut h = Fnv64Hasher::new();
+            h.write_quantized_f32(v);
+            h.finish()
+        };
+        let h_nan = hash_val(f32::NAN);
+        let h_pos_inf = hash_val(f32::INFINITY);
+        let h_neg_inf = hash_val(f32::NEG_INFINITY);
+        let h_sat_pos = hash_val(1.0e12);
+        let h_sat_neg = hash_val(-1.0e12);
+        let all = [h_nan, h_pos_inf, h_neg_inf, h_sat_pos, h_sat_neg];
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(all[i], all[j], "hash collision between slots {i} and {j}");
+            }
+        }
+        assert_eq!(hash_val(0.0), hash_val(-0.0));
+
+        // 180-degree quaternions with `w == 0.0` canonicalize identically for `q` and `-q`.
+        for q in [
+            Quat::new(1.0, 0.0, 0.0, 0.0),
+            Quat::new(0.0, 1.0, 0.0, 0.0),
+            Quat::new(0.0, 0.0, 1.0, 0.0),
+        ] {
+            let neg_q = Quat::new(-q.x, -q.y, -q.z, -q.w);
+            let mut ha = Fnv64Hasher::new();
+            let mut hb = Fnv64Hasher::new();
+            ha.write_quat(q);
+            hb.write_quat(neg_q);
+            assert_eq!(ha.finish(), hb.finish());
+        }
+
+        // `FixedClock::accumulate` with `max_steps == 0` preserves accumulated remainder.
+        let mut clock = FixedClock::new(10_000_000);
+        assert_eq!(clock.accumulate(25_000_000, 0), 0);
+        assert_eq!(clock.remaining_nanos(), 25_000_000);
+        assert_eq!(clock.accumulate(0, 4), 2);
+        assert_eq!(clock.remaining_nanos(), 5_000_000);
+
+        // `StructuredLogger` ring evicts oldest entries in O(1) via `VecDeque`.
+        let mut logger = StructuredLogger::new(LogLevel::Warn, 2);
+        logger.log(LogLevel::Info, SubsystemTag::Core, "ignored");
+        logger.log(LogLevel::Warn, SubsystemTag::Core, "first");
+        logger.log(LogLevel::Error, SubsystemTag::Core, "second");
+        logger.log(LogLevel::Error, SubsystemTag::Core, "third");
+        assert_eq!(logger.entries().len(), 2);
+        assert_eq!(logger.entries()[0].message, "second");
+        assert_eq!(logger.entries()[1].message, "third");
     }
 
     #[test]

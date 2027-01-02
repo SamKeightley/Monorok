@@ -108,6 +108,9 @@ impl<T> SparseSet<T> {
 
     /// Inserts or overwrites `entity`'s component in `O(1)` amortized time and records `tick` (`ENT-007`).
     pub fn insert_tracked(&mut self, entity: Entity, value: T, tick: u64) {
+        if entity.generation == 0 {
+            return;
+        }
         let idx = entity.index as usize;
         if idx >= self.sparse.len() {
             self.sparse.resize(idx + 1, None);
@@ -116,19 +119,26 @@ impl<T> SparseSet<T> {
         if word_idx >= self.presence_words.len() {
             self.presence_words.resize(word_idx + 1, 0);
         }
-        self.presence_words[word_idx] |= 1u64 << (idx & 63);
 
         if let Some(dense_idx) = self.sparse[idx] {
-            // A live occupant with a different generation is a stale or future handle.
-            // Leave the slot untouched so a despawn/reuse cannot clobber the new entity.
-            if self.dense_entities[dense_idx].generation != entity.generation {
-                return;
+            let existing = self.dense_entities[dense_idx];
+            if existing.generation != entity.generation {
+                // Reject strictly older (stale) generations so a despawned handle never clobbers a
+                // live occupant, while allowing a newer generation to evict any stale ghost left in
+                // the slot so future inserts are never permanently wedged.
+                let is_older = existing.generation.wrapping_sub(entity.generation) < (u32::MAX / 2);
+                if is_older {
+                    return;
+                }
+                self.dense_entities[dense_idx] = entity;
             }
+            self.presence_words[word_idx] |= 1u64 << (idx & 63);
             self.dense_values[dense_idx] = value;
             self.changed_ticks[dense_idx] = tick;
             return;
         }
 
+        self.presence_words[word_idx] |= 1u64 << (idx & 63);
         let dense_idx = self.dense_values.len();
         self.sparse[idx] = Some(dense_idx);
         self.dense_entities.push(entity);
@@ -1067,7 +1077,11 @@ impl World {
     /// Spawns an entity bound to a persistent [`StableId`] for scene/save-game lookup (`HND-004`).
     pub fn spawn_with_stable_id(&mut self, stable_id: StableId) -> Entity {
         let entity = self.spawn();
-        self.stable_ids.insert(stable_id, entity);
+        if let Some(prev_owner) = self.stable_ids.insert(stable_id, entity) {
+            if prev_owner != entity {
+                self.entity_stable_ids.remove(prev_owner);
+            }
+        }
         self.entity_stable_ids
             .insert_tracked(entity, stable_id, self.tick);
         entity
@@ -1091,7 +1105,9 @@ impl World {
         self.live_count -= 1;
 
         if let Some(stable_id) = self.entity_stable_ids.remove(entity) {
-            self.stable_ids.remove(&stable_id);
+            if self.stable_ids.get(&stable_id) == Some(&entity) {
+                self.stable_ids.remove(&stable_id);
+            }
         }
         if let Some(Parent(parent_entity)) = self.parents.remove(entity) {
             if let Some(Children(siblings)) = self.children.get_mut(parent_entity) {
@@ -1495,12 +1511,18 @@ impl World {
         self.events.send(event);
     }
 
+    /// Zero-allocation iterator over all active events of type `E` across the current and previous frame (`ENT-008`, `GEN-008`).
+    pub fn read_events_iter<E: Event>(&self) -> impl Iterator<Item = &E> {
+        self.events
+            .channel::<E>()
+            .into_iter()
+            .flat_map(Events::iter)
+    }
+
     /// Reads all active events of type `E` across the current and previous frame (`ENT-008`).
     #[must_use]
     pub fn read_events<E: Event>(&self) -> Vec<&E> {
-        self.events
-            .channel::<E>()
-            .map_or_else(Vec::new, |ch| ch.iter().collect())
+        self.read_events_iter::<E>().collect()
     }
 
     /// Advances all double-buffered event channels at frame boundaries (`ENT-008`).
@@ -1653,6 +1675,7 @@ impl World {
     }
 
     /// Copies every built-in and custom component of `entity` from `src`, removing components `src` lacks.
+    #[allow(clippy::too_many_lines)]
     pub fn copy_entity_state_from(&mut self, src: &World, entity: Entity) {
         let tick = self.tick;
         copy_column(&mut self.transforms, &src.transforms, entity, tick);
@@ -1680,11 +1703,82 @@ impl World {
         copy_column(&mut self.audio_emitters, &src.audio_emitters, entity, tick);
         copy_column(&mut self.point_lights, &src.point_lights, entity, tick);
         copy_column(&mut self.spot_lights, &src.spot_lights, entity, tick);
-        copy_column(&mut self.parents, &src.parents, entity, tick);
-        copy_column(&mut self.children, &src.children, entity, tick);
+        // Reconcile `Parent` link and keep parent `Children` vectors bidirectionally consistent.
+        let old_parent = self.parents.get(entity).copied().map(|p| p.0);
+        let new_parent = src
+            .parents
+            .get(entity)
+            .copied()
+            .map(|p| p.0)
+            .filter(|&p| p != entity && self.is_alive(p));
+        if old_parent != new_parent {
+            if let Some(op) = old_parent {
+                if let Some(Children(siblings)) = self.children.get_mut(op) {
+                    siblings.retain(|&c| c != entity);
+                }
+            }
+            if let Some(np) = new_parent {
+                self.parents.insert_tracked(entity, Parent(np), tick);
+                if let Some(Children(siblings)) = self.children.get_mut_tracked(np, tick) {
+                    if !siblings.contains(&entity) {
+                        siblings.push(entity);
+                    }
+                } else {
+                    self.children
+                        .insert_tracked(np, Children(vec![entity]), tick);
+                }
+            } else {
+                self.parents.remove(entity);
+            }
+        }
+
+        // Reconcile `Children` list and keep each child's `Parent` link bidirectionally consistent.
+        let old_kids = self.children.get(entity).map(|c| c.0.clone());
+        let new_kids: Option<Vec<Entity>> = src.children.get(entity).map(|c| {
+            c.0.iter()
+                .copied()
+                .filter(|&k| k != entity && self.is_alive(k))
+                .collect()
+        });
+        if let Some(prev_list) = old_kids {
+            for old_kid in prev_list {
+                let still_child = new_kids
+                    .as_ref()
+                    .is_some_and(|list| list.contains(&old_kid));
+                if !still_child && self.parents.get(old_kid) == Some(&Parent(entity)) {
+                    self.parents.remove(old_kid);
+                }
+            }
+        }
+        if let Some(kids) = new_kids {
+            for &kid in &kids {
+                if let Some(Parent(prev_p)) = self.parents.get(kid).copied() {
+                    if prev_p != entity {
+                        if let Some(Children(siblings)) = self.children.get_mut(prev_p) {
+                            siblings.retain(|&c| c != kid);
+                        }
+                    }
+                }
+                self.parents.insert_tracked(kid, Parent(entity), tick);
+            }
+            self.children.insert_tracked(entity, Children(kids), tick);
+        } else {
+            self.children.remove(entity);
+        }
+
+        // Reconcile `StableId` bidirectionally without leaving stale reverse-map entries.
+        if let Some(old_stable) = self.entity_stable_ids.remove(entity) {
+            if self.stable_ids.get(&old_stable) == Some(&entity) {
+                self.stable_ids.remove(&old_stable);
+            }
+        }
         if let Some(stable) = src.entity_stable_ids.get(entity).copied() {
+            if let Some(prev_owner) = self.stable_ids.insert(stable, entity) {
+                if prev_owner != entity {
+                    self.entity_stable_ids.remove(prev_owner);
+                }
+            }
             self.entity_stable_ids.insert_tracked(entity, stable, tick);
-            self.stable_ids.insert(stable, entity);
         }
 
         let src_types: Vec<TypeId> = src.custom_columns.keys().copied().collect();
@@ -2566,5 +2660,84 @@ mod tests {
         assert_eq!(hash_a, world_b.state_hash());
         world_b.insert_custom(eb, Alpha(4));
         assert_ne!(hash_a, world_b.state_hash());
+    }
+
+    #[test]
+    fn archetype_remove_stale_handle_preserves_live_entity_location() {
+        let mut arch = ArchetypeStorage::new();
+        let live = Entity {
+            index: 2,
+            generation: 2,
+        };
+        let stale = Entity {
+            index: 2,
+            generation: 1,
+        };
+        arch.upsert_kinematic_renderable(
+            live,
+            Transform::from_xyz(1.0, 2.0, 3.0),
+            Some(Velocity::from_linear(Vec3::X)),
+            None,
+        );
+        // Removing a stale handle at the same slot must return false AND keep `live` removable!
+        assert!(!arch.remove(stale));
+        assert!(arch.remove(live));
+        assert!(!arch.remove(live));
+    }
+
+    #[test]
+    fn sparse_set_ghost_recovery_stable_id_collision_events_iter_and_copy_reconcile() {
+        #[derive(Debug, PartialEq)]
+        struct Ping(u32);
+
+        // 1. Newer generation evicts a stale ghost instead of bricking the slot permanently.
+        let mut set = SparseSet::<u32>::new();
+        let stale = Entity {
+            index: 4,
+            generation: 1,
+        };
+        let live = Entity {
+            index: 4,
+            generation: 2,
+        };
+        set.insert_tracked(stale, 11, 1);
+        set.insert_tracked(live, 22, 2);
+        assert_eq!(set.get(live), Some(&22));
+        assert_eq!(set.get(stale), None);
+        // Stale insert after live must still be ignored.
+        set.insert_tracked(stale, 99, 3);
+        assert_eq!(set.get(live), Some(&22));
+
+        // 2. Duplicate `StableId` collision: despawning older entity never deletes newer entity's id.
+        let mut world = World::new();
+        let sid = StableId::from_path("hero.spawn");
+        let e1 = world.spawn_with_stable_id(sid);
+        let e2 = world.spawn_with_stable_id(sid);
+        assert_eq!(world.resolve_stable_id(sid), Some(e2));
+        assert!(world.despawn(e1));
+        assert_eq!(world.resolve_stable_id(sid), Some(e2));
+
+        // 3. Zero-alloc `read_events_iter` yields identical events to `read_events`.
+        world.send_event(Ping(7));
+        world.send_event(Ping(9));
+        let iter_vals: Vec<u32> = world.read_events_iter::<Ping>().map(|p| p.0).collect();
+        assert_eq!(iter_vals, vec![7, 9]);
+
+        // 4. `copy_entity_state_from` reconciles `Parent`/`Children` and `StableId` removal.
+        let mut src = World::new();
+        let p = src.spawn();
+        let c = src.spawn();
+        assert!(src.set_parent(c, p));
+
+        let mut dst = World::from_snapshot(src.capture_snapshot());
+        let extra_sid = StableId::from_path("temp.child");
+        dst.stable_ids.insert(extra_sid, c);
+        dst.entity_stable_ids.insert_tracked(c, extra_sid, 0);
+        // Remove parent in `src` and copy `c` into `dst`: `p`'s `Children` and `c`'s stale `StableId` must be cleared!
+        src.parents.remove(c);
+        dst.copy_entity_state_from(&src, c);
+        assert!(dst.parents.get(c).is_none());
+        assert!(!dst.children.get(p).is_some_and(|ch| ch.0.contains(&c)));
+        assert_eq!(dst.resolve_stable_id(extra_sid), None);
     }
 }

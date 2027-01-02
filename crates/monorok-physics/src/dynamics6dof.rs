@@ -333,13 +333,14 @@ impl SpatialQueryFilter {
     }
 }
 
-/// Rest-pose relative orientation and optional local anchor offsets captured when a
-/// [`JointConstraint`] is added to [`crate::PhysicsWorld`].
+/// Rest-pose relative orientation, optional local anchor offsets, and unwrapped continuous
+/// joint angle captured/updated for a [`JointConstraint`] inside [`crate::PhysicsWorld`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct JointRestFrame {
     pub q_ref: Quat,
     pub anchor_a: Vec3,
     pub anchor_b: Vec3,
+    pub continuous_angle: f32,
 }
 
 impl Default for JointRestFrame {
@@ -348,8 +349,28 @@ impl Default for JointRestFrame {
             q_ref: Quat::IDENTITY,
             anchor_a: Vec3::ZERO,
             anchor_b: Vec3::ZERO,
+            continuous_angle: 0.0,
         }
     }
+}
+
+/// Unwraps `wrapped_angle` (`[-PI, PI]`) into the continuous branch nearest `prev_angle`.
+#[inline]
+#[must_use]
+pub(crate) fn unwrap_continuous_angle(prev_angle: f32, wrapped_angle: f32) -> f32 {
+    if !prev_angle.is_finite() || !wrapped_angle.is_finite() {
+        return 0.0;
+    }
+    let tau = std::f32::consts::TAU;
+    let pi = std::f32::consts::PI;
+    let mut delta = wrapped_angle - prev_angle;
+    delta -= (delta / tau).round() * tau;
+    if delta > pi {
+        delta -= tau;
+    } else if delta <= -pi {
+        delta += tau;
+    }
+    prev_angle + delta
 }
 
 /// Per-substep accumulated XPBD Lagrange multipliers for a [`JointConstraint`] (`0` heap allocs).
@@ -357,7 +378,9 @@ impl Default for JointRestFrame {
 pub(crate) struct JointLambdaState {
     pub linear: [f32; 3],
     pub angular: [f32; 3],
-    pub limit: f32,
+    pub damping: [f32; 3],
+    pub limit_min: f32,
+    pub limit_max: f32,
 }
 
 /// Full articulated joint suite mirroring Avian's constraint types (`PHY-007`).
@@ -604,10 +627,10 @@ pub(crate) fn solve_6dof_contact_impulse(
         m.tangent_impulses[idx] = new_jt;
 
         let fric_imp = t1 * delta_jt.x + t2 * delta_jt.y;
-        let jt_mag = fric_imp.length();
-        if jt_mag > 1e-8 {
-            let arm_a = effective_friction_arm(a, r_a, m.normal, new_jn, jt_mag);
-            let arm_b = effective_friction_arm(b, r_b, m.normal, new_jn, jt_mag);
+        let total_jt_mag = new_jt.length();
+        if fric_imp.length_sq() > 1e-16 {
+            let arm_a = effective_friction_arm(a, r_a, m.normal, new_jn, total_jt_mag);
+            let arm_b = effective_friction_arm(b, r_b, m.normal, new_jn, total_jt_mag);
             a.velocity = a
                 .locked_axes
                 .filter_linear(a.velocity - fric_imp * a.inv_mass);
@@ -975,8 +998,9 @@ pub(crate) fn solve_joint_pair(
             let axis_local = twist_axis.normalize_or_zero();
             if axis_local != Vec3::ZERO {
                 let q_rel = a.orientation.conjugate() * b.orientation * rest.q_ref.conjugate();
-                let (_, _, swing_axis_local, swing_angle, signed_twist) =
+                let (_, _, swing_axis_local, swing_angle, wrapped_twist) =
                     decompose_swing_twist(q_rel, axis_local);
+                let signed_twist = unwrap_continuous_angle(rest.continuous_angle, wrapped_twist);
                 if swing_angle > max_swing_rad && swing_axis_local != Vec3::ZERO {
                     let swing_axis_w = (a.orientation * swing_axis_local).normalize_or_zero();
                     if swing_axis_w != Vec3::ZERO {
@@ -1009,7 +1033,7 @@ pub(crate) fn solve_joint_pair(
                             target_w,
                             0.0,
                             dt,
-                            &mut lambdas.angular[1],
+                            &mut lambdas.limit_min,
                             0.0,
                             unlim_hi,
                         );
@@ -1024,27 +1048,26 @@ pub(crate) fn solve_joint_pair(
                             target_w,
                             0.0,
                             dt,
-                            &mut lambdas.angular[1],
+                            &mut lambdas.limit_max,
                             unlim_lo,
                             0.0,
                         );
                     }
                 }
-                // Light compliant joint angular damping to eliminate limit ringing without stalling drives.
-                let rel_w_vec = b.angular_velocity - a.angular_velocity;
-                let rel_w_dir = rel_w_vec.normalize_or_zero();
-                if rel_w_dir != Vec3::ZERO {
-                    let damp_compliance = dt / 0.8;
+                // Light compliant isotropic joint angular damping along fixed orthogonal world
+                // axes so accumulated XPBD lambdas remain sign-stable across solver iterations.
+                let damp_compliance = dt / 0.8;
+                for (k, damp_axis) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
                     apply_angular_axis_impulse(
                         a,
                         b,
                         i_a,
                         i_b,
-                        rel_w_dir,
+                        damp_axis,
                         0.0,
                         damp_compliance,
                         dt,
-                        &mut lambdas.angular[2],
+                        &mut lambdas.damping[k],
                         unlim_lo,
                         unlim_hi,
                     );
@@ -1136,7 +1159,8 @@ pub(crate) fn solve_joint_pair(
                     );
                 }
                 let q_rel = a.orientation.conjugate() * b.orientation * rest.q_ref.conjugate();
-                let (_, _, _, _, twist) = decompose_swing_twist(q_rel, axis_local);
+                let (_, _, _, _, wrapped_twist) = decompose_swing_twist(q_rel, axis_local);
+                let twist = unwrap_continuous_angle(rest.continuous_angle, wrapped_twist);
                 if twist < min_angle {
                     let target_w = ((min_angle - twist) * 0.35) / dt.max(1e-5);
                     apply_angular_axis_impulse(
@@ -1148,7 +1172,7 @@ pub(crate) fn solve_joint_pair(
                         target_w,
                         0.0,
                         dt,
-                        &mut lambdas.limit,
+                        &mut lambdas.limit_min,
                         0.0,
                         unlim_hi,
                     );
@@ -1163,7 +1187,7 @@ pub(crate) fn solve_joint_pair(
                         target_w,
                         0.0,
                         dt,
-                        &mut lambdas.limit,
+                        &mut lambdas.limit_max,
                         unlim_lo,
                         0.0,
                     );
@@ -1230,7 +1254,7 @@ pub(crate) fn solve_joint_pair(
                     0.0,
                     0.35,
                     dt,
-                    &mut lambdas.linear[2],
+                    &mut lambdas.limit_min,
                     0.0,
                     unlim_hi,
                 );
@@ -1247,7 +1271,7 @@ pub(crate) fn solve_joint_pair(
                     0.0,
                     0.35,
                     dt,
-                    &mut lambdas.linear[2],
+                    &mut lambdas.limit_max,
                     unlim_lo,
                     0.0,
                 );
@@ -1279,48 +1303,87 @@ pub(crate) fn solve_joint_pair(
             stiffness,
             ..
         } => {
+            let min_raw = if min_distance.is_finite() {
+                min_distance.max(0.0)
+            } else {
+                0.0
+            };
+            let max_raw = if max_distance.is_finite() {
+                max_distance.max(0.0)
+            } else {
+                f32::INFINITY
+            };
+            let (lo_d, hi_d) = if min_raw <= max_raw {
+                (min_raw, max_raw)
+            } else {
+                (max_raw, min_raw)
+            };
             let world_a = a.position + (a.orientation * anchor_a);
             let world_b = b.position + (b.orientation * anchor_b);
             let delta = world_b - world_a;
             let dist = delta.length();
-            if dist > 1e-6 {
-                let n = delta / dist;
-                let bilateral = (max_distance - min_distance).abs() <= 1e-5;
-                let (err, l_min, l_max) = if dist < min_distance {
-                    (
-                        dist - min_distance,
-                        if bilateral { unlim_lo } else { 0.0 },
-                        unlim_hi,
-                    )
-                } else if dist > max_distance {
-                    (
-                        dist - max_distance,
-                        unlim_lo,
-                        if bilateral { unlim_hi } else { 0.0 },
-                    )
-                } else {
-                    (0.0, unlim_lo, unlim_hi)
-                };
-                if bilateral || err.abs() > 1e-6 {
-                    let s = crate::safe_clamp(stiffness, 0.01, 1.0);
-                    let compliance = (1.0 - s) * 0.002;
-                    apply_point_axis_xpbd_impulse(
-                        a,
-                        b,
-                        i_a,
-                        i_b,
-                        world_a,
-                        world_b,
-                        n,
-                        err,
-                        compliance,
-                        0.45 * s,
-                        dt,
-                        &mut lambdas.linear[0],
-                        l_min,
-                        l_max,
-                    );
-                }
+            let bilateral = hi_d.is_finite() && (hi_d - lo_d).abs() <= 1e-5;
+            let n = if dist > 1e-6 {
+                delta / dist
+            } else if lo_d > 1e-5 {
+                // Deterministic fallback separation axis when anchors coincide with `min_distance > 0`.
+                Vec3::X
+            } else {
+                return;
+            };
+            let s = crate::safe_clamp(stiffness, 0.01, 1.0);
+            let compliance = (1.0 - s) * 0.002;
+            if bilateral {
+                apply_point_axis_xpbd_impulse(
+                    a,
+                    b,
+                    i_a,
+                    i_b,
+                    world_a,
+                    world_b,
+                    n,
+                    dist - lo_d,
+                    compliance,
+                    0.45 * s,
+                    dt,
+                    &mut lambdas.linear[0],
+                    unlim_lo,
+                    unlim_hi,
+                );
+            } else if dist < lo_d - 1e-6 {
+                apply_point_axis_xpbd_impulse(
+                    a,
+                    b,
+                    i_a,
+                    i_b,
+                    world_a,
+                    world_b,
+                    n,
+                    dist - lo_d,
+                    compliance,
+                    0.45 * s,
+                    dt,
+                    &mut lambdas.limit_min,
+                    0.0,
+                    unlim_hi,
+                );
+            } else if dist > hi_d + 1e-6 {
+                apply_point_axis_xpbd_impulse(
+                    a,
+                    b,
+                    i_a,
+                    i_b,
+                    world_a,
+                    world_b,
+                    n,
+                    dist - hi_d,
+                    compliance,
+                    0.45 * s,
+                    dt,
+                    &mut lambdas.limit_max,
+                    unlim_lo,
+                    0.0,
+                );
             }
         }
     }
@@ -1418,12 +1481,16 @@ pub(crate) fn solve_joint_position_ngs(
             if axis_local != Vec3::ZERO {
                 let q_rel = (a.orientation.conjugate() * b.orientation * rest.q_ref.conjugate())
                     .normalize();
-                let (_, _, _, swing_angle, signed_twist) = decompose_swing_twist(q_rel, axis_local);
+                let (swing_q, _, _, swing_angle, wrapped_twist) =
+                    decompose_swing_twist(q_rel, axis_local);
+                let signed_twist = unwrap_continuous_angle(rest.continuous_angle, wrapped_twist);
                 let clamped_twist = crate::safe_clamp(signed_twist, min_angle, max_angle);
-                let twist_violated = (clamped_twist - signed_twist).abs() > 1e-5;
-                if swing_angle > 1e-5 || twist_violated {
-                    let q_target_rel = Quat::from_axis_angle(axis_local, clamped_twist);
-                    let theta_local = quat_to_rotvec(q_target_rel * q_rel.conjugate());
+                let twist_delta = clamped_twist - signed_twist;
+                if swing_angle > 1e-5 || twist_delta.abs() > 1e-5 {
+                    let q_corr = (Quat::from_axis_angle(axis_local, twist_delta)
+                        * swing_q.conjugate())
+                    .normalize();
+                    let theta_local = quat_to_rotvec(q_corr);
                     let theta_world = a.orientation * theta_local;
                     apply_angular_position_ngs(a, b, i_a, i_b, theta_world, 0.65);
                 }
@@ -1466,24 +1533,30 @@ pub(crate) fn solve_joint_position_ngs(
             if axis_local != Vec3::ZERO {
                 let q_rel = (a.orientation.conjugate() * b.orientation * rest.q_ref.conjugate())
                     .normalize();
-                let (mut swing_q, mut twist_q, swing_axis_local, swing_angle, signed_twist) =
+                let (swing_q, _, swing_axis_local, swing_angle, wrapped_twist) =
                     decompose_swing_twist(q_rel, axis_local);
+                let signed_twist = unwrap_continuous_angle(rest.continuous_angle, wrapped_twist);
                 let mut violated = false;
-                if max_swing_rad.is_finite()
+                let swing_target = if max_swing_rad.is_finite()
                     && swing_angle > max_swing_rad.max(0.0)
                     && swing_axis_local != Vec3::ZERO
                 {
-                    swing_q = Quat::from_axis_angle(swing_axis_local, max_swing_rad.max(0.0));
                     violated = true;
-                }
+                    Quat::from_axis_angle(swing_axis_local, max_swing_rad.max(0.0))
+                } else {
+                    swing_q
+                };
                 let clamped_t = crate::safe_clamp(signed_twist, min_twist_rad, max_twist_rad);
-                if (clamped_t - signed_twist).abs() > 1e-5 {
-                    twist_q = Quat::from_axis_angle(axis_local, clamped_t);
+                let twist_delta = clamped_t - signed_twist;
+                let twist_corr = if twist_delta.abs() > 1e-5 {
                     violated = true;
-                }
+                    Quat::from_axis_angle(axis_local, twist_delta)
+                } else {
+                    Quat::IDENTITY
+                };
                 if violated {
-                    let q_target_rel = (swing_q * twist_q).normalize();
-                    let theta_local = quat_to_rotvec(q_target_rel * q_rel.conjugate());
+                    let q_corr = (swing_target * twist_corr * swing_q.conjugate()).normalize();
+                    let theta_local = quat_to_rotvec(q_corr);
                     let theta_world = a.orientation * theta_local;
                     apply_angular_position_ngs(a, b, i_a, i_b, theta_world, 0.70);
                 }
@@ -1497,16 +1570,34 @@ pub(crate) fn solve_joint_position_ngs(
             stiffness,
             ..
         } => {
+            let min_raw = if min_distance.is_finite() {
+                min_distance.max(0.0)
+            } else {
+                0.0
+            };
+            let max_raw = if max_distance.is_finite() {
+                max_distance.max(0.0)
+            } else {
+                f32::INFINITY
+            };
+            let (lo_d, hi_d) = if min_raw <= max_raw {
+                (min_raw, max_raw)
+            } else {
+                (max_raw, min_raw)
+            };
             let wa = a.position + (a.orientation * anchor_a);
             let wb = b.position + (b.orientation * anchor_b);
             let delta = wb - wa;
             let dist = delta.length();
             if dist > 1e-6 {
-                let target_d = crate::safe_clamp(dist, min_distance, max_distance);
+                let target_d = crate::safe_clamp(dist, lo_d, hi_d);
                 if (dist - target_d).abs() > 1e-5 {
                     let target_wb = wa + (delta / dist) * target_d;
                     project_anchor(a, b, target_wb, wb, crate::safe_clamp(stiffness, 0.0, 1.0));
                 }
+            } else if lo_d > 1e-5 {
+                let target_wb = wa + Vec3::X * lo_d;
+                project_anchor(a, b, target_wb, wb, crate::safe_clamp(stiffness, 0.0, 1.0));
             }
         }
     }

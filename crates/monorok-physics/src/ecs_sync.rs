@@ -39,6 +39,7 @@ pub fn sync_physics_world_step(physics: &mut PhysicsWorld, world: &mut World, dt
     ensure_bodies_registered_in(physics, world);
     push_ecs_kinematics_in(physics, world, dt);
     let _ = physics.step_deterministic(dt);
+    restore_kinematic_prev_poses_in(physics);
     pull_physics_results_from(physics, world);
 }
 
@@ -54,41 +55,89 @@ pub fn sync_physics_world_step_parallel(
     ensure_bodies_registered_in(physics, world);
     push_ecs_kinematics_in(physics, world, dt);
     let _ = physics.step_deterministic_parallel(pool, dt);
+    restore_kinematic_prev_poses_in(physics);
     pull_physics_results_from(physics, world);
 }
 
+fn restore_kinematic_prev_poses_in(physics: &mut PhysicsWorld) {
+    let saved = std::mem::take(&mut physics.kinematic_prev_poses_scratch);
+    for &(handle, prev_pos, prev_rot) in &saved {
+        if let Some(st) = physics.body_mut(handle) {
+            st.prev_position = prev_pos;
+            st.prev_orientation = prev_rot;
+        }
+    }
+    physics.kinematic_prev_poses_scratch = saved;
+    physics.kinematic_prev_poses_scratch.clear();
+}
+
 fn reconcile_despawned_entities_in(physics: &mut PhysicsWorld, world: &mut World) {
+    // 0. Build an O(N) flat stamp table of currently tracked `(entity, handle)` links so step 1
+    //    checks membership in O(1) instead of O(N^2) with zero per-tick Vec allocations (`GEN-008`).
+    let zero_handle = BodyHandle {
+        index: 0,
+        generation: 0,
+    };
+    physics.ecs_sync_seen_stamp = physics.ecs_sync_seen_stamp.wrapping_add(1);
+    if physics.ecs_sync_seen_stamp == 0 {
+        physics.ecs_sync_tracked.fill((0, 0, zero_handle));
+        physics.ecs_sync_seen_stamp = 1;
+    }
+    let stamp = physics.ecs_sync_seen_stamp;
+    for &(e, h) in &physics.ecs_entity_links {
+        let slot = e.index as usize;
+        if slot >= physics.ecs_sync_tracked.len() {
+            physics
+                .ecs_sync_tracked
+                .resize(slot + 1, (0, 0, zero_handle));
+        }
+        physics.ecs_sync_tracked[slot] = (stamp, e.generation, h);
+    }
+
     // 1. Track any externally-linked entities still present in `world`, and strip links from
     //    dead entities or ECS-managed entities whose `PhysicsBody` component was removed.
-    let mut orphaned_entities: Vec<(Entity, BodyHandle)> = Vec::new();
+    let mut orphaned_entities = std::mem::take(&mut physics.ecs_sync_orphans_scratch);
+    orphaned_entities.clear();
     if let Some(col) = world.custom_column::<PhysicsBodyLink>() {
         for (entity, &PhysicsBodyLink(handle)) in col.iter() {
             let missing_managed_pb = world.contains_custom::<EcsManagedPhysicsBody>(entity)
                 && world.physics_bodies.get(entity).is_none();
             if !world.is_alive(entity) || missing_managed_pb {
                 orphaned_entities.push((entity, handle));
-            } else if physics.body(handle).is_some()
-                && !physics
-                    .ecs_entity_links
-                    .iter()
-                    .any(|&(e, h)| e == entity && h == handle)
-            {
-                physics.ecs_entity_links.push((entity, handle));
+            } else if physics.body(handle).is_some() {
+                let slot = entity.index as usize;
+                let already_tracked = physics
+                    .ecs_sync_tracked
+                    .get(slot)
+                    .is_some_and(|&(s, g, h)| s == stamp && g == entity.generation && h == handle);
+                if !already_tracked {
+                    physics.ecs_entity_links.push((entity, handle));
+                    if slot >= physics.ecs_sync_tracked.len() {
+                        physics
+                            .ecs_sync_tracked
+                            .resize(slot + 1, (0, 0, zero_handle));
+                    }
+                    physics.ecs_sync_tracked[slot] = (stamp, entity.generation, handle);
+                }
             }
         }
     }
-    for (entity, handle) in orphaned_entities {
+    for &(entity, handle) in &orphaned_entities {
         let _ = physics.remove_body(handle);
         if world.is_alive(entity) {
             let _ = world.remove_custom::<PhysicsBodyLink>(entity);
             let _ = world.remove_custom::<EcsManagedPhysicsBody>(entity);
         }
     }
+    orphaned_entities.clear();
+    physics.ecs_sync_orphans_scratch = orphaned_entities;
 
     // 2. Remove physics bodies whose owning ECS entities were despawned (or unlinked) so no ghost
     //    colliders remain in the simulation.
-    let mut stale_handles: Vec<BodyHandle> = Vec::new();
-    let mut unlink_entities: Vec<Entity> = Vec::new();
+    let mut stale_handles = std::mem::take(&mut physics.ecs_sync_stale_handles_scratch);
+    let mut unlink_entities = std::mem::take(&mut physics.ecs_sync_unlink_scratch);
+    stale_handles.clear();
+    unlink_entities.clear();
     for &(entity, handle) in &physics.ecs_entity_links {
         let alive = world.is_alive(entity);
         let is_managed = alive && world.contains_custom::<EcsManagedPhysicsBody>(entity);
@@ -102,13 +151,18 @@ fn reconcile_despawned_entities_in(physics: &mut PhysicsWorld, world: &mut World
             }
         }
     }
-    for handle in stale_handles {
+    for &handle in &stale_handles {
         let _ = physics.remove_body(handle);
     }
-    for entity in unlink_entities {
+    for &entity in &unlink_entities {
         let _ = world.remove_custom::<PhysicsBodyLink>(entity);
         let _ = world.remove_custom::<EcsManagedPhysicsBody>(entity);
     }
+    stale_handles.clear();
+    unlink_entities.clear();
+    physics.ecs_sync_stale_handles_scratch = stale_handles;
+    physics.ecs_sync_unlink_scratch = unlink_entities;
+
     let mut links = std::mem::take(&mut physics.ecs_entity_links);
     links.retain(|&(entity, handle)| {
         let alive = world.is_alive(entity);
@@ -123,14 +177,15 @@ fn reconcile_despawned_entities_in(physics: &mut PhysicsWorld, world: &mut World
 }
 
 fn ensure_bodies_registered_in(physics: &mut PhysicsWorld, world: &mut World) {
-    let pending: Vec<(Entity, RigidBodyMode, f32, f32)> = world
-        .physics_bodies
-        .iter()
-        .filter(|&(e, _)| world.get_custom::<PhysicsBodyLink>(e).is_none())
-        .map(|(e, b)| (e, b.mode, b.mass, b.restitution))
-        .collect();
+    let mut pending = std::mem::take(&mut physics.ecs_sync_pending_scratch);
+    pending.clear();
+    for (e, b) in world.physics_bodies.iter() {
+        if world.get_custom::<PhysicsBodyLink>(e).is_none() {
+            pending.push((e, b.mode, b.mass, b.restitution));
+        }
+    }
 
-    for (entity, mode, mass, restitution) in pending {
+    for &(entity, mode, mass, restitution) in &pending {
         let tr = world
             .transforms
             .get(entity)
@@ -178,10 +233,13 @@ fn ensure_bodies_registered_in(physics: &mut PhysicsWorld, world: &mut World) {
         world.insert_custom(entity, EcsManagedPhysicsBody);
         physics.ecs_entity_links.push((entity, handle));
     }
+    pending.clear();
+    physics.ecs_sync_pending_scratch = pending;
 }
 
 fn push_ecs_kinematics_in(physics: &mut PhysicsWorld, world: &World, dt: f32) {
     let valid_dt = dt.is_finite() && dt > 1e-6;
+    physics.kinematic_prev_poses_scratch.clear();
     for (entity, pb) in world.physics_bodies.iter() {
         let Some(PhysicsBodyLink(handle)) = world.get_custom::<PhysicsBodyLink>(entity).copied()
         else {
@@ -232,6 +290,12 @@ fn push_ecs_kinematics_in(physics: &mut PhysicsWorld, world: &World, dt: f32) {
             (Vec3::ZERO, Vec3::ZERO)
         };
 
+        // Always record pre-push pose so `step_deterministic` does not clobber kinematic
+        // render interpolation (`prev_position` -> `position`) before `pull_physics_results_from`.
+        physics
+            .kinematic_prev_poses_scratch
+            .push((handle, cur.position, cur.orientation));
+
         let pose_changed = (tr.position - cur.position).length_sq() > 1e-12
             || cur.orientation.dot(next_rot).abs() < 1.0 - 1e-6;
         let vel_changed = (lin_vel - cur.velocity).length_sq() > 1e-12
@@ -239,6 +303,8 @@ fn push_ecs_kinematics_in(physics: &mut PhysicsWorld, world: &World, dt: f32) {
         let moving = lin_vel.length_sq() > 1e-10 || ang_vel.length_sq() > 1e-10;
         if pose_changed || vel_changed || cur.sleeping == moving {
             if let Some(st) = physics.body_mut(handle) {
+                st.prev_position = cur.position;
+                st.prev_orientation = cur.orientation;
                 st.position = tr.position;
                 st.orientation = next_rot;
                 st.velocity = lin_vel;
@@ -249,17 +315,21 @@ fn push_ecs_kinematics_in(physics: &mut PhysicsWorld, world: &World, dt: f32) {
     }
 }
 
-fn pull_physics_results_from(physics: &PhysicsWorld, world: &mut World) {
+fn pull_physics_results_from(physics: &mut PhysicsWorld, world: &mut World) {
     let tick = world.tick;
-    let linked: Vec<(Entity, BodyHandle)> = world
-        .custom_column::<PhysicsBodyLink>()
-        .map(|col| col.iter().map(|(e, &PhysicsBodyLink(h))| (e, h)).collect())
-        .unwrap_or_default();
+    let mut linked = std::mem::take(&mut physics.ecs_sync_linked_scratch);
+    linked.clear();
+    if let Some(col) = world.custom_column::<PhysicsBodyLink>() {
+        for (e, &PhysicsBodyLink(h)) in col.iter() {
+            linked.push((e, h));
+        }
+    }
 
-    for (entity, handle) in linked {
+    for &(entity, handle) in &linked {
         let Some(st) = physics.body(handle) else {
             continue;
         };
+        let grounded = physics.is_body_grounded(handle);
         let scale = world.transforms.get(entity).map_or(Vec3::ONE, |t| t.scale);
         world.previous_transforms.insert_tracked(
             entity,
@@ -280,8 +350,13 @@ fn pull_physics_results_from(physics: &PhysicsWorld, world: &mut World) {
         }
         if let Some(pb) = world.physics_bodies.get_mut_tracked(entity, tick) {
             pb.sleeping = st.sleeping;
+            if !st.sleeping {
+                pb.grounded = grounded;
+            }
         }
     }
+    linked.clear();
+    physics.ecs_sync_linked_scratch = linked;
 
     for &ev in physics.collision_events() {
         world.send_event(ev);

@@ -399,6 +399,7 @@ pub struct ParallelWaveSchedule {
     systems: Vec<Box<dyn ParallelWaveSystem>>,
     compiled_waves: Vec<Vec<TaskId>>,
     waves_dirty: bool,
+    last_compile_error: Option<TaskGraphError>,
 }
 
 impl std::fmt::Debug for ParallelWaveSchedule {
@@ -407,6 +408,7 @@ impl std::fmt::Debug for ParallelWaveSchedule {
             .field("system_count", &self.systems.len())
             .field("wave_count", &self.compiled_waves.len())
             .field("waves_dirty", &self.waves_dirty)
+            .field("last_compile_error", &self.last_compile_error)
             .finish()
     }
 }
@@ -418,6 +420,7 @@ impl ParallelWaveSchedule {
             systems: Vec::new(),
             compiled_waves: Vec::new(),
             waves_dirty: false,
+            last_compile_error: None,
         }
     }
 
@@ -437,10 +440,24 @@ impl ParallelWaveSchedule {
             for sys in &self.systems {
                 let _ = graph.add_task_with_access(sys.name(), sys.accesses());
             }
-            self.compiled_waves = graph.compile_waves()?;
-            self.waves_dirty = false;
+            match graph.compile_waves() {
+                Ok(waves) => {
+                    self.compiled_waves = waves;
+                    self.waves_dirty = false;
+                    self.last_compile_error = None;
+                }
+                Err(err) => {
+                    self.last_compile_error = Some(err);
+                    return Err(err);
+                }
+            }
         }
         Ok(&self.compiled_waves)
+    }
+
+    #[must_use]
+    pub fn last_compile_error(&self) -> Option<&TaskGraphError> {
+        self.last_compile_error.as_ref()
     }
 
     #[must_use]
@@ -448,11 +465,17 @@ impl ParallelWaveSchedule {
         self.compile_waves().map_or(0, <[Vec<TaskId>]>::len)
     }
 
-    /// Executes all waves across `pool`, running independent systems in each wave concurrently on
-    /// worker threads (with zero-allocation `execute_in_place` fast-paths for single-system waves)
-    /// and committing results in deterministic task order (`DET-004`).
-    pub fn step_parallel(&mut self, world: &mut World, pool: &JobPool, dt: f32) {
-        let _ = self.compile_waves();
+    /// Fallible variant of [`Self::step_parallel`] propagating wave compilation errors (`TaskGraphError`).
+    ///
+    /// # Errors
+    /// Returns [`TaskGraphError`] if compiling the system hazard DAG fails.
+    pub fn try_step_parallel(
+        &mut self,
+        world: &mut World,
+        pool: &JobPool,
+        dt: f32,
+    ) -> Result<(), TaskGraphError> {
+        self.compile_waves()?;
         let sys_slice = &self.systems;
         for wave in &self.compiled_waves {
             if wave.len() == 1 {
@@ -472,6 +495,25 @@ impl ParallelWaveSchedule {
             }
         }
         world.tick += 1;
+        Ok(())
+    }
+
+    /// Executes all waves across `pool`, running independent systems in each wave concurrently on
+    /// worker threads (with zero-allocation `execute_in_place` fast-paths for single-system waves)
+    /// and committing results in deterministic task order (`DET-004`).
+    ///
+    /// If wave compilation fails, records the error in [`Self::last_compile_error`] and falls back
+    /// to deterministic sequential execution in registration order.
+    pub fn step_parallel(&mut self, world: &mut World, pool: &JobPool, dt: f32) {
+        if self.try_step_parallel(world, pool, dt).is_err() {
+            for sys in &self.systems {
+                if !sys.execute_in_place(world, dt) {
+                    let delta = sys.evaluate_wave(world, dt);
+                    delta.apply(world);
+                }
+            }
+            world.tick += 1;
+        }
     }
 }
 
@@ -657,7 +699,7 @@ impl ArchetypeStorage {
     /// Removes `entity` from its [`ArchetypeTable`] in `O(1)` via swap-remove.
     pub fn remove(&mut self, entity: Entity) -> bool {
         let slot = entity.index as usize;
-        let Some((mask, row)) = self.entity_loc.get_mut(slot).and_then(Option::take) else {
+        let Some((mask, row)) = self.entity_loc.get(slot).copied().flatten() else {
             return false;
         };
         let Some(table) = self.tables.get_mut(&mask) else {
@@ -666,6 +708,7 @@ impl ArchetypeStorage {
         if row >= table.entities.len() || table.entities[row] != entity {
             return false;
         }
+        self.entity_loc[slot] = None;
         table.entities.swap_remove(row);
         table.transforms.swap_remove(row);
         if !table.velocities.is_empty() {

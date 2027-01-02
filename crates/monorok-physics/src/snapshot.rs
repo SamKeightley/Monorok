@@ -4,7 +4,7 @@
 use monorok_core::{Arena, Vec3};
 
 use crate::dynamics6dof::{JointConstraint, JointRestFrame};
-use crate::narrowphase::NarrowphaseManifold;
+use crate::narrowphase::NarrowphaseManifoldList;
 use crate::types::{Aabb, BodyHandle, CachedManifold, ContactManifold, RigidBodyState};
 use crate::PhysicsWorld;
 
@@ -363,6 +363,7 @@ impl PhysicsWorld {
         &self,
         ha: BodyHandle,
         hb: BodyHandle,
+        normal: Vec3,
     ) -> Option<CachedManifold> {
         if self.warm_cache.is_empty() || self.warm_hash_slots.is_empty() {
             return None;
@@ -370,17 +371,23 @@ impl PhysicsWorld {
         let hash_gen = self.warm_hash_gen;
         let mask = self.warm_hash_slots.len() - 1;
         let mut slot = Self::hash_body_pair(ha, hb) & mask;
+        let mut best: Option<(f32, CachedManifold)> = None;
         for _ in 0..=mask {
             let entry = self.warm_hash_slots[slot];
             if entry.0 != hash_gen {
-                return None;
+                break;
             }
             if entry.1 == (ha, hb) {
-                return self.warm_cache.get(entry.2).map(|&(_, cm)| cm);
+                if let Some(&(_, cm)) = self.warm_cache.get(entry.2) {
+                    let align = cm.normal.dot(normal);
+                    if best.is_none_or(|(best_align, _)| align > best_align) {
+                        best = Some((align, cm));
+                    }
+                }
             }
             slot = (slot + 1) & mask;
         }
-        None
+        best.map(|(_, cm)| cm)
     }
 
     /// Approximate total heap capacity in bytes that a naive full `PhysicsWorld::clone()` would duplicate.
@@ -397,6 +404,6 @@ impl PhysicsWorld {
             + self.manifolds_scratch.capacity() * std::mem::size_of::<ContactManifold>()
             + self.solver_bodies_scratch.capacity() * std::mem::size_of::<RigidBodyState>()
             + self.narrowphase_hits_scratch.capacity()
-                * std::mem::size_of::<Option<NarrowphaseManifold>>()
+                * std::mem::size_of::<NarrowphaseManifoldList>()
     }
 }

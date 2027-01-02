@@ -5,13 +5,13 @@
 use monorok_core::{Fnv64Hasher, JobPool, Quat, Vec2, Vec3};
 
 use crate::dynamics6dof::{
-    apply_manifold_warmstart, integrate_orientation, solve_6dof_contact_impulse,
-    solve_6dof_position_ngs, solve_joint_pair, solve_joint_position_ngs, world_inv_inertia_tensor,
-    CollisionEvent, CollisionLayers, JointConstraint, JointLambdaState, JointRestFrame,
-    SpatialQueryFilter,
+    apply_manifold_warmstart, decompose_swing_twist, integrate_orientation,
+    solve_6dof_contact_impulse, solve_6dof_position_ngs, solve_joint_pair,
+    solve_joint_position_ngs, unwrap_continuous_angle, world_inv_inertia_tensor, CollisionEvent,
+    CollisionLayers, JointConstraint, JointLambdaState, JointRestFrame, SpatialQueryFilter,
 };
 use crate::islands::{evaluate_island_sleep, IslandSleepAction};
-use crate::narrowphase::NarrowphaseManifold;
+use crate::narrowphase::{NarrowphaseManifold, NarrowphaseManifoldList};
 use crate::types::{
     Aabb, BodyHandle, CachedContactPoint, CachedManifold, ColliderShape, ContactManifold,
     RigidBodyState, StepTelemetry,
@@ -20,20 +20,24 @@ use crate::PhysicsWorld;
 
 impl PhysicsWorld {
     #[inline]
-    fn eval_pair_narrowphase(&self, ha: BodyHandle, hb: BodyHandle) -> Option<NarrowphaseManifold> {
+    fn eval_pair_narrowphase_multi(
+        &self,
+        ha: BodyHandle,
+        hb: BodyHandle,
+    ) -> NarrowphaseManifoldList {
         if self.is_collision_pair_disabled(ha, hb) {
-            return None;
+            return NarrowphaseManifoldList::new();
         }
         let (Some(&a), Some(&b)) = (self.bodies.get(ha), self.bodies.get(hb)) else {
-            return None;
+            return NarrowphaseManifoldList::new();
         };
         if (a.inv_mass == 0.0 && b.inv_mass == 0.0 && !a.is_sensor && !b.is_sensor)
             || !a.layers.interacts_with(b.layers)
             || (a.sleeping && b.sleeping)
         {
-            return None;
+            return NarrowphaseManifoldList::new();
         }
-        self.collide_shapes_full(
+        self.collide_shapes_full_multi(
             a.shape,
             a.position,
             a.orientation,
@@ -78,7 +82,7 @@ impl PhysicsWorld {
         let mut normal_impulses = [0.0_f32; 4];
         let mut tangent_impulses = [Vec2::ZERO; 4];
         let mut restitution_bias = [0.0_f32; 4];
-        let cached = self.lookup_warm_manifold(ha, hb);
+        let cached = self.lookup_warm_manifold(ha, hb, np.normal);
 
         let normal_aligned = cached.is_some_and(|cm| cm.normal.dot(np.normal) > 0.92);
         let mut matched_cached = [false; 4];
@@ -180,17 +184,8 @@ impl PhysicsWorld {
             point_count: np.point_count as u8,
         };
 
-        if let (Some(mut ma), Some(mut mb)) =
-            (self.bodies.get(ha).copied(), self.bodies.get(hb).copied())
-        {
-            apply_manifold_warmstart(&manifold, &mut ma, &mut mb);
-            if let Some(sa) = self.bodies.get_mut(ha) {
-                *sa = ma;
-            }
-            if let Some(sb) = self.bodies.get_mut(hb) {
-                *sb = mb;
-            }
-        }
+        // Defer `apply_manifold_warmstart` to the start of each island solve so all manifolds on
+        // the same body compute `restitution_bias` from unmodified post-integration velocities.
         self.manifolds_scratch.push(manifold);
     }
 
@@ -220,12 +215,14 @@ impl PhysicsWorld {
                 let hits = job_pool.parallel_map_deterministic(
                     &self.pairs_scratch,
                     chunk_size,
-                    |_, &(ha, hb)| self.eval_pair_narrowphase(ha, hb),
+                    |_, &(ha, hb)| self.eval_pair_narrowphase_multi(ha, hb),
                 );
-                for (p_idx, maybe_np) in hits.iter().copied().enumerate() {
-                    if let Some(np) = maybe_np {
+                for (p_idx, list) in hits.iter().copied().enumerate() {
+                    if !list.is_empty() {
                         let (ha, hb) = self.pairs_scratch[p_idx];
-                        self.commit_narrowphase_hit(ha, hb, np);
+                        for &np in list.as_slice() {
+                            self.commit_narrowphase_hit(ha, hb, np);
+                        }
                     }
                 }
                 self.narrowphase_hits_scratch = hits;
@@ -234,7 +231,8 @@ impl PhysicsWorld {
         }
         for p_idx in 0..pair_count {
             let (ha, hb) = self.pairs_scratch[p_idx];
-            if let Some(np) = self.eval_pair_narrowphase(ha, hb) {
+            let list = self.eval_pair_narrowphase_multi(ha, hb);
+            for &np in list.as_slice() {
                 self.commit_narrowphase_hit(ha, hb, np);
             }
         }
@@ -288,6 +286,11 @@ impl PhysicsWorld {
         position_iterations: usize,
         sub_dt: f32,
     ) {
+        for &(_, ref m, ia, ib) in manifolds.iter() {
+            if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
+                apply_manifold_warmstart(m, a, b);
+            }
+        }
         joint_lambdas.fill(JointLambdaState::default());
         let default_rest = JointRestFrame::default();
         for _ in 0..solver_iterations {
@@ -332,9 +335,44 @@ impl PhysicsWorld {
         }
     }
 
+    fn update_joint_continuous_angles(&mut self) {
+        let n = self
+            .constraints
+            .len()
+            .min(self.constraint_rest_frames.len());
+        for i in 0..n {
+            let (ha, hb, axis_local) = match self.constraints[i] {
+                JointConstraint::Revolute {
+                    body_a,
+                    body_b,
+                    hinge_axis,
+                    ..
+                } => (body_a, body_b, hinge_axis.normalize_or_zero()),
+                JointConstraint::SwingTwist {
+                    body_a,
+                    body_b,
+                    twist_axis,
+                    ..
+                } => (body_a, body_b, twist_axis.normalize_or_zero()),
+                _ => continue,
+            };
+            if axis_local == Vec3::ZERO {
+                continue;
+            }
+            let (Some(a), Some(b)) = (self.bodies.get(ha), self.bodies.get(hb)) else {
+                continue;
+            };
+            let rest = &mut self.constraint_rest_frames[i];
+            let q_rel = a.orientation.conjugate() * b.orientation * rest.q_ref.conjugate();
+            let (_, _, _, _, wrapped_twist) = decompose_swing_twist(q_rel, axis_local);
+            rest.continuous_angle = unwrap_continuous_angle(rest.continuous_angle, wrapped_twist);
+        }
+    }
+
     #[allow(clippy::too_many_lines, clippy::type_complexity)]
     fn solve_velocity_and_position_constraints(&mut self, sub_dt: f32, pool: Option<&JobPool>) {
-        // Build connected simulation islands ONCE per substep and reuse through solving & sleep!
+        // Track continuous unwrapped joint angles before solving and reuse islands through solving & sleep!
+        self.update_joint_continuous_angles();
         let _ = self.refresh_islands_in_place();
         let solver_iters = self.solver_iterations;
         let pos_iters = self.position_iterations;
@@ -634,6 +672,29 @@ impl PhysicsWorld {
                     }
                 }
 
+                for &m_idx in &isl.manifold_indices {
+                    let m = &self.manifolds_scratch[m_idx];
+                    let (Some(ia), Some(ib)) = (
+                        Self::lookup_solver_slot(
+                            &self.solver_slot_map,
+                            &self.solver_slot_gen,
+                            m.body_a,
+                        ),
+                        Self::lookup_solver_slot(
+                            &self.solver_slot_map,
+                            &self.solver_slot_gen,
+                            m.body_b,
+                        ),
+                    ) else {
+                        continue;
+                    };
+                    if let Some((a, b)) =
+                        Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
+                    {
+                        apply_manifold_warmstart(m, a, b);
+                    }
+                }
+
                 for _ in 0..solver_iters {
                     for &m_idx in &isl.manifold_indices {
                         let m = &mut self.manifolds_scratch[m_idx];
@@ -760,20 +821,23 @@ impl PhysicsWorld {
             }
         }
 
-        // Persist converged impulses + local-space anchors into sorted flat `warm_cache` without heap allocations (`PHY-004`).
+        // Update continuous unwrapped joint angles post-NGS so limits track seamlessly across `±PI`.
+        self.update_joint_continuous_angles();
+
+        // Persist converged impulses + exact local-space anchors without mixing pre/post-NGS poses (`PHY-004`).
         self.warm_cache_next.clear();
         for m in &self.manifolds_scratch {
-            let (pos_a, inv_rot_a) = self
+            let (pos_a, rot_a) = self
                 .bodies
                 .get(m.body_a)
                 .map_or((Vec3::ZERO, Quat::IDENTITY), |b| {
-                    (b.position, b.orientation.conjugate())
+                    (b.position, b.orientation)
                 });
-            let (pos_b, inv_rot_b) = self
+            let (pos_b, rot_b) = self
                 .bodies
                 .get(m.body_b)
                 .map_or((Vec3::ZERO, Quat::IDENTITY), |b| {
-                    (b.position, b.orientation.conjugate())
+                    (b.position, b.orientation)
                 });
             let mut pts = [CachedContactPoint {
                 point: Vec3::ZERO,
@@ -783,11 +847,13 @@ impl PhysicsWorld {
                 tangent_impulse: Vec2::ZERO,
             }; 4];
             for k in 0..usize::from(m.point_count) {
-                let pt = m.points[k];
+                let local_a = m.local_anchors_a[k];
+                let local_b = m.local_anchors_b[k];
+                let world_pt = ((pos_a + rot_a * local_a) + (pos_b + rot_b * local_b)) * 0.5;
                 pts[k] = CachedContactPoint {
-                    point: pt,
-                    local_a: inv_rot_a * (pt - pos_a),
-                    local_b: inv_rot_b * (pt - pos_b),
+                    point: world_pt,
+                    local_a,
+                    local_b,
                     normal_impulse: m.normal_impulses[k],
                     tangent_impulse: m.tangent_impulses[k],
                 };
@@ -833,19 +899,29 @@ impl PhysicsWorld {
         }
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn sweep_ccd_toi(
         &self,
         self_handle: BodyHandle,
         start_pos: Vec3,
         core_radius: f32,
-        dir: Vec3,
-        step_len: f32,
+        vel_a: Vec3,
+        sub_dt: f32,
+        max_other_step: f32,
         layers: CollisionLayers,
     ) -> Option<f32> {
-        let mut best_toi: Option<f32> = None;
+        let step_vec = vel_a * sub_dt;
+        let step_len = step_vec.length();
+        if step_len <= 1e-5 {
+            return None;
+        }
+        let step_dir = step_vec / step_len;
+        let mut best_frac: Option<f32> = None;
         let r_ext = Vec3::splat(core_radius);
 
-        self.visit_broadphase_swept(start_pos, dir, r_ext, step_len, |other_h, other| {
+        // Static broadphase sweep uses `step_len`; dynamic broadphase expands by `max_other_step`
+        // so fast head-on dynamic-vs-dynamic pairs are never missed.
+        let mut test_other = |other_h: BodyHandle, other: &RigidBodyState| {
             if other_h == self_handle
                 || other.is_sensor
                 || !layers.interacts_with(other.layers)
@@ -853,14 +929,25 @@ impl PhysicsWorld {
             {
                 return;
             }
-            let limit = best_toi.unwrap_or(step_len);
+            let rel_step = if other.inv_mass > 0.0 && !other.sleeping {
+                (vel_a - other.velocity) * sub_dt
+            } else {
+                step_vec
+            };
+            let rel_len = rel_step.length();
+            if rel_len <= 1e-5 {
+                return;
+            }
+            let rel_dir = rel_step / rel_len;
+            let limit_frac = best_frac.unwrap_or(1.0);
+            let limit_dist = rel_len * limit_frac;
             let hit_t = if let Some(inflated) =
                 Self::inflate_primitive_for_ccd(other.shape, core_radius)
             {
                 self.cast_ray_shape_full(
                     start_pos,
-                    dir,
-                    limit,
+                    rel_dir,
+                    limit_dist,
                     inflated,
                     other.position,
                     other.orientation,
@@ -872,11 +959,11 @@ impl PhysicsWorld {
                     for sub in &comp.children {
                         let child_pos = other.position + (other.orientation * sub.local_position);
                         let child_rot = (other.orientation * sub.local_rotation).normalize();
-                        let sub_lim = best_sub.unwrap_or(limit);
+                        let sub_lim = best_sub.unwrap_or(limit_dist);
                         let inflated = Self::inflate_primitive_for_ccd(sub.shape, core_radius)
                             .unwrap_or(sub.shape);
                         if let Some((t, _)) = self.cast_ray_shape_full(
-                            start_pos, dir, sub_lim, inflated, child_pos, child_rot,
+                            start_pos, rel_dir, sub_lim, inflated, child_pos, child_rot,
                         ) {
                             best_sub = Some(t);
                         }
@@ -886,8 +973,8 @@ impl PhysicsWorld {
             } else {
                 self.cast_ray_shape_full(
                     start_pos,
-                    dir,
-                    limit + core_radius,
+                    rel_dir,
+                    limit_dist + core_radius,
                     other.shape,
                     other.position,
                     other.orientation,
@@ -895,16 +982,78 @@ impl PhysicsWorld {
                 .map(|(t, _)| (t - core_radius).max(0.0))
             };
             if let Some(t) = hit_t {
-                if t <= limit {
-                    best_toi = Some(t);
+                let frac = (t / rel_len).clamp(0.0, 1.0);
+                if frac <= limit_frac {
+                    best_frac = Some(frac);
                 }
             }
-        });
-        best_toi
+        };
+
+        if self.non_moving_dirty {
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass == 0.0 {
+                    test_other(h, b);
+                }
+            }
+        } else {
+            self.non_moving_broadphase.visit_swept_aabb(
+                start_pos,
+                step_dir,
+                r_ext,
+                step_len,
+                |h| {
+                    if let Some(b) = self.bodies.get(h) {
+                        test_other(h, b);
+                    }
+                },
+            );
+        }
+        let dyn_ext = r_ext + Vec3::splat(max_other_step);
+        if self.moving_dirty {
+            for (h, b) in self.bodies.iter() {
+                if b.inv_mass > 0.0 {
+                    test_other(h, b);
+                }
+            }
+        } else {
+            self.moving_broadphase
+                .visit_swept_aabb(start_pos, step_dir, dyn_ext, step_len, |h| {
+                    if let Some(b) = self.bodies.get(h) {
+                        test_other(h, b);
+                    }
+                });
+        }
+        best_frac.map(|frac| frac * step_len)
     }
 
     #[allow(clippy::too_many_lines)]
     fn integrate_substep(&mut self, sub_dt: f32) {
+        // Hoist deterministic rational angular damping (`~0.998` per 60 Hz step, zero `libm::powf`)
+        // once per substep, and keep broadphase coherent across substeps when any CCD body is active.
+        let ang_damp = 1.0 / (1.0 + 0.12012 * sub_dt.max(0.0));
+        let mut any_ccd = false;
+        let mut max_other_step = 0.0_f32;
+        for &h in &self.handles_scratch {
+            if let Some(b) = self.bodies.get(h) {
+                if b.inv_mass > 0.0 && !b.sleeping {
+                    if b.ccd_enabled {
+                        any_ccd = true;
+                    }
+                    let v_est = (b.velocity
+                        + (self.gravity * b.gravity_scale + b.external_force * b.inv_mass)
+                            * sub_dt)
+                        .length()
+                        * sub_dt;
+                    if v_est > max_other_step {
+                        max_other_step = v_est;
+                    }
+                }
+            }
+        }
+        if any_ccd && (self.non_moving_dirty || self.moving_dirty) {
+            self.rebuild_broadphase();
+        }
+
         for idx in 0..self.handles_scratch.len() {
             let h = self.handles_scratch[idx];
             let Some(mut body) = self.bodies.get(h).copied() else {
@@ -923,9 +1072,15 @@ impl PhysicsWorld {
 
                 if body.ccd_enabled && step_len > core_r * 0.5 && step_len > 1e-5 {
                     let dir = step_vec / step_len;
-                    if let Some(toi) =
-                        self.sweep_ccd_toi(h, start_pos, core_r * 0.85, dir, step_len, body.layers)
-                    {
+                    if let Some(toi) = self.sweep_ccd_toi(
+                        h,
+                        start_pos,
+                        core_r * 0.85,
+                        body.velocity,
+                        sub_dt,
+                        max_other_step,
+                        body.layers,
+                    ) {
                         // Place slightly inside contact skin so `collect_manifolds` generates normal/friction!
                         body.position = start_pos + dir * (toi + core_r * 0.20).min(step_len);
                     } else {
@@ -937,7 +1092,6 @@ impl PhysicsWorld {
 
                 let i_world = world_inv_inertia_tensor(body.orientation, body.inv_inertia_local);
                 let ang_acc = i_world.mul_vec3(body.external_torque);
-                let ang_damp = 0.998_f32.powf((sub_dt * 60.0).max(0.0));
                 body.angular_velocity = body
                     .locked_axes
                     .filter_angular((body.angular_velocity + ang_acc * sub_dt) * ang_damp);
@@ -953,33 +1107,41 @@ impl PhysicsWorld {
                         excluded: Some(h),
                         exclude_sensors: true,
                     };
+                    // Gather candidate neighbors ONCE via coherent BVH instead of scanning up to 16 times!
+                    let mut candidates = std::mem::take(&mut self.depen_candidates_scratch);
+                    candidates.clear();
+                    self.visit_aabb_intersections(query_box, filter, |oh| {
+                        if !self.is_collision_pair_disabled(h, oh)
+                            && self.bodies.get(oh).is_some_and(|ob| {
+                                !ob.is_sensor && body.layers.interacts_with(ob.layers)
+                            })
+                        {
+                            candidates.push(oh);
+                        }
+                    });
                     let step_dt = sub_dt / (steps as f32);
                     let mut orient = body.orientation;
                     for _ in 0..steps {
                         let next_q = integrate_orientation(orient, body.angular_velocity, step_dt);
                         let mut hit_handle: Option<BodyHandle> = None;
-                        self.visit_aabb_intersections(query_box, filter, |oh| {
-                            if hit_handle.is_some() || self.is_collision_pair_disabled(h, oh) {
-                                return;
-                            }
+                        for &oh in &candidates {
                             if let Some(ob) = self.bodies.get(oh) {
-                                if !ob.is_sensor
-                                    && body.layers.interacts_with(ob.layers)
-                                    && self
-                                        .collide_shapes_full(
-                                            body.shape,
-                                            body.position,
-                                            next_q,
-                                            ob.shape,
-                                            ob.position,
-                                            ob.orientation,
-                                        )
-                                        .is_some()
+                                if self
+                                    .collide_shapes_full(
+                                        body.shape,
+                                        body.position,
+                                        next_q,
+                                        ob.shape,
+                                        ob.position,
+                                        ob.orientation,
+                                    )
+                                    .is_some()
                                 {
                                     hit_handle = Some(oh);
+                                    break;
                                 }
                             }
-                        });
+                        }
                         if let Some(oh) = hit_handle {
                             // Rotational TOI: keep a pose just inside the first overlap, the way
                             // linear CCD stops inside the contact skin instead of tunneling through.
@@ -1020,6 +1182,7 @@ impl PhysicsWorld {
                         }
                         orient = next_q;
                     }
+                    self.depen_candidates_scratch = candidates;
                     body.orientation = orient;
                 } else {
                     body.orientation =
@@ -1144,6 +1307,29 @@ impl PhysicsWorld {
             self.collect_manifolds(pool);
             self.solve_velocity_and_position_constraints(sub_dt, pool);
             self.moving_dirty = true;
+        }
+
+        // Record O(1) per-body grounded support flags from the final substep's contact manifolds.
+        self.grounded_gen = self.grounded_gen.wrapping_add(1);
+        if self.grounded_gen == 0 {
+            self.grounded_flags.fill(0);
+            self.grounded_gen = 1;
+        }
+        let g_stamp = self.grounded_gen;
+        for m in &self.manifolds_scratch {
+            if m.normal.y < -0.5 {
+                let slot = m.body_a.index as usize;
+                if slot >= self.grounded_flags.len() {
+                    self.grounded_flags.resize(slot + 1, 0);
+                }
+                self.grounded_flags[slot] = g_stamp;
+            } else if m.normal.y > 0.5 {
+                let slot = m.body_b.index as usize;
+                if slot >= self.grounded_flags.len() {
+                    self.grounded_flags.resize(slot + 1, 0);
+                }
+                self.grounded_flags[slot] = g_stamp;
+            }
         }
 
         // Keep both `NonMoving` and `Moving` BVHs synchronized with post-NGS body poses so all

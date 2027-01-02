@@ -464,17 +464,25 @@ impl Quatx4 {
     #[must_use]
     pub fn normalize(self) -> Self {
         let len = self.dot(self).sqrt();
-        let inv = F32x4([
-            if len.0[0] > 1e-6 { 1.0 / len.0[0] } else { 1.0 },
-            if len.0[1] > 1e-6 { 1.0 / len.0[1] } else { 1.0 },
-            if len.0[2] > 1e-6 { 1.0 / len.0[2] } else { 1.0 },
-            if len.0[3] > 1e-6 { 1.0 / len.0[3] } else { 1.0 },
-        ]);
+        let mut rx = [0.0f32; 4];
+        let mut ry = [0.0f32; 4];
+        let mut rz = [0.0f32; 4];
+        let mut rw = [1.0f32; 4];
+        for i in 0..4 {
+            let l = len.0[i];
+            if l.is_finite() && l > 1e-6 {
+                let inv = 1.0 / l;
+                rx[i] = self.x.0[i] * inv;
+                ry[i] = self.y.0[i] * inv;
+                rz[i] = self.z.0[i] * inv;
+                rw[i] = self.w.0[i] * inv;
+            }
+        }
         Self {
-            x: self.x * inv,
-            y: self.y * inv,
-            z: self.z * inv,
-            w: self.w * inv,
+            x: F32x4(rx),
+            y: F32x4(ry),
+            z: F32x4(rz),
+            w: F32x4(rw),
         }
     }
 

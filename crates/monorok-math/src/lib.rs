@@ -17,7 +17,7 @@ pub use spatial2d::{
     point_in_triangle_2d, segment_intersection_2d, world_to_screen_px, Camera2D, CameraRig3D,
     CameraRigMode3D, Circle, Color, Ease, Rect, ViewportRay,
 };
-pub use world_pos::{det_cos, det_sin, WorldPos64};
+pub use world_pos::{det_atan2, det_cos, det_sin, WorldPos64};
 
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 
@@ -338,24 +338,27 @@ impl Quat {
     #[must_use]
     pub fn from_axis_angle(axis: Vec3, angle_rad: f32) -> Self {
         let norm_axis = axis.normalize_or_zero();
-        if norm_axis == Vec3::ZERO {
+        if norm_axis == Vec3::ZERO || !angle_rad.is_finite() {
             return Self::IDENTITY;
         }
         let half = angle_rad * 0.5;
-        let s = half.sin();
+        let s = det_sin(half);
         Self::new(
             norm_axis.x * s,
             norm_axis.y * s,
             norm_axis.z * s,
-            half.cos(),
+            det_cos(half),
         )
         .normalize()
     }
 
     #[must_use]
     pub fn from_rotation_y(angle_rad: f32) -> Self {
+        if !angle_rad.is_finite() {
+            return Self::IDENTITY;
+        }
         let half = angle_rad * 0.5;
-        Self::new(0.0, half.sin(), 0.0, half.cos())
+        Self::new(0.0, det_sin(half), 0.0, det_cos(half)).normalize()
     }
 
     #[must_use]
@@ -396,10 +399,21 @@ impl Quat {
             )
             .normalize();
         }
-        let theta = cos_theta.clamp(-1.0, 1.0).acos();
-        let sin_theta = theta.sin();
-        let wa = ((1.0 - clamped_t) * theta).sin() / sin_theta;
-        let wb = (clamped_t * theta).sin() / sin_theta;
+        let clamped_cos = cos_theta.clamp(-1.0, 1.0);
+        let sin_from_cos = (1.0 - clamped_cos * clamped_cos).max(0.0).sqrt();
+        let theta = det_atan2(sin_from_cos, clamped_cos);
+        let sin_theta = det_sin(theta);
+        if sin_theta.abs() < 1e-6 {
+            return Self::new(
+                self.x + (end.x - self.x) * clamped_t,
+                self.y + (end.y - self.y) * clamped_t,
+                self.z + (end.z - self.z) * clamped_t,
+                self.w + (end.w - self.w) * clamped_t,
+            )
+            .normalize();
+        }
+        let wa = det_sin((1.0 - clamped_t) * theta) / sin_theta;
+        let wb = det_sin(clamped_t * theta) / sin_theta;
         Self::new(
             self.x * wa + end.x * wb,
             self.y * wa + end.y * wb,
@@ -498,8 +512,15 @@ impl Mat4 {
     /// Right-handed view matrix looking from `eye` toward `target` with `up` (`MATH-002`).
     #[must_use]
     pub fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Self {
-        let f = (target - eye).normalize_or_zero();
-        let s = f.cross(up).normalize_or_zero();
+        let mut f = (target - eye).normalize_or_zero();
+        if f == Vec3::ZERO {
+            f = Vec3::NEG_Z;
+        }
+        let mut s = f.cross(up).normalize_or_zero();
+        if s == Vec3::ZERO {
+            let fallback_up = if f.y.abs() < 0.99 { Vec3::Y } else { Vec3::Z };
+            s = f.cross(fallback_up).normalize_or_zero();
+        }
         let u = s.cross(f);
 
         Self {
@@ -519,13 +540,29 @@ impl Mat4 {
         aspect_ratio: f32,
         z_near: f32,
     ) -> Self {
-        let f = 1.0 / (fov_y_radians * 0.5).tan();
+        let safe_fov = if fov_y_radians.is_finite() {
+            fov_y_radians.clamp(1e-4, std::f32::consts::PI - 1e-4)
+        } else {
+            std::f32::consts::FRAC_PI_3
+        };
+        let safe_aspect = if aspect_ratio.is_finite() && aspect_ratio > 1e-4 {
+            aspect_ratio
+        } else {
+            1.0
+        };
+        let safe_near = if z_near.is_finite() && z_near > 1e-6 {
+            z_near
+        } else {
+            1e-4
+        };
+        let half = safe_fov * 0.5;
+        let f = det_cos(half) / det_sin(half).max(1e-6);
         Self {
             cols: [
-                [f / aspect_ratio.max(1e-4), 0.0, 0.0, 0.0],
+                [f / safe_aspect, 0.0, 0.0, 0.0],
                 [0.0, f, 0.0, 0.0],
                 [0.0, 0.0, 0.0, -1.0],
-                [0.0, 0.0, z_near, 0.0],
+                [0.0, 0.0, safe_near, 0.0],
             ],
         }
     }
@@ -639,5 +676,97 @@ mod tests {
             .rotate_vec3(Vec3x4::splat(Vec3::Z))
             .to_aos();
         assert!((rot4[0].x - 1.0).abs() < 1e-5 && rot4[3].z.abs() < 1e-5);
+    }
+
+    #[test]
+    fn world_pos64_rebalance_terminates_in_o1_on_inf_nan_and_huge_offsets() {
+        let mut p_inf = WorldPos64::new(
+            3,
+            -2,
+            5,
+            Vec3::new(f32::INFINITY, f32::NEG_INFINITY, f32::NAN),
+        );
+        assert_eq!(p_inf.local, Vec3::ZERO);
+        p_inf.translate(Vec3::new(1.0e11, -1.0e11, 512.0));
+        assert!(p_inf.local.x >= -512.0 && p_inf.local.x < 512.0);
+        assert!(p_inf.local.y >= -512.0 && p_inf.local.y < 512.0);
+        assert!(p_inf.local.z >= -512.0 && p_inf.local.z < 512.0);
+        assert!(p_inf.sector_x > 90_000_000);
+        assert!(p_inf.sector_y < -90_000_000);
+        assert_eq!(p_inf.sector_z, 6);
+        assert!((p_inf.local.z - (-512.0)).abs() < 1e-4);
+
+        let p_max = WorldPos64::new(0, 0, 0, Vec3::new(f32::MAX, f32::MIN, 0.0));
+        assert!(p_max.local.x.is_finite() && p_max.local.y.is_finite());
+        assert_eq!(p_max.sector_x, i64::MAX);
+    }
+
+    #[test]
+    fn degenerate_matrices_quatx4_and_deterministic_trig_guards_hold() {
+        // Degenerate perspective inputs stay finite and valid.
+        for (fov, aspect, near) in [
+            (0.0, 16.0 / 9.0, 0.1),
+            (-1.0, 0.0, -5.0),
+            (f32::NAN, f32::INFINITY, f32::NAN),
+            (std::f32::consts::PI, f32::NEG_INFINITY, 0.0),
+        ] {
+            let m = Mat4::perspective_infinite_reverse_z_rh(fov, aspect, near);
+            for col in m.cols {
+                for v in col {
+                    assert!(
+                        v.is_finite(),
+                        "non-finite perspective entry for ({fov}, {aspect}, {near})"
+                    );
+                }
+            }
+            assert!(m.cols[0][0] > 0.0 && m.cols[1][1] > 0.0 && m.cols[3][2] > 0.0);
+        }
+
+        // Degenerate `look_at_rh`: `target == eye` and `up` parallel to view direction.
+        for (eye, target, up) in [
+            (Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 3.0), Vec3::Y),
+            (Vec3::ZERO, Vec3::Y, Vec3::Y),
+            (Vec3::ZERO, Vec3::NEG_Y, Vec3::Y),
+        ] {
+            let v = Mat4::look_at_rh(eye, target, up);
+            let s = Vec3::new(v.cols[0][0], v.cols[1][0], v.cols[2][0]);
+            let u = Vec3::new(v.cols[0][1], v.cols[1][1], v.cols[2][1]);
+            let f = Vec3::new(-v.cols[0][2], -v.cols[1][2], -v.cols[2][2]);
+            assert!((s.length() - 1.0).abs() < 1e-4);
+            assert!((u.length() - 1.0).abs() < 1e-4);
+            assert!((f.length() - 1.0).abs() < 1e-4);
+            assert!(s.dot(u).abs() < 1e-4 && s.dot(f).abs() < 1e-4 && u.dot(f).abs() < 1e-4);
+        }
+
+        // Degenerate `Quatx4::normalize` lanes become identity `(0, 0, 0, 1)`.
+        let q4 = Quatx4::from_aos([
+            Quat::new(0.0, 0.0, 0.0, 0.0),
+            Quat::new(f32::NAN, 1.0, 0.0, 0.0),
+            Quat::new(0.0, 3.0, 0.0, 4.0),
+            Quat::new(f32::INFINITY, 0.0, 0.0, 1.0),
+        ])
+        .normalize()
+        .to_aos();
+        assert_eq!(q4[0], Quat::IDENTITY);
+        assert_eq!(q4[1], Quat::IDENTITY);
+        assert!((q4[2].y - 0.6).abs() < 1e-5 && (q4[2].w - 0.8).abs() < 1e-5);
+        assert_eq!(q4[3], Quat::IDENTITY);
+
+        // Deterministic `det_atan2` accuracy across all quadrants.
+        for &(y, x) in &[
+            (0.0_f32, 1.0_f32),
+            (1.0, 0.0),
+            (-1.0, 0.0),
+            (0.0, -1.0),
+            (1.0, 1.0),
+            (1.0, -1.0),
+            (-1.0, -1.0),
+            (-1.0, 1.0),
+            (0.3, 0.9),
+            (-2.5, 0.7),
+        ] {
+            let err = (det_atan2(y, x) - y.atan2(x)).abs();
+            assert!(err < 2e-6, "det_atan2({y}, {x}) error too large: {err}");
+        }
     }
 }

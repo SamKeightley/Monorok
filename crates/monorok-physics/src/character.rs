@@ -109,9 +109,57 @@ impl CharacterController {
                 pos += remaining;
                 break;
             };
-            if hit.distance > rem_len + self.skin_width * 1.05 || hit.normal.y >= self.max_slope_cos
-            {
+            if hit.distance > rem_len + self.skin_width * 1.05 {
                 pos += remaining;
+                break;
+            }
+            if hit.normal.y >= self.max_slope_cos {
+                // Walkable slope: advance to the slope and project remaining horizontal motion
+                // upward along the slope plane (`n.x * dx + n.y * dy + n.z * dz = 0`).
+                let travel = crate::safe_clamp(hit.distance - self.skin_width, 0.0, rem_len);
+                pos += dir * travel;
+                let leftover = remaining - dir * travel;
+                let rise = (-(hit.normal.x * leftover.x + hit.normal.z * leftover.z)
+                    / hit.normal.y.max(self.max_slope_cos))
+                .max(0.0);
+                let slope_delta = Vec3::new(leftover.x, rise, leftover.z);
+                let slope_len = slope_delta.length();
+                if slope_len <= 1e-5 {
+                    break;
+                }
+                let slope_dir = slope_delta / slope_len;
+                if let Some(sh) =
+                    world.cast_shape_filtered(pos, sweep_capsule, slope_dir, slope_len, filter)
+                {
+                    let safe_s = crate::safe_clamp(sh.distance - self.skin_width, 0.0, slope_len);
+                    pos += slope_dir * safe_s;
+                    if sh.normal.y < self.max_slope_cos {
+                        hit_wall = true;
+                        let rem_horiz = Vec3::new(
+                            slope_delta.x - slope_dir.x * safe_s,
+                            0.0,
+                            slope_delta.z - slope_dir.z * safe_s,
+                        );
+                        let wall_n_h = Vec3::new(sh.normal.x, 0.0, sh.normal.z).normalize_or_zero();
+                        let slide_n = if wall_n_h == Vec3::ZERO {
+                            sh.normal
+                        } else {
+                            wall_n_h
+                        };
+                        let mut slide = rem_horiz - slide_n * rem_horiz.dot(slide_n);
+                        slide.y = 0.0;
+                        if let Some(prev_n) = prev_wall_normal {
+                            if slide.dot(prev_n) < 0.0 {
+                                break;
+                            }
+                        }
+                        prev_wall_normal = Some(slide_n);
+                        remaining = slide;
+                        continue;
+                    }
+                    break;
+                }
+                pos += slope_delta;
                 break;
             }
 
@@ -327,6 +375,14 @@ impl CharacterVirtual {
         standing_half_height: f32,
         filter: SpatialQueryFilter,
     ) -> bool {
+        if !crate::vec3_is_finite(crouched_pos)
+            || !standing_half_height.is_finite()
+            || !self.base.half_height.is_finite()
+            || !self.base.radius.is_finite()
+            || !self.base.skin_width.is_finite()
+        {
+            return false;
+        }
         let extra = (standing_half_height - self.base.half_height) * 2.0;
         if extra <= 1e-4 {
             return true;
@@ -403,27 +459,55 @@ impl CharacterVirtual {
         let mut stuck_to_floor = false;
         let mut ground_body = mv.ground_body;
 
-        // `StickToFloor`: if previously grounded and not jumping (`desired_delta.y <= 0.0`), probe down!
+        // `StickToFloor`: if previously grounded and not jumping (`desired_delta.y <= 0.0`), sweep
+        // the character capsule downward so narrow ledges/stairs match horizontal capsule footprint!
         if !grounded
             && was_grounded
             && desired_delta.y <= 0.0
             && self.stick_to_floor_step_down > 1e-3
         {
-            let foot_dist = self.base.half_height + self.base.radius;
-            let max_slope_extra = self.base.radius * (1.0 / self.base.max_slope_cos.max(0.5) - 1.0);
-            let max_probe = foot_dist + max_slope_extra + self.stick_to_floor_step_down;
-            if let Some(down_hit) =
-                world.cast_ray_filtered(final_pos, Vec3::NEG_Y, max_probe, filter)
-            {
+            let sweep_capsule = ColliderShape::Capsule {
+                half_height: (self.base.half_height - self.base.skin_width).max(0.05),
+                radius: (self.base.radius - self.base.skin_width).max(0.05),
+            };
+            let probe_origin = final_pos + Vec3::Y * 0.05;
+            let probe_dist = 0.05 + self.stick_to_floor_step_down + self.base.skin_width * 2.0;
+            if let Some(down_hit) = world.cast_shape_filtered(
+                probe_origin,
+                sweep_capsule,
+                Vec3::NEG_Y,
+                probe_dist,
+                filter,
+            ) {
                 if down_hit.normal.y >= self.base.max_slope_cos {
-                    let slope_ny = down_hit.normal.y.max(self.base.max_slope_cos.max(0.5));
-                    let slope_foot_dist = self.base.half_height + self.base.radius / slope_ny;
-                    let target_y = down_hit.point.y + slope_foot_dist;
+                    let slope_lift = self.base.skin_width
+                        * (1.0 + 1.0 / down_hit.normal.y.max(self.base.max_slope_cos));
+                    let target_y = probe_origin.y - down_hit.distance + slope_lift;
                     if target_y <= final_pos.y + self.base.skin_width {
                         final_pos.y = target_y;
                         grounded = true;
                         stuck_to_floor = true;
                         ground_body = Some(down_hit.body);
+                    }
+                }
+            } else {
+                let foot_dist = self.base.half_height + self.base.radius;
+                let max_slope_extra =
+                    self.base.radius * (1.0 / self.base.max_slope_cos.max(0.5) - 1.0);
+                let max_probe = foot_dist + max_slope_extra + self.stick_to_floor_step_down;
+                if let Some(down_hit) =
+                    world.cast_ray_filtered(final_pos, Vec3::NEG_Y, max_probe, filter)
+                {
+                    if down_hit.normal.y >= self.base.max_slope_cos {
+                        let slope_ny = down_hit.normal.y.max(self.base.max_slope_cos.max(0.5));
+                        let slope_foot_dist = self.base.half_height + self.base.radius / slope_ny;
+                        let target_y = down_hit.point.y + slope_foot_dist;
+                        if target_y <= final_pos.y + self.base.skin_width {
+                            final_pos.y = target_y;
+                            grounded = true;
+                            stuck_to_floor = true;
+                            ground_body = Some(down_hit.body);
+                        }
                     }
                 }
             }

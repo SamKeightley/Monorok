@@ -2461,3 +2461,309 @@ fn character_standing_on_walkable_trimesh_slope_has_zero_horizontal_drift() {
         "character must not slide horizontally on walkable 30-deg slope, pos={pos:?}"
     );
 }
+
+#[test]
+fn concave_trimesh_floor_wall_emits_dual_manifolds_and_single_sided_prevents_backside_pull() {
+    // Concave interior 90-degree corner: horizontal floor at `y = 0` (`+Y`) + vertical wall at `x = 0` (`+X`).
+    let verts = vec![
+        Vec3::new(0.0, 0.0, -2.0), // 0: shared corner edge start
+        Vec3::new(0.0, 0.0, 2.0),  // 1: shared corner edge end
+        Vec3::new(3.0, 0.0, 2.0),  // 2: floor far right
+        Vec3::new(3.0, 0.0, -2.0), // 3: floor near right
+        Vec3::new(0.0, 3.0, 2.0),  // 4: wall top far
+        Vec3::new(0.0, 3.0, -2.0), // 5: wall top near
+    ];
+    // CCW outward normals: floor `(0, 1, 2)` -> `(0,0,4) x (3,0,4) = (0,+12,0) (+Y)`,
+    // wall `(0, 5, 4)` -> `(0,3,0) x (0,3,4) = (+12,0,0) (+X)`.
+    let tris = [0u32, 1, 2, 0, 2, 3, 0, 5, 4, 0, 4, 1];
+    let mesh = TriMeshCollider::build_single_sided(verts, &tris);
+
+    // 1. Sphere sitting in the concave corner `(0.40, 0.40, 0.0)` with `r = 0.50` penetrates both floor and wall.
+    let manifolds = mesh.collide_sphere_local_multi(Vec3::new(0.40, 0.40, 0.0), 0.50);
+    assert_eq!(
+        manifolds.len, 2,
+        "concave floor+wall corner must emit 2 distinct normal-clustered manifolds, got {}",
+        manifolds.len
+    );
+    let has_floor = manifolds.as_slice().iter().any(|m| m.normal.y > 0.98);
+    let has_wall = manifolds.as_slice().iter().any(|m| m.normal.x > 0.98);
+    assert!(
+        has_floor && has_wall,
+        "expected distinct +Y floor and +X wall manifolds (not a 45-deg average), got {:?}",
+        manifolds.as_slice()
+    );
+
+    // 2. Concave shared seam edge `(0, 1)` on both adjacent triangles must be suppressed!
+    assert_eq!(
+        mesh.active_edge_mask(0) & 0b001,
+        0,
+        "concave seam edge AB on floor tri 0 must be suppressed"
+    );
+
+    // 3. Single-sided floor must push a slightly-penetrated sphere (`center.y = -0.05`) UP along `+Y`
+    //    instead of pulling it down through the backside!
+    let back_hits = mesh.collide_sphere_local_multi(Vec3::new(1.5, -0.05, 0.0), 0.50);
+    assert_eq!(back_hits.len, 1);
+    assert!(
+        back_hits.items[0].normal.y > 0.99,
+        "single-sided TriMesh must push back out along +Y, never backside pull: {:?}",
+        back_hits.items[0].normal
+    );
+}
+
+#[test]
+fn obb_edge_edge_contact_uses_exact_segment_intersection_midpoint() {
+    // Two long crossed bars touching at their middle edges near `(0, 0.675, 0)`:
+    // Bar A runs along X (`half_extents = (2.0, 0.5, 0.5)`), rotated 45 deg around X so top ridge is along X at `y = +0.707`.
+    // Bar B runs along Z (`half_extents = (0.5, 0.5, 2.0)`), rotated 45 deg around Z so bottom ridge is along Z at `y = 1.35 - 0.707 = 0.643`.
+    let rot_a = Quat::from_axis_angle(Vec3::X, std::f32::consts::FRAC_PI_4);
+    let rot_b = Quat::from_axis_angle(Vec3::Z, std::f32::consts::FRAC_PI_4);
+    let m = narrowphase::collide_oriented_shapes(
+        ColliderShape::Box {
+            half_extents: Vec3::new(2.0, 0.5, 0.5),
+        },
+        Vec3::ZERO,
+        rot_a,
+        ColliderShape::Box {
+            half_extents: Vec3::new(0.5, 0.5, 2.0),
+        },
+        Vec3::new(0.0, 1.35, 0.0),
+        rot_b,
+        &[],
+        &[],
+        &[],
+    )
+    .expect("crossed OBB edges must generate edge-edge contact");
+
+    assert!(
+        m.normal.y > 0.99,
+        "expected +Y edge-cross-edge normal, got {:?}",
+        m.normal
+    );
+    let cp = m.points[0];
+    assert!(
+        cp.x.abs() < 0.05 && cp.z.abs() < 0.05 && (cp.y - 0.675).abs() < 0.05,
+        "edge-edge contact point must lie at segment crossing near (0, 0.675, 0), not a far box corner: {cp:?}"
+    );
+}
+
+#[test]
+fn cast_shape_filtered_handles_rotated_box_compound_convex_hull_and_tie_break() {
+    let mut world = PhysicsWorld::new();
+    // 1. Target box with local half-extents `(0.5, 1.0, 2.0)` rotated 90 deg around Y -> world extent is `(2.0, 1.0, 0.5)`.
+    let rot_box = world.add_shaped_body(
+        RigidBodyDesc {
+            position: Vec3::new(5.0, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::new(0.5, 1.0, 2.0),
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.5,
+        },
+        ColliderShape::Box {
+            half_extents: Vec3::new(0.5, 1.0, 2.0),
+        },
+    );
+    world.body_mut(rot_box).unwrap().orientation =
+        Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+
+    // Query box with world half-extents `(0.25, 0.25, 0.75)` swept along `+X` from `x = 0`:
+    // Target front face is at `x = 5.0 - 2.0 = 3.0`, query extends `0.25` in `+X`, so exact hit distance is `2.75`!
+    // (Old code added unrotated `query_ext.x` to local `half_extents.x` and `query_ext.z = 0.75` to `half_extents.z = 2.0` -> wrong distance `2.25`!)
+    world.rebuild_broadphase();
+    let hit = world
+        .cast_shape_filtered(
+            Vec3::ZERO,
+            ColliderShape::Box {
+                half_extents: Vec3::new(0.25, 0.25, 0.75),
+            },
+            Vec3::X,
+            10.0,
+            SpatialQueryFilter::DEFAULT,
+        )
+        .expect("must hit rotated box");
+    assert_eq!(hit.body, rot_box);
+    assert!(
+        (hit.distance - 2.75).abs() < 1e-3,
+        "rotated box shape cast must transform query_ext into local space (expected 2.75, got {})",
+        hit.distance
+    );
+
+    // 2. ConvexHull exact raycast misses empty corner of tetrahedron's AABB!
+    let hull_shape = world.register_convex_hull(vec![
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(-1.0, -1.0, 1.0),
+        Vec3::new(1.0, -1.0, 1.0),
+        Vec3::new(0.0, -1.0, -1.0),
+    ]);
+    let hull_body = world.add_shaped_body(
+        RigidBodyDesc {
+            position: Vec3::new(0.0, 0.0, 10.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::ONE,
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.5,
+        },
+        hull_shape,
+    );
+    world.rebuild_broadphase();
+    // Ray grazing top-right AABB corner `(0.9, 0.9, 10.0)` misses the sloped tetrahedron!
+    let corner_miss = world.cast_ray(Vec3::new(0.9, 0.9, 5.0), Vec3::Z, 10.0);
+    assert!(
+        corner_miss.is_none(),
+        "exact ConvexHull GJK raycast must miss empty AABB corner, got {corner_miss:?}"
+    );
+    // Ray through center hits the tetrahedron!
+    let center_hit = world
+        .cast_ray(Vec3::new(0.0, 0.0, 5.0), Vec3::Z, 10.0)
+        .expect("center ray must hit ConvexHull");
+    assert_eq!(center_hit.body, hull_body);
+
+    // 3. Compound collider shape-cast recurses child shapes instead of hitting empty AABB gap.
+    let comp_shape = world.register_compound(vec![
+        CompoundSubShape {
+            local_position: Vec3::new(0.0, -2.0, 0.0),
+            local_rotation: Quat::IDENTITY,
+            shape: ColliderShape::Box {
+                half_extents: Vec3::splat(0.5),
+            },
+        },
+        CompoundSubShape {
+            local_position: Vec3::new(0.0, 2.0, 0.0),
+            local_rotation: Quat::IDENTITY,
+            shape: ColliderShape::Box {
+                half_extents: Vec3::splat(0.5),
+            },
+        },
+    ]);
+    let _comp_body = world.add_shaped_body(
+        RigidBodyDesc {
+            position: Vec3::new(0.0, 0.0, -10.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::ONE,
+            inv_mass: 0.0,
+            restitution: 0.0,
+            friction: 0.5,
+        },
+        comp_shape,
+    );
+    world.rebuild_broadphase();
+    let gap_pass = world.cast_shape_filtered(
+        Vec3::new(0.0, 0.0, -5.0),
+        ColliderShape::Sphere { radius: 0.25 },
+        Vec3::NEG_Z,
+        10.0,
+        SpatialQueryFilter::DEFAULT,
+    );
+    assert!(
+        gap_pass.is_none(),
+        "sphere sweep through empty gap between Compound children must pass cleanly, got {gap_pass:?}"
+    );
+}
+
+#[test]
+fn ecs_sync_preserves_kinematic_prev_position_and_updates_grounded_with_nan_guards() {
+    let mut world = monorok_ecs::World::new();
+    let mut physics = PhysicsWorld::new();
+
+    // 1. Kinematic platform moving from `x = 0.0` to `x = 1.2` in one step.
+    let plat = world.spawn();
+    world
+        .transforms
+        .insert(plat, monorok_ecs::Transform::from_xyz(0.0, 0.0, 0.0));
+    world.physics_bodies.insert(
+        plat,
+        monorok_ecs::PhysicsBody {
+            mode: monorok_ecs::RigidBodyMode::Kinematic,
+            mass: 0.0,
+            restitution: 0.0,
+            grounded: false,
+            sleeping: false,
+        },
+    );
+    world.insert_custom(
+        plat,
+        ColliderShape::Box {
+            half_extents: Vec3::new(3.0, 0.5, 3.0),
+        },
+    );
+
+    // 2. Dynamic box resting on top of the platform to verify `PhysicsBody::grounded`.
+    let crate_e = world.spawn();
+    world
+        .transforms
+        .insert(crate_e, monorok_ecs::Transform::from_xyz(0.0, 1.01, 0.0));
+    world
+        .velocities
+        .insert(crate_e, monorok_ecs::Velocity::from_linear(Vec3::ZERO));
+    world.physics_bodies.insert(
+        crate_e,
+        monorok_ecs::PhysicsBody {
+            mode: monorok_ecs::RigidBodyMode::Dynamic,
+            mass: 2.0,
+            restitution: 0.0,
+            grounded: false,
+            sleeping: false,
+        },
+    );
+    world.insert_custom(
+        crate_e,
+        ColliderShape::Box {
+            half_extents: Vec3::splat(0.5),
+        },
+    );
+
+    // Initial tick registers bodies at `x = 0.0`.
+    sync_physics_world_step(&mut physics, &mut world, 1.0 / 60.0);
+
+    // Advance kinematic platform to `x = 1.2` and step.
+    world.transforms.get_mut(plat).unwrap().position.x = 1.2;
+    sync_physics_world_step(&mut physics, &mut world, 1.0 / 60.0);
+
+    let plat_handle = world.get_custom::<PhysicsBodyLink>(plat).unwrap().0;
+    let interp_mid = physics.interpolated_position(plat_handle, 0.5).unwrap();
+    assert!(
+        (interp_mid.x - 0.6).abs() < 1e-4,
+        "kinematic prev_position must be preserved for render interpolation (expected mid x=0.6, got {})",
+        interp_mid.x
+    );
+    let ecs_mid = world.interpolated_transform(plat, 0.5).unwrap().position;
+    assert!(
+        (ecs_mid.x - 0.6).abs() < 1e-4,
+        "ECS PreviousTransform for kinematic body must preserve pre-push pose (expected 0.6, got {})",
+        ecs_mid.x
+    );
+
+    // Let dynamic crate settle onto the platform and verify `PhysicsBody::grounded == true`.
+    for _ in 0..8 {
+        sync_physics_world_step(&mut physics, &mut world, 1.0 / 60.0);
+    }
+    assert!(
+        world.physics_bodies.get(crate_e).unwrap().grounded,
+        "dynamic crate resting on platform must report PhysicsBody::grounded == true"
+    );
+
+    // 3. NaN/Inf sanitization on `set_body_inv_mass`, `apply_force`, `apply_impulse_at_point`, `can_stand_up`.
+    let crate_handle = world.get_custom::<PhysicsBodyLink>(crate_e).unwrap().0;
+    physics.apply_force(crate_handle, Vec3::new(f32::NAN, f32::INFINITY, 0.0));
+    physics.apply_impulse_at_point(
+        crate_handle,
+        Vec3::new(f32::INFINITY, 0.0, 0.0),
+        Vec3::new(0.0, f32::NAN, 0.0),
+    );
+    let b = physics.body(crate_handle).unwrap();
+    assert!(vec3_is_finite(b.velocity) && vec3_is_finite(b.external_force));
+
+    physics.set_body_inv_mass(crate_handle, f32::INFINITY);
+    assert_eq!(physics.body(crate_handle).unwrap().inv_mass, 0.0);
+
+    let cv = CharacterVirtual::default();
+    assert!(!cv.can_stand_up(
+        &physics,
+        Vec3::new(f32::NAN, 1.0, 0.0),
+        0.9,
+        SpatialQueryFilter::DEFAULT
+    ));
+    assert!(!cv.can_stand_up(&physics, Vec3::Y, f32::NAN, SpatialQueryFilter::DEFAULT));
+}

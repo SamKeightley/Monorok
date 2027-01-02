@@ -110,7 +110,8 @@ impl CompoundCollider {
     }
 
     /// Computes principal local inverse inertia `(1/Ix, 1/Iy, 1/Iz)` resolving any child
-    /// [`ColliderShape::ConvexHull`] shapes against `hulls`.
+    /// [`ColliderShape::ConvexHull`] shapes against `hulls`, using volume-weighted child masses,
+    /// child `local_rotation` tensor rotation (`R * diag(I_c) * R^T`), and the Parallel Axis Theorem.
     #[must_use]
     pub fn compute_local_inv_inertia_with_hulls(
         &self,
@@ -120,11 +121,56 @@ impl CompoundCollider {
         if total_inv_mass <= 0.0 || self.children.is_empty() {
             return Vec3::ZERO;
         }
+        let child_volume = |shape: ColliderShape| -> f32 {
+            let pi = std::f32::consts::PI;
+            match shape {
+                ColliderShape::Sphere { radius } => {
+                    let r = radius.max(1e-3);
+                    (4.0 / 3.0) * pi * r * r * r
+                }
+                ColliderShape::Box { half_extents: h } => {
+                    8.0 * h.x.max(1e-3) * h.y.max(1e-3) * h.z.max(1e-3)
+                }
+                ColliderShape::Capsule {
+                    half_height,
+                    radius,
+                } => {
+                    let r = radius.max(1e-3);
+                    let hh = half_height.max(0.0);
+                    pi * r * r * (2.0 * hh + (4.0 / 3.0) * r)
+                }
+                ColliderShape::Cylinder {
+                    half_height,
+                    radius,
+                } => {
+                    let r = radius.max(1e-3);
+                    let hh = half_height.max(1e-3);
+                    pi * r * r * 2.0 * hh
+                }
+                ColliderShape::ConvexHull { hull_id } => {
+                    hulls.get(hull_id as usize).map_or(1.0, |h| {
+                        let lb = h.local_bounds();
+                        let s = (lb.max - lb.min).max(Vec3::splat(1e-3));
+                        s.x * s.y * s.z
+                    })
+                }
+                _ => 1e-3,
+            }
+        };
+
         let total_mass = 1.0 / total_inv_mass;
-        let child_mass = total_mass / (self.children.len() as f32);
-        let child_inv_m = 1.0 / child_mass.max(1e-5);
+        let total_vol: f32 = self.children.iter().map(|c| child_volume(c.shape)).sum();
+        let inv_n = 1.0 / (self.children.len() as f32);
         let mut diag_i = Vec3::ZERO;
+
         for c in &self.children {
+            let weight = if total_vol > 1e-12 {
+                child_volume(c.shape) / total_vol
+            } else {
+                inv_n
+            };
+            let child_mass = (total_mass * weight).max(1e-6);
+            let child_inv_m = 1.0 / child_mass;
             let ci_inv = match c.shape {
                 ColliderShape::ConvexHull { hull_id } => hulls.get(hull_id as usize).map_or_else(
                     || crate::dynamics6dof::compute_local_inv_inertia(c.shape, child_inv_m),
@@ -137,9 +183,17 @@ impl CompoundCollider {
                 if ci_inv.y > 0.0 { 1.0 / ci_inv.y } else { 0.0 },
                 if ci_inv.z > 0.0 { 1.0 / ci_inv.z } else { 0.0 },
             );
+            // Rotate child diagonal inertia tensor `R * diag(ci) * R^T` into compound local frame.
+            let rot_m = crate::dynamics6dof::Mat3::from_quat(c.local_rotation);
+            let [c0, c1, c2] = rot_m.cols;
+            let ci_rot = Vec3::new(
+                c0.x * c0.x * ci.x + c1.x * c1.x * ci.y + c2.x * c2.x * ci.z,
+                c0.y * c0.y * ci.x + c1.y * c1.y * ci.y + c2.y * c2.y * ci.z,
+                c0.z * c0.z * ci.x + c1.z * c1.z * ci.y + c2.z * c2.z * ci.z,
+            );
             let p = c.local_position;
             let r2 = p.length_sq();
-            diag_i += ci
+            diag_i += ci_rot
                 + Vec3::new(
                     child_mass * (r2 - p.x * p.x),
                     child_mass * (r2 - p.y * p.y),
@@ -260,6 +314,138 @@ impl NarrowphaseManifold {
     }
 }
 
+/// Maximum distinct normal-clustered manifolds emitted per colliding body pair (`GEN-008`).
+pub(crate) const MAX_PAIR_MANIFOLDS: usize = 4;
+
+/// Stack-allocated batch of `0..=4` distinct normal-clustered [`NarrowphaseManifold`]s (`GEN-008`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NarrowphaseManifoldList {
+    pub items: [NarrowphaseManifold; MAX_PAIR_MANIFOLDS],
+    pub len: usize,
+}
+
+impl Default for NarrowphaseManifoldList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NarrowphaseManifoldList {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        let empty = NarrowphaseManifold {
+            normal: Vec3::ZERO,
+            points: [Vec3::ZERO; 4],
+            penetrations: [0.0; 4],
+            point_count: 0,
+        };
+        Self {
+            items: [empty; MAX_PAIR_MANIFOLDS],
+            len: 0,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn single(m: NarrowphaseManifold) -> Self {
+        let mut list = Self::new();
+        list.items[0] = m;
+        list.len = 1;
+        list
+    }
+
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[must_use]
+    pub(crate) fn as_slice(&self) -> &[NarrowphaseManifold] {
+        &self.items[..self.len]
+    }
+
+    #[must_use]
+    pub(crate) fn first(&self) -> Option<NarrowphaseManifold> {
+        (self.len > 0).then(|| self.items[0])
+    }
+
+    #[must_use]
+    pub(crate) fn flipped(mut self) -> Self {
+        for m in &mut self.items[..self.len] {
+            m.normal = -m.normal;
+        }
+        self
+    }
+
+    pub(crate) fn push_raw(&mut self, m: NarrowphaseManifold) {
+        if self.len < MAX_PAIR_MANIFOLDS {
+            self.items[self.len] = m;
+            self.len += 1;
+        }
+    }
+
+    /// Merges `m` into an existing cluster whose normal satisfies `dot > 0.90`, or appends `m`
+    /// as a distinct manifold (replacing the shallowest cluster if full) so floor+wall corners
+    /// keep orthogonal contact normals instead of averaging them into 45°.
+    pub(crate) fn push_clustered(&mut self, m: NarrowphaseManifold) {
+        if m.point_count == 0 || m.normal == Vec3::ZERO {
+            return;
+        }
+        for existing in &mut self.items[..self.len] {
+            if existing.normal.dot(m.normal) > 0.90 {
+                for k in 0..m.point_count {
+                    let pt = m.points[k];
+                    let pen = m.penetrations[k];
+                    let dup = (0..existing.point_count)
+                        .any(|i| (existing.points[i] - pt).length_sq() < 0.0025);
+                    if dup {
+                        continue;
+                    }
+                    if existing.point_count < 4 {
+                        let slot = existing.point_count;
+                        existing.points[slot] = pt;
+                        existing.penetrations[slot] = pen;
+                        existing.point_count += 1;
+                    } else if let Some((min_idx, &min_pen)) = existing.penetrations[..4]
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, x), (_, y)| x.total_cmp(y))
+                    {
+                        if pen > min_pen {
+                            existing.points[min_idx] = pt;
+                            existing.penetrations[min_idx] = pen;
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        if self.len < MAX_PAIR_MANIFOLDS {
+            self.items[self.len] = m;
+            self.len += 1;
+        } else {
+            let new_max = m.penetrations[..m.point_count]
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max);
+            let mut min_i = 0usize;
+            let mut min_p = f32::INFINITY;
+            for (i, ex) in self.items.iter().enumerate() {
+                let p = ex.penetrations[..ex.point_count]
+                    .iter()
+                    .copied()
+                    .fold(0.0_f32, f32::max);
+                if p < min_p {
+                    min_p = p;
+                    min_i = i;
+                }
+            }
+            if new_max > min_p {
+                self.items[min_i] = m;
+            }
+        }
+    }
+}
+
 /// Computes the exact world-space AABB for any oriented [`ColliderShape`].
 #[must_use]
 pub fn compute_world_aabb(
@@ -340,10 +526,15 @@ pub fn compute_world_aabb(
                 return Aabb::from_center_extents(pos, Vec3::splat(0.5));
             };
             let lb = hf.local_bounds();
-            Aabb {
-                min: pos + lb.min,
-                max: pos + lb.max,
-            }
+            let local_c = lb.center();
+            let local_e = (lb.max - lb.min) * 0.5;
+            let ax = (rot * Vec3::X).abs();
+            let ay = (rot * Vec3::Y).abs();
+            let az = (rot * Vec3::Z).abs();
+            Aabb::from_center_extents(
+                pos + rot * local_c,
+                ax * local_e.x + ay * local_e.y + az * local_e.z,
+            )
         }
     }
 }
@@ -388,6 +579,194 @@ pub fn closest_points_segment_segment(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) ->
     (p1 + d1 * s, p2 + d2 * t)
 }
 
+/// Computes the closest point to the origin on the convex simplex `pts[..len]` (1..=4 vertices)
+/// and prunes vertices that do not contribute to the closest Voronoi feature (Christer Ericson §5.1).
+#[allow(clippy::too_many_lines)]
+fn reduce_closest_simplex(s_pts: &mut [Vec3; 4], len: &mut usize, x: Vec3) -> Vec3 {
+    match *len {
+        0 => Vec3::ZERO,
+        1 => x - s_pts[0],
+        2 => {
+            let a = x - s_pts[0];
+            let b = x - s_pts[1];
+            let ab = b - a;
+            let denom = ab.dot(ab);
+            if denom <= 1e-12 {
+                *len = 1;
+                return a;
+            }
+            let t = (-a.dot(ab) / denom).clamp(0.0, 1.0);
+            if t <= 0.0 {
+                *len = 1;
+                a
+            } else if t >= 1.0 {
+                s_pts[0] = s_pts[1];
+                *len = 1;
+                b
+            } else {
+                a + ab * t
+            }
+        }
+        3 => {
+            let a = x - s_pts[0];
+            let b = x - s_pts[1];
+            let c = x - s_pts[2];
+            let (cp, feat) =
+                crate::bvh::closest_point_on_triangle_with_feature(Vec3::ZERO, a, b, c);
+            match feat {
+                0b101 => {
+                    *len = 1;
+                }
+                0b011 => {
+                    s_pts[0] = s_pts[1];
+                    *len = 1;
+                }
+                0b110 => {
+                    s_pts[0] = s_pts[2];
+                    *len = 1;
+                }
+                0b001 => {
+                    *len = 2;
+                }
+                0b010 => {
+                    s_pts[0] = s_pts[1];
+                    s_pts[1] = s_pts[2];
+                    *len = 2;
+                }
+                0b100 => {
+                    s_pts[1] = s_pts[2];
+                    *len = 2;
+                }
+                _ => {}
+            }
+            cp
+        }
+        _ => {
+            let a = x - s_pts[0];
+            let b = x - s_pts[1];
+            let c = x - s_pts[2];
+            let d = x - s_pts[3];
+            let faces = [
+                ([0usize, 1, 2], 3usize),
+                ([0, 2, 3], 1),
+                ([0, 3, 1], 2),
+                ([1, 3, 2], 0),
+            ];
+            let vs = [a, b, c, d];
+            let mut best_d_sq = f32::INFINITY;
+            let mut best_pt = Vec3::ZERO;
+            let mut best_face: Option<[usize; 3]> = None;
+            let mut outside_any = false;
+            for (fi, opp) in faces {
+                let (p0, p1, p2) = (vs[fi[0]], vs[fi[1]], vs[fi[2]]);
+                let mut n = (p1 - p0).cross(p2 - p0);
+                if n.dot(vs[opp] - p0) > 0.0 {
+                    n = -n;
+                }
+                // Origin is outside face `fi` if `n.dot(-p0) > 0`.
+                if n.dot(-p0) > 0.0 {
+                    outside_any = true;
+                    let cp = crate::bvh::closest_point_on_triangle(Vec3::ZERO, p0, p1, p2);
+                    let d_sq = cp.length_sq();
+                    if d_sq < best_d_sq {
+                        best_d_sq = d_sq;
+                        best_pt = cp;
+                        best_face = Some(fi);
+                    }
+                }
+            }
+            if !outside_any {
+                return Vec3::ZERO;
+            }
+            if let Some(fi) = best_face {
+                let keep = [s_pts[fi[0]], s_pts[fi[1]], s_pts[fi[2]]];
+                s_pts[0] = keep[0];
+                s_pts[1] = keep[1];
+                s_pts[2] = keep[2];
+                *len = 3;
+                return reduce_closest_simplex(s_pts, len, x);
+            }
+            best_pt
+        }
+    }
+}
+
+/// Zero-allocation van den Bergen GJK raycast against any convex support function `support(dir)`
+/// returning `(hit_distance, outward_normal)` in `[0.0, max_t]`.
+#[must_use]
+pub(crate) fn cast_ray_gjk_support<F: Fn(Vec3) -> Vec3>(
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+    support: F,
+    initial_pt: Vec3,
+) -> Option<(f32, Vec3)> {
+    if !crate::vec3_is_finite(origin)
+        || !crate::vec3_is_finite(dir)
+        || max_t.is_nan()
+        || max_t < 0.0
+        || dir.length_sq() < 1e-12
+    {
+        return None;
+    }
+    let mut lambda = 0.0_f32;
+    let mut x = origin;
+    let mut n = Vec3::ZERO;
+    let mut s_pts = [Vec3::ZERO; 4];
+    let mut s_len = 0usize;
+    let mut v = x - initial_pt;
+
+    for _ in 0..32 {
+        let v_sq = v.length_sq();
+        if v_sq <= 1e-10 {
+            let out_n = if n == Vec3::ZERO {
+                -dir.normalize_or_zero()
+            } else {
+                n
+            };
+            if lambda <= 1e-7 {
+                // Origin started inside the convex shape: return hit at 0.0 only if ray goes inward.
+                return (out_n.dot(dir) < -1e-5).then_some((0.0, out_n));
+            }
+            return Some((lambda, out_n));
+        }
+        let p = support(v);
+        let w = x - p;
+        let vw = v.dot(w);
+        if vw > 0.0 {
+            let vr = v.dot(dir);
+            if vr >= -1e-10 {
+                return None;
+            }
+            lambda -= vw / vr;
+            if !lambda.is_finite() || lambda > max_t {
+                return None;
+            }
+            x = origin + dir * lambda;
+            n = v.normalize_or_zero();
+            s_len = 0;
+        } else if s_len > 0
+            && s_pts[..s_len]
+                .iter()
+                .any(|&sp| (sp - p).length_sq() < 1e-10)
+        {
+            // Support vertex already in simplex without advancing `lambda`: ray misses!
+            return None;
+        }
+        if s_len < 4 {
+            s_pts[s_len] = p;
+            s_len += 1;
+        }
+        v = reduce_closest_simplex(&mut s_pts, &mut s_len, x);
+    }
+
+    if v.length_sq() <= 1e-6 && (0.0..=max_t).contains(&lambda) && n != Vec3::ZERO {
+        Some((lambda, n))
+    } else {
+        None
+    }
+}
+
 /// Exact oriented raycast against any [`ColliderShape`] (`PHY-001`, `PHY-006`).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
@@ -403,16 +782,38 @@ pub fn cast_ray_oriented_shape(
     trimeshes: &[TriMeshCollider],
     heightfields: &[HeightFieldCollider],
 ) -> Option<(f32, Vec3)> {
+    if !crate::vec3_is_finite(origin)
+        || !crate::vec3_is_finite(dir)
+        || !crate::vec3_is_finite(pos)
+        || !crate::quat_is_finite(rot)
+        || max_t.is_nan()
+        || max_t < 0.0
+    {
+        return None;
+    }
     match shape {
         ColliderShape::Sphere { radius } => {
+            let a = dir.dot(dir);
+            if a < 1e-12 || !radius.is_finite() || radius < 0.0 {
+                return None;
+            }
             let oc = origin - pos;
             let b = oc.dot(dir);
             let c = oc.dot(oc) - radius * radius;
-            let disc = b * b - c;
+            if c < 0.0 {
+                // Origin starts inside the sphere: allow outward rays, block inward rays at `t = 0`.
+                let out_n = if oc.length_sq() > 1e-10 {
+                    oc.normalize_or_zero()
+                } else {
+                    -dir.normalize_or_zero()
+                };
+                return (out_n.dot(dir) < -1e-5).then_some((0.0, out_n));
+            }
+            let disc = b * b - a * c;
             if disc < 0.0 {
                 return None;
             }
-            let t = -b - disc.sqrt();
+            let t = (-b - disc.sqrt()) / a;
             (0.0..=max_t)
                 .contains(&t)
                 .then(|| (t, ((origin + dir * t) - pos).normalize_or_zero()))
@@ -437,12 +838,25 @@ pub fn cast_ray_oriented_shape(
         ColliderShape::Compound { .. } => None,
         ColliderShape::ConvexHull { hull_id } => {
             let hull = hulls.get(hull_id as usize)?;
+            if hull.points.is_empty() {
+                return None;
+            }
             let inv_r = rot.conjugate();
             let local_o = inv_r * (origin - pos);
             let local_d = inv_r * dir;
-            hull.local_bounds()
-                .cast_ray(local_o, local_d, max_t)
-                .map(|(t, ln)| (t, (rot * ln).normalize_or_zero()))
+            let bounds = hull.local_bounds();
+            if !bounds.contains_point(local_o) && bounds.cast_ray(local_o, local_d, max_t).is_none()
+            {
+                return None;
+            }
+            cast_ray_gjk_support(
+                local_o,
+                local_d,
+                max_t,
+                |d| hull.support_world(Vec3::ZERO, Quat::IDENTITY, d),
+                hull.points[0],
+            )
+            .map(|(t, ln)| (t, (rot * ln).normalize_or_zero()))
         }
         ColliderShape::TriMesh { mesh_id } => {
             let mesh = trimeshes.get(mesh_id as usize)?;
@@ -453,24 +867,20 @@ pub fn cast_ray_oriented_shape(
                 .map(|(t, ln)| (t, (rot * ln).normalize_or_zero()))
         }
         ColliderShape::HeightField { field_id } => {
-            if !crate::vec3_is_finite(origin)
-                || !crate::vec3_is_finite(dir)
-                || !crate::vec3_is_finite(pos)
-                || max_t.is_nan()
-                || max_t < 0.0
-                || dir.length_sq() < 1e-12
-            {
+            if dir.length_sq() < 1e-12 {
                 return None;
             }
             let hf = heightfields.get(field_id as usize)?;
-            let local_o = origin - pos;
+            let inv_r = rot.conjugate();
+            let local_o = inv_r * (origin - pos);
+            let local_d = inv_r * dir;
             let bounds = hf.local_bounds();
             let mut t_enter = 0.0_f32;
             let mut t_exit = max_t;
             for (o, d, b_min, b_max) in [
-                (local_o.x, dir.x, bounds.min.x, bounds.max.x),
-                (local_o.y, dir.y, bounds.min.y, bounds.max.y),
-                (local_o.z, dir.z, bounds.min.z, bounds.max.z),
+                (local_o.x, local_d.x, bounds.min.x, bounds.max.x),
+                (local_o.y, local_d.y, bounds.min.y, bounds.max.y),
+                (local_o.z, local_d.z, bounds.min.z, bounds.max.z),
             ] {
                 if d.abs() < 1e-7 {
                     if o < b_min || o > b_max {
@@ -500,7 +910,7 @@ pub fn cast_ray_oriented_shape(
             let num_steps = ((span / step).ceil() as usize).min(max_hf_ray_steps);
             for step_idx in 0..=num_steps {
                 let t = (t_enter + (step_idx as f32) * step).min(t_exit);
-                let p = local_o + dir * t;
+                let p = local_o + local_d * t;
                 if let Some((h, n)) = hf.sample_height_and_normal(p.x, p.z) {
                     if p.y <= h {
                         let hit_t = if step_idx == 0 {
@@ -508,7 +918,7 @@ pub fn cast_ray_oriented_shape(
                         } else {
                             (t - step * 0.5).max(t_enter)
                         };
-                        return Some((hit_t, n));
+                        return Some((hit_t, (rot * n).normalize_or_zero()));
                     }
                 }
             }
@@ -914,19 +1324,39 @@ fn collide_obb_obb(
     }
 
     if best_code >= 6 {
-        // Edge-edge contact: midpoint between support edges.
-        let sup_a = pos_a
-            + axes_a[0] * (axes_a[0].dot(best_axis).signum() * ext_a.x)
-            + axes_a[1] * (axes_a[1].dot(best_axis).signum() * ext_a.y)
-            + axes_a[2] * (axes_a[2].dot(best_axis).signum() * ext_a.z);
-        let sup_b = pos_b
-            - axes_b[0] * (axes_b[0].dot(best_axis).signum() * ext_b.x)
-            - axes_b[1] * (axes_b[1].dot(best_axis).signum() * ext_b.y)
-            - axes_b[2] * (axes_b[2].dot(best_axis).signum() * ext_b.z);
+        // Edge-edge contact: locate the exact closest points between the two supporting edge
+        // segments `(edge_a on A, edge_b on B)` instead of taking `.signum()` of `~0.0`.
+        let edge_a = (best_code - 6) / 3;
+        let edge_b = (best_code - 6) % 3;
+        let mut mid_a = pos_a;
+        let mut mid_b = pos_b;
+        for k in 0..3 {
+            if k != edge_a {
+                let s = if axes_a[k].dot(best_axis) >= 0.0 {
+                    ext_arr_a[k]
+                } else {
+                    -ext_arr_a[k]
+                };
+                mid_a += axes_a[k] * s;
+            }
+            if k != edge_b {
+                let s = if axes_b[k].dot(best_axis) >= 0.0 {
+                    -ext_arr_b[k]
+                } else {
+                    ext_arr_b[k]
+                };
+                mid_b += axes_b[k] * s;
+            }
+        }
+        let a0 = mid_a - axes_a[edge_a] * ext_arr_a[edge_a];
+        let a1 = mid_a + axes_a[edge_a] * ext_arr_a[edge_a];
+        let b0 = mid_b - axes_b[edge_b] * ext_arr_b[edge_b];
+        let b1 = mid_b + axes_b[edge_b] * ext_arr_b[edge_b];
+        let (ca, cb) = closest_points_segment_segment(a0, a1, b0, b1);
         return Some(NarrowphaseManifold::single(
             best_axis,
             min_pen,
-            sup_a.lerp(sup_b, 0.5),
+            ca.lerp(cb, 0.5),
         ));
     }
 
@@ -1332,7 +1762,13 @@ where
             if n == Vec3::ZERO {
                 continue;
             }
-            let d = n.dot(a).max(0.0);
+            let raw_d = n.dot(a);
+            // Reject inverted faces (`raw_d < -1e-5`) instead of clamping them to `0.0`, which
+            // would falsely select an inward-pointing normal as the closest face!
+            if !raw_d.is_finite() || raw_d < -1e-5 {
+                continue;
+            }
+            let d = raw_d.max(0.0);
             if d < best_dist {
                 best_dist = d;
                 best_f = fi;
@@ -1340,12 +1776,14 @@ where
             }
         }
         if !best_dist.is_finite() || best_n == Vec3::ZERO {
-            return None;
+            return last_valid
+                .map(|(n, d, pt)| build_clipped_epa_manifold(&support_a, &support_b, n, d, pt));
         }
         let sup = minkowski(best_n);
         let d_new = sup.0.dot(best_n);
         if !d_new.is_finite() {
-            return None;
+            return last_valid
+                .map(|(n, d, pt)| build_clipped_epa_manifold(&support_a, &support_b, n, d, pt));
         }
         let f = faces[best_f];
         let ca = (verts[f[0]].1 + verts[f[1]].1 + verts[f[2]].1) / 3.0;
@@ -1363,11 +1801,12 @@ where
             ));
         }
 
-        // Remove all faces visible from `sup.0` in-place and stitch horizon edges on the stack.
+        // Compute horizon edges first without mutating `faces` so any capacity overflow exits
+        // cleanly using `last_valid` instead of leaving a hole in the polytope.
         let mut horizon_len = 0usize;
-        let mut write_f = 0usize;
-        for read_f in 0..face_len {
-            let cf = faces[read_f];
+        let mut keep_count = 0usize;
+        let mut overflow = false;
+        for &cf in &faces[..face_len] {
             let (a, b, c) = (verts[cf[0]].0, verts[cf[1]].0, verts[cf[2]].0);
             let n = (b - a).cross(c - a);
             if n.dot(sup.0 - a) > 0.0 {
@@ -1381,25 +1820,44 @@ where
                     } else if horizon_len < horizon.len() {
                         horizon[horizon_len] = (e0, e1);
                         horizon_len += 1;
+                    } else {
+                        overflow = true;
+                        break;
                     }
                 }
+                if overflow {
+                    break;
+                }
             } else {
+                keep_count += 1;
+            }
+        }
+        if overflow || horizon_len == 0 || keep_count + horizon_len > faces.len() {
+            break;
+        }
+        let mut write_f = 0usize;
+        for read_f in 0..face_len {
+            let cf = faces[read_f];
+            let (a, b, c) = (verts[cf[0]].0, verts[cf[1]].0, verts[cf[2]].0);
+            let n = (b - a).cross(c - a);
+            if n.dot(sup.0 - a) <= 0.0 {
                 faces[write_f] = cf;
                 write_f += 1;
             }
         }
         face_len = write_f;
-        if horizon_len == 0 {
-            break;
-        }
         let new_idx = vert_len;
         verts[vert_len] = sup;
         vert_len += 1;
         for &(e0, e1) in &horizon[..horizon_len] {
-            if face_len < faces.len() {
-                faces[face_len] = [e0, e1, new_idx];
-                face_len += 1;
+            let mut nf = [e0, e1, new_idx];
+            let (a, b, c) = (verts[nf[0]].0, verts[nf[1]].0, verts[nf[2]].0);
+            let n = (b - a).cross(c - a);
+            if n.dot(a - centroid) < 0.0 {
+                nf.swap(1, 2);
             }
+            faces[face_len] = nf;
+            face_len += 1;
         }
         if face_len == 0 {
             break;
@@ -1512,7 +1970,7 @@ fn transform_manifold_to_world(
     local_m
 }
 
-fn shape_support_world(
+pub(crate) fn shape_support_world(
     shape: ColliderShape,
     pos: Vec3,
     rot: Quat,
@@ -1584,7 +2042,7 @@ fn shape_support_world(
 
 /// Computes an exact oriented [`NarrowphaseManifold`] (`normal` pointing from `A` toward `B`).
 #[must_use]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn collide_oriented_shapes(
     shape_a: ColliderShape,
     pos_a: Vec3,
@@ -1596,25 +2054,60 @@ pub fn collide_oriented_shapes(
     trimeshes: &[TriMeshCollider],
     heightfields: &[HeightFieldCollider],
 ) -> Option<NarrowphaseManifold> {
+    collide_oriented_shapes_multi(
+        shape_a,
+        pos_a,
+        rot_a,
+        shape_b,
+        pos_b,
+        rot_b,
+        hulls,
+        trimeshes,
+        heightfields,
+    )
+    .first()
+}
+
+/// Multi-manifold narrowphase returning up to `MAX_PAIR_MANIFOLDS` distinct normal-clustered
+/// manifolds (`dot > 0.90`) oriented from `A` toward `B` (`PHY-001`, `PHY-004`).
+#[must_use]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn collide_oriented_shapes_multi(
+    shape_a: ColliderShape,
+    pos_a: Vec3,
+    rot_a: Quat,
+    shape_b: ColliderShape,
+    pos_b: Vec3,
+    rot_b: Quat,
+    hulls: &[ConvexHullCollider],
+    trimeshes: &[TriMeshCollider],
+    heightfields: &[HeightFieldCollider],
+) -> NarrowphaseManifoldList {
+    let wrap_opt = |opt: Option<NarrowphaseManifold>| {
+        opt.map_or_else(
+            NarrowphaseManifoldList::new,
+            NarrowphaseManifoldList::single,
+        )
+    };
     match (shape_a, shape_b) {
         (ColliderShape::Sphere { radius: ra }, ColliderShape::Sphere { radius: rb }) => {
             let delta = pos_b - pos_a;
             let dist = delta.length();
             let sum_r = ra + rb;
-            (dist < sum_r).then(|| {
+            wrap_opt((dist < sum_r).then(|| {
                 let n = if dist > 1e-6 { delta / dist } else { Vec3::Y };
                 NarrowphaseManifold::single(n, sum_r - dist, pos_a + n * ra)
-            })
+            }))
         }
-        (ColliderShape::Sphere { radius }, ColliderShape::Box { half_extents }) => {
-            collide_sphere_obb(pos_a, radius, pos_b, rot_b, half_extents)
-        }
-        (ColliderShape::Box { half_extents }, ColliderShape::Sphere { radius }) => {
+        (ColliderShape::Sphere { radius }, ColliderShape::Box { half_extents }) => wrap_opt(
+            collide_sphere_obb(pos_a, radius, pos_b, rot_b, half_extents),
+        ),
+        (ColliderShape::Box { half_extents }, ColliderShape::Sphere { radius }) => wrap_opt(
             collide_sphere_obb(pos_b, radius, pos_a, rot_a, half_extents)
-                .map(NarrowphaseManifold::flipped)
-        }
+                .map(NarrowphaseManifold::flipped),
+        ),
         (ColliderShape::Box { half_extents: ea }, ColliderShape::Box { half_extents: eb }) => {
-            collide_obb_obb(pos_a, rot_a, ea, pos_b, rot_b, eb)
+            wrap_opt(collide_obb_obb(pos_a, rot_a, ea, pos_b, rot_b, eb))
         }
         (
             ColliderShape::Capsule {
@@ -1637,10 +2130,10 @@ pub fn collide_oriented_shapes(
             let delta = cb - ca;
             let dist = delta.length();
             let sum_r = ra + rb;
-            (dist < sum_r).then(|| {
+            wrap_opt((dist < sum_r).then(|| {
                 let n = if dist > 1e-6 { delta / dist } else { Vec3::Y };
                 NarrowphaseManifold::single(n, sum_r - dist, ca + n * ra)
-            })
+            }))
         }
         (
             ColliderShape::Sphere { radius: ra },
@@ -1655,10 +2148,10 @@ pub fn collide_oriented_shapes(
             let delta = cb - pos_a;
             let dist = delta.length();
             let sum_r = ra + rb;
-            (dist < sum_r).then(|| {
+            wrap_opt((dist < sum_r).then(|| {
                 let n = if dist > 1e-6 { delta / dist } else { Vec3::Y };
                 NarrowphaseManifold::single(n, sum_r - dist, pos_a + n * ra)
-            })
+            }))
         }
         (
             ColliderShape::Capsule {
@@ -1666,7 +2159,7 @@ pub fn collide_oriented_shapes(
                 radius: ra,
             },
             ColliderShape::Sphere { .. },
-        ) => collide_oriented_shapes(
+        ) => collide_oriented_shapes_multi(
             shape_b,
             pos_b,
             rot_b,
@@ -1680,22 +2173,24 @@ pub fn collide_oriented_shapes(
             trimeshes,
             heightfields,
         )
-        .map(NarrowphaseManifold::flipped),
+        .flipped(),
         (
             ColliderShape::Sphere { radius: rs },
             ColliderShape::Cylinder {
                 half_height: chh,
                 radius: cr,
             },
-        ) => collide_sphere_cylinder(pos_a, rs, pos_b, rot_b, chh, cr),
+        ) => wrap_opt(collide_sphere_cylinder(pos_a, rs, pos_b, rot_b, chh, cr)),
         (
             ColliderShape::Cylinder {
                 half_height: chh,
                 radius: cr,
             },
             ColliderShape::Sphere { radius: rs },
-        ) => collide_sphere_cylinder(pos_b, rs, pos_a, rot_a, chh, cr)
-            .map(NarrowphaseManifold::flipped),
+        ) => wrap_opt(
+            collide_sphere_cylinder(pos_b, rs, pos_a, rot_a, chh, cr)
+                .map(NarrowphaseManifold::flipped),
+        ),
         (
             ColliderShape::Capsule {
                 half_height: khh,
@@ -1705,7 +2200,9 @@ pub fn collide_oriented_shapes(
                 half_height: chh,
                 radius: cr,
             },
-        ) => collide_capsule_cylinder(pos_a, rot_a, khh, kr, pos_b, rot_b, chh, cr),
+        ) => wrap_opt(collide_capsule_cylinder(
+            pos_a, rot_a, khh, kr, pos_b, rot_b, chh, cr,
+        )),
         (
             ColliderShape::Cylinder {
                 half_height: chh,
@@ -1715,24 +2212,21 @@ pub fn collide_oriented_shapes(
                 half_height: khh,
                 radius: kr,
             },
-        ) => collide_capsule_cylinder(pos_b, rot_b, khh, kr, pos_a, rot_a, chh, cr)
-            .map(NarrowphaseManifold::flipped),
-        // Static TriMesh vs Sphere / Capsule / Box / Cylinder / ConvexHull
+        ) => wrap_opt(
+            collide_capsule_cylinder(pos_b, rot_b, khh, kr, pos_a, rot_a, chh, cr)
+                .map(NarrowphaseManifold::flipped),
+        ),
+        // Static TriMesh vs Sphere / Capsule / Box / Cylinder / ConvexHull (multi-manifold clusters!)
         (ColliderShape::TriMesh { mesh_id }, other) => {
-            let mesh = trimeshes.get(mesh_id as usize)?;
+            let Some(mesh) = trimeshes.get(mesh_id as usize) else {
+                return NarrowphaseManifoldList::new();
+            };
             let inv_r = rot_a.conjugate();
             let local_b = inv_r * (pos_b - pos_a);
             let local_rot = (inv_r * rot_b).normalize();
-            match other {
+            let mut local_list = match other {
                 ColliderShape::Sphere { radius } => {
-                    mesh.collide_sphere_local(local_b, radius)
-                        .map(|(ln, pen, cp)| {
-                            NarrowphaseManifold::single(
-                                (rot_a * ln).normalize_or_zero(),
-                                pen,
-                                pos_a + rot_a * cp,
-                            )
-                        })
+                    mesh.collide_sphere_local_multi(local_b, radius)
                 }
                 ColliderShape::Capsule {
                     half_height,
@@ -1741,15 +2235,14 @@ pub fn collide_oriented_shapes(
                     let up_local = local_rot * Vec3::Y;
                     let seg_a = local_b - up_local * half_height;
                     let seg_b = local_b + up_local * half_height;
-                    mesh.collide_capsule_local(seg_a, seg_b, radius)
-                        .map(|m| transform_manifold_to_world(m, pos_a, rot_a))
+                    mesh.collide_capsule_local_multi(seg_a, seg_b, radius)
                 }
-                ColliderShape::Box { half_extents } => mesh
-                    .collide_box_local(local_b, local_rot, half_extents)
-                    .map(|m| transform_manifold_to_world(m, pos_a, rot_a)),
+                ColliderShape::Box { half_extents } => {
+                    mesh.collide_box_local_multi(local_b, local_rot, half_extents)
+                }
                 ColliderShape::Cylinder { .. } | ColliderShape::ConvexHull { .. } => {
                     let local_aabb = compute_world_aabb(other, local_b, local_rot, hulls, &[], &[]);
-                    let mut best: Option<(f32, NarrowphaseManifold)> = None;
+                    let mut out = NarrowphaseManifoldList::new();
                     mesh.visit_aabb_triangles(local_aabb, |ti| {
                         let [i0, i1, i2] = mesh.triangles[ti as usize];
                         let (v0, v1, v2) = (
@@ -1758,6 +2251,13 @@ pub fn collide_oriented_shapes(
                             mesh.vertices[i2 as usize],
                         );
                         let tri_center = (v0 + v1 + v2) * (1.0 / 3.0);
+                        let raw_face_n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
+                        if mesh.single_sided
+                            && raw_face_n != Vec3::ZERO
+                            && (local_b - tri_center).dot(raw_face_n) < -0.5
+                        {
+                            return;
+                        }
                         let tri_support = |d: Vec3| -> Vec3 {
                             let d0 = v0.dot(d);
                             let d1 = v1.dot(d);
@@ -1775,31 +2275,35 @@ pub fn collide_oriented_shapes(
                             |d| shape_support_world(other, local_b, local_rot, d, hulls),
                             local_b - tri_center,
                         ) {
-                            let mut face_n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
-                            if face_n.dot(local_b - tri_center) < 0.0 {
+                            let mut face_n = raw_face_n;
+                            if !mesh.single_sided && face_n.dot(local_b - tri_center) < 0.0 {
                                 face_n = -face_n;
+                            }
+                            if mesh.single_sided
+                                && face_n != Vec3::ZERO
+                                && m.normal.dot(face_n) <= 0.0
+                            {
+                                m.normal = face_n;
                             }
                             let mask = mesh.active_edge_mask(ti as usize);
                             if mask == 0 && face_n != Vec3::ZERO && m.normal.dot(face_n) < 0.999 {
                                 m.normal = face_n;
                             }
-                            let max_p = m.penetrations[..m.point_count]
-                                .iter()
-                                .copied()
-                                .fold(0.0_f32, f32::max);
-                            if best.is_none_or(|(bp, _)| max_p > bp) {
-                                best = Some((max_p, m));
-                            }
+                            out.push_clustered(m);
                         }
                     });
-                    best.map(|(_, m)| transform_manifold_to_world(m, pos_a, rot_a))
+                    out
                 }
                 ColliderShape::Compound { .. }
                 | ColliderShape::TriMesh { .. }
-                | ColliderShape::HeightField { .. } => None,
+                | ColliderShape::HeightField { .. } => NarrowphaseManifoldList::new(),
+            };
+            for m in &mut local_list.items[..local_list.len] {
+                *m = transform_manifold_to_world(*m, pos_a, rot_a);
             }
+            local_list
         }
-        (other, ColliderShape::TriMesh { mesh_id }) => collide_oriented_shapes(
+        (other, ColliderShape::TriMesh { mesh_id }) => collide_oriented_shapes_multi(
             ColliderShape::TriMesh { mesh_id },
             pos_b,
             rot_b,
@@ -1810,10 +2314,14 @@ pub fn collide_oriented_shapes(
             trimeshes,
             heightfields,
         )
-        .map(NarrowphaseManifold::flipped),
-        // HeightField vs convex/sphere/box/capsule (up to 4 tilted support corners for stable terrain resting!)
+        .flipped(),
+        // HeightField vs convex/sphere/box/capsule: respects `rot_a` and projects vertical depth
+        // onto the slope surface normal `(h - local_p.y) * n.y`!
         (ColliderShape::HeightField { field_id }, other) => {
-            let hf = heightfields.get(field_id as usize)?;
+            let Some(hf) = heightfields.get(field_id as usize) else {
+                return NarrowphaseManifoldList::new();
+            };
+            let inv_r = rot_a.conjugate();
             let probe_dirs = [
                 Vec3::new(-0.04, -1.0, -0.04),
                 Vec3::new(0.04, -1.0, -0.04),
@@ -1825,28 +2333,34 @@ pub fn collide_oriented_shapes(
             let mut avg_n = Vec3::ZERO;
             let mut count = 0usize;
             for pd in probe_dirs {
-                let low_pt = shape_support_world(other, pos_b, rot_b, pd, hulls);
-                let local_p = low_pt - pos_a;
+                let world_pd = (rot_a * pd).normalize_or_zero();
+                let low_pt = shape_support_world(other, pos_b, rot_b, world_pd, hulls);
+                let local_p = inv_r * (low_pt - pos_a);
                 if let Some((h, n)) = hf.sample_height_and_normal(local_p.x, local_p.z) {
                     if local_p.y < h {
-                        let cp = Vec3::new(low_pt.x, pos_a.y + h, low_pt.z);
+                        let pen = (h - local_p.y) * n.y.max(0.0);
+                        if pen <= 1e-6 {
+                            continue;
+                        }
+                        let local_cp = Vec3::new(local_p.x, h, local_p.z);
+                        let cp = pos_a + rot_a * local_cp;
                         if pts[..count].iter().all(|&ep| (ep - cp).length_sq() > 1e-4) {
                             pts[count] = cp;
-                            pens[count] = h - local_p.y;
-                            avg_n += n;
+                            pens[count] = pen;
+                            avg_n += (rot_a * n).normalize_or_zero();
                             count += 1;
                         }
                     }
                 }
             }
-            (count > 0).then(|| NarrowphaseManifold {
+            wrap_opt((count > 0).then(|| NarrowphaseManifold {
                 normal: avg_n.normalize_or_zero(),
                 points: pts,
                 penetrations: pens,
                 point_count: count,
-            })
+            }))
         }
-        (other, ColliderShape::HeightField { field_id }) => collide_oriented_shapes(
+        (other, ColliderShape::HeightField { field_id }) => collide_oriented_shapes_multi(
             ColliderShape::HeightField { field_id },
             pos_b,
             rot_b,
@@ -1857,12 +2371,12 @@ pub fn collide_oriented_shapes(
             trimeshes,
             heightfields,
         )
-        .map(NarrowphaseManifold::flipped),
+        .flipped(),
         // General Convex (Capsule vs Box, ConvexHull vs anything): GJK + EPA!
-        _ => collide_gjk_epa(
+        _ => wrap_opt(collide_gjk_epa(
             |d| shape_support_world(shape_a, pos_a, rot_a, d, hulls),
             |d| shape_support_world(shape_b, pos_b, rot_b, d, hulls),
             pos_b - pos_a,
-        ),
+        )),
     }
 }
