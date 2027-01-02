@@ -86,7 +86,13 @@
       "pattern": "\\beval\\s*\\("
     }
   ],
-  "importRules": [],
+  "importRules": [
+    {
+      "forbidImportPattern": "\\buse\\s+monorok_(rhi|rhi_vk|rhi_dx12|rhi_metal|render|platform)(::|;)",
+      "fromGlob": "crates/monorok-{math,core,ecs,physics,sim}/src/**/*.rs",
+      "name": "lower-tiers-no-rhi-render-platform-imports"
+    }
+  ],
   "maxAgentLines": 100,
   "maxFileLines": [
     {
@@ -102,26 +108,7 @@
         "**/benches/**",
         "**/examples/**",
         "**/build.rs",
-        "**/generated/**",
-        "crates/monorok-cli/src/lib.rs",
-        "crates/monorok-ecs/src/lib.rs",
-        "crates/monorok-physics/src/bvh.rs",
-        "crates/monorok-physics/src/dynamics6dof.rs",
-        "crates/monorok-physics/src/narrowphase.rs",
-        "crates/monorok-platform/src/win32_window.rs",
-        "crates/monorok-render/src/vk_runtime_cache.rs",
-        "crates/monorok-rhi-vk/src/lib.rs",
-        "crates/monorok-rhi-vk/src/vk_atlas.rs",
-        "crates/monorok-rhi-vk/src/vk_hal.rs",
-        "crates/monorok-rhi-vk/src/vk_modern_raster.rs",
-        "crates/monorok-rhi-vk/src/vk_renderer/frame_passes.rs",
-        "crates/monorok-rhi-vk/src/vk_renderer/mod.rs",
-        "crates/monorok-rhi-vk/src/vk_renderer/resources.rs",
-        "crates/monorok-rhi-vk/src/vk_rt.rs",
-        "crates/monorok-scene/src/asset_store.rs",
-        "crates/monorok-script/src/vm.rs",
-        "crates/monorok/src/creator_editor/mod.rs",
-        "crates/monorok/src/lib.rs"
+        "**/generated/**"
       ],
       "glob": "{src,crates}/**/*.rs",
       "maxLines": 1500,
