@@ -11,7 +11,6 @@ use crate::vk_common::{
     compile_cached_pso, pack_mipmapped_array_layer_stage, pack_mipmapped_atlas_tile_stage,
     prepare_unbuilt_persistent_blas_ex, update_mipmapped_rgba8_atlas_tile,
     update_rgba8_2d_image_in_place, upload_bindless_2d_images_batch, PersistentBlasEntry,
-    UnbuiltBlasBuildDesc,
 };
 use crate::vk_hal::imp::{
     VkBufferCopy, VkCommandBufferBeginInfo, VkDescriptorSetLayoutBinding, VkImageMemoryBarrier,
@@ -1137,38 +1136,31 @@ impl VulkanRenderer {
                 && entry.build_scratch_size.max(entry.update_scratch_size) > self.deform_scratch_cap
             {
                 // Clean up newly created BLASes and trigger slack growth rebuild.
-                // SAFETY: Releases unreferenced BLAS handles and buffers prepared in this failed batch.
+                // SAFETY: Releases unreferenced BLAS handles and pooled buffers prepared in this failed batch.
                 unsafe {
                     (rt.destroy_as)(guard.device, entry.blas, null());
-                    for (b, m) in [
-                        (entry.blas_buf, entry.blas_mem),
-                        (entry.vtx_buf, entry.vtx_mem),
-                        (entry.idx_buf, entry.idx_mem),
-                        (build_desc.scratch_buf, build_desc.scratch_mem),
+                    for (b, alloc) in [
+                        (entry.blas_buf, entry.blas_alloc),
+                        (entry.vtx_buf, entry.vtx_alloc),
+                        (entry.idx_buf, entry.idx_alloc),
                     ] {
                         if b != 0 {
                             (guard.dev_fns.destroy_buffer)(guard.device, b, null());
                         }
-                        if m != 0 {
-                            (guard.dev_fns.free_memory)(guard.device, m, null());
-                        }
+                        guard.free_pooled_memory(alloc);
                     }
-                    for (prev, prev_b) in built_entries.into_iter().zip(blas_builds) {
+                    for prev in built_entries {
                         let prev: PersistentBlasEntry = prev;
-                        let prev_b: UnbuiltBlasBuildDesc = prev_b;
                         (rt.destroy_as)(guard.device, prev.blas, null());
-                        for (b, m) in [
-                            (prev.blas_buf, prev.blas_mem),
-                            (prev.vtx_buf, prev.vtx_mem),
-                            (prev.idx_buf, prev.idx_mem),
-                            (prev_b.scratch_buf, prev_b.scratch_mem),
+                        for (b, alloc) in [
+                            (prev.blas_buf, prev.blas_alloc),
+                            (prev.vtx_buf, prev.vtx_alloc),
+                            (prev.idx_buf, prev.idx_alloc),
                         ] {
                             if b != 0 {
                                 (guard.dev_fns.destroy_buffer)(guard.device, b, null());
                             }
-                            if m != 0 {
-                                (guard.dev_fns.free_memory)(guard.device, m, null());
-                            }
+                            guard.free_pooled_memory(alloc);
                         }
                     }
                 }
@@ -1179,6 +1171,25 @@ impl VulkanRenderer {
             built_entries.push(entry);
             blas_builds.push(build_desc);
         }
+
+        // Allocate ONE shared batch scratch buffer for all newly streamed BLAS builds.
+        let sum_scratch: u64 = blas_builds
+            .iter()
+            .map(|b| (b.build_scratch_size.max(256) + 255) & !255)
+            .sum();
+        let max_scratch: u64 = blas_builds
+            .iter()
+            .map(|b| (b.build_scratch_size.max(256) + 255) & !255)
+            .max()
+            .unwrap_or(256);
+        let scratch_cap = sum_scratch.min(8 * 1024 * 1024).max(max_scratch);
+        let (scratch_buf, scratch_mem, scratch_raw) = guard.create_bda_buffer(
+            &rt,
+            scratch_cap + 256,
+            crate::vk_hal::imp::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+        )?;
+        let scratch_addr = (scratch_raw + 255) & !255;
 
         // Stage appended vertex + triangle slices for zero-stall inline transfer + BLAS build
         // inside the next `render_frame` command buffer (`0` `vkQueueWaitIdle`, `0` extra submits)!
@@ -1216,6 +1227,10 @@ impl VulkanRenderer {
                 size: tri_byte_len,
             },
             blas_builds,
+            scratch_buf,
+            scratch_mem,
+            scratch_addr,
+            scratch_cap,
         });
 
         for (mi, entry) in built_entries.into_iter().enumerate() {
@@ -1271,20 +1286,20 @@ impl VulkanRenderer {
         self.zero_copy_presents
     }
 
-    /// Updates the persistently mapped `GpuMaterial` buffer in place (`memcpy` — zero Vulkan API
-    /// calls, zero `BLAS` rebuilds, zero temporal GI resets!).
+    /// Stages an updated `GpuMaterial` table in CPU memory for race-free per-slot upload on each
+    /// idle `FrameInFlightSlot` (zero CPU/GPU data race against frame `N-1`'s live material reads,
+    /// zero `BLAS` rebuilds, zero temporal GI resets!).
     ///
     /// # Errors
     /// Returns [`RhiError::InvalidDescriptorSlot`] if `materials` is empty or exceeds capacity.
     pub fn update_materials(&mut self, materials: &[GpuMaterial]) -> Result<(), RhiError> {
         let byte_len = std::mem::size_of_val(materials);
-        if materials.is_empty() || byte_len > self.mats_upload.cap_bytes {
+        if materials.is_empty() || byte_len > self.mats_cap_bytes {
             return Err(RhiError::InvalidDescriptorSlot);
         }
-        // SAFETY: `GpuMaterial` is an 80-byte `#[repr(C, align(16))]` POD struct.
-        let bytes =
-            unsafe { std::slice::from_raw_parts(materials.as_ptr().cast::<u8>(), byte_len) };
-        self.mats_upload.write_bytes(bytes);
+        self.cached_materials.clear();
+        self.cached_materials.extend_from_slice(materials);
+        self.materials_generation = self.materials_generation.wrapping_add(1).max(1);
         self.mat_is_particle.clear();
         self.mat_is_particle
             .extend(materials.iter().map(|m| m.splat_params[3] >= 0.5));

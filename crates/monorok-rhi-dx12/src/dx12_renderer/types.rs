@@ -37,7 +37,17 @@ pub(super) const D3D12_QUERY_TYPE_TIMESTAMP: u32 = 2;
 pub(super) const DX12_PASS_TIMESTAMP_COUNT: u32 = 5;
 pub(super) const D3D12_RT_AS_TYPE_TOP_LEVEL: u32 = 0;
 pub(super) const D3D12_RT_AS_TYPE_BOTTOM_LEVEL: u32 = 1;
+pub(super) const D3D12_RT_AS_BUILD_FLAG_ALLOW_UPDATE: u32 = 0x1;
+pub(super) const D3D12_RT_AS_BUILD_FLAG_PERFORM_UPDATE: u32 = 0x2;
 pub(super) const D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE: u32 = 0x4;
+pub(super) const D3D12_TEXTURE_DATA_PITCH_ALIGNMENT: u32 = 256;
+
+#[must_use]
+pub(crate) const fn align_d3d12_row_pitch(width: u32) -> u32 {
+    let raw = width.saturating_mul(4);
+    (raw.saturating_add(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1))
+        & !(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
+}
 pub(super) const D3D12_ELEMENTS_LAYOUT_ARRAY: u32 = 0;
 pub(super) const D3D12_RT_GEOMETRY_TYPE_TRIANGLES: u32 = 0;
 pub(super) const D3D12_RT_GEOMETRY_FLAG_OPAQUE: u32 = 0x1;
@@ -305,6 +315,7 @@ pub(super) struct PersistentDx12Blas {
     pub(super) vertex_count: u32,
     pub(super) index_count: u32,
     pub(super) first_triangle: u32,
+    pub(super) update_scratch_size: u64,
     pub(super) uvs: Vec<[f32; 2]>,
 }
 
@@ -314,10 +325,15 @@ pub(super) struct Dx12RingSlot {
     pub(super) upload_va: u64,
     pub(super) mapped_addr: usize,
     pub(super) upload_cap: usize,
+    pub(super) dyn_stage_res: usize,
+    pub(super) dyn_stage_mapped: usize,
+    pub(super) dyn_stage_cap: usize,
     pub(super) tlas_res: usize,
     pub(super) tlas_va: u64,
     pub(super) tlas_scr_res: usize,
     pub(super) tlas_scr_va: u64,
+    pub(super) tlas_scr_cap: u64,
+    pub(super) tlas_scr_needs_uav_transition: bool,
     pub(super) query_heap: usize,
     pub(super) query_rb_res: usize,
     pub(super) query_ready: bool,
@@ -534,4 +550,28 @@ pub(super) fn scale_dx12_tile_rgba(tile_px: u32, src_w: u32, src_h: u32, rgba8: 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{align_d3d12_row_pitch, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+
+    #[test]
+    fn d3d12_row_pitch_aligns_to_256_bytes() {
+        assert_eq!(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, 256);
+        assert_eq!(align_d3d12_row_pitch(0), 0);
+        assert_eq!(align_d3d12_row_pitch(1), 256);
+        assert_eq!(align_d3d12_row_pitch(64), 256);
+        assert_eq!(align_d3d12_row_pitch(65), 512);
+        assert_eq!(align_d3d12_row_pitch(800), 3_328);
+        assert_eq!(align_d3d12_row_pitch(1366), 5_632);
+        assert_eq!(align_d3d12_row_pitch(1920), 7_680);
+        assert_eq!(align_d3d12_row_pitch(2560), 10_240);
+        for w in [1u32, 17, 63, 64, 65, 800, 1280, 1366, 1920, 2560, 3840] {
+            let p = align_d3d12_row_pitch(w);
+            assert_eq!(p % 256, 0, "width {w} pitch {p} not 256B aligned");
+            assert!(p >= w * 4);
+            assert!(p - w * 4 < 256);
+        }
+    }
 }

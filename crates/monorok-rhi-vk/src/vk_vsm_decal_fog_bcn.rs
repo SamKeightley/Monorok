@@ -457,7 +457,9 @@ pub(crate) struct VulkanModernDecalFogVsm {
     vsm_psos: Option<[CachedComputePso; 5]>,
     desc_pool: VkDescriptorPool,
     decal_sets: [VkDescriptorSet; 2],
-    froxel_sets: [VkDescriptorSet; 2],
+    // Indexed by `[slot_idx][froxel_parity]` so upload/light buffers stay strictly keyed by
+    // frame-in-flight `slot_idx` while temporal history ping-pongs independently on `froxel_parity`.
+    froxel_sets: [[VkDescriptorSet; 2]; 2],
     vsm_sets: [VkDescriptorSet; 2],
     decal_uni_up: [MappedRingUpload; 2],
     decal_cmd_up: [MappedRingUpload; 2],
@@ -473,6 +475,7 @@ pub(crate) struct VulkanModernDecalFogVsm {
     width: u32,
     height: u32,
     froxel_parity: usize,
+    vsm_tri_count: u32,
     pub(crate) queued_decals: Vec<GpuDecalCmd>,
     pub(crate) queued_fog_volumes: Vec<GpuFogVolume>,
     pub(crate) vsm_enabled: bool,
@@ -649,15 +652,15 @@ impl VulkanModernDecalFogVsm {
 
         let mut desc_pool: VkDescriptorPool = 0;
         let mut decal_sets = [0u64; 2];
-        let mut froxel_sets = [0u64; 2];
+        let mut froxel_sets = [[0u64; 2]; 2];
         let mut vsm_sets = [0u64; 2];
 
-        // SAFETY: Allocates persistent ring descriptor sets for decals, froxel fog, and VSM.
+        // SAFETY: Allocates persistent ring descriptor sets for decals, froxel fog (`[slot][parity]`), and VSM.
         unsafe {
             let pool_sizes = [
                 VkDescriptorPoolSize {
                     ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                    descriptor_count: 48,
+                    descriptor_count: 64,
                 },
                 VkDescriptorPoolSize {
                     ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -672,7 +675,7 @@ impl VulkanModernDecalFogVsm {
                 s_type: STYPE_DESCRIPTOR_POOL_CREATE_INFO,
                 p_next: null(),
                 flags: 0,
-                max_sets: 6,
+                max_sets: 8,
                 pool_size_count: pool_sizes.len() as u32,
                 p_pool_sizes: pool_sizes.as_ptr(),
             };
@@ -698,19 +701,21 @@ impl VulkanModernDecalFogVsm {
                 );
             }
             if let Some(ref fpso) = froxel_inject_pso {
-                let dsls = [fpso.dsl, fpso.dsl];
+                let dsls = [fpso.dsl; 4];
+                let mut flat = [0u64; 4];
                 let ai = VkDescriptorSetAllocateInfo {
                     s_type: STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                     p_next: null(),
                     descriptor_pool: desc_pool,
-                    descriptor_set_count: 2,
+                    descriptor_set_count: 4,
                     p_set_layouts: dsls.as_ptr(),
                 };
                 let _ = (hw.dev_fns.allocate_descriptor_sets)(
                     hw.device,
                     addr_of!(ai),
-                    froxel_sets.as_mut_ptr(),
+                    flat.as_mut_ptr(),
                 );
+                froxel_sets = [[flat[0], flat[1]], [flat[2], flat[3]]];
             }
             if let Some(ref vpsos) = vsm_psos {
                 let dsls = [vpsos[0].dsl, vpsos[0].dsl];
@@ -753,6 +758,7 @@ impl VulkanModernDecalFogVsm {
             width,
             height,
             froxel_parity: 0,
+            vsm_tri_count: 0,
             queued_decals: Vec::new(),
             queued_fog_volumes: Vec::new(),
             vsm_enabled: true,
@@ -906,7 +912,11 @@ impl VulkanModernDecalFogVsm {
                     );
                 }
 
-                if self.froxel_sets[slot] != 0 {
+                for parity in 0..2 {
+                    let fset = self.froxel_sets[slot][parity];
+                    if fset == 0 {
+                        continue;
+                    }
                     let fb0 = VkDescriptorBufferInfo {
                         buffer: self.froxel_uni_up[slot].buf,
                         offset: 0,
@@ -923,12 +933,12 @@ impl VulkanModernDecalFogVsm {
                         range: lights_cap.max(64),
                     };
                     let fb3 = VkDescriptorBufferInfo {
-                        buffer: self.froxel_hist_bufs[slot].0,
+                        buffer: self.froxel_hist_bufs[parity].0,
                         offset: 0,
                         range: froxel_bytes,
                     };
                     let fb4 = VkDescriptorBufferInfo {
-                        buffer: self.froxel_hist_bufs[1 - slot].0,
+                        buffer: self.froxel_hist_bufs[1 - parity].0,
                         offset: 0,
                         range: froxel_bytes,
                     };
@@ -948,14 +958,14 @@ impl VulkanModernDecalFogVsm {
                         range: final_rgba_size.max(4),
                     };
                     let fwrites = [
-                        sbo_w(self.froxel_sets[slot], 0, addr_of!(fb0)),
-                        sbo_w(self.froxel_sets[slot], 1, addr_of!(fb1)),
-                        sbo_w(self.froxel_sets[slot], 2, addr_of!(fb2)),
-                        sbo_w(self.froxel_sets[slot], 3, addr_of!(fb3)),
-                        sbo_w(self.froxel_sets[slot], 4, addr_of!(fb4)),
-                        sbo_w(self.froxel_sets[slot], 5, addr_of!(fb5)),
-                        sbo_w(self.froxel_sets[slot], 6, addr_of!(fb6)),
-                        sbo_w(self.froxel_sets[slot], 7, addr_of!(fb7)),
+                        sbo_w(fset, 0, addr_of!(fb0)),
+                        sbo_w(fset, 1, addr_of!(fb1)),
+                        sbo_w(fset, 2, addr_of!(fb2)),
+                        sbo_w(fset, 3, addr_of!(fb3)),
+                        sbo_w(fset, 4, addr_of!(fb4)),
+                        sbo_w(fset, 5, addr_of!(fb5)),
+                        sbo_w(fset, 6, addr_of!(fb6)),
+                        sbo_w(fset, 7, addr_of!(fb7)),
                     ];
                     (hw.dev_fns.update_descriptor_sets)(
                         hw.device,
@@ -1036,8 +1046,9 @@ impl VulkanModernDecalFogVsm {
             dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
         };
 
-        // 1. Virtual Shadow Map (`VSM`) page demand marking + page clear + PCF mask evaluation
-        if self.vsm_enabled {
+        // 1. Virtual Shadow Map (`VSM`) page demand marking + page clear + PCF mask evaluation.
+        // Skip dead VSM dispatches when no shadow-caster triangles are wired (`vsm_tri_count == 0`).
+        if self.vsm_enabled && self.vsm_tri_count > 0 {
             if let Some(ref vpsos) = self.vsm_psos {
                 let mut cascades = [GpuVsmCascadeDesc::default(); VSM_CLIPMAP_CASCADES];
                 let radii = [8.0_f32, 24.0, 72.0, 220.0];
@@ -1215,7 +1226,7 @@ impl VulkanModernDecalFogVsm {
                 &self.froxel_comp_pso,
             ) {
                 let v_cnt = self.queued_fog_volumes.len().min(MAX_GPU_FOG_VOLUMES);
-                let f_slot = self.froxel_parity & 1;
+                let parity = self.froxel_parity & 1;
                 let funi = GpuFroxelUniforms {
                     prev_view_proj: frame_uni.prev_view_proj,
                     cam_eye_fov: frame_uni.camera_eye_fov,
@@ -1247,19 +1258,20 @@ impl VulkanModernDecalFogVsm {
                         (frame_idx & 0xFFFF) | (u32::from(swap_bgra) << 16),
                     ],
                 };
-                // SAFETY: `GpuFroxelUniforms` and `GpuFogVolume` are `#[repr(C, align(16))]` PODs.
+                // SAFETY: `GpuFroxelUniforms` and `GpuFogVolume` are `#[repr(C, align(16))]` PODs;
+                // upload buffers are keyed by idle `slot_idx`, decoupled from `parity` ping-pong.
                 unsafe {
-                    self.froxel_uni_up[f_slot].write_bytes(std::slice::from_raw_parts(
+                    self.froxel_uni_up[slot_idx].write_bytes(std::slice::from_raw_parts(
                         addr_of!(funi).cast::<u8>(),
                         size_of::<GpuFroxelUniforms>(),
                     ));
                     if v_cnt > 0 {
-                        self.fog_vol_up[f_slot].write_bytes(std::slice::from_raw_parts(
+                        self.fog_vol_up[slot_idx].write_bytes(std::slice::from_raw_parts(
                             self.queued_fog_volumes.as_ptr().cast::<u8>(),
                             v_cnt * size_of::<GpuFogVolume>(),
                         ));
                     }
-                    let fset = self.froxel_sets[f_slot];
+                    let fset = self.froxel_sets[slot_idx][parity];
                     (hw.dev_fns.cmd_pipeline_barrier)(
                         cmd_buf,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

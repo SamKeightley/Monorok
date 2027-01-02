@@ -119,6 +119,109 @@ mod imp {
             b_wait_all: i32,
             dw_milliseconds: u32,
         ) -> u32;
+        fn GetCurrentThread() -> Handle;
+        fn SetThreadPriority(h_thread: Handle, n_priority: i32) -> i32;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> Handle;
+        fn FreeLibrary(h_lib_module: Handle) -> i32;
+        fn GetProcAddress(h_module: Handle, lp_proc_name: *const std::ffi::c_char) -> *mut c_void;
+    }
+
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+
+    type AvSetMmThreadCharacteristicsWFn =
+        unsafe extern "system" fn(*const u16, *mut u32) -> Handle;
+    type AvRevertMmThreadCharacteristicsFn = unsafe extern "system" fn(Handle) -> i32;
+
+    struct AudioThreadPriorityGuard {
+        avrt_module: Handle,
+        mmcss_handle: Handle,
+        revert_fn: Option<AvRevertMmThreadCharacteristicsFn>,
+    }
+
+    impl AudioThreadPriorityGuard {
+        fn enter() -> Self {
+            let mut avrt_module: Handle = 0;
+            let mut mmcss_handle: Handle = 0;
+            let mut revert_fn: Option<AvRevertMmThreadCharacteristicsFn> = None;
+            let dll_name: Vec<u16> = "avrt.dll"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: Dynamically loads Windows Multimedia Class Scheduler Service (`avrt.dll`).
+            let module = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+            if module != 0 {
+                // SAFETY: Looks up standard MMCSS entry points on valid `avrt.dll` module.
+                let (set_ptr, rev_ptr) = unsafe {
+                    (
+                        GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr()),
+                        GetProcAddress(module, c"AvRevertMmThreadCharacteristics".as_ptr()),
+                    )
+                };
+                if !set_ptr.is_null() && !rev_ptr.is_null() {
+                    // SAFETY: Function pointers match Windows `avrt.h` signatures.
+                    let (set_fn, rev_fn) = unsafe {
+                        (
+                            std::mem::transmute::<*mut c_void, AvSetMmThreadCharacteristicsWFn>(
+                                set_ptr,
+                            ),
+                            std::mem::transmute::<*mut c_void, AvRevertMmThreadCharacteristicsFn>(
+                                rev_ptr,
+                            ),
+                        )
+                    };
+                    let task_name: Vec<u16> = "Pro Audio"
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let mut task_index = 0u32;
+                    // SAFETY: Registers current audio thread with MMCSS `"Pro Audio"`.
+                    let handle = unsafe { set_fn(task_name.as_ptr(), addr_of_mut!(task_index)) };
+                    if handle != 0 {
+                        avrt_module = module;
+                        mmcss_handle = handle;
+                        revert_fn = Some(rev_fn);
+                    }
+                }
+                if mmcss_handle == 0 {
+                    // SAFETY: Releases `avrt.dll` when MMCSS registration did not succeed.
+                    unsafe {
+                        let _ = FreeLibrary(module);
+                    }
+                }
+            }
+            if mmcss_handle == 0 {
+                // SAFETY: Elevates audio worker thread priority when MMCSS is unavailable.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                }
+            }
+            Self {
+                avrt_module,
+                mmcss_handle,
+                revert_fn,
+            }
+        }
+    }
+
+    impl Drop for AudioThreadPriorityGuard {
+        fn drop(&mut self) {
+            if self.mmcss_handle != 0 {
+                if let Some(revert) = self.revert_fn {
+                    // SAFETY: Reverts MMCSS task handle registered by `AudioThreadPriorityGuard::enter`.
+                    unsafe {
+                        let _ = revert(self.mmcss_handle);
+                    }
+                }
+                self.mmcss_handle = 0;
+            }
+            if self.avrt_module != 0 {
+                // SAFETY: Frees `avrt.dll` loaded in `enter`.
+                unsafe {
+                    let _ = FreeLibrary(self.avrt_module);
+                }
+                self.avrt_module = 0;
+            }
+        }
     }
 
     unsafe fn vtbl_fn<F: Copy>(obj: *mut ComObject, slot: usize) -> F {
@@ -313,6 +416,13 @@ mod imp {
             let sample_ready_event = if use_event_callback {
                 // SAFETY: Creates auto-reset Win32 event for WASAPI period wakeups.
                 let ev = unsafe { CreateEventW(null(), 0, 0, null()) };
+                if ev == 0 {
+                    // SAFETY: Cleans up `audio_client` when `CreateEventW` fails.
+                    unsafe {
+                        com_release(audio_client);
+                    }
+                    return None;
+                }
                 // SAFETY: Slot 13 of `IAudioClient` is `SetEventHandle`.
                 let ev_hr = unsafe {
                     let set_ev: SetEventHandleFn = vtbl_fn(audio_client, 13);
@@ -333,9 +443,19 @@ mod imp {
 
             let mut buffer_frames = 0u32;
             // SAFETY: Slot 4 of `IAudioClient` is `GetBufferSize`.
-            unsafe {
+            let sz_hr = unsafe {
                 let get_sz: GetBufferSizeFn = vtbl_fn(audio_client, 4);
-                let _ = get_sz(audio_client, addr_of_mut!(buffer_frames));
+                get_sz(audio_client, addr_of_mut!(buffer_frames))
+            };
+            if sz_hr < 0 || buffer_frames == 0 {
+                // SAFETY: Cleans up event and `audio_client` if `GetBufferSize` failed or returned 0.
+                unsafe {
+                    if sample_ready_event != 0 {
+                        let _ = CloseHandle(sample_ready_event);
+                    }
+                    com_release(audio_client);
+                }
+                return None;
             }
 
             let mut render_client: *mut ComObject = null_mut();
@@ -541,13 +661,14 @@ mod imp {
         ready: &Arc<AtomicBool>,
         mute_hardware_output: bool,
     ) {
+        let _priority_guard = AudioThreadPriorityGuard::enter();
         // SAFETY: Initializes COM MTA for this dedicated audio worker thread.
         let co_hr = unsafe { CoInitializeEx(null_mut(), COINIT_MULTITHREADED) };
         let mut session = ActiveWasapiSession::try_open(config);
         if let Some(s) = &session {
             hardware_active.store(true, Ordering::Release);
             if let Ok(mut mon) = monitor.lock() {
-                mon.handle_device_invalidated(s.endpoint_id.clone());
+                mon.set_initial_endpoint(s.endpoint_id.clone());
             }
         }
         ready.store(true, Ordering::Release);
@@ -555,20 +676,30 @@ mod imp {
         // Pre-allocated thread scratch buffer so zero heap allocations occur during playback (`AUD-005`).
         let mut scratch = vec![0.0_f32; 8192].into_boxed_slice();
         let mut last_stereo = [0.0_f32; 2];
+        let mut reconnect_pending = false;
+        let mut reconnect_backoff_ms = 50u64;
+        let mut next_reconnect_at = std::time::Instant::now();
 
         while !stop.flag.load(Ordering::Acquire) {
             if let Some(sess) = session.as_mut() {
-                let wr = if sess.sample_ready_event != 0 {
-                    let handles = [stop.handle, sess.sample_ready_event];
-                    // SAFETY: Waits on `[stop_event, sample_ready_event]` with 20ms timeout.
-                    unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 20) }
+                if stop.handle != 0 {
+                    let wr = if sess.sample_ready_event != 0 {
+                        let handles = [stop.handle, sess.sample_ready_event];
+                        // SAFETY: Waits on `[stop_event, sample_ready_event]` with 20ms timeout.
+                        unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 20) }
+                    } else {
+                        let handles = [stop.handle];
+                        // SAFETY: Polls WASAPI padding every 5ms when driver runs in timer-driven `AUTOCONVERTPCM` mode.
+                        unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, 5) }
+                    };
+                    if wr == WAIT_OBJECT_0 {
+                        break;
+                    }
                 } else {
-                    let handles = [stop.handle];
-                    // SAFETY: Polls WASAPI padding every 5ms when driver runs in timer-driven `AUTOCONVERTPCM` mode.
-                    unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, 5) }
-                };
-                if wr == WAIT_OBJECT_0 {
-                    break;
+                    std::thread::sleep(Duration::from_millis(5));
+                    if stop.flag.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
                 match sess.pump_available_frames(
                     ring,
@@ -580,11 +711,12 @@ mod imp {
                         frames_rendered.fetch_add(written, Ordering::Relaxed);
                     }
                     Err(hr) if hr == AUDCLNT_E_DEVICE_INVALIDATED => {
-                        // Seamless endpoint hot-swap recovery (`AUD-008`)!
-                        session = ActiveWasapiSession::try_open(config);
-                        if let (Some(new_s), Ok(mut mon)) = (&session, monitor.lock()) {
-                            mon.handle_device_invalidated(new_s.endpoint_id.clone());
-                        }
+                        // Seamless endpoint hot-swap recovery with exponential backoff (`AUD-008`).
+                        session = None;
+                        hardware_active.store(false, Ordering::Release);
+                        reconnect_pending = true;
+                        reconnect_backoff_ms = 50;
+                        next_reconnect_at = std::time::Instant::now();
                     }
                     Err(_) => {
                         session = None;
@@ -592,7 +724,22 @@ mod imp {
                     }
                 }
             } else {
-                // Headless CI fallback when no physical DAC is attached (`RES-002`).
+                if reconnect_pending && std::time::Instant::now() >= next_reconnect_at {
+                    session = ActiveWasapiSession::try_open(config);
+                    if let Some(new_s) = &session {
+                        hardware_active.store(true, Ordering::Release);
+                        reconnect_pending = false;
+                        reconnect_backoff_ms = 50;
+                        if let Ok(mut mon) = monitor.lock() {
+                            mon.handle_device_invalidated(new_s.endpoint_id.clone());
+                        }
+                        continue;
+                    }
+                    next_reconnect_at =
+                        std::time::Instant::now() + Duration::from_millis(reconnect_backoff_ms);
+                    reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(1_000);
+                }
+                // Headless CI fallback or transient unplug bridge (`RES-002`).
                 std::thread::sleep(Duration::from_millis(3));
                 let ch = usize::from(config.channels.max(2));
                 let period = (config.period_frames.max(64) as usize).min(scratch.len() / ch);
@@ -702,6 +849,13 @@ impl WasapiAudioStream {
         let t_mon = Arc::clone(&monitor);
 
         let worker = thread::spawn(move || {
+            struct ReadyOnDrop(Arc<AtomicBool>);
+            impl Drop for ReadyOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _ready_guard = ReadyOnDrop(Arc::clone(&t_ready));
             imp::audio_worker_main(
                 config,
                 &ring,

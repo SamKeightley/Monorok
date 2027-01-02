@@ -406,6 +406,10 @@ pub(super) struct QueuedMeshStream {
     pub(super) vtx_copy: VkBufferCopy,
     pub(super) tri_copy: VkBufferCopy,
     pub(super) blas_builds: Vec<UnbuiltBlasBuildDesc>,
+    pub(super) scratch_buf: VkBuffer,
+    pub(super) scratch_mem: VkDeviceMemory,
+    pub(super) scratch_addr: u64,
+    pub(super) scratch_cap: u64,
 }
 
 pub(super) struct FrameInFlightSlot {
@@ -421,6 +425,8 @@ pub(super) struct FrameInFlightSlot {
     pub(super) tlas_scratch_addr: u64,
     pub(super) inst_upload: PersistentUploadBuf,
     pub(super) meta_upload: PersistentUploadBuf,
+    pub(super) mats_upload: PersistentUploadBuf,
+    pub(super) mats_synced_gen: u64,
     pub(super) uni_upload: PersistentUploadBuf,
     pub(super) lights_upload: PersistentUploadBuf,
     pub(super) stamps_upload: PersistentUploadBuf,

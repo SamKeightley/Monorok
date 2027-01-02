@@ -192,6 +192,12 @@ impl AudioEndpointMonitor {
         self.stream_healthy
     }
 
+    /// Sets the initially opened WASAPI endpoint without recording a hot-swap rebind.
+    pub fn set_initial_endpoint(&mut self, endpoint_id: impl Into<String>) {
+        self.active_endpoint_id = endpoint_id.into();
+        self.stream_healthy = true;
+    }
+
     /// Marks the current WASAPI endpoint invalidated (`AUDCLNT_E_DEVICE_INVALIDATED`) and
     /// seamlessly rebinds to `fallback_endpoint_id` without interrupting game simulation (`AUD-008`).
     pub fn handle_device_invalidated(&mut self, fallback_endpoint_id: impl Into<String>) {
@@ -202,30 +208,42 @@ impl AudioEndpointMonitor {
     }
 }
 
+#[repr(align(64))]
+#[derive(Debug)]
+struct CachePaddedAtomicUsize(AtomicUsize);
+
 /// Lock-free Single-Producer Single-Consumer (SPSC) stereo float sample ring buffer (`AUD-005`).
 ///
-/// Uses power-of-two masking and acquire/release atomic indices with zero heap allocations
-/// during audio callback reads.
+/// Uses power-of-two masking, cache-line-padded acquire/release atomic indices, and channel-frame
+/// alignment with zero heap allocations during audio callback reads.
 #[derive(Debug)]
 pub struct SpscSampleRing {
     storage: Box<[std::sync::atomic::AtomicU32]>,
     mask: usize,
-    write_idx: AtomicUsize,
-    read_idx: AtomicUsize,
+    channels: usize,
+    write_idx: CachePaddedAtomicUsize,
+    read_idx: CachePaddedAtomicUsize,
 }
 
 impl SpscSampleRing {
     #[must_use]
     pub fn with_power_of_two_capacity(min_samples: usize) -> Self {
-        let cap = min_samples.max(16).next_power_of_two();
+        Self::with_power_of_two_capacity_and_channels(min_samples, 2)
+    }
+
+    #[must_use]
+    pub fn with_power_of_two_capacity_and_channels(min_samples: usize, channels: usize) -> Self {
+        let channels = channels.max(1);
+        let cap = min_samples.max(16).max(channels).next_power_of_two();
         let storage: Vec<std::sync::atomic::AtomicU32> = (0..cap)
             .map(|_| std::sync::atomic::AtomicU32::new(0.0_f32.to_bits()))
             .collect();
         Self {
             storage: storage.into_boxed_slice(),
             mask: cap - 1,
-            write_idx: AtomicUsize::new(0),
-            read_idx: AtomicUsize::new(0),
+            channels,
+            write_idx: CachePaddedAtomicUsize(AtomicUsize::new(0)),
+            read_idx: CachePaddedAtomicUsize(AtomicUsize::new(0)),
         }
     }
 
@@ -234,34 +252,45 @@ impl SpscSampleRing {
         self.mask + 1
     }
 
+    #[must_use]
+    pub const fn channels(&self) -> usize {
+        self.channels
+    }
+
     /// Returns the number of queued float samples currently available to read.
     #[must_use]
     pub fn available(&self) -> usize {
-        let r = self.read_idx.load(Ordering::Relaxed);
-        let w = self.write_idx.load(Ordering::Acquire);
+        let r = self.read_idx.0.load(Ordering::Relaxed);
+        let w = self.write_idx.0.load(Ordering::Acquire);
         w.wrapping_sub(r)
     }
 
-    /// Producer side: pushes as many samples from `src` as fit without blocking.
+    /// Producer side: pushes as many complete channel frames from `src` as fit without blocking.
+    ///
+    /// Aligns the written sample count to a multiple of [`Self::channels`] so partial stereo
+    /// frames can never swap Left/Right channels across ring wrap-around.
     pub fn push_samples(&self, src: &[f32]) -> usize {
-        let mut w = self.write_idx.load(Ordering::Relaxed);
-        let r = self.read_idx.load(Ordering::Acquire);
+        let mut w = self.write_idx.0.load(Ordering::Relaxed);
+        let r = self.read_idx.0.load(Ordering::Acquire);
         let free = self.capacity() - w.wrapping_sub(r);
-        let to_write = src.len().min(free);
+        let raw_write = src.len().min(free);
+        let to_write = raw_write - (raw_write % self.channels);
         for &sample in src.iter().take(to_write) {
             self.storage[w & self.mask].store(sample.to_bits(), Ordering::Relaxed);
             w = w.wrapping_add(1);
         }
-        self.write_idx.store(w, Ordering::Release);
+        self.write_idx.0.store(w, Ordering::Release);
         to_write
     }
 
-    /// Real-time audio callback consumer side: pops samples into `dst`, filling underruns with silence (`0.0`).
+    /// Real-time audio callback consumer side: pops complete channel frames into `dst`,
+    /// filling underruns with silence (`0.0`).
     pub fn pop_samples_or_silence(&self, dst: &mut [f32]) -> usize {
-        let mut r = self.read_idx.load(Ordering::Relaxed);
-        let w = self.write_idx.load(Ordering::Acquire);
+        let mut r = self.read_idx.0.load(Ordering::Relaxed);
+        let w = self.write_idx.0.load(Ordering::Acquire);
         let available = w.wrapping_sub(r);
-        let to_read = dst.len().min(available);
+        let raw_read = dst.len().min(available);
+        let to_read = raw_read - (raw_read % self.channels);
         for slot in dst.iter_mut().take(to_read) {
             *slot = f32::from_bits(self.storage[r & self.mask].load(Ordering::Relaxed));
             r = r.wrapping_add(1);
@@ -269,7 +298,7 @@ impl SpscSampleRing {
         for slot in dst.iter_mut().skip(to_read) {
             *slot = 0.0;
         }
-        self.read_idx.store(r, Ordering::Release);
+        self.read_idx.0.store(r, Ordering::Release);
         to_read
     }
 }
@@ -455,7 +484,39 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(stream.frames_rendered() > 0);
-        assert!(stream.endpoint_snapshot().is_healthy());
+        let snap = stream.endpoint_snapshot();
+        assert!(snap.is_healthy());
+        assert_eq!(snap.rebind_count(), 0);
+    }
+
+    #[test]
+    fn spsc_sample_ring_preserves_stereo_channel_alignment_and_cache_padding() {
+        assert!(std::mem::align_of::<CachePaddedAtomicUsize>() >= 64);
+        let ring = SpscSampleRing::with_power_of_two_capacity(16);
+        assert_eq!(ring.capacity(), 16);
+        assert_eq!(ring.channels(), 2);
+
+        // Odd input slice must only write complete stereo frames (L, R pairs).
+        assert_eq!(ring.push_samples(&[1.0, -1.0, 2.0, -2.0, 99.0]), 4);
+        assert_eq!(ring.available(), 4);
+
+        // Fill remaining 12 slots with 6 stereo frames (total 16), then pop 2 and push odd count.
+        let six_frames = [
+            3.0, -3.0, 3.0, -3.0, 3.0, -3.0, 3.0, -3.0, 3.0, -3.0, 3.0, -3.0,
+        ];
+        assert_eq!(ring.push_samples(&six_frames), 12);
+        assert_eq!(ring.available(), 16);
+
+        let mut out = [0.0f32; 16];
+        assert_eq!(ring.pop_samples_or_silence(&mut out[..3]), 2);
+        assert!((out[0] - 1.0).abs() < 1e-6 && (out[1] + 1.0).abs() < 1e-6);
+        assert!(out[2].abs() < 1e-6);
+
+        // Push a fresh stereo pair into the 2 free slots; verify L/R never swap.
+        assert_eq!(ring.push_samples(&[7.0, -7.0, 8.0]), 2);
+        assert_eq!(ring.pop_samples_or_silence(&mut out), 16);
+        assert!((out[0] - 2.0).abs() < 1e-6 && (out[1] + 2.0).abs() < 1e-6);
+        assert!((out[14] - 7.0).abs() < 1e-6 && (out[15] + 7.0).abs() < 1e-6);
     }
 
     #[test]

@@ -24,11 +24,27 @@ impl GpuHeapSubAllocator {
 
     #[must_use]
     pub fn new(capacity_bytes: u64, vram_budget_bytes: u64) -> Self {
-        let cap = capacity_bytes.max(Self::DEFAULT_ALIGNMENT_64K);
+        Self::with_alignment(
+            capacity_bytes,
+            vram_budget_bytes,
+            Self::DEFAULT_ALIGNMENT_64K,
+        )
+    }
+
+    /// Creates a free-list GPU heap sub-allocator with custom minimum power-of-two alignment
+    /// (e.g., `256` bytes for Vulkan buffers or `4096` bytes for pooled image slabs).
+    #[must_use]
+    pub fn with_alignment(
+        capacity_bytes: u64,
+        vram_budget_bytes: u64,
+        alignment_bytes: u64,
+    ) -> Self {
+        let align = alignment_bytes.max(16).next_power_of_two();
+        let cap = capacity_bytes.max(align);
         Self {
             capacity_bytes: cap,
             vram_budget_bytes: vram_budget_bytes.max(cap),
-            alignment_bytes: Self::DEFAULT_ALIGNMENT_64K,
+            alignment_bytes: align,
             free_spans: vec![(0, cap)],
             used_bytes: 0,
             high_water_bytes: 0,
@@ -60,27 +76,59 @@ impl GpuHeapSubAllocator {
         self.used_bytes > self.vram_budget_bytes
     }
 
-    /// Sub-allocates a 64 KiB-aligned block using first-fit free-list splitting (`GPU-005`).
+    /// Sub-allocates a block aligned to `self.alignment_bytes` using first-fit free-list splitting (`GPU-005`).
     pub fn allocate(&mut self, size_bytes: u64) -> Option<GpuSubAllocation> {
+        self.allocate_aligned(size_bytes, self.alignment_bytes)
+    }
+
+    /// Sub-allocates a block whose start offset is a multiple of `max(alignment_bytes, self.alignment_bytes)`
+    /// using first-fit free-list splitting (`GPU-005`).
+    pub fn allocate_aligned(
+        &mut self,
+        size_bytes: u64,
+        alignment_bytes: u64,
+    ) -> Option<GpuSubAllocation> {
         if size_bytes == 0 {
             return None;
         }
-        let aligned = size_bytes.div_ceil(self.alignment_bytes) * self.alignment_bytes;
-        let idx = self
-            .free_spans
-            .iter()
-            .position(|&(_, len)| len >= aligned)?;
+        let align = alignment_bytes
+            .max(self.alignment_bytes)
+            .next_power_of_two();
+        let aligned_size = size_bytes.div_ceil(self.alignment_bytes) * self.alignment_bytes;
+        let align_mask = align - 1;
+        let (idx, aligned_start, pad) =
+            self.free_spans
+                .iter()
+                .enumerate()
+                .find_map(|(i, &(start, span_len))| {
+                    let a_start = start.checked_add(align_mask)? & !align_mask;
+                    let p = a_start - start;
+                    let needed = p.checked_add(aligned_size)?;
+                    (span_len >= needed).then_some((i, a_start, p))
+                })?;
         let (start, span_len) = self.free_spans[idx];
-        if span_len == aligned {
-            self.free_spans.remove(idx);
-        } else {
-            self.free_spans[idx] = (start + aligned, span_len - aligned);
+        let tail_start = aligned_start + aligned_size;
+        let tail_len = (start + span_len) - tail_start;
+        match (pad > 0, tail_len > 0) {
+            (false, false) => {
+                self.free_spans.remove(idx);
+            }
+            (true, false) => {
+                self.free_spans[idx] = (start, pad);
+            }
+            (false, true) => {
+                self.free_spans[idx] = (tail_start, tail_len);
+            }
+            (true, true) => {
+                self.free_spans[idx] = (start, pad);
+                self.free_spans.insert(idx + 1, (tail_start, tail_len));
+            }
         }
-        self.used_bytes += aligned;
+        self.used_bytes += aligned_size;
         self.high_water_bytes = self.high_water_bytes.max(self.used_bytes);
         Some(GpuSubAllocation {
-            offset_bytes: start,
-            aligned_size_bytes: aligned,
+            offset_bytes: aligned_start,
+            aligned_size_bytes: aligned_size,
         })
     }
 
@@ -110,5 +158,32 @@ impl GpuHeapSubAllocator {
     #[must_use]
     pub const fn capacity_bytes(&self) -> u64 {
         self.capacity_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_suballocator_supports_custom_alignment_and_coalesces_on_free() {
+        let mut slab = GpuHeapSubAllocator::with_alignment(64 * 1024, 64 * 1024, 256);
+        let a = slab.allocate_aligned(300, 256).expect("alloc a");
+        assert_eq!(a.offset_bytes, 0);
+        assert_eq!(a.aligned_size_bytes, 512);
+        let b = slab.allocate_aligned(1024, 4096).expect("alloc b");
+        assert_eq!(b.offset_bytes, 4096);
+        assert_eq!(b.aligned_size_bytes, 1024);
+        // Leading gap [512..4096) can still satisfy a small 256B-aligned allocation!
+        let c = slab.allocate_aligned(512, 256).expect("alloc c");
+        assert_eq!(c.offset_bytes, 512);
+        slab.free(a);
+        slab.free(b);
+        slab.free(c);
+        assert_eq!(slab.used_bytes(), 0);
+        let full = slab
+            .allocate_aligned(64 * 1024, 256)
+            .expect("coalesced full");
+        assert_eq!(full.offset_bytes, 0);
     }
 }

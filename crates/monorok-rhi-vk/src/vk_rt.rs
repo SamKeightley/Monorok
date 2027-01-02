@@ -523,6 +523,92 @@ impl VulkanHardwareRuntime {
         Ok((buf, mem, addr))
     }
 
+    /// Creates a BDA-addressable Vulkan buffer backed by the pooled 64 MiB device slab allocator
+    /// (`alloc_pooled_memory`) so 2,000+ per-mesh vertex/index/BLAS buffers never exhaust
+    /// Vulkan's `4,096` `vkAllocateMemory` limit (`GPU-005`).
+    pub(crate) fn create_pooled_bda_buffer(
+        &self,
+        rt: &RtExtensionFns,
+        size_bytes: u64,
+        usage: u32,
+        init_data: Option<&[u8]>,
+    ) -> Result<(VkBuffer, crate::vk_hal::imp::VkPooledAlloc, u64), RhiError> {
+        let buf_ci = VkBufferCreateInfo {
+            s_type: STYPE_BUFFER_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            size: size_bytes.max(64),
+            usage: usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            sharing_mode: 0,
+            queue_family_index_count: 0,
+            p_queue_family_indices: null(),
+        };
+        let mut buf: VkBuffer = 0;
+        // SAFETY: `buf_ci` is a valid stack `VkBufferCreateInfo`.
+        if unsafe {
+            (self.dev_fns.create_buffer)(self.device, addr_of!(buf_ci), null(), addr_of_mut!(buf))
+        } != VK_SUCCESS
+        {
+            return Err(RhiError::OutOfDeviceMemory);
+        }
+        let buf_guard = crate::vk_common::VkBufferGuard::new(self, buf);
+
+        let mut reqs = VkMemoryRequirements::default();
+        // SAFETY: Queries memory requirements for `buf`.
+        unsafe {
+            (self.dev_fns.get_buffer_memory_requirements)(self.device, buf, addr_of_mut!(reqs));
+        }
+        let host_visible = init_data.is_some();
+        let mem_type = if host_visible {
+            self.find_host_visible_mem_type(reqs.memory_type_bits)
+        } else {
+            self.find_device_or_host_mem_type(reqs.memory_type_bits)
+        };
+        let Some(mem_type) = mem_type else {
+            return Err(RhiError::OutOfDeviceMemory);
+        };
+
+        let alloc = self.alloc_pooled_memory(reqs, mem_type, true, host_visible, false)?;
+        // SAFETY: Binds pooled slab memory at `alloc.offset` and uploads optional `init_data`.
+        unsafe {
+            if (self.dev_fns.bind_buffer_memory)(self.device, buf, alloc.memory, alloc.offset)
+                != VK_SUCCESS
+            {
+                self.free_pooled_memory(alloc);
+                return Err(RhiError::OutOfDeviceMemory);
+            }
+            if let Some(bytes) = init_data {
+                if alloc.host_ptr != 0 {
+                    copy_nonoverlapping(bytes.as_ptr(), alloc.host_ptr as *mut u8, bytes.len());
+                } else {
+                    let mut mapped: *mut c_void = null_mut();
+                    if (self.dev_fns.map_memory)(
+                        self.device,
+                        alloc.memory,
+                        alloc.offset,
+                        reqs.size,
+                        0,
+                        addr_of_mut!(mapped),
+                    ) == VK_SUCCESS
+                        && !mapped.is_null()
+                    {
+                        copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
+                        (self.dev_fns.unmap_memory)(self.device, alloc.memory);
+                    }
+                }
+            }
+        }
+        let buf = buf_guard.disarm();
+        let bda_info = VkBufferDeviceAddressInfo {
+            s_type: STYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            p_next: null(),
+            buffer: buf,
+        };
+        // SAFETY: Queries GPU 64-bit virtual address for pooled BDA `buf`.
+        let addr = unsafe { (rt.get_buf_addr)(self.device, addr_of!(bda_info)) };
+        Ok((buf, alloc, addr))
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn build_single_as(
         &self,
@@ -1618,8 +1704,11 @@ impl VulkanHardwareRuntime {
         let mut present_sem = 0u64;
         let mut acquired = None;
         if acq_res == VK_SUCCESS || acq_res == VK_SUBOPTIMAL_KHR {
+            if acq_res == VK_SUBOPTIMAL_KHR {
+                sc.mark_out_of_date();
+            }
             let img = sc.images[img_idx as usize];
-            present_sem = sc.render_done_semaphores[img_idx as usize];
+            present_sem = sc.next_present_semaphore();
             acquired = Some(img_idx);
             let range = VkImageSubresourceRange {
                 aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,

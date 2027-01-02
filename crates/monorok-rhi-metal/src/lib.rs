@@ -37,6 +37,7 @@ struct MtlCommandBufferHeader {
 #[cfg(target_os = "macos")]
 mod macos_metal_ffi {
     use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::sync::Arc;
 
     const RTLD_LAZY: c_int = 0x1;
 
@@ -50,25 +51,72 @@ mod macos_metal_ffi {
     type ObjCMsgSendIdFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
     type ObjCMsgSendVoidFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
     type ObjCMsgSendSignalFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, u64);
+    type AutoreleasePoolPushFn = unsafe extern "C" fn() -> *mut c_void;
+    type AutoreleasePoolPopFn = unsafe extern "C" fn(*mut c_void);
 
-    #[derive(Clone, Copy, Debug)]
-    pub(crate) struct MacMetalRuntime {
-        pub device: *mut c_void,
-        pub cmd_queue: *mut c_void,
-        pub shared_event: *mut c_void,
+    struct AutoreleasePoolGuard {
+        token: *mut c_void,
+        pop: AutoreleasePoolPopFn,
+    }
+
+    impl Drop for AutoreleasePoolGuard {
+        fn drop(&mut self) {
+            if !self.token.is_null() {
+                // SAFETY: Pops the autorelease pool pushed on this thread in reverse LIFO order.
+                unsafe {
+                    (self.pop)(self.token);
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct MacMetalRuntimeInner {
+        device: *mut c_void,
+        cmd_queue: *mut c_void,
+        shared_event: *mut c_void,
         msg_send_id: ObjCMsgSendIdFn,
         msg_send_void: ObjCMsgSendVoidFn,
         msg_send_signal: ObjCMsgSendSignalFn,
+        pool_push: AutoreleasePoolPushFn,
+        pool_pop: AutoreleasePoolPopFn,
         sel_command_buffer: *mut c_void,
         sel_encode_signal: *mut c_void,
         sel_commit: *mut c_void,
+        sel_release: *mut c_void,
     }
 
     // SAFETY: Objective-C `id<MTLDevice>`, `id<MTLCommandQueue>`, and `id<MTLSharedEvent>` handles
     // are thread-safe reference-counted Metal objects per Apple's Metal specification.
-    unsafe impl Send for MacMetalRuntime {}
+    unsafe impl Send for MacMetalRuntimeInner {}
     // SAFETY: Read-only selector/function pointers and thread-safe `MTLCommandQueue` creation.
-    unsafe impl Sync for MacMetalRuntime {}
+    unsafe impl Sync for MacMetalRuntimeInner {}
+
+    impl Drop for MacMetalRuntimeInner {
+        fn drop(&mut self) {
+            // SAFETY: Releases owned Objective-C objects created via `+MTLCreateSystemDefaultDevice`
+            // / `-newCommandQueue` / `-newSharedEvent` in reverse creation order.
+            unsafe {
+                if !self.shared_event.is_null() {
+                    (self.msg_send_void)(self.shared_event, self.sel_release);
+                    self.shared_event = std::ptr::null_mut();
+                }
+                if !self.cmd_queue.is_null() {
+                    (self.msg_send_void)(self.cmd_queue, self.sel_release);
+                    self.cmd_queue = std::ptr::null_mut();
+                }
+                if !self.device.is_null() {
+                    (self.msg_send_void)(self.device, self.sel_release);
+                    self.device = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct MacMetalRuntime {
+        inner: Arc<MacMetalRuntimeInner>,
+    }
 
     impl MacMetalRuntime {
         pub(crate) fn try_load() -> Option<(Self, String)> {
@@ -85,7 +133,14 @@ mod macos_metal_ffi {
                 let create_fn_ptr = dlsym(metal, c"MTLCreateSystemDefaultDevice".as_ptr());
                 let sel_reg_ptr = dlsym(objc, c"sel_registerName".as_ptr());
                 let msg_send_ptr = dlsym(objc, c"objc_msgSend".as_ptr());
-                if create_fn_ptr.is_null() || sel_reg_ptr.is_null() || msg_send_ptr.is_null() {
+                let pool_push_ptr = dlsym(objc, c"objc_autoreleasePoolPush".as_ptr());
+                let pool_pop_ptr = dlsym(objc, c"objc_autoreleasePoolPop".as_ptr());
+                if create_fn_ptr.is_null()
+                    || sel_reg_ptr.is_null()
+                    || msg_send_ptr.is_null()
+                    || pool_push_ptr.is_null()
+                    || pool_pop_ptr.is_null()
+                {
                     return None;
                 }
                 let create_dev: MtlCreateSystemDefaultDeviceFn = std::mem::transmute(create_fn_ptr);
@@ -93,6 +148,14 @@ mod macos_metal_ffi {
                 let msg_send_id: ObjCMsgSendIdFn = std::mem::transmute(msg_send_ptr);
                 let msg_send_void: ObjCMsgSendVoidFn = std::mem::transmute(msg_send_ptr);
                 let msg_send_signal: ObjCMsgSendSignalFn = std::mem::transmute(msg_send_ptr);
+                let pool_push: AutoreleasePoolPushFn = std::mem::transmute(pool_push_ptr);
+                let pool_pop: AutoreleasePoolPopFn = std::mem::transmute(pool_pop_ptr);
+                let sel_release = sel_reg(c"release".as_ptr());
+
+                let _pool = AutoreleasePoolGuard {
+                    token: pool_push(),
+                    pop: pool_pop,
+                };
 
                 let device = create_dev();
                 if device.is_null() {
@@ -113,21 +176,32 @@ mod macos_metal_ffi {
                 };
 
                 let cmd_queue = msg_send_id(device, sel_reg(c"newCommandQueue".as_ptr()));
+                if cmd_queue.is_null() {
+                    msg_send_void(device, sel_release);
+                    return None;
+                }
                 let shared_event = msg_send_id(device, sel_reg(c"newSharedEvent".as_ptr()));
-                if cmd_queue.is_null() || shared_event.is_null() {
+                if shared_event.is_null() {
+                    msg_send_void(cmd_queue, sel_release);
+                    msg_send_void(device, sel_release);
                     return None;
                 }
                 Some((
                     Self {
-                        device,
-                        cmd_queue,
-                        shared_event,
-                        msg_send_id,
-                        msg_send_void,
-                        msg_send_signal,
-                        sel_command_buffer: sel_reg(c"commandBuffer".as_ptr()),
-                        sel_encode_signal: sel_reg(c"encodeSignalEvent:value:".as_ptr()),
-                        sel_commit: sel_reg(c"commit".as_ptr()),
+                        inner: Arc::new(MacMetalRuntimeInner {
+                            device,
+                            cmd_queue,
+                            shared_event,
+                            msg_send_id,
+                            msg_send_void,
+                            msg_send_signal,
+                            pool_push,
+                            pool_pop,
+                            sel_command_buffer: sel_reg(c"commandBuffer".as_ptr()),
+                            sel_encode_signal: sel_reg(c"encodeSignalEvent:value:".as_ptr()),
+                            sel_commit: sel_reg(c"commit".as_ptr()),
+                            sel_release,
+                        }),
                     },
                     adapter_name,
                 ))
@@ -135,19 +209,20 @@ mod macos_metal_ffi {
         }
 
         pub(crate) fn encode_and_commit(&self, signal_value: u64) -> bool {
-            // SAFETY: Validated non-null `cmd_queue` and `shared_event` handles from `MTLCreateSystemDefaultDevice`.
+            let rt = &self.inner;
+            // SAFETY: Wraps autoreleased `[MTLCommandQueue commandBuffer]` in a scoped Objective-C
+            // autorelease pool so transient command buffers are drained every submission.
             unsafe {
-                let cmd_buf = (self.msg_send_id)(self.cmd_queue, self.sel_command_buffer);
+                let _pool = AutoreleasePoolGuard {
+                    token: (rt.pool_push)(),
+                    pop: rt.pool_pop,
+                };
+                let cmd_buf = (rt.msg_send_id)(rt.cmd_queue, rt.sel_command_buffer);
                 if cmd_buf.is_null() {
                     return false;
                 }
-                (self.msg_send_signal)(
-                    cmd_buf,
-                    self.sel_encode_signal,
-                    self.shared_event,
-                    signal_value,
-                );
-                (self.msg_send_void)(cmd_buf, self.sel_commit);
+                (rt.msg_send_signal)(cmd_buf, rt.sel_encode_signal, rt.shared_event, signal_value);
+                (rt.msg_send_void)(cmd_buf, rt.sel_commit);
                 true
             }
         }

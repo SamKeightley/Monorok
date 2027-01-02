@@ -27,22 +27,23 @@ use crate::dx12_hal::imp::{
 use crate::dx12_vfx_indirect::Dx12GpuVfxPool;
 
 use types::{
-    as_pod_bytes, make_transition_barrier, make_triangle_geom_desc, make_uav_barrier,
-    scale_dx12_tile_rgba, AllocResetFn, BarrierFn, BlobGetPtrFn, BlobGetSizeFn, BuildRtAsDesc,
-    BuildRtAsFn, BuildRtAsInputs, ComQiFn, ComputePsoDesc, CopyBufFn, CreateAllocFn, CreatePsoFn,
-    CreateQueryHeapFn, CreateRsFn, D3d12QueryHeapDesc, DeformBatchEntry, Dx12InstanceMeta,
-    Dx12PackedVertex, Dx12RingSlot, EndQueryFn, ExecListsFn, GetPrebuildFn, GetTsFreqFn,
-    ListCloseFn, ListResetFn, MapFn, PersistentDx12Blas, QueuedDx12AtlasTile, QueuedDx12MeshStream,
-    RootDescriptor, RootParamUnion, RootParameter, RootSignatureDesc, RtInstanceDesc,
-    RtPrebuildInfo, SerializeRsFn, UnmapFn, D3D12_ELEMENTS_LAYOUT_ARRAY, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    align_d3d12_row_pitch, as_pod_bytes, make_transition_barrier, make_triangle_geom_desc,
+    make_uav_barrier, scale_dx12_tile_rgba, AllocResetFn, BarrierFn, BlobGetPtrFn, BlobGetSizeFn,
+    BuildRtAsDesc, BuildRtAsFn, BuildRtAsInputs, ComQiFn, ComputePsoDesc, CopyBufFn, CreateAllocFn,
+    CreatePsoFn, CreateQueryHeapFn, CreateRsFn, D3d12QueryHeapDesc, DeformBatchEntry,
+    Dx12InstanceMeta, Dx12PackedVertex, Dx12RingSlot, EndQueryFn, ExecListsFn, GetPrebuildFn,
+    GetTsFreqFn, ListCloseFn, ListResetFn, MapFn, PersistentDx12Blas, QueuedDx12AtlasTile,
+    QueuedDx12MeshStream, RootDescriptor, RootParamUnion, RootParameter, RootSignatureDesc,
+    RtInstanceDesc, RtPrebuildInfo, SerializeRsFn, UnmapFn, D3D12_ELEMENTS_LAYOUT_ARRAY,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-    D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE, D3D12_RT_AS_TYPE_BOTTOM_LEVEL,
-    D3D12_RT_AS_TYPE_TOP_LEVEL, DX12_FRAMES_IN_FLIGHT, DX12_PASS_TIMESTAMP_COUNT,
-    DX12_PBR_GRID_DIM, DX12_UI_GRID_DIM, IID_ID3D12DEVICE5, IID_ID3D12GRAPHICS_COMMAND_LIST4,
-    IID_ID3D12PIPELINESTATE, IID_ID3D12QUERYHEAP, IID_ID3D12ROOTSIGNATURE, MAX_DX12_INSTANCES,
+    D3D12_RT_AS_BUILD_FLAG_ALLOW_UPDATE, D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE,
+    D3D12_RT_AS_TYPE_BOTTOM_LEVEL, D3D12_RT_AS_TYPE_TOP_LEVEL, DX12_FRAMES_IN_FLIGHT,
+    DX12_PASS_TIMESTAMP_COUNT, DX12_PBR_GRID_DIM, DX12_UI_GRID_DIM, IID_ID3D12DEVICE5,
+    IID_ID3D12GRAPHICS_COMMAND_LIST4, IID_ID3D12PIPELINESTATE, IID_ID3D12QUERYHEAP,
+    IID_ID3D12ROOTSIGNATURE, MAX_DX12_INSTANCES,
 };
 
 /// Optional GPU-side UI quad, 3-channel MSDF vector glyph, and `RGBA8` overlay payload composited
@@ -101,10 +102,13 @@ pub struct Dx12Renderer {
     scaled_uav_state: u32,
     out_uav_res: usize,
     out_uav_va: u64,
+    out_pitched_res: usize,
+    out_pitched_state: u32,
     out_rb_res: usize,
     out_in_copy_source: bool,
     history_bufs: [(usize, u64); 2],
     history_states: [u32; 2],
+    camera_cut_reset: bool,
     history_parity: usize,
     timestamp_freq_hz: u64,
     last_gpu_timings: GpuFrameTimings,
@@ -575,14 +579,17 @@ impl Dx12Renderer {
                 );
                 let blas_in = BuildRtAsInputs {
                     ty: D3D12_RT_AS_TYPE_BOTTOM_LEVEL,
-                    flags: D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE,
+                    flags: D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE
+                        | D3D12_RT_AS_BUILD_FLAG_ALLOW_UPDATE,
                     num_descs: 1,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     descs_ptr_or_gpu_va: addr_of!(geom) as u64,
                 };
                 let mut pb = RtPrebuildInfo::default();
                 get_pb(dev5, addr_of!(blas_in), addr_of_mut!(pb));
-                max_blas_scratch = max_blas_scratch.max(pb.build_scratch);
+                max_blas_scratch = max_blas_scratch
+                    .max(pb.build_scratch)
+                    .max(pb.update_scratch);
 
                 let (blas_res, blas_va) = guard.create_dxr_buffer(
                     D3D12_HEAP_TYPE_DEFAULT,
@@ -629,6 +636,7 @@ impl Dx12Renderer {
                     vertex_count: m.positions.len() as u32,
                     index_count: m.indices.len() as u32,
                     first_triangle: first_tri,
+                    update_scratch_size: pb.update_scratch.max(256),
                     uvs: m.uvs.clone(),
                 });
             }
@@ -685,9 +693,10 @@ impl Dx12Renderer {
                     D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                     None,
                 )?;
+                let tlas_scr_cap = tlas_pb.build_scratch.max(max_blas_scratch).max(4096);
                 let (tlas_scr_res, tlas_scr_va) = guard.create_dxr_buffer(
                     D3D12_HEAP_TYPE_DEFAULT,
-                    tlas_pb.build_scratch.max(max_blas_scratch).max(4096),
+                    tlas_scr_cap,
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -725,10 +734,15 @@ impl Dx12Renderer {
                     upload_va,
                     mapped_addr: mapped_ptr as usize,
                     upload_cap,
+                    dyn_stage_res: 0,
+                    dyn_stage_mapped: 0,
+                    dyn_stage_cap: 0,
                     tlas_res: tlas_res as usize,
                     tlas_va,
                     tlas_scr_res: tlas_scr_res as usize,
                     tlas_scr_va,
+                    tlas_scr_cap,
+                    tlas_scr_needs_uav_transition: false,
                     query_heap: query_heap_obj as usize,
                     query_rb_res: query_rb_res as usize,
                     query_ready: false,
@@ -779,6 +793,19 @@ impl Dx12Renderer {
         ];
 
         let out_bytes = u64::from(width) * u64::from(height) * 4;
+        let row_pitch = align_d3d12_row_pitch(width);
+        let out_pitched_res = if row_pitch == width * 4 {
+            0
+        } else {
+            let (p_res, _) = guard.create_dxr_buffer(
+                D3D12_HEAP_TYPE_DEFAULT,
+                u64::from(row_pitch) * u64::from(height),
+                0,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+            )?;
+            p_res as usize
+        };
         let hist_bytes = (u64::from(width) * u64::from(height) * 16).max(64);
         let (scaled_uav_res, scaled_uav_va) = guard.create_dxr_buffer(
             D3D12_HEAP_TYPE_DEFAULT,
@@ -854,6 +881,8 @@ impl Dx12Renderer {
             scaled_uav_state: D3D12_RESOURCE_STATE_COMMON,
             out_uav_res: out_uav_res as usize,
             out_uav_va,
+            out_pitched_res,
+            out_pitched_state: D3D12_RESOURCE_STATE_COMMON,
             out_rb_res: out_rb_res as usize,
             out_in_copy_source: false,
             history_bufs: [
@@ -861,6 +890,7 @@ impl Dx12Renderer {
                 (hist_b_res as usize, hist_b_va),
             ],
             history_states: [D3D12_RESOURCE_STATE_COMMON; 2],
+            camera_cut_reset: true,
             history_parity: 0,
             timestamp_freq_hz,
             last_gpu_timings: GpuFrameTimings::default(),
@@ -917,6 +947,7 @@ impl Dx12Renderer {
     ///
     /// # Errors
     /// Returns [`RhiError`] if dimensions are zero or VRAM reallocation fails.
+    #[allow(clippy::too_many_lines)]
     pub fn resize_attachments(&mut self, new_width: u32, new_height: u32) -> Result<(), RhiError> {
         if new_width == 0 || new_height == 0 {
             return Err(RhiError::InvalidDescriptorSlot);
@@ -943,6 +974,9 @@ impl Dx12Renderer {
             com_release(self.out_uav_res as *mut ComObj);
             self.out_uav_res = 0;
             self.out_uav_va = 0;
+            com_release(self.out_pitched_res as *mut ComObj);
+            self.out_pitched_res = 0;
+            self.out_pitched_state = D3D12_RESOURCE_STATE_COMMON;
             com_release(self.out_rb_res as *mut ComObj);
             self.out_rb_res = 0;
             self.out_in_copy_source = false;
@@ -951,11 +985,13 @@ impl Dx12Renderer {
             com_release(self.history_bufs[1].0 as *mut ComObj);
             self.history_bufs[1] = (0, 0);
             self.history_states = [D3D12_RESOURCE_STATE_COMMON; 2];
+            self.camera_cut_reset = true;
             self.history_parity = 0;
             self.width = 0;
             self.height = 0;
         }
         let out_bytes = u64::from(new_width) * u64::from(new_height) * 4;
+        let row_pitch = align_d3d12_row_pitch(new_width);
         let hist_bytes = (u64::from(new_width) * u64::from(new_height) * 16).max(64);
         let (scaled_uav_res, scaled_uav_va) = guard.create_dxr_buffer(
             D3D12_HEAP_TYPE_DEFAULT,
@@ -975,6 +1011,16 @@ impl Dx12Renderer {
         )?;
         self.out_uav_res = out_uav_res as usize;
         self.out_uav_va = out_uav_va;
+        if row_pitch != new_width * 4 {
+            let (p_res, _) = guard.create_dxr_buffer(
+                D3D12_HEAP_TYPE_DEFAULT,
+                u64::from(row_pitch) * u64::from(new_height),
+                0,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+            )?;
+            self.out_pitched_res = p_res as usize;
+        }
         let (out_rb_res, _) = guard.create_dxr_buffer(
             D3D12_HEAP_TYPE_READBACK,
             out_bytes,
@@ -1082,7 +1128,7 @@ impl Dx12Renderer {
             && self.width == guard.swapchain_width
             && self.height == guard.swapchain_height
             && guard.swapchain_format == DXGI_FORMAT_R8G8B8A8_UNORM
-            && (self.width * 4) % 256 == 0;
+            && ((self.width * 4) % 256 == 0 || self.out_pitched_res != 0);
         let fallback_cpu_present =
             present_to_swapchain && guard.swapchain != 0 && !can_direct_gpu_present;
         let need_readback_copy = readback_rgba || fallback_cpu_present;
@@ -1136,6 +1182,7 @@ impl Dx12Renderer {
         )?;
         drop(guard);
 
+        self.camera_cut_reset = false;
         self.history_parity ^= 1;
         self.frames_rendered += 1;
         Ok(rgba_out)
@@ -1158,6 +1205,11 @@ impl Drop for Dx12Renderer {
                     let unmap_f: UnmapFn = vtbl_fn(slot.upload_res as *mut ComObj, 9);
                     unmap_f(slot.upload_res as *mut ComObj, 0, null());
                 }
+                if slot.dyn_stage_mapped != 0 && slot.dyn_stage_res != 0 {
+                    let unmap_f: UnmapFn = vtbl_fn(slot.dyn_stage_res as *mut ComObj, 9);
+                    unmap_f(slot.dyn_stage_res as *mut ComObj, 0, null());
+                }
+                com_release(slot.dyn_stage_res as *mut ComObj);
                 com_release(slot.upload_res as *mut ComObj);
                 com_release(slot.tlas_res as *mut ComObj);
                 com_release(slot.tlas_scr_res as *mut ComObj);
@@ -1183,6 +1235,7 @@ impl Drop for Dx12Renderer {
             com_release(self.tris_srv_res as *mut ComObj);
             com_release(self.scaled_uav_res as *mut ComObj);
             com_release(self.out_uav_res as *mut ComObj);
+            com_release(self.out_pitched_res as *mut ComObj);
             com_release(self.out_rb_res as *mut ComObj);
             com_release(self.history_bufs[0].0 as *mut ComObj);
             com_release(self.history_bufs[1].0 as *mut ComObj);

@@ -29,7 +29,10 @@ pub(crate) mod imp {
     const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
     const DXGI_ALPHA_MODE_IGNORE: u32 = 3;
     const DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING: u32 = 0x0800;
+    pub(crate) const DXGI_PRESENT_ALLOW_TEARING: u32 = 0x0000_0200;
     const DXGI_FEATURE_PRESENT_ALLOW_TEARING: u32 = 0;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
     const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12;
 
     pub(crate) const D3D12_COMMAND_LIST_TYPE_DIRECT: u32 = 0;
@@ -688,6 +691,16 @@ pub(crate) mod imp {
             Ok(())
         }
 
+        pub(crate) fn completed_fence_value(&self) -> u64 {
+            type GetCompletedFn = unsafe extern "system" fn(*mut ComObj) -> u64;
+            let fence = self.fence as *mut ComObj;
+            // SAFETY: Queries `ID3D12Fence::GetCompletedValue` (slot 8) on valid live fence.
+            unsafe {
+                let get_done: GetCompletedFn = vtbl_fn(fence, 8);
+                get_done(fence)
+            }
+        }
+
         pub(crate) fn wait_fence_value(&self, fence_val: u64) -> Result<(), RhiError> {
             type GetCompletedFn = unsafe extern "system" fn(*mut ComObj) -> u64;
             type SetEventFn = unsafe extern "system" fn(*mut ComObj, u64, Handle) -> Hresult;
@@ -695,20 +708,37 @@ pub(crate) mod imp {
                 return Ok(());
             }
             let fence = self.fence as *mut ComObj;
-            // SAFETY: Polls `GetCompletedValue` (slot 8) and sleeps on `fence_event` only if still in flight.
+            // SAFETY: Polls `GetCompletedValue` (slot 8) and waits in a loop on `fence_event`
+            // until the GPU reaches `fence_val` or `GetDeviceRemovedReason` reports device loss,
+            // ensuring we never return `Ok(())` on `WAIT_TIMEOUT` while a command allocator is live.
             unsafe {
                 let get_done: GetCompletedFn = vtbl_fn(fence, 8);
-                let done = get_done(fence);
-                if done == u64::MAX {
+                let set_ev: SetEventFn = vtbl_fn(fence, 9);
+                loop {
+                    let done = get_done(fence);
+                    if done == u64::MAX {
+                        return Err(RhiError::DeviceLost);
+                    }
+                    if done >= fence_val {
+                        return Ok(());
+                    }
+                    let hr = set_ev(fence, fence_val, self.fence_event);
+                    if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr < 0 {
+                        return Err(RhiError::DeviceLost);
+                    }
+                    let wr = WaitForSingleObject(self.fence_event, 2_000);
+                    if wr == WAIT_OBJECT_0 {
+                        continue;
+                    }
+                    if wr == WAIT_TIMEOUT {
+                        if self.device_removed_reason() < 0 {
+                            return Err(RhiError::DeviceLost);
+                        }
+                        continue;
+                    }
                     return Err(RhiError::DeviceLost);
                 }
-                if done < fence_val {
-                    let set_ev: SetEventFn = vtbl_fn(fence, 9);
-                    let _ = set_ev(fence, fence_val, self.fence_event);
-                    let _ = WaitForSingleObject(self.fence_event, 2_000);
-                }
             }
-            Ok(())
         }
 
         pub(crate) fn wait_for_gpu_idle(&self, fence_val: u64) -> Result<(), RhiError> {
@@ -755,7 +785,9 @@ pub(crate) mod imp {
             ) -> Hresult;
 
             if self.swapchain != 0 {
-                // SAFETY: Releases previous swapchain before creating replacement.
+                // Drain in-flight GPU work referencing backbuffers before releasing the swapchain.
+                let _ = self.wait_for_next_fence(1);
+                // SAFETY: GPU queue is idle; safe to release previous swapchain before replacement.
                 unsafe {
                     com_release(self.swapchain as *mut ComObj);
                 }
@@ -1095,7 +1127,12 @@ pub(crate) mod imp {
 
                 let present: PresentFn = vtbl_fn(sc, 8);
                 let sync_interval = u32::from(self.swapchain_vsync);
-                let hr = present(sc, sync_interval, 0);
+                let present_flags = if !self.swapchain_vsync && self.tearing_supported {
+                    DXGI_PRESENT_ALLOW_TEARING
+                } else {
+                    0
+                };
+                let hr = present(sc, sync_interval, present_flags);
                 let wait_res = self.wait_for_gpu_idle(next_fence_value);
                 com_release(backbuffer);
                 com_release(upload_res);

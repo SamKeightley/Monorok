@@ -5,9 +5,11 @@ use std::path::Path;
 
 #[cfg(target_os = "windows")]
 mod imp {
+    use std::cell::UnsafeCell;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
+    use std::pin::Pin;
     use std::ptr::{addr_of_mut, null, null_mut};
     use std::slice;
     use std::sync::Arc;
@@ -76,6 +78,7 @@ mod imp {
             lp_number_of_bytes_transferred: *mut u32,
             b_wait: Bool,
         ) -> Bool;
+        fn CancelIoEx(h_file: Handle, lp_overlapped: *mut Overlapped) -> Bool;
         fn CreateEventW(
             lp_event_attributes: *const c_void,
             b_manual_reset: Bool,
@@ -147,7 +150,16 @@ mod imp {
                 }
                 return Err(format!("GetFileSizeEx failed for '{}'", path.display()));
             }
-            let len = usize::try_from(file_size).unwrap_or(0);
+            let Ok(len) = usize::try_from(file_size) else {
+                // SAFETY: Closes `file_handle` when file exceeds addressable virtual memory.
+                unsafe {
+                    let _ = CloseHandle(file_handle);
+                }
+                return Err(format!(
+                    "file '{}' size ({file_size} bytes) exceeds usize::MAX",
+                    path.display()
+                ));
+            };
             if len == 0 {
                 return Ok(Self {
                     file_handle,
@@ -243,7 +255,9 @@ mod imp {
     }
 
     pub struct PendingAsyncRead {
-        overlapped: Box<Overlapped>,
+        overlapped: Pin<Box<UnsafeCell<Overlapped>>>,
+        event: Handle,
+        requested_len: usize,
         buffer: Box<[u8]>,
         file_handle: Arc<OwnedFileHandle>,
         immediate_bytes: Option<u32>,
@@ -252,7 +266,7 @@ mod imp {
     impl std::fmt::Debug for PendingAsyncRead {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("PendingAsyncRead")
-                .field("requested_len", &self.buffer.len())
+                .field("requested_len", &self.requested_len)
                 .finish_non_exhaustive()
         }
     }
@@ -263,8 +277,9 @@ mod imp {
             if self.immediate_bytes.is_some() {
                 return true;
             }
-            // SAFETY: Zero-timeout poll on manual-reset `h_event`.
-            unsafe { WaitForSingleObject(self.overlapped.h_event, 0) == WAIT_OBJECT_0 }
+            // SAFETY: Zero-timeout poll on manual-reset `self.event`; never creates a Rust
+            // reference to the in-flight `OVERLAPPED` struct.
+            unsafe { WaitForSingleObject(self.event, 0) == WAIT_OBJECT_0 }
         }
 
         /// Waits for the overlapped read to complete and returns the transferred bytes (`PLAT-006`).
@@ -276,19 +291,20 @@ mod imp {
                 done
             } else {
                 let mut bytes = 0u32;
+                let ov_ptr = self.overlapped.as_ref().get_ref().get();
                 // SAFETY: `self.file_handle` keeps the Win32 file handle alive and
-                // `self.overlapped` and `self.buffer` remained heap-pinned throughout IO.
+                // `self.overlapped` (`Pin<Box<UnsafeCell<_>>>`) and `self.buffer` remained
+                // heap-pinned throughout IO with raw-pointer-only access (no aliasing `&mut`).
                 let ok = unsafe {
-                    GetOverlappedResult(
-                        self.file_handle.0,
-                        addr_of_mut!(*self.overlapped),
-                        addr_of_mut!(bytes),
-                        1,
-                    )
+                    GetOverlappedResult(self.file_handle.0, ov_ptr, addr_of_mut!(bytes), 1)
                 };
                 self.immediate_bytes = Some(bytes);
                 if ok == 0 {
-                    return Err("GetOverlappedResult failed during async file read".to_string());
+                    // SAFETY: Reads thread-local Win32 error immediately after failure.
+                    let err = unsafe { GetLastError() };
+                    return Err(format!(
+                        "GetOverlappedResult failed during async file read (Win32 error {err})"
+                    ));
                 }
                 bytes
             };
@@ -300,27 +316,26 @@ mod imp {
 
     impl Drop for PendingAsyncRead {
         fn drop(&mut self) {
-            if self.immediate_bytes.is_none() && self.overlapped.h_event != 0 {
+            if self.immediate_bytes.is_none() && self.event != 0 {
+                let ov_ptr = self.overlapped.as_ref().get_ref().get();
                 let mut ignored = 0u32;
-                // SAFETY: `self.file_handle` keeps the Win32 file handle alive until this wait
-                // completes, ensuring the kernel no longer writes into `self.buffer` or
-                // `self.overlapped` before free.
+                // SAFETY: Requests cancellation of the pending overlapped I/O via `CancelIoEx`,
+                // then blocks in `GetOverlappedResult(..., TRUE)` while `self.file_handle` keeps
+                // the Win32 handle alive, guaranteeing the kernel has finished touching
+                // `self.buffer` and `self.overlapped` before deallocation.
                 unsafe {
-                    let _ = GetOverlappedResult(
-                        self.file_handle.0,
-                        addr_of_mut!(*self.overlapped),
-                        addr_of_mut!(ignored),
-                        1,
-                    );
+                    let _ = CancelIoEx(self.file_handle.0, ov_ptr);
+                    let _ =
+                        GetOverlappedResult(self.file_handle.0, ov_ptr, addr_of_mut!(ignored), 1);
                 }
                 self.immediate_bytes = Some(ignored);
             }
-            if self.overlapped.h_event != 0 {
+            if self.event != 0 {
                 // SAFETY: Closes manual-reset event handle once after overlapped I/O finishes.
                 unsafe {
-                    let _ = CloseHandle(self.overlapped.h_event);
+                    let _ = CloseHandle(self.event);
                 }
-                self.overlapped.h_event = 0;
+                self.event = 0;
             }
         }
     }
@@ -381,44 +396,57 @@ mod imp {
             offset: u64,
             byte_len: usize,
         ) -> Result<PendingAsyncRead, String> {
+            let to_read = u32::try_from(byte_len).map_err(|_| {
+                format!("Overlapped read length {byte_len} exceeds Win32 u32::MAX limit")
+            })?;
             // SAFETY: Creates manual-reset unsignaled event for `OVERLAPPED`.
             let event = unsafe { CreateEventW(null(), 1, 0, null()) };
             if event == 0 {
                 return Err("CreateEventW failed for OverlappedFileReader".to_string());
             }
-            let mut overlapped = Box::new(Overlapped {
+            let overlapped = Box::pin(UnsafeCell::new(Overlapped {
                 internal: 0,
                 internal_high: 0,
                 offset: offset as u32,
                 offset_high: (offset >> 32) as u32,
                 h_event: event,
-            });
+            }));
+            let ov_ptr = overlapped.as_ref().get_ref().get();
             let mut buffer = vec![0u8; byte_len].into_boxed_slice();
-            let to_read = u32::try_from(byte_len).unwrap_or(u32::MAX);
             let mut sync_read = 0u32;
 
-            // SAFETY: `buffer` and `overlapped` are heap-allocated (`Box`) so their addresses remain stable.
+            // SAFETY: `buffer` and `overlapped` (`Pin<Box<UnsafeCell<_>>>`) have stable heap
+            // addresses and `ov_ptr` is accessed strictly as a raw pointer without creating
+            // conflicting `&mut` references while I/O is in flight.
             let ok = unsafe {
                 ReadFile(
                     self.file_handle.0,
                     buffer.as_mut_ptr().cast::<c_void>(),
                     to_read,
                     null_mut(),
-                    addr_of_mut!(*overlapped),
+                    ov_ptr,
                 )
             };
             if ok != 0 {
                 // SAFETY: Completed synchronously; retrieve exact transferred byte count.
-                unsafe {
-                    let _ = GetOverlappedResult(
-                        self.file_handle.0,
-                        addr_of_mut!(*overlapped),
-                        addr_of_mut!(sync_read),
-                        1,
-                    );
+                let gor_ok = unsafe {
+                    GetOverlappedResult(self.file_handle.0, ov_ptr, addr_of_mut!(sync_read), 1)
+                };
+                if gor_ok == 0 {
+                    // SAFETY: Captures Win32 error and closes `event` on failure.
+                    let err = unsafe {
+                        let e = GetLastError();
+                        let _ = CloseHandle(event);
+                        e
+                    };
+                    return Err(format!(
+                        "GetOverlappedResult failed after synchronous ReadFile (Win32 error {err})"
+                    ));
                 }
                 return Ok(PendingAsyncRead {
                     overlapped,
+                    event,
+                    requested_len: byte_len,
                     buffer,
                     file_handle: Arc::clone(&self.file_handle),
                     immediate_bytes: Some(sync_read),
@@ -437,6 +465,8 @@ mod imp {
 
             Ok(PendingAsyncRead {
                 overlapped,
+                event,
+                requested_len: byte_len,
                 buffer,
                 file_handle: Arc::clone(&self.file_handle),
                 immediate_bytes: None,

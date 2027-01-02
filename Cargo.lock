@@ -194,7 +194,6 @@ name = "monorok-render"
 version = "0.21.0"
 dependencies = [
  "monorok-2d",
- "monorok-codecs",
  "monorok-core",
  "monorok-ecs",
  "monorok-math",

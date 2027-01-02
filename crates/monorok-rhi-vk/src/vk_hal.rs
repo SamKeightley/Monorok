@@ -46,7 +46,7 @@ pub(crate) mod imp {
 
     pub(crate) const VK_SUCCESS: VkResult = 0;
     pub(crate) const VK_SUBOPTIMAL_KHR: VkResult = 1_000_001_003;
-    const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1_000_001_004;
+    pub(crate) const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1_000_001_004;
     pub(crate) const VK_ERROR_DEVICE_LOST: VkResult = -4;
 
     const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
@@ -115,8 +115,9 @@ pub(crate) mod imp {
     pub(crate) const VK_QUERY_RESULT_64_BIT: u32 = 0x0000_0001;
     pub(crate) const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x0000_0002;
 
-    const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
+    const VK_PRESENT_MODE_IMMEDIATE_KHR: u32 = 0;
     const VK_PRESENT_MODE_MAILBOX_KHR: u32 = 1;
+    const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
     const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 0x0000_0001;
 
     const STYPE_APPLICATION_INFO: u32 = 0;
@@ -1213,10 +1214,63 @@ pub(crate) mod imp {
         pub(crate) extent: VkExtent2D,
         pub(crate) acquire_fence: VkFence,
         pub(crate) render_done_semaphores: Vec<VkSemaphore>,
+        present_sem_cursor: std::sync::atomic::AtomicUsize,
+        pub(crate) needs_recreate: std::sync::atomic::AtomicBool,
         pub(crate) present_stage_buf: VkBuffer,
         pub(crate) present_stage_mem: VkDeviceMemory,
         pub(crate) present_stage_mapped: usize,
         pub(crate) present_stage_cap: usize,
+    }
+
+    impl SwapchainState {
+        /// Returns the next binary presentation semaphore in a submission-paced ring larger than
+        /// `images.len() + FRAMES_IN_FLIGHT`, avoiding unsafe reuse of `render_done_semaphores[img_idx]`
+        /// when WSI returns the same image index back-to-back in MAILBOX/IMMEDIATE modes.
+        pub(crate) fn next_present_semaphore(&self) -> VkSemaphore {
+            if self.render_done_semaphores.is_empty() {
+                return 0;
+            }
+            let idx = self
+                .present_sem_cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % self.render_done_semaphores.len();
+            self.render_done_semaphores[idx]
+        }
+
+        pub(crate) fn mark_out_of_date(&self) {
+            self.needs_recreate
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    const VK_SLAB_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+    const VK_SLAB_MAX_SUBALLOC_BYTES: u64 = 32 * 1024 * 1024;
+
+    /// Pooled or dedicated Vulkan `VkDeviceMemory` allocation handle returned by
+    /// [`VulkanHardwareRuntime::alloc_pooled_memory`].
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct VkPooledAlloc {
+        pub(crate) memory: VkDeviceMemory,
+        pub(crate) offset: u64,
+        pub(crate) aligned_size: u64,
+        pub(crate) slab_idx: Option<usize>,
+        pub(crate) host_ptr: usize,
+    }
+
+    struct VkMemorySlab {
+        memory: VkDeviceMemory,
+        memory_type_index: u32,
+        bda: bool,
+        host_visible: bool,
+        is_image: bool,
+        host_mapped: usize,
+        allocator: monorok_rhi::GpuHeapSubAllocator,
+        live_allocs: usize,
+    }
+
+    #[derive(Default)]
+    struct VkSlabPool {
+        slabs: Vec<VkMemorySlab>,
     }
 
     #[allow(clippy::struct_excessive_bools)]
@@ -1232,6 +1286,7 @@ pub(crate) mod imp {
         pub(crate) transfer_queue: Option<VkQueue>,
         pub(crate) transfer_queue_family: Option<u32>,
         mem_props: VkPhysicalDeviceMemoryProperties,
+        slab_pool: std::sync::Mutex<VkSlabPool>,
         pub(crate) command_pool: VkCommandPool,
         pub(crate) command_buffer: VkCommandBuffer,
         pub(crate) timeline_semaphore: VkSemaphore,
@@ -1747,11 +1802,84 @@ pub(crate) mod imp {
                     p_queue_priorities: addr_of!(priority),
                 });
             }
-            let has_mesh_shader = capabilities.mesh_shaders;
+            // Query optional Vulkan 1.2+ / KHR / EXT feature chains via `vkGetPhysicalDeviceFeatures2`
+            // BEFORE enabling any optional feature bit on `VkDeviceCreateInfo`.
+            let mut queried_mesh = VkPhysicalDeviceMeshShaderFeaturesEXT {
+                s_type: STYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
+                p_next: null_mut(),
+                task_shader: 0,
+                mesh_shader: 0,
+                multiview_mesh_shader: 0,
+                primitive_fragment_shading_rate_mesh_shader: 0,
+                mesh_shader_queries: 0,
+            };
+            let mut queried_rq = VkPhysicalDeviceRayQueryFeaturesKHR {
+                s_type: STYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+                p_next: if capabilities.mesh_shaders {
+                    addr_of_mut!(queried_mesh).cast::<c_void>()
+                } else {
+                    null_mut()
+                },
+                ray_query: 0,
+            };
+            let mut queried_as = VkPhysicalDeviceAccelerationStructureFeaturesKHR {
+                s_type: STYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+                p_next: addr_of_mut!(queried_rq).cast::<c_void>(),
+                acceleration_structure: 0,
+                acceleration_structure_capture_replay: 0,
+                acceleration_structure_indirect_build: 0,
+                acceleration_structure_host_commands: 0,
+                descriptor_binding_acceleration_structure_update_after_bind: 0,
+            };
+            let mut queried_bda = VkPhysicalDeviceBufferDeviceAddressFeatures {
+                s_type: STYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+                p_next: addr_of_mut!(queried_as).cast::<c_void>(),
+                buffer_device_address: 0,
+                buffer_device_address_capture_replay: 0,
+                buffer_device_address_multi_device: 0,
+            };
+            let mut queried_desc_indexing = VkPhysicalDeviceDescriptorIndexingFeatures {
+                s_type: STYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
+                p_next: if has_hw_rt {
+                    addr_of_mut!(queried_bda).cast::<c_void>()
+                } else if capabilities.mesh_shaders {
+                    addr_of_mut!(queried_mesh).cast::<c_void>()
+                } else {
+                    null_mut()
+                },
+                flags: [0; 20],
+            };
+            let mut queried_timeline = VkPhysicalDeviceTimelineSemaphoreFeatures {
+                s_type: STYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+                p_next: addr_of_mut!(queried_desc_indexing).cast::<c_void>(),
+                timeline_semaphore: 0,
+            };
+            if let Some(get_feats2) = inst_fns.get_physical_device_features2 {
+                let mut f2 = VkPhysicalDeviceFeatures2 {
+                    s_type: STYPE_PHYSICAL_DEVICE_FEATURES_2,
+                    p_next: addr_of_mut!(queried_timeline).cast::<c_void>(),
+                    features: [0; 55],
+                };
+                // SAFETY: Queries Vulkan 1.2+ core & extension feature support before enabling them.
+                unsafe {
+                    get_feats2(chosen_gpu, addr_of_mut!(f2));
+                }
+            } else {
+                queried_timeline.timeline_semaphore = 1;
+            }
+            let has_hw_rt = has_hw_rt
+                && queried_bda.buffer_device_address != 0
+                && queried_as.acceleration_structure != 0
+                && queried_rq.ray_query != 0;
+            let has_mesh_shader = capabilities.mesh_shaders && queried_mesh.mesh_shader != 0;
+            let mut capabilities = capabilities;
+            capabilities.hardware_ray_tracing = has_hw_rt;
+            capabilities.mesh_shaders = has_mesh_shader;
+
             let mut mesh_features = VkPhysicalDeviceMeshShaderFeaturesEXT {
                 s_type: STYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
                 p_next: null_mut(),
-                task_shader: 1,
+                task_shader: u32::from(queried_mesh.task_shader != 0),
                 mesh_shader: 1,
                 multiview_mesh_shader: 0,
                 primitive_fragment_shading_rate_mesh_shader: 0,
@@ -1782,22 +1910,6 @@ pub(crate) mod imp {
                 buffer_device_address_capture_replay: 0,
                 buffer_device_address_multi_device: 0,
             };
-            let mut queried_desc_indexing = VkPhysicalDeviceDescriptorIndexingFeatures {
-                s_type: STYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
-                p_next: null_mut(),
-                flags: [0; 20],
-            };
-            if let Some(get_feats2) = inst_fns.get_physical_device_features2 {
-                let mut f2 = VkPhysicalDeviceFeatures2 {
-                    s_type: STYPE_PHYSICAL_DEVICE_FEATURES_2,
-                    p_next: addr_of_mut!(queried_desc_indexing).cast::<c_void>(),
-                    features: [0; 55],
-                };
-                // SAFETY: Queries Vulkan 1.2+ descriptor indexing support (`shaderSampledImageArrayNonUniformIndexing`).
-                unsafe {
-                    get_feats2(chosen_gpu, addr_of_mut!(f2));
-                }
-            }
             let nonuniform_sampled_indexing = queried_desc_indexing.flags[4] != 0;
             let mut enabled_desc_indexing = VkPhysicalDeviceDescriptorIndexingFeatures {
                 s_type: STYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
@@ -1827,7 +1939,7 @@ pub(crate) mod imp {
                 } else {
                     null_mut()
                 },
-                timeline_semaphore: 1,
+                timeline_semaphore: u32::from(queried_timeline.timeline_semaphore != 0),
             };
 
             let mut enabled_dev_exts: Vec<*const c_char> = Vec::new();
@@ -1982,15 +2094,26 @@ pub(crate) mod imp {
                 queue_family_index,
             };
             let mut command_pool: VkCommandPool = 0;
-            // SAFETY: Creates resettable command pool.
-            let _ = unsafe {
+            // SAFETY: Creates resettable command pool and cleans up on failure.
+            if unsafe {
                 (dev_fns.create_command_pool)(
                     device,
                     addr_of!(pool_ci),
                     null(),
                     addr_of_mut!(command_pool),
                 )
-            };
+            } != VK_SUCCESS
+                || command_pool == 0
+            {
+                // SAFETY: Cleans up timeline semaphore, device, instance, and loader on failure.
+                unsafe {
+                    (dev_fns.destroy_semaphore)(device, timeline_semaphore, null());
+                    (dev_fns.destroy_device)(device, null());
+                    (inst_fns.destroy_instance)(instance, null());
+                }
+                close_vulkan_library(module);
+                return None;
+            }
 
             let cb_ai = VkCommandBufferAllocateInfo {
                 s_type: STYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -2000,14 +2123,26 @@ pub(crate) mod imp {
                 command_buffer_count: 1,
             };
             let mut command_buffer: VkCommandBuffer = 0;
-            // SAFETY: Allocates primary command buffer.
-            let _ = unsafe {
+            // SAFETY: Allocates primary command buffer and cleans up on failure.
+            if unsafe {
                 (dev_fns.allocate_command_buffers)(
                     device,
                     addr_of!(cb_ai),
                     addr_of_mut!(command_buffer),
                 )
-            };
+            } != VK_SUCCESS
+                || command_buffer == 0
+            {
+                // SAFETY: Cleans up command pool, timeline semaphore, device, instance, and loader.
+                unsafe {
+                    (dev_fns.destroy_command_pool)(device, command_pool, null());
+                    (dev_fns.destroy_semaphore)(device, timeline_semaphore, null());
+                    (dev_fns.destroy_device)(device, null());
+                    (inst_fns.destroy_instance)(instance, null());
+                }
+                close_vulkan_library(module);
+                return None;
+            }
 
             let mut timestamp_pool: VkQueryPool = 0;
             if capabilities.timestamp_queries {
@@ -2020,14 +2155,17 @@ pub(crate) mod imp {
                     pipeline_statistics: 0,
                 };
                 // SAFETY: Creates 2-slot hardware timestamp query pool (`PROF-002`).
-                let _ = unsafe {
+                if unsafe {
                     (dev_fns.create_query_pool)(
                         device,
                         addr_of!(qp_ci),
                         null(),
                         addr_of_mut!(timestamp_pool),
                     )
-                };
+                } != VK_SUCCESS
+                {
+                    timestamp_pool = 0;
+                }
             }
 
             Some(Self {
@@ -2042,6 +2180,7 @@ pub(crate) mod imp {
                 transfer_queue,
                 transfer_queue_family,
                 mem_props,
+                slab_pool: std::sync::Mutex::new(VkSlabPool::default()),
                 command_pool,
                 command_buffer,
                 timeline_semaphore,
@@ -2201,6 +2340,208 @@ pub(crate) mod imp {
                 .or_else(|| self.find_host_visible_mem_type(type_bits))
         }
 
+        /// Sub-allocates `reqs` from a pooled 64 MiB `VkDeviceMemory` slab (backed by
+        /// [`monorok_rhi::GpuHeapSubAllocator`]) so scenes with 2,000+ meshes and bindless
+        /// textures never hit Vulkan's `4,096` `vkAllocateMemory` limit (`GPU-005`).
+        ///
+        /// Allocations larger than `32 MiB` fall back cleanly to a dedicated `vkAllocateMemory`.
+        #[allow(clippy::too_many_lines)]
+        pub(crate) fn alloc_pooled_memory(
+            &self,
+            reqs: VkMemoryRequirements,
+            mem_type: u32,
+            bda: bool,
+            host_visible: bool,
+            is_image: bool,
+        ) -> Result<VkPooledAlloc, RhiError> {
+            let size = reqs.size.max(16);
+            let align = reqs.alignment.max(if is_image { 4096 } else { 256 });
+            if size > VK_SLAB_MAX_SUBALLOC_BYTES || align > 65_536 {
+                let flags_info = crate::vk_rt::VkMemoryAllocateFlagsInfo {
+                    s_type: crate::vk_rt::STYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                    p_next: null(),
+                    flags: crate::vk_rt::VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+                    device_mask: 0,
+                };
+                let alloc_info = VkMemoryAllocateInfo {
+                    s_type: STYPE_MEMORY_ALLOCATE_INFO,
+                    p_next: if bda {
+                        addr_of!(flags_info).cast::<c_void>()
+                    } else {
+                        null()
+                    },
+                    allocation_size: size,
+                    memory_type_index: mem_type,
+                };
+                let mut mem: VkDeviceMemory = 0;
+                // SAFETY: Allocates dedicated `VkDeviceMemory` for large `> 32 MiB` resource.
+                if unsafe {
+                    (self.dev_fns.allocate_memory)(
+                        self.device,
+                        addr_of!(alloc_info),
+                        null(),
+                        addr_of_mut!(mem),
+                    )
+                } != VK_SUCCESS
+                    || mem == 0
+                {
+                    return Err(RhiError::OutOfDeviceMemory);
+                }
+                return Ok(VkPooledAlloc {
+                    memory: mem,
+                    offset: 0,
+                    aligned_size: size,
+                    slab_idx: None,
+                    host_ptr: 0,
+                });
+            }
+
+            let mut pool = self
+                .slab_pool
+                .lock()
+                .map_err(|_| RhiError::BackendInitFailed)?;
+            for (idx, slab) in pool.slabs.iter_mut().enumerate() {
+                if slab.memory != 0
+                    && slab.memory_type_index == mem_type
+                    && slab.bda == bda
+                    && slab.host_visible == host_visible
+                    && slab.is_image == is_image
+                {
+                    if let Some(sub) = slab.allocator.allocate_aligned(size, align) {
+                        slab.live_allocs += 1;
+                        let host_ptr = if slab.host_mapped != 0 {
+                            slab.host_mapped + (sub.offset_bytes as usize)
+                        } else {
+                            0
+                        };
+                        return Ok(VkPooledAlloc {
+                            memory: slab.memory,
+                            offset: sub.offset_bytes,
+                            aligned_size: sub.aligned_size_bytes,
+                            slab_idx: Some(idx),
+                            host_ptr,
+                        });
+                    }
+                }
+            }
+
+            // Allocate a fresh 64 MiB device slab for this `(mem_type, bda, host_visible, is_image)` bucket.
+            let slab_size = VK_SLAB_BLOCK_BYTES;
+            let flags_info = crate::vk_rt::VkMemoryAllocateFlagsInfo {
+                s_type: crate::vk_rt::STYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                p_next: null(),
+                flags: crate::vk_rt::VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+                device_mask: 0,
+            };
+            let alloc_info = VkMemoryAllocateInfo {
+                s_type: STYPE_MEMORY_ALLOCATE_INFO,
+                p_next: if bda {
+                    addr_of!(flags_info).cast::<c_void>()
+                } else {
+                    null()
+                },
+                allocation_size: slab_size,
+                memory_type_index: mem_type,
+            };
+            let mut mem: VkDeviceMemory = 0;
+            // SAFETY: Allocates a pooled 64 MiB `VkDeviceMemory` block.
+            if unsafe {
+                (self.dev_fns.allocate_memory)(
+                    self.device,
+                    addr_of!(alloc_info),
+                    null(),
+                    addr_of_mut!(mem),
+                )
+            } != VK_SUCCESS
+                || mem == 0
+            {
+                return Err(RhiError::OutOfDeviceMemory);
+            }
+            let mut host_mapped = 0usize;
+            if host_visible {
+                let mut mapped: *mut c_void = null_mut();
+                // SAFETY: Persistently maps host-visible coherent slab once for zero-syscall sub-uploads.
+                let map_res = unsafe {
+                    (self.dev_fns.map_memory)(
+                        self.device,
+                        mem,
+                        0,
+                        slab_size,
+                        0,
+                        addr_of_mut!(mapped),
+                    )
+                };
+                if map_res != VK_SUCCESS || mapped.is_null() {
+                    // SAFETY: Frees slab on map failure.
+                    unsafe {
+                        (self.dev_fns.free_memory)(self.device, mem, null());
+                    }
+                    return Err(RhiError::OutOfDeviceMemory);
+                }
+                host_mapped = mapped as usize;
+            }
+            let base_align = if is_image { 4096 } else { 256 };
+            let mut allocator =
+                monorok_rhi::GpuHeapSubAllocator::with_alignment(slab_size, slab_size, base_align);
+            let Some(sub) = allocator.allocate_aligned(size, align) else {
+                // SAFETY: Unmaps & frees unused slab if sub-allocation unexpectedly fails.
+                unsafe {
+                    if host_mapped != 0 {
+                        (self.dev_fns.unmap_memory)(self.device, mem);
+                    }
+                    (self.dev_fns.free_memory)(self.device, mem, null());
+                }
+                return Err(RhiError::OutOfDeviceMemory);
+            };
+            let slab_idx = pool.slabs.len();
+            pool.slabs.push(VkMemorySlab {
+                memory: mem,
+                memory_type_index: mem_type,
+                bda,
+                host_visible,
+                is_image,
+                host_mapped,
+                allocator,
+                live_allocs: 1,
+            });
+            let host_ptr = if host_mapped != 0 {
+                host_mapped + (sub.offset_bytes as usize)
+            } else {
+                0
+            };
+            Ok(VkPooledAlloc {
+                memory: mem,
+                offset: sub.offset_bytes,
+                aligned_size: sub.aligned_size_bytes,
+                slab_idx: Some(slab_idx),
+                host_ptr,
+            })
+        }
+
+        /// Returns a pooled sub-allocation to its slab (coalescing free spans) or frees dedicated
+        /// `VkDeviceMemory` directly.
+        pub(crate) fn free_pooled_memory(&self, alloc: VkPooledAlloc) {
+            if alloc.memory == 0 {
+                return;
+            }
+            if let Some(idx) = alloc.slab_idx {
+                if let Ok(mut pool) = self.slab_pool.lock() {
+                    if let Some(slab) = pool.slabs.get_mut(idx) {
+                        slab.allocator.free(monorok_rhi::GpuSubAllocation {
+                            offset_bytes: alloc.offset,
+                            aligned_size_bytes: alloc.aligned_size,
+                        });
+                        slab.live_allocs = slab.live_allocs.saturating_sub(1);
+                    }
+                }
+            } else {
+                // SAFETY: Dedicated `VkDeviceMemory` allocation not backed by any slab.
+                unsafe {
+                    (self.dev_fns.free_memory)(self.device, alloc.memory, null());
+                }
+            }
+        }
+
         pub(crate) fn create_host_buffer(
             &self,
             size_bytes: u64,
@@ -2269,7 +2610,15 @@ pub(crate) mod imp {
             }
 
             // SAFETY: Binds `mem` at byte offset 0 to `buf`.
-            let _ = unsafe { (self.dev_fns.bind_buffer_memory)(self.device, buf, mem, 0) };
+            if unsafe { (self.dev_fns.bind_buffer_memory)(self.device, buf, mem, 0) } != VK_SUCCESS
+            {
+                // SAFETY: Cleans up `buf` and `mem` on bind failure.
+                unsafe {
+                    (self.dev_fns.destroy_buffer)(self.device, buf, null());
+                    (self.dev_fns.free_memory)(self.device, mem, null());
+                }
+                return Err(RhiError::OutOfDeviceMemory);
+            }
 
             if let Some(bytes) = init_data {
                 let mut mapped: *mut c_void = null_mut();
@@ -2370,7 +2719,11 @@ pub(crate) mod imp {
                     (self.dev_fns.destroy_buffer)(self.device, buf, null());
                     return Err(RhiError::OutOfDeviceMemory);
                 }
-                let _ = (self.dev_fns.bind_buffer_memory)(self.device, buf, mem, 0);
+                if (self.dev_fns.bind_buffer_memory)(self.device, buf, mem, 0) != VK_SUCCESS {
+                    (self.dev_fns.destroy_buffer)(self.device, buf, null());
+                    (self.dev_fns.free_memory)(self.device, mem, null());
+                    return Err(RhiError::OutOfDeviceMemory);
+                }
             }
 
             if let Some(bytes) = init_data {
@@ -2537,7 +2890,11 @@ pub(crate) mod imp {
                     (self.dev_fns.destroy_buffer)(self.device, buf, null());
                     return Err(RhiError::OutOfDeviceMemory);
                 }
-                let _ = (self.dev_fns.bind_buffer_memory)(self.device, buf, mem, 0);
+                if (self.dev_fns.bind_buffer_memory)(self.device, buf, mem, 0) != VK_SUCCESS {
+                    (self.dev_fns.destroy_buffer)(self.device, buf, null());
+                    (self.dev_fns.free_memory)(self.device, mem, null());
+                    return Err(RhiError::OutOfDeviceMemory);
+                }
                 if (self.dev_fns.map_memory)(self.device, mem, 0, cap, 0, addr_of_mut!(mapped))
                     != VK_SUCCESS
                     || mapped.is_null()
@@ -2691,7 +3048,16 @@ pub(crate) mod imp {
 
             let mut caps = VkSurfaceCapabilitiesKHR::default();
             // SAFETY: Queries surface capabilities.
-            let _ = unsafe { get_caps(self.physical_device, surface, addr_of_mut!(caps)) };
+            if unsafe { get_caps(self.physical_device, surface, addr_of_mut!(caps)) } != VK_SUCCESS
+            {
+                if let Some(destroy_surf) = self.inst_fns.destroy_surface_khr {
+                    // SAFETY: Cleans up `surface` on capability query error.
+                    unsafe {
+                        destroy_surf(self.instance, surface, null());
+                    }
+                }
+                return Err(RhiError::BackendInitFailed);
+            }
 
             let mut fmt_count = 0u32;
             // SAFETY: Queries supported surface format count.
@@ -2721,9 +3087,7 @@ pub(crate) mod imp {
                 .find(|f| f.format == 44 || f.format == VK_FORMAT_R8G8B8A8_UNORM)
                 .unwrap_or(formats[0]);
 
-            let extent = if caps.current_extent.width != u32::MAX && caps.current_extent.width > 0 {
-                caps.current_extent
-            } else {
+            let extent = if caps.current_extent.width == u32::MAX {
                 VkExtent2D {
                     width: desc
                         .width
@@ -2732,8 +3096,21 @@ pub(crate) mod imp {
                         .height
                         .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
                 }
+            } else {
+                caps.current_extent
             };
+            // Guard minimized `0×0` swapchain extent (`VUID-VkSwapchainCreateInfoKHR-imageExtent-01689`).
+            if extent.width == 0 || extent.height == 0 {
+                if let Some(destroy_surf) = self.inst_fns.destroy_surface_khr {
+                    // SAFETY: Releases `surface` cleanly while window is minimized (`0×0`).
+                    unsafe {
+                        destroy_surf(self.instance, surface, null());
+                    }
+                }
+                return Err(RhiError::InvalidDescriptorSlot);
+            }
             let mut has_mailbox = false;
+            let mut has_immediate = false;
             if let Some(get_modes) = self.inst_fns.get_surface_present_modes_khr {
                 let mut mode_count = 0u32;
                 // SAFETY: Queries supported swapchain presentation modes for `surface`.
@@ -2756,18 +3133,26 @@ pub(crate) mod imp {
                             modes.as_mut_ptr(),
                         )
                     };
-                    has_mailbox =
-                        modes[..mode_count as usize].contains(&VK_PRESENT_MODE_MAILBOX_KHR);
+                    let valid = &modes[..mode_count as usize];
+                    has_mailbox = valid.contains(&VK_PRESENT_MODE_MAILBOX_KHR);
+                    has_immediate = valid.contains(&VK_PRESENT_MODE_IMMEDIATE_KHR);
                 }
             }
 
-            let chosen_present_mode = if has_mailbox {
+            let chosen_present_mode = if desc.vsync {
+                VK_PRESENT_MODE_FIFO_KHR
+            } else if has_mailbox {
                 VK_PRESENT_MODE_MAILBOX_KHR
+            } else if has_immediate {
+                VK_PRESENT_MODE_IMMEDIATE_KHR
             } else {
-                let _ = desc.vsync;
                 VK_PRESENT_MODE_FIFO_KHR
             };
-            let wanted_images = if has_mailbox { 3 } else { 2 };
+            let wanted_images = if chosen_present_mode == VK_PRESENT_MODE_MAILBOX_KHR {
+                3
+            } else {
+                2
+            };
             let mut min_images = caps.min_image_count.max(wanted_images);
             if caps.max_image_count > 0 && min_images > caps.max_image_count {
                 min_images = caps.max_image_count;
@@ -2817,18 +3202,48 @@ pub(crate) mod imp {
 
             let mut img_count = 0u32;
             // SAFETY: Queries swapchain image count.
-            let _ =
+            let img_cnt_res =
                 unsafe { get_images(self.device, swapchain, addr_of_mut!(img_count), null_mut()) };
+            if img_cnt_res != VK_SUCCESS || img_count == 0 {
+                if let Some(destroy_sc) = self.dev_fns.destroy_swapchain_khr {
+                    // SAFETY: Destroys swapchain on image query error.
+                    unsafe {
+                        destroy_sc(self.device, swapchain, null());
+                    }
+                }
+                if let Some(destroy_surf) = self.inst_fns.destroy_surface_khr {
+                    // SAFETY: Destroys surface on image query error.
+                    unsafe {
+                        destroy_surf(self.instance, surface, null());
+                    }
+                }
+                return Err(RhiError::BackendInitFailed);
+            }
             let mut images = vec![0u64; img_count as usize];
             // SAFETY: Retrieves swapchain image handles.
-            let _ = unsafe {
+            if unsafe {
                 get_images(
                     self.device,
                     swapchain,
                     addr_of_mut!(img_count),
                     images.as_mut_ptr(),
                 )
-            };
+            } != VK_SUCCESS
+            {
+                if let Some(destroy_sc) = self.dev_fns.destroy_swapchain_khr {
+                    // SAFETY: Destroys swapchain on error.
+                    unsafe {
+                        destroy_sc(self.device, swapchain, null());
+                    }
+                }
+                if let Some(destroy_surf) = self.inst_fns.destroy_surface_khr {
+                    // SAFETY: Destroys surface on error.
+                    unsafe {
+                        destroy_surf(self.instance, surface, null());
+                    }
+                }
+                return Err(RhiError::BackendInitFailed);
+            }
 
             let fence_ci = VkFenceCreateInfo {
                 s_type: STYPE_FENCE_CREATE_INFO,
@@ -2837,42 +3252,93 @@ pub(crate) mod imp {
             };
             let mut acquire_fence: VkFence = 0;
             // SAFETY: Creates fence used for `vkAcquireNextImageKHR`.
-            let _ = unsafe {
+            if unsafe {
                 (self.dev_fns.create_fence)(
                     self.device,
                     addr_of!(fence_ci),
                     null(),
                     addr_of_mut!(acquire_fence),
                 )
-            };
+            } != VK_SUCCESS
+            {
+                if let Some(destroy_sc) = self.dev_fns.destroy_swapchain_khr {
+                    // SAFETY: Destroys swapchain on fence creation failure.
+                    unsafe {
+                        destroy_sc(self.device, swapchain, null());
+                    }
+                }
+                if let Some(destroy_surf) = self.inst_fns.destroy_surface_khr {
+                    // SAFETY: Destroys surface on fence creation failure.
+                    unsafe {
+                        destroy_surf(self.instance, surface, null());
+                    }
+                }
+                return Err(RhiError::BackendInitFailed);
+            }
 
             let bin_sem_ci = VkSemaphoreCreateInfo {
                 s_type: STYPE_SEMAPHORE_CREATE_INFO,
                 p_next: null(),
                 flags: 0,
             };
-            let mut render_done_semaphores = Vec::with_capacity(images.len());
-            for _ in &images {
+            // Allocate `images.len().max(3) + 2` present semaphores so submission-paced cycling
+            // never reuses a semaphore still referenced by an in-flight present engine operation.
+            let sem_count = images.len().max(3) + 2;
+            let mut render_done_semaphores = Vec::with_capacity(sem_count);
+            for _ in 0..sem_count {
                 let mut s: VkSemaphore = 0;
-                // SAFETY: Creates per-image binary semaphore for `vkQueuePresentKHR`.
-                let _ = unsafe {
+                // SAFETY: Creates binary semaphore for `vkQueuePresentKHR`.
+                if unsafe {
                     (self.dev_fns.create_semaphore)(
                         self.device,
                         addr_of!(bin_sem_ci),
                         null(),
                         addr_of_mut!(s),
                     )
-                };
+                } != VK_SUCCESS
+                    || s == 0
+                {
+                    // SAFETY: Cleans up partially created semaphores, fence, swapchain, and surface.
+                    unsafe {
+                        for prev_s in render_done_semaphores {
+                            (self.dev_fns.destroy_semaphore)(self.device, prev_s, null());
+                        }
+                        (self.dev_fns.destroy_fence)(self.device, acquire_fence, null());
+                        if let Some(destroy_sc) = self.dev_fns.destroy_swapchain_khr {
+                            destroy_sc(self.device, swapchain, null());
+                        }
+                        if let Some(destroy_surf) = self.inst_fns.destroy_surface_khr {
+                            destroy_surf(self.instance, surface, null());
+                        }
+                    }
+                    return Err(RhiError::BackendInitFailed);
+                }
                 render_done_semaphores.push(s);
             }
 
             let stage_cap = (u64::from(extent.width) * u64::from(extent.height) * 4).max(64);
-            let (present_stage_buf, present_stage_mem, present_stage_mapped, _) = self
+            let Ok((present_stage_buf, present_stage_mem, present_stage_mapped, _)) = self
                 .create_persistent_mapped_buffer(
                     stage_cap,
                     crate::vk_rt::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                     None,
-                )?;
+                )
+            else {
+                // SAFETY: Cleans up swapchain resources when staging allocation fails.
+                unsafe {
+                    for s in render_done_semaphores {
+                        (self.dev_fns.destroy_semaphore)(self.device, s, null());
+                    }
+                    (self.dev_fns.destroy_fence)(self.device, acquire_fence, null());
+                    if let Some(destroy_sc) = self.dev_fns.destroy_swapchain_khr {
+                        destroy_sc(self.device, swapchain, null());
+                    }
+                    if let Some(destroy_surf) = self.inst_fns.destroy_surface_khr {
+                        destroy_surf(self.instance, surface, null());
+                    }
+                }
+                return Err(RhiError::OutOfDeviceMemory);
+            };
 
             self.swapchain = Some(SwapchainState {
                 surface,
@@ -2882,6 +3348,8 @@ pub(crate) mod imp {
                 extent,
                 acquire_fence,
                 render_done_semaphores,
+                present_sem_cursor: std::sync::atomic::AtomicUsize::new(0),
+                needs_recreate: std::sync::atomic::AtomicBool::new(false),
                 present_stage_buf,
                 present_stage_mem,
                 present_stage_mapped,
@@ -2926,6 +3394,9 @@ pub(crate) mod imp {
                     )
                 };
                 if acq_res == VK_SUCCESS || acq_res == VK_SUBOPTIMAL_KHR {
+                    if acq_res == VK_SUBOPTIMAL_KHR {
+                        sc.mark_out_of_date();
+                    }
                     // SAFETY: Waits for and resets `sc.acquire_fence`.
                     unsafe {
                         let _ = (self.dev_fns.wait_for_fences)(
@@ -2939,7 +3410,7 @@ pub(crate) mod imp {
                             (self.dev_fns.reset_fences)(self.device, 1, addr_of!(sc.acquire_fence));
                     }
                     let img = sc.images[img_idx as usize];
-                    present_sem = sc.render_done_semaphores[img_idx as usize];
+                    present_sem = sc.next_present_semaphore();
                     acquired_image_idx = Some(img_idx);
 
                     let range = VkImageSubresourceRange {
@@ -3017,8 +3488,8 @@ pub(crate) mod imp {
                     }
                 } else if acq_res == VK_ERROR_DEVICE_LOST {
                     return Err(RhiError::DeviceLost);
-                } else {
-                    let _ = VK_ERROR_OUT_OF_DATE_KHR;
+                } else if acq_res == VK_ERROR_OUT_OF_DATE_KHR {
+                    sc.mark_out_of_date();
                 }
             }
 
@@ -3085,6 +3556,9 @@ pub(crate) mod imp {
                     let pres_res = present_fn(self.queue, addr_of!(present_info));
                     if pres_res == VK_ERROR_DEVICE_LOST {
                         return Err(RhiError::DeviceLost);
+                    }
+                    if pres_res == VK_ERROR_OUT_OF_DATE_KHR || pres_res == VK_SUBOPTIMAL_KHR {
+                        sc.mark_out_of_date();
                     }
                     let _ = (self.dev_fns.queue_wait_idle)(self.queue);
                 }
@@ -3537,6 +4011,16 @@ pub(crate) mod imp {
             // SAFETY: Waits for GPU idle and destroys Vulkan resources in strict reverse creation order.
             unsafe {
                 let _ = (self.dev_fns.device_wait_idle)(self.device);
+                if let Ok(mut pool) = self.slab_pool.lock() {
+                    for slab in pool.slabs.drain(..) {
+                        if slab.host_mapped != 0 && slab.memory != 0 {
+                            (self.dev_fns.unmap_memory)(self.device, slab.memory);
+                        }
+                        if slab.memory != 0 {
+                            (self.dev_fns.free_memory)(self.device, slab.memory, null());
+                        }
+                    }
+                }
                 if self.timestamp_pool != 0 {
                     (self.dev_fns.destroy_query_pool)(self.device, self.timestamp_pool, null());
                 }

@@ -18,7 +18,7 @@ use super::types::{
     QueuedDx12AtlasTile, QueuedDx12BlasBuild, QueuedDx12MeshStream, RtPrebuildInfo,
     D3D12_ELEMENTS_LAYOUT_ARRAY, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RT_AS_BUILD_FLAG_ALLOW_UPDATE,
     D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE, D3D12_RT_AS_TYPE_BOTTOM_LEVEL, DX12_PBR_GRID_DIM,
     DX12_UI_GRID_DIM, IID_ID3D12DEVICE5, IID_ID3D12PIPELINESTATE,
 };
@@ -114,7 +114,7 @@ impl Dx12Renderer {
     pub fn set_render_scale(&mut self, scale: f32, sharpness: f32) {
         let clamped = scale.clamp(0.50, 1.0);
         if (self.render_scale - clamped).abs() > 1e-4 {
-            self.history_states = [D3D12_RESOURCE_STATE_COMMON; 2];
+            self.camera_cut_reset = true;
         }
         self.render_scale = clamped;
         self.fsr_sharpness = sharpness.clamp(0.0, 1.0);
@@ -378,7 +378,8 @@ impl Dx12Renderer {
                 );
                 let blas_in = BuildRtAsInputs {
                     ty: D3D12_RT_AS_TYPE_BOTTOM_LEVEL,
-                    flags: D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE,
+                    flags: D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE
+                        | D3D12_RT_AS_BUILD_FLAG_ALLOW_UPDATE,
                     num_descs: 1,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     descs_ptr_or_gpu_va: addr_of!(geom) as u64,
@@ -426,6 +427,7 @@ impl Dx12Renderer {
                     vertex_count: m.positions.len() as u32,
                     index_count: m.indices.len() as u32,
                     first_triangle: first_tri,
+                    update_scratch_size: pb.update_scratch.max(256),
                     uvs: m.uvs.clone(),
                 });
             }

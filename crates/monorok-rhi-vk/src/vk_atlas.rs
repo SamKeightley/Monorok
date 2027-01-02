@@ -8,8 +8,8 @@ use monorok_rhi::{CompressedTextureAsset, CompressedTextureFormat, RhiError};
 use crate::vk_hal::imp::{
     VkCommandBufferBeginInfo, VkDeviceMemory, VkExtent3D, VkImage, VkImageCreateInfo,
     VkImageMemoryBarrier, VkImageSubresourceRange, VkImageView, VkImageViewCreateInfo,
-    VkMemoryAllocateInfo, VkMemoryRequirements, VkSampler, VkSamplerCreateInfo, VkSubmitInfo,
-    VulkanHardwareRuntime, STYPE_COMMAND_BUFFER_BEGIN_INFO, STYPE_IMAGE_CREATE_INFO,
+    VkMemoryAllocateInfo, VkMemoryRequirements, VkPooledAlloc, VkSampler, VkSamplerCreateInfo,
+    VkSubmitInfo, VulkanHardwareRuntime, STYPE_COMMAND_BUFFER_BEGIN_INFO, STYPE_IMAGE_CREATE_INFO,
     STYPE_IMAGE_MEMORY_BARRIER, STYPE_IMAGE_VIEW_CREATE_INFO, STYPE_MEMORY_ALLOCATE_INFO,
     STYPE_SAMPLER_CREATE_INFO, STYPE_SUBMIT_INFO, VK_ACCESS_SHADER_READ_BIT,
     VK_ACCESS_TRANSFER_WRITE_BIT, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -1723,19 +1723,19 @@ fn map_compressed_vk_format(fmt: CompressedTextureFormat) -> u32 {
 pub(crate) fn upload_bindless_2d_images_batch(
     hw: &VulkanHardwareRuntime,
     assets: &[&CompressedTextureAsset],
-) -> Result<Vec<(VkImage, VkDeviceMemory, VkImageView)>, RhiError> {
+) -> Result<Vec<(VkImage, VkPooledAlloc, VkImageView)>, RhiError> {
     const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
     if assets.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut out = Vec::with_capacity(assets.len());
+    let mut out: Vec<(VkImage, VkPooledAlloc, VkImageView)> = Vec::with_capacity(assets.len());
     let mut cursor = 0usize;
 
     while cursor < assets.len() {
         let mut stage_bytes: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
         let mut copy_cmds: Vec<(VkImage, u32, Vec<VkBufferImageCopy>)> = Vec::with_capacity(64);
-        let mut batch_handles: Vec<(VkImage, VkDeviceMemory, VkImageView)> = Vec::with_capacity(64);
+        let mut batch_handles: Vec<(VkImage, VkPooledAlloc, VkImageView)> = Vec::with_capacity(64);
 
         while cursor < assets.len() {
             let asset = assets[cursor];
@@ -1804,10 +1804,11 @@ pub(crate) fn upload_bindless_2d_images_batch(
                 initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
             };
             let mut img: VkImage = 0;
-            let mut mem: VkDeviceMemory = 0;
+            let mut mem_alloc = VkPooledAlloc::default();
             let mut view: VkImageView = 0;
 
-            // SAFETY: Allocates `DEVICE_LOCAL` 2D `VkImage` + `VkImageView` for `asset`.
+            // SAFETY: Allocates pooled `DEVICE_LOCAL` 2D `VkImage` + `VkImageView` for `asset`
+            // from 64 MiB slabs so 2,000+ bindless textures never exhaust Vulkan's 4,096 allocation cap.
             let alloc_res: Result<(), RhiError> = unsafe {
                 if (hw.dev_fns.create_image)(hw.device, addr_of!(img_ci), null(), addr_of_mut!(img))
                     != VK_SUCCESS
@@ -1817,49 +1818,50 @@ pub(crate) fn upload_bindless_2d_images_batch(
                     let mut reqs = VkMemoryRequirements::default();
                     (hw.dev_fns.get_image_memory_requirements)(hw.device, img, addr_of_mut!(reqs));
                     if let Some(mem_ty) = hw.find_device_or_host_mem_type(reqs.memory_type_bits) {
-                        let alloc_ci = VkMemoryAllocateInfo {
-                            s_type: STYPE_MEMORY_ALLOCATE_INFO,
-                            p_next: null(),
-                            allocation_size: reqs.size,
-                            memory_type_index: mem_ty,
-                        };
-                        if (hw.dev_fns.allocate_memory)(
-                            hw.device,
-                            addr_of!(alloc_ci),
-                            null(),
-                            addr_of_mut!(mem),
-                        ) == VK_SUCCESS
+                        if let Ok(pooled) = hw.alloc_pooled_memory(reqs, mem_ty, false, false, true)
                         {
-                            let _ = (hw.dev_fns.bind_image_memory)(hw.device, img, mem, 0);
-                            let view_ci = VkImageViewCreateInfo {
-                                s_type: STYPE_IMAGE_VIEW_CREATE_INFO,
-                                p_next: null(),
-                                flags: 0,
-                                image: img,
-                                view_type: 1,
-                                format: vk_fmt,
-                                components: [0, 0, 0, 0],
-                                subresource_range: VkImageSubresourceRange {
-                                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                                    base_mip_level: 0,
-                                    level_count: mip_levels,
-                                    base_array_layer: 0,
-                                    layer_count: 1,
-                                },
-                            };
-                            if (hw.dev_fns.create_image_view)(
+                            if (hw.dev_fns.bind_image_memory)(
                                 hw.device,
-                                addr_of!(view_ci),
-                                null(),
-                                addr_of_mut!(view),
+                                img,
+                                pooled.memory,
+                                pooled.offset,
                             ) == VK_SUCCESS
-                                && view != 0
                             {
-                                Ok(())
+                                let view_ci = VkImageViewCreateInfo {
+                                    s_type: STYPE_IMAGE_VIEW_CREATE_INFO,
+                                    p_next: null(),
+                                    flags: 0,
+                                    image: img,
+                                    view_type: 1,
+                                    format: vk_fmt,
+                                    components: [0, 0, 0, 0],
+                                    subresource_range: VkImageSubresourceRange {
+                                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                                        base_mip_level: 0,
+                                        level_count: mip_levels,
+                                        base_array_layer: 0,
+                                        layer_count: 1,
+                                    },
+                                };
+                                if (hw.dev_fns.create_image_view)(
+                                    hw.device,
+                                    addr_of!(view_ci),
+                                    null(),
+                                    addr_of_mut!(view),
+                                ) == VK_SUCCESS
+                                    && view != 0
+                                {
+                                    mem_alloc = pooled;
+                                    Ok(())
+                                } else {
+                                    (hw.dev_fns.destroy_image)(hw.device, img, null());
+                                    hw.free_pooled_memory(pooled);
+                                    Err(RhiError::BackendInitFailed)
+                                }
                             } else {
                                 (hw.dev_fns.destroy_image)(hw.device, img, null());
-                                (hw.dev_fns.free_memory)(hw.device, mem, null());
-                                Err(RhiError::BackendInitFailed)
+                                hw.free_pooled_memory(pooled);
+                                Err(RhiError::OutOfDeviceMemory)
                             }
                         } else {
                             (hw.dev_fns.destroy_image)(hw.device, img, null());
@@ -1882,9 +1884,7 @@ pub(crate) fn upload_bindless_2d_images_batch(
                         if i != 0 {
                             (hw.dev_fns.destroy_image)(hw.device, i, null());
                         }
-                        if m != 0 {
-                            (hw.dev_fns.free_memory)(hw.device, m, null());
-                        }
+                        hw.free_pooled_memory(m);
                     }
                 }
                 return Err(err);
@@ -1941,7 +1941,7 @@ pub(crate) fn upload_bindless_2d_images_batch(
             }
 
             copy_cmds.push((img, mip_levels, regions));
-            batch_handles.push((img, mem, view));
+            batch_handles.push((img, mem_alloc, view));
             cursor += 1;
         }
 
@@ -1959,9 +1959,7 @@ pub(crate) fn upload_bindless_2d_images_batch(
                     if i != 0 {
                         (hw.dev_fns.destroy_image)(hw.device, i, null());
                     }
-                    if m != 0 {
-                        (hw.dev_fns.free_memory)(hw.device, m, null());
-                    }
+                    hw.free_pooled_memory(m);
                 }
             }
             return Err(RhiError::OutOfDeviceMemory);

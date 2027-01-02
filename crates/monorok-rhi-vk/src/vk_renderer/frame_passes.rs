@@ -196,10 +196,8 @@ impl VulkanRenderer {
                         if img != 0 {
                             (guard.dev_fns.destroy_image)(guard.device, img, null());
                         }
-                        if mem != 0 {
-                            (guard.dev_fns.free_memory)(guard.device, mem, null());
-                        }
                     }
+                    guard.free_pooled_memory(mem);
                 } else {
                     keep_retired.push((tl, img, mem, view));
                 }
@@ -214,6 +212,19 @@ impl VulkanRenderer {
                 }
                 self.ring_slots[slot_idx].xray_status_count = 0;
             }
+        }
+
+        // Sync updated `GpuMaterial` table into THIS idle ring slot only (never races frame N-1).
+        if self.ring_slots[slot_idx].mats_synced_gen != self.materials_generation
+            && !self.cached_materials.is_empty()
+        {
+            let byte_len = std::mem::size_of_val(self.cached_materials.as_slice());
+            // SAFETY: `GpuMaterial` is an 80-byte `#[repr(C, align(16))]` POD struct.
+            let mat_bytes = unsafe {
+                std::slice::from_raw_parts(self.cached_materials.as_ptr().cast::<u8>(), byte_len)
+            };
+            self.ring_slots[slot_idx].mats_upload.write_bytes(mat_bytes);
+            self.ring_slots[slot_idx].mats_synced_gen = self.materials_generation;
         }
 
         if !self.ring_slots[slot_idx].dirty_bindless_slots.is_empty() {
@@ -770,9 +781,9 @@ impl VulkanRenderer {
             range: slot.meta_upload.cap_bytes as u64,
         };
         let mats_bi = VkDescriptorBufferInfo {
-            buffer: self.mats_upload.buf,
+            buffer: slot.mats_upload.buf,
             offset: 0,
-            range: self.mats_upload.cap_bytes as u64,
+            range: slot.mats_upload.cap_bytes as u64,
         };
         let lights_bi = VkDescriptorBufferInfo {
             buffer: slot.lights_upload.buf,
@@ -1739,59 +1750,112 @@ impl VulkanRenderer {
                         }
                         slot.retired_stream_buffers
                             .push((ms.stage_buf, ms.stage_mem));
-                        for b in ms.blas_builds {
-                            let geom = VkAsGeometryKHR {
-                                s_type: STYPE_AS_GEOMETRY_KHR,
-                                p_next: null(),
-                                geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                                geometry: VkAsGeometryDataKHR {
-                                    triangles: VkAsGeometryTrianglesDataKHR {
-                                        s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
-                                        p_next: null(),
-                                        vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
-                                        vertex_data: b.vtx_addr,
-                                        vertex_stride: 12,
-                                        max_vertex: b.vertex_count - 1,
-                                        index_type: VK_INDEX_TYPE_UINT32,
-                                        index_data: b.idx_addr,
-                                        transform_data: 0,
+                        let mut b_idx = 0usize;
+                        let as_chunk_bar = VkMemoryBarrier {
+                            s_type: STYPE_MEMORY_BARRIER,
+                            p_next: null(),
+                            src_access_mask: VK_ACCESS_AS_WRITE_BIT_KHR,
+                            dst_access_mask: VK_ACCESS_AS_WRITE_BIT_KHR | VK_ACCESS_AS_READ_BIT_KHR,
+                        };
+                        while b_idx < ms.blas_builds.len() {
+                            let mut used = 0u64;
+                            let mut end = b_idx;
+                            while end < ms.blas_builds.len() {
+                                let req =
+                                    (ms.blas_builds[end].build_scratch_size.max(256) + 255) & !255;
+                                if end > b_idx && used + req > ms.scratch_cap {
+                                    break;
+                                }
+                                used += req;
+                                end += 1;
+                            }
+                            let chunk = &ms.blas_builds[b_idx..end];
+                            let mut geoms = Vec::with_capacity(chunk.len());
+                            let mut ranges = Vec::with_capacity(chunk.len());
+                            let mut offs = Vec::with_capacity(chunk.len());
+                            let mut off = 0u64;
+                            for b in chunk {
+                                geoms.push(VkAsGeometryKHR {
+                                    s_type: STYPE_AS_GEOMETRY_KHR,
+                                    p_next: null(),
+                                    geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                                    geometry: VkAsGeometryDataKHR {
+                                        triangles: VkAsGeometryTrianglesDataKHR {
+                                            s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
+                                            p_next: null(),
+                                            vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
+                                            vertex_data: b.vtx_addr,
+                                            vertex_stride: 12,
+                                            max_vertex: b.vertex_count - 1,
+                                            index_type: VK_INDEX_TYPE_UINT32,
+                                            index_data: b.idx_addr,
+                                            transform_data: 0,
+                                        },
                                     },
-                                },
-                                flags: if b.opaque_geometry {
-                                    VK_GEOMETRY_OPAQUE_BIT_KHR
+                                    flags: if b.opaque_geometry {
+                                        VK_GEOMETRY_OPAQUE_BIT_KHR
+                                    } else {
+                                        0
+                                    },
+                                });
+                                ranges.push(VkAsBuildRangeInfoKHR {
+                                    primitive_count: b.prim_count,
+                                    primitive_offset: 0,
+                                    first_vertex: 0,
+                                    transform_offset: 0,
+                                });
+                                offs.push(off);
+                                off += (b.build_scratch_size.max(256) + 255) & !255;
+                            }
+                            let mut infos = Vec::with_capacity(chunk.len());
+                            let mut range_ptrs = Vec::with_capacity(chunk.len());
+                            for (k, b) in chunk.iter().enumerate() {
+                                let flags = if b.deformable {
+                                    VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR
+                                        | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR
                                 } else {
-                                    0
-                                },
-                            };
-                            let flags = if b.deformable {
-                                VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR
-                                    | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR
-                            } else {
-                                VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
-                            };
-                            let bi = VkAsBuildGeometryInfoKHR {
-                                s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
-                                p_next: null(),
-                                ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
-                                flags,
-                                mode: VK_BUILD_AS_MODE_BUILD_KHR,
-                                src_as: 0,
-                                dst_as: b.blas,
-                                geometry_count: 1,
-                                p_geometries: addr_of!(geom),
-                                pp_geometries: null(),
-                                scratch_data: b.scratch_aligned_addr,
-                            };
-                            let range = VkAsBuildRangeInfoKHR {
-                                primitive_count: b.prim_count,
-                                primitive_offset: 0,
-                                first_vertex: 0,
-                                transform_offset: 0,
-                            };
-                            let range_ptr: *const VkAsBuildRangeInfoKHR = addr_of!(range);
-                            (rt.cmd_build_as)(slot.cmd_buf, 1, addr_of!(bi), addr_of!(range_ptr));
+                                    VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
+                                };
+                                infos.push(VkAsBuildGeometryInfoKHR {
+                                    s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
+                                    p_next: null(),
+                                    ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
+                                    flags,
+                                    mode: VK_BUILD_AS_MODE_BUILD_KHR,
+                                    src_as: 0,
+                                    dst_as: b.blas,
+                                    geometry_count: 1,
+                                    p_geometries: addr_of!(geoms[k]),
+                                    pp_geometries: null(),
+                                    scratch_data: ms.scratch_addr + offs[k],
+                                });
+                                range_ptrs.push(addr_of!(ranges[k]));
+                            }
+                            (rt.cmd_build_as)(
+                                slot.cmd_buf,
+                                infos.len() as u32,
+                                infos.as_ptr(),
+                                range_ptrs.as_ptr(),
+                            );
+                            if end < ms.blas_builds.len() {
+                                (guard.dev_fns.cmd_pipeline_barrier)(
+                                    slot.cmd_buf,
+                                    VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR,
+                                    VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR,
+                                    0,
+                                    1,
+                                    addr_of!(as_chunk_bar).cast::<c_void>(),
+                                    0,
+                                    null(),
+                                    0,
+                                    null(),
+                                );
+                            }
+                            b_idx = end;
+                        }
+                        if ms.scratch_buf != 0 || ms.scratch_mem != 0 {
                             slot.retired_stream_buffers
-                                .push((b.scratch_buf, b.scratch_mem));
+                                .push((ms.scratch_buf, ms.scratch_mem));
                         }
                         self.mesh_streams_executed += 1;
                     }
@@ -2444,10 +2508,13 @@ impl VulkanRenderer {
                         addr_of_mut!(img_idx),
                     );
                     if acq_res == VK_SUCCESS || acq_res == VK_SUBOPTIMAL_KHR {
+                        if acq_res == VK_SUBOPTIMAL_KHR {
+                            sc.mark_out_of_date();
+                        }
                         let sc_img = sc.images[img_idx as usize];
                         let sc_w = sc.extent.width;
                         let sc_h = sc.extent.height;
-                        present_sem = sc.render_done_semaphores[img_idx as usize];
+                        present_sem = sc.next_present_semaphore();
                         acquired_idx = Some(img_idx);
 
                         let buf_to_transfer = VkMemoryBarrier {
@@ -2734,7 +2801,12 @@ impl VulkanRenderer {
                     p_image_indices: addr_of!(idx),
                     p_results: null_mut(),
                 };
-                let _ = pres_fn(guard.queue, addr_of!(pi));
+                let pr = pres_fn(guard.queue, addr_of!(pi));
+                if pr == crate::vk_hal::imp::VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR {
+                    sc_ref.mark_out_of_date();
+                } else if pr == VK_ERROR_DEVICE_LOST {
+                    return Err(RhiError::DeviceLost);
+                }
                 did_zero_copy_present = true;
             }
 

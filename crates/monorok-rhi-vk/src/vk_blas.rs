@@ -6,7 +6,7 @@ use std::ptr::{addr_of, addr_of_mut, null, null_mut};
 use monorok_rhi::RhiError;
 
 use crate::vk_hal::imp::{
-    VkBuffer, VkCommandBufferBeginInfo, VkDeviceMemory, VkSubmitInfo, VulkanHardwareRuntime,
+    VkBuffer, VkCommandBufferBeginInfo, VkPooledAlloc, VkSubmitInfo, VulkanHardwareRuntime,
     STYPE_COMMAND_BUFFER_BEGIN_INFO, STYPE_SUBMIT_INFO, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
     VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_SUCCESS,
 };
@@ -27,13 +27,13 @@ use crate::GpuRtMeshAsset;
 pub(crate) struct PersistentBlasEntry {
     pub(crate) blas: VkAccelerationStructureKHR,
     pub(crate) blas_buf: VkBuffer,
-    pub(crate) blas_mem: VkDeviceMemory,
+    pub(crate) blas_alloc: VkPooledAlloc,
     pub(crate) blas_addr: u64,
     pub(crate) vtx_buf: VkBuffer,
-    pub(crate) vtx_mem: VkDeviceMemory,
+    pub(crate) vtx_alloc: VkPooledAlloc,
     pub(crate) vtx_addr: u64,
     pub(crate) idx_buf: VkBuffer,
-    pub(crate) idx_mem: VkDeviceMemory,
+    pub(crate) idx_alloc: VkPooledAlloc,
     pub(crate) idx_addr: u64,
     pub(crate) build_scratch_size: u64,
     pub(crate) update_scratch_size: u64,
@@ -53,9 +53,7 @@ pub(crate) struct UnbuiltBlasBuildDesc {
     pub(crate) prim_count: u32,
     pub(crate) deformable: bool,
     pub(crate) opaque_geometry: bool,
-    pub(crate) scratch_buf: VkBuffer,
-    pub(crate) scratch_mem: VkDeviceMemory,
-    pub(crate) scratch_aligned_addr: u64,
+    pub(crate) build_scratch_size: u64,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -91,14 +89,24 @@ pub(crate) fn prepare_unbuilt_persistent_blas_ex(
     } else {
         VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR
     };
-    let (vtx_buf, vtx_mem, vtx_addr) =
-        hw.create_bda_buffer(rt, vtx_bytes.len() as u64, vtx_usage, Some(vtx_bytes))?;
-    let (idx_buf, idx_mem, idx_addr) = hw.create_bda_buffer(
+    let (vtx_buf, vtx_alloc, vtx_addr) =
+        hw.create_pooled_bda_buffer(rt, vtx_bytes.len() as u64, vtx_usage, Some(vtx_bytes))?;
+    let (idx_buf, idx_alloc, idx_addr) = match hw.create_pooled_bda_buffer(
         rt,
         idx_bytes.len() as u64,
         VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
         Some(idx_bytes),
-    )?;
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            // SAFETY: Releases `vtx_buf` and pooled allocation on error.
+            unsafe {
+                (hw.dev_fns.destroy_buffer)(hw.device, vtx_buf, null());
+            }
+            hw.free_pooled_memory(vtx_alloc);
+            return Err(err);
+        }
+    };
 
     let prim_count = (mesh.indices.len() / 3) as u32;
     let geom = VkAsGeometryKHR {
@@ -160,12 +168,24 @@ pub(crate) fn prepare_unbuilt_persistent_blas_ex(
         );
     }
 
-    let (blas_buf, blas_mem, _) = hw.create_bda_buffer(
+    let (blas_buf, blas_alloc, _) = match hw.create_pooled_bda_buffer(
         rt,
         sizes.acceleration_structure_size.max(256),
         VK_BUFFER_USAGE_AS_STORAGE_BIT_KHR,
         None,
-    )?;
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            // SAFETY: Releases `vtx_buf`/`idx_buf` and their pooled allocations on error.
+            unsafe {
+                (hw.dev_fns.destroy_buffer)(hw.device, vtx_buf, null());
+                (hw.dev_fns.destroy_buffer)(hw.device, idx_buf, null());
+            }
+            hw.free_pooled_memory(vtx_alloc);
+            hw.free_pooled_memory(idx_alloc);
+            return Err(err);
+        }
+    };
     let as_ci = VkAsCreateInfoKHR {
         s_type: STYPE_AS_CREATE_INFO_KHR,
         p_next: null(),
@@ -180,15 +200,15 @@ pub(crate) fn prepare_unbuilt_persistent_blas_ex(
     // SAFETY: Creates `VkAccelerationStructureKHR` handle without submitting or stalling `hw.queue`.
     unsafe {
         if (rt.create_as)(hw.device, addr_of!(as_ci), null(), addr_of_mut!(blas)) != VK_SUCCESS {
+            (hw.dev_fns.destroy_buffer)(hw.device, blas_buf, null());
+            (hw.dev_fns.destroy_buffer)(hw.device, vtx_buf, null());
+            (hw.dev_fns.destroy_buffer)(hw.device, idx_buf, null());
+            hw.free_pooled_memory(blas_alloc);
+            hw.free_pooled_memory(vtx_alloc);
+            hw.free_pooled_memory(idx_alloc);
             return Err(RhiError::BackendInitFailed);
         }
     }
-    let (scratch_buf, scratch_mem, scratch_raw) = hw.create_bda_buffer(
-        rt,
-        sizes.build_scratch_size.max(256) + 256,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-        None,
-    )?;
     let addr_info = VkAsDeviceAddressInfoKHR {
         s_type: STYPE_AS_DEVICE_ADDRESS_INFO_KHR,
         p_next: null(),
@@ -199,20 +219,21 @@ pub(crate) fn prepare_unbuilt_persistent_blas_ex(
     let uvs: Vec<[f32; 2]> = (0..mesh.positions.len())
         .map(|i| mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]))
         .collect();
+    let build_scratch_size = sizes.build_scratch_size.max(256);
 
     Ok((
         PersistentBlasEntry {
             blas,
             blas_buf,
-            blas_mem,
+            blas_alloc,
             blas_addr,
             vtx_buf,
-            vtx_mem,
+            vtx_alloc,
             vtx_addr,
             idx_buf,
-            idx_mem,
+            idx_alloc,
             idx_addr,
-            build_scratch_size: sizes.build_scratch_size.max(256),
+            build_scratch_size,
             update_scratch_size: sizes.update_scratch_size.max(256),
             first_vtx,
             first_tri,
@@ -229,9 +250,7 @@ pub(crate) fn prepare_unbuilt_persistent_blas_ex(
             prim_count,
             deformable,
             opaque_geometry,
-            scratch_buf,
-            scratch_mem,
-            scratch_aligned_addr: (scratch_raw + 255) & !255,
+            build_scratch_size,
         },
     ))
 }
@@ -269,9 +288,9 @@ pub(crate) fn build_persistent_blas_ex(
     } else {
         VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR
     };
-    let (vtx_buf, vtx_mem, vtx_addr) =
-        hw.create_bda_buffer(rt, vtx_bytes.len() as u64, vtx_usage, Some(vtx_bytes))?;
-    let (idx_buf, idx_mem, idx_addr) = hw.create_bda_buffer(
+    let (vtx_buf, vtx_alloc, vtx_addr) =
+        hw.create_pooled_bda_buffer(rt, vtx_bytes.len() as u64, vtx_usage, Some(vtx_bytes))?;
+    let (idx_buf, idx_alloc, idx_addr) = hw.create_pooled_bda_buffer(
         rt,
         idx_bytes.len() as u64,
         VK_BUFFER_USAGE_AS_BUILD_INPUT_READ_ONLY_BIT_KHR,
@@ -338,7 +357,7 @@ pub(crate) fn build_persistent_blas_ex(
         );
     }
 
-    let (blas_buf, blas_mem, _) = hw.create_bda_buffer(
+    let (blas_buf, blas_alloc, _) = hw.create_pooled_bda_buffer(
         rt,
         sizes.acceleration_structure_size.max(256),
         VK_BUFFER_USAGE_AS_STORAGE_BIT_KHR,
@@ -423,13 +442,13 @@ pub(crate) fn build_persistent_blas_ex(
     Ok(PersistentBlasEntry {
         blas,
         blas_buf,
-        blas_mem,
+        blas_alloc,
         blas_addr,
         vtx_buf,
-        vtx_mem,
+        vtx_alloc,
         vtx_addr,
         idx_buf,
-        idx_mem,
+        idx_alloc,
         idx_addr,
         build_scratch_size: sizes.build_scratch_size.max(256),
         update_scratch_size: sizes.update_scratch_size.max(256),

@@ -6,22 +6,6 @@ use crate::frustum_cull::transform_local_sphere;
 #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
 use crate::gpu_runtime::{engine_shaders_dir, FrameOutcome};
 
-#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-enum Dx12StoreRef<'a> {
-    Shared(&'a monorok_scene::EngineAssetStore),
-    Mut(&'a mut monorok_scene::EngineAssetStore),
-}
-
-#[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
-impl Dx12StoreRef<'_> {
-    const fn as_ref(&self) -> &monorok_scene::EngineAssetStore {
-        match self {
-            Self::Shared(s) => s,
-            Self::Mut(s) => s,
-        }
-    }
-}
-
 /// Persistent DirectX 12 Ultimate + DXR 1.1 renderer GPU pipeline cache (`Dx12Renderer` + SM 6.6 `DXIL`)
 /// providing cross-backend renderer hardware ray-tracing parity with `WindowedPersistentGpuCache` (`GPU-002`).
 #[cfg(all(feature = "backend-dx12", feature = "shaders", target_os = "windows"))]
@@ -233,10 +217,11 @@ impl Dx12PersistentGpuCache {
         present_to_swapchain: bool,
         readback_rgba: bool,
     ) -> Result<Option<Vec<u8>>, monorok_rhi::RhiError> {
-        self.render_frame_internal(
-            dx12_gpu,
+        self.ensure_dx12_renderer_and_resize(dx12_gpu, store, width, height)?;
+        self.stream_dx12_atlas_tiles(store);
+        self.render_frame_prepared(
             world,
-            Dx12StoreRef::Shared(store),
+            store,
             env,
             None,
             width,
@@ -270,6 +255,15 @@ impl Dx12PersistentGpuCache {
         present_to_swapchain: bool,
         readback_rgba: bool,
     ) -> FrameOutcome {
+        if self
+            .ensure_dx12_renderer_and_resize(dx12_gpu, store, width, height)
+            .is_err()
+        {
+            return FrameOutcome::Unavailable;
+        }
+        self.stream_dx12_atlas_tiles(store);
+        self.sync_dx12_dirty_scene_mutations(store);
+
         let dx12_ui_cap = self
             .pipeline
             .as_ref()
@@ -310,17 +304,18 @@ impl Dx12PersistentGpuCache {
             &mut self.ui_glyphs_bytes_scratch,
         );
 
-        let (ov_w, ov_h, ov_dst, ov_lb, ov_bytes): (u32, u32, [u32; 4], bool, Vec<u8>) =
-            if let Some(ov) = store.overlay_rgba8() {
+        let store_ref: &monorok_scene::EngineAssetStore = &*store;
+        let (ov_w, ov_h, ov_dst, ov_lb, ov_bytes): (u32, u32, [u32; 4], bool, &[u8]) =
+            if let Some(ov) = store_ref.overlay_rgba8() {
                 (
                     ov.width,
                     ov.height,
                     ov.dst_rect,
                     ov.letterbox_bars,
-                    ov.rgba8.clone(),
+                    ov.rgba8.as_slice(),
                 )
             } else {
-                (0, 0, [0; 4], false, Vec::new())
+                (0, 0, [0; 4], false, &[])
             };
 
         let q_bytes = std::mem::take(&mut self.ui_quads_bytes_scratch);
@@ -334,13 +329,12 @@ impl Dx12PersistentGpuCache {
             overlay_height: ov_h,
             overlay_dst_rect: ov_dst,
             overlay_letterbox: ov_lb,
-            overlay_rgba8: &ov_bytes,
+            overlay_rgba8: ov_bytes,
         };
 
-        let res = self.render_frame_internal(
-            dx12_gpu,
+        let res = self.render_frame_prepared(
             world,
-            Dx12StoreRef::Mut(store),
+            store_ref,
             env,
             Some(&detached_ui),
             width,
@@ -805,11 +799,10 @@ impl Dx12PersistentGpuCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_frame_internal(
+    fn render_frame_prepared(
         &mut self,
-        dx12_gpu: &mut monorok_rhi_dx12::Dx12Device,
         world: &monorok_ecs::World,
-        mut store_arg: Dx12StoreRef<'_>,
+        store: &monorok_scene::EngineAssetStore,
         env: &monorok_scene::SceneEnvironment,
         ui_desc: Option<&monorok_rhi_dx12::Dx12UiCompositeDesc<'_>>,
         width: u32,
@@ -820,13 +813,6 @@ impl Dx12PersistentGpuCache {
         present_to_swapchain: bool,
         readback_rgba: bool,
     ) -> Result<Option<Vec<u8>>, monorok_rhi::RhiError> {
-        self.ensure_dx12_renderer_and_resize(dx12_gpu, store_arg.as_ref(), width, height)?;
-        self.stream_dx12_atlas_tiles(store_arg.as_ref());
-        if let Dx12StoreRef::Mut(ref mut store_mut) = store_arg {
-            self.sync_dx12_dirty_scene_mutations(store_mut);
-        }
-
-        let store = store_arg.as_ref();
         self.pack_dx12_materials(store);
         let basis = crate::frame_prep::PreparedCameraBasis::from_env(env, width, height);
         self.extract_dx12_instances(

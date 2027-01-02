@@ -28,21 +28,21 @@ use crate::vk_hal::imp::{
     VkDescriptorSetAllocateInfo, VkDescriptorSetLayout, VkDescriptorSetLayoutBinding,
     VkDescriptorSetLayoutCreateInfo, VkDeviceMemory, VkExtent3D, VkImage, VkImageMemoryBarrier,
     VkImageSubresourceRange, VkImageView, VkMemoryBarrier, VkPresentInfoKHR, VkQueryPool,
-    VkQueryPoolCreateInfo, VkSampler, VkSemaphoreWaitInfo, VkSubmitInfo,
-    VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet, VulkanHardwareRuntime,
+    VkQueryPoolCreateInfo, VkSampler, VkSemaphore, VkSemaphoreCreateInfo, VkSemaphoreWaitInfo,
+    VkSubmitInfo, VkTimelineSemaphoreSubmitInfo, VkWriteDescriptorSet, VulkanHardwareRuntime,
     STYPE_COMMAND_BUFFER_ALLOCATE_INFO, STYPE_COMMAND_BUFFER_BEGIN_INFO,
     STYPE_COMMAND_POOL_CREATE_INFO, STYPE_DESCRIPTOR_POOL_CREATE_INFO,
     STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, STYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
     STYPE_IMAGE_MEMORY_BARRIER, STYPE_MEMORY_BARRIER, STYPE_PRESENT_INFO_KHR,
-    STYPE_QUERY_POOL_CREATE_INFO, STYPE_SEMAPHORE_WAIT_INFO, STYPE_SUBMIT_INFO,
-    STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, STYPE_WRITE_DESCRIPTOR_SET,
+    STYPE_QUERY_POOL_CREATE_INFO, STYPE_SEMAPHORE_CREATE_INFO, STYPE_SEMAPHORE_WAIT_INFO,
+    STYPE_SUBMIT_INFO, STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, STYPE_WRITE_DESCRIPTOR_SET,
     VK_ACCESS_INDIRECT_COMMAND_READ_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
     VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     VK_COMMAND_BUFFER_LEVEL_PRIMARY, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST,
-    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    VK_ERROR_OUT_OF_DATE_KHR, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
     VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_BIND_POINT_COMPUTE,
     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -124,8 +124,9 @@ pub struct VulkanModernRasterPipeline {
     meshlets_buf: VkBuffer,
     meshlets_mem: VkDeviceMemory,
     meshlets_size: u64,
-    mats_upload: PersistentUploadBuf,
     mats_size: u64,
+    cached_materials: Vec<GpuMaterial>,
+    materials_generation: u64,
     depth_buf: VkBuffer,
     depth_mem: VkDeviceMemory,
     depth_size: u64,
@@ -403,6 +404,8 @@ struct ModernRingSlot {
     uni_upload: PersistentUploadBuf,
     jobs_upload: PersistentUploadBuf,
     inst_upload: PersistentUploadBuf,
+    mats_upload: PersistentUploadBuf,
+    mats_synced_gen: u64,
     lights_upload: PersistentUploadBuf,
     stamps_upload: PersistentUploadBuf,
     ui_u_upload: PersistentUploadBuf,
@@ -415,6 +418,7 @@ struct ModernRingSlot {
     skin_bones_upload: PersistentUploadBuf,
     deform_vtx_upload: Option<PersistentUploadBuf>,
     retired_stream_buffers: Vec<(VkBuffer, VkDeviceMemory)>,
+    image_available_sem: VkSemaphore,
     query_pool: VkQueryPool,
     query_ready: bool,
     in_flight_timeline: u64,
@@ -628,9 +632,6 @@ impl VulkanModernRasterPipeline {
         } else {
             mats_bytes.len().max(size_of::<GpuMaterial>() * 256)
         };
-        let mats_upload =
-            create_persistent_upload(&guard, mats_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?;
-        mats_upload.write_bytes(mats_bytes);
 
         let pixel_count = u64::from(desc.width) * u64::from(desc.height);
         let half_count = u64::from(desc.width.max(2) >> 1) * u64::from(desc.height.max(2) >> 1);
@@ -965,6 +966,29 @@ impl VulkanModernRasterPipeline {
                 deform_cap_verts * size_of::<GpuModernVertex>(),
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             )?);
+            let slot_mats_upload =
+                create_persistent_upload(&guard, mats_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?;
+            slot_mats_upload.write_bytes(mats_bytes);
+            let init_overlay_cap = MAX_MODERN_OVERLAY_BYTES
+                .max(32usize.saturating_add((desc.width as usize) * (desc.height as usize) * 4));
+            let mut image_available_sem: VkSemaphore = 0;
+            // SAFETY: Creates per-slot binary acquire semaphore for GPU-side swapchain wait.
+            unsafe {
+                let sem_ci = VkSemaphoreCreateInfo {
+                    s_type: STYPE_SEMAPHORE_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                };
+                if (guard.dev_fns.create_semaphore)(
+                    guard.device,
+                    addr_of!(sem_ci),
+                    null(),
+                    addr_of_mut!(image_available_sem),
+                ) != VK_SUCCESS
+                {
+                    return Err(RhiError::BackendInitFailed);
+                }
+            }
 
             ring_slots.push(ModernRingSlot {
                 cmd_pool,
@@ -993,6 +1017,8 @@ impl VulkanModernRasterPipeline {
                     MAX_MODERN_INSTANCES * size_of::<GpuModernInstance>(),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 )?,
+                mats_upload: slot_mats_upload,
+                mats_synced_gen: 1,
                 lights_upload: create_persistent_upload(
                     &guard,
                     MAX_MODERN_LIGHTS * size_of::<GpuPunctualLight>(),
@@ -1025,7 +1051,7 @@ impl VulkanModernRasterPipeline {
                 )?,
                 overlay_upload: create_persistent_upload(
                     &guard,
-                    MAX_MODERN_OVERLAY_BYTES,
+                    init_overlay_cap,
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 )?,
                 tile_upload: create_persistent_upload(
@@ -1045,6 +1071,7 @@ impl VulkanModernRasterPipeline {
                 )?,
                 deform_vtx_upload,
                 retired_stream_buffers: Vec::new(),
+                image_available_sem,
                 query_pool,
                 query_ready: false,
                 in_flight_timeline: 0,
@@ -1083,8 +1110,9 @@ impl VulkanModernRasterPipeline {
             meshlets_buf,
             meshlets_mem,
             meshlets_size,
-            mats_upload,
             mats_size: mats_cap as u64,
+            cached_materials: desc.materials.to_vec(),
+            materials_generation: 1,
             depth_buf,
             depth_mem,
             depth_size,
@@ -1221,9 +1249,9 @@ impl VulkanModernRasterPipeline {
                     range: slot.inst_upload.cap_bytes as u64,
                 },
                 VkDescriptorBufferInfo {
-                    buffer: self.mats_upload.buf,
+                    buffer: slot.mats_upload.buf,
                     offset: 0,
-                    range: self.mats_size,
+                    range: slot.mats_upload.cap_bytes as u64,
                 },
                 VkDescriptorBufferInfo {
                     buffer: slot.lights_upload.buf,
@@ -1651,12 +1679,20 @@ impl VulkanModernRasterPipeline {
 
     #[must_use]
     pub const fn material_capacity(&self) -> usize {
-        self.mats_upload.cap_bytes / size_of::<GpuMaterial>()
+        (self.mats_size as usize) / size_of::<GpuMaterial>()
     }
 
-    /// Updates materials in-place without rebuilding meshes, atlases, or PSOs.
+    /// Stages updated materials in CPU memory for race-free per-slot upload on each idle
+    /// `ModernRingSlot` without rebuilding meshes, atlases, or PSOs.
     pub fn update_materials(&mut self, materials: &[GpuMaterial]) {
-        self.mats_upload.write_bytes(as_pod_bytes(materials));
+        if materials.is_empty() {
+            return;
+        }
+        let max_mats = self.material_capacity();
+        let capped = &materials[..materials.len().min(max_mats)];
+        self.cached_materials.clear();
+        self.cached_materials.extend_from_slice(capped);
+        self.materials_generation = self.materials_generation.wrapping_add(1).max(1);
     }
 
     /// Queues a batch of initial `tile_px × tile_px` `RGBA8` PBR/sprite tiles for upload.
@@ -2380,9 +2416,31 @@ impl VulkanModernRasterPipeline {
             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             None,
         )?;
+        let needed_overlay_cap = MAX_MODERN_OVERLAY_BYTES
+            .max(32usize.saturating_add((new_width as usize) * (new_height as usize) * 4));
         for slot in &mut self.ring_slots {
             slot.in_flight_timeline = 0;
             slot.query_ready = false;
+            if needed_overlay_cap > slot.overlay_upload.cap_bytes {
+                let new_ov = create_persistent_upload(
+                    &guard,
+                    needed_overlay_cap,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                )?;
+                let old_ov = std::mem::replace(&mut slot.overlay_upload, new_ov);
+                // SAFETY: `device_wait_idle` completed above; safe to unmap & free old overlay buffer.
+                unsafe {
+                    if old_ov.mapped_addr != 0 {
+                        (guard.dev_fns.unmap_memory)(guard.device, old_ov.mem);
+                    }
+                    if old_ov.buf != 0 {
+                        (guard.dev_fns.destroy_buffer)(guard.device, old_ov.buf, null());
+                    }
+                    if old_ov.mem != 0 {
+                        (guard.dev_fns.free_memory)(guard.device, old_ov.mem, null());
+                    }
+                }
+            }
             for (rb, rm) in slot.retired_stream_buffers.drain(..) {
                 // SAFETY: `device_wait_idle` completed above; frees retired streaming staging buffers.
                 unsafe {
@@ -2779,8 +2837,54 @@ impl VulkanModernRasterPipeline {
             );
         }
 
+        // Sync updated `GpuMaterial` table into THIS idle slot (never races frame N-1).
+        if self.ring_slots[slot_idx].mats_synced_gen != self.materials_generation
+            && !self.cached_materials.is_empty()
+        {
+            self.ring_slots[slot_idx]
+                .mats_upload
+                .write_bytes(as_pod_bytes(&self.cached_materials));
+            self.ring_slots[slot_idx].mats_synced_gen = self.materials_generation;
+        }
+
+        // Grow idle slot's deformable upload staging buffer if all queued deform updates exceed it.
+        if !self.pending_deform_updates.is_empty() {
+            let total_deform_bytes: usize = self
+                .pending_deform_updates
+                .iter()
+                .map(|(_, b)| (b.len() + 15) & !15)
+                .sum();
+            let cur_cap = self.ring_slots[slot_idx]
+                .deform_vtx_upload
+                .as_ref()
+                .map_or(0, |u| u.cap_bytes);
+            if total_deform_bytes > cur_cap {
+                let new_cap = total_deform_bytes.next_power_of_two().max(65_536);
+                if let Ok(new_up) =
+                    create_persistent_upload(guard, new_cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+                {
+                    if let Some(old_up) =
+                        self.ring_slots[slot_idx].deform_vtx_upload.replace(new_up)
+                    {
+                        // SAFETY: Slot timeline wait completed above; old deform upload is idle.
+                        unsafe {
+                            if old_up.mapped_addr != 0 {
+                                (guard.dev_fns.unmap_memory)(guard.device, old_up.mem);
+                            }
+                            if old_up.buf != 0 {
+                                (guard.dev_fns.destroy_buffer)(guard.device, old_up.buf, null());
+                            }
+                            if old_up.mem != 0 {
+                                (guard.dev_fns.free_memory)(guard.device, old_up.mem, null());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let (acquired_idx, present_sem, swapchain_is_bgra, fallback_present) =
-            self.acquire_modern_swapchain_image(guard, frame.present_to_swapchain);
+            self.acquire_modern_swapchain_image(guard, slot_idx, frame.present_to_swapchain);
 
         let use_fsr = self.fsr_pso.is_some() && self.render_scale < 0.999;
         let (render_w, render_h) = if use_fsr {
@@ -2878,6 +2982,10 @@ impl VulkanModernRasterPipeline {
         slot.ui_g_upload.write_bytes(frame.ui_glyphs_bytes);
 
         if let Some(ref ov) = frame.overlay_rgba {
+            let required_px_bytes = (ov.width as usize)
+                .saturating_mul(ov.height as usize)
+                .saturating_mul(4);
+            let max_px_bytes = slot.overlay_upload.cap_bytes.saturating_sub(32);
             let mut hdr = [
                 ov.width,
                 ov.height,
@@ -2885,18 +2993,18 @@ impl VulkanModernRasterPipeline {
                 ov.dst_rect[1],
                 ov.dst_rect[2],
                 ov.dst_rect[3],
-                1u32 | if ov.letterbox_bars { 2u32 } else { 0u32 },
+                u32::from(ov.letterbox_bars),
                 0u32,
             ];
-            let max_px_bytes = MAX_MODERN_OVERLAY_BYTES.saturating_sub(32);
             let copy_len = ov.rgba8.len().min(max_px_bytes);
-            if copy_len < (ov.width as usize) * (ov.height as usize) * 4 {
+            if required_px_bytes == 0 || copy_len < required_px_bytes {
+                hdr[0] = 0;
                 hdr[6] = 0;
             }
             let hdr_bytes = as_pod_bytes(&hdr);
             slot.overlay_upload.write_bytes(hdr_bytes);
-            if copy_len > 0 && slot.overlay_upload.mapped_addr != 0 {
-                // SAFETY: Writes overlay pixel payload at byte offset 32 within `MAX_MODERN_OVERLAY_BYTES`.
+            if hdr[0] > 0 && copy_len > 0 && slot.overlay_upload.mapped_addr != 0 {
+                // SAFETY: Writes overlay pixel payload at byte offset 32 within `slot.overlay_upload.cap_bytes`.
                 unsafe {
                     copy_nonoverlapping(
                         ov.rgba8.as_ptr(),
@@ -2941,6 +3049,7 @@ impl VulkanModernRasterPipeline {
     fn acquire_modern_swapchain_image(
         &self,
         guard: &VulkanHardwareRuntime,
+        slot_idx: usize,
         present_to_swapchain: bool,
     ) -> (Option<u32>, u64, bool, bool) {
         let mut acquired_idx: Option<u32> = None;
@@ -2955,35 +3064,27 @@ impl VulkanModernRasterPipeline {
                 swapchain_is_bgra = (44..=50).contains(&sc.image_format);
                 if sc.extent.width == self.width && sc.extent.height == self.height {
                     let mut img_idx = 0u32;
-                    // SAFETY: Acquires next swapchain image using `sc.acquire_fence`.
+                    let acquire_sem = self.ring_slots[slot_idx].image_available_sem;
+                    // SAFETY: Acquires next swapchain image signaling per-slot GPU binary semaphore
+                    // `acquire_sem` instead of stalling CPU via `vkWaitForFences`.
                     let ar = unsafe {
                         acq_fn(
                             guard.device,
                             sc.swapchain,
                             1_000_000_000,
+                            acquire_sem,
                             0,
-                            sc.acquire_fence,
                             addr_of_mut!(img_idx),
                         )
                     };
                     if ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR {
-                        // SAFETY: Waits for and resets `sc.acquire_fence` before recording image transfer.
-                        unsafe {
-                            let _ = (guard.dev_fns.wait_for_fences)(
-                                guard.device,
-                                1,
-                                addr_of!(sc.acquire_fence),
-                                1,
-                                1_000_000_000,
-                            );
-                            let _ = (guard.dev_fns.reset_fences)(
-                                guard.device,
-                                1,
-                                addr_of!(sc.acquire_fence),
-                            );
+                        if ar == VK_SUBOPTIMAL_KHR {
+                            sc.mark_out_of_date();
                         }
                         acquired_idx = Some(img_idx);
-                        present_sem = sc.render_done_semaphores[img_idx as usize];
+                        present_sem = sc.next_present_semaphore();
+                    } else if ar == VK_ERROR_OUT_OF_DATE_KHR {
+                        sc.mark_out_of_date();
                     }
                 } else {
                     fallback_present = true;
@@ -3159,43 +3260,58 @@ impl VulkanModernRasterPipeline {
                 );
             }
 
-            if let Some((first_v, ref bytes)) = self.pending_deform_updates.pop() {
+            if !self.pending_deform_updates.is_empty() {
                 if let Some(ref def_up) = slot.deform_vtx_upload {
-                    let copy_sz = bytes.len().min(def_up.cap_bytes);
-                    def_up.write_bytes(&bytes[..copy_sz]);
-                    let bc = VkBufferCopy {
-                        src_offset: 0,
-                        dst_offset: u64::from(first_v) * (size_of::<GpuModernVertex>() as u64),
-                        size: copy_sz as u64,
-                    };
-                    (guard.dev_fns.cmd_copy_buffer)(
-                        slot.cmd_buf,
-                        def_up.buf,
-                        self.verts_buf,
-                        1,
-                        addr_of!(bc),
-                    );
-                    let mem_b = VkMemoryBarrier {
-                        s_type: STYPE_MEMORY_BARRIER,
-                        p_next: null(),
-                        src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                        dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
-                    };
-                    (guard.dev_fns.cmd_pipeline_barrier)(
-                        slot.cmd_buf,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0,
-                        1,
-                        addr_of!(mem_b).cast::<c_void>(),
-                        0,
-                        null(),
-                        0,
-                        null(),
-                    );
+                    let mut copy_regions = Vec::with_capacity(self.pending_deform_updates.len());
+                    let mut cursor = 0usize;
+                    for (first_v, bytes) in self.pending_deform_updates.drain(..) {
+                        let aligned_off = (cursor + 15) & !15;
+                        if aligned_off >= def_up.cap_bytes {
+                            break;
+                        }
+                        let copy_sz = bytes.len().min(def_up.cap_bytes - aligned_off);
+                        if copy_sz == 0 {
+                            continue;
+                        }
+                        def_up.write_at(aligned_off, &bytes[..copy_sz]);
+                        copy_regions.push(VkBufferCopy {
+                            src_offset: aligned_off as u64,
+                            dst_offset: u64::from(first_v) * (size_of::<GpuModernVertex>() as u64),
+                            size: copy_sz as u64,
+                        });
+                        cursor = aligned_off + copy_sz;
+                    }
+                    if !copy_regions.is_empty() {
+                        (guard.dev_fns.cmd_copy_buffer)(
+                            slot.cmd_buf,
+                            def_up.buf,
+                            self.verts_buf,
+                            copy_regions.len() as u32,
+                            copy_regions.as_ptr(),
+                        );
+                        let mem_b = VkMemoryBarrier {
+                            s_type: STYPE_MEMORY_BARRIER,
+                            p_next: null(),
+                            src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                            dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                        };
+                        (guard.dev_fns.cmd_pipeline_barrier)(
+                            slot.cmd_buf,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0,
+                            1,
+                            addr_of!(mem_b).cast::<c_void>(),
+                            0,
+                            null(),
+                            0,
+                            null(),
+                        );
+                    }
+                } else {
+                    self.pending_deform_updates.clear();
                 }
             }
-            self.pending_deform_updates.clear();
 
             if !self.skin_jobs_scratch.is_empty() && prep.max_skin_verts > 0 && slot.skin_set != 0 {
                 if let Some(ref skin_pso) = self.skin_pso {
@@ -3744,7 +3860,7 @@ impl VulkanModernRasterPipeline {
                     0,
                     null(),
                 );
-                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, ui_gx, ui_gy, 1);
+                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, (ui_gx * ui_gy).div_ceil(64), 1, 1);
 
                 (guard.dev_fns.cmd_pipeline_barrier)(
                     slot.cmd_buf,
@@ -3925,6 +4041,12 @@ impl VulkanModernRasterPipeline {
                     VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
                 wait_cnt += 1;
             }
+            if prep.acquired_idx.is_some() && slot.image_available_sem != 0 {
+                wait_sems[wait_cnt] = slot.image_available_sem;
+                wait_vals[wait_cnt] = 0;
+                wait_stages[wait_cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                wait_cnt += 1;
+            }
             let sig_sems = [guard.timeline_semaphore, prep.present_sem];
             let sig_vals = [prep.sig_val, 0u64];
             let sig_cnt = if prep.acquired_idx.is_some() {
@@ -3983,7 +4105,12 @@ impl VulkanModernRasterPipeline {
                     p_image_indices: addr_of!(idx),
                     p_results: null_mut(),
                 };
-                let _ = pres_fn(guard.queue, addr_of!(pi));
+                let pr = pres_fn(guard.queue, addr_of!(pi));
+                if pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR {
+                    sc_ref.mark_out_of_date();
+                } else if pr == VK_ERROR_DEVICE_LOST {
+                    return Err(RhiError::DeviceLost);
+                }
             }
 
             if prep.need_cpu_copy {
@@ -4072,6 +4199,7 @@ impl Drop for VulkanModernRasterPipeline {
                     Some(&slot.uni_upload),
                     Some(&slot.jobs_upload),
                     Some(&slot.inst_upload),
+                    Some(&slot.mats_upload),
                     Some(&slot.lights_upload),
                     Some(&slot.stamps_upload),
                     Some(&slot.ui_u_upload),
@@ -4092,6 +4220,13 @@ impl Drop for VulkanModernRasterPipeline {
                     }
                     (guard.dev_fns.destroy_buffer)(guard.device, up.buf, null());
                     (guard.dev_fns.free_memory)(guard.device, up.mem, null());
+                }
+                if slot.image_available_sem != 0 {
+                    (guard.dev_fns.destroy_semaphore)(
+                        guard.device,
+                        slot.image_available_sem,
+                        null(),
+                    );
                 }
                 if slot.desc_pool != 0 {
                     (guard.dev_fns.destroy_descriptor_pool)(guard.device, slot.desc_pool, null());
@@ -4119,7 +4254,8 @@ impl Drop for VulkanModernRasterPipeline {
                     (guard.dev_fns.free_memory)(guard.device, ms.stage_mem, null());
                 }
             }
-            for up in [&self.mats_upload, &self.skin_bind_upload] {
+            {
+                let up = &self.skin_bind_upload;
                 if up.mapped_addr != 0 {
                     (guard.dev_fns.unmap_memory)(guard.device, up.mem);
                 }

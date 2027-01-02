@@ -195,8 +195,8 @@ pub struct VulkanRenderer {
     gpu_vfx_pool: Option<VulkanGpuVfxPool>,
     queued_xray_dispatches: Vec<GpuXrayParticleDispatch>,
     latest_xray_status: Option<(u64, Vec<u32>)>,
-    bindless_textures: Vec<Option<(VkImage, VkDeviceMemory, VkImageView)>>,
-    retired_bindless_images: Vec<(u64, VkImage, VkDeviceMemory, VkImageView)>,
+    bindless_textures: Vec<Option<(VkImage, crate::vk_hal::imp::VkPooledAlloc, VkImageView)>>,
+    retired_bindless_images: Vec<(u64, VkImage, crate::vk_hal::imp::VkPooledAlloc, VkImageView)>,
     render_scale: f32,
     prev_applied_scale: f32,
     fsr_sharpness: f32,
@@ -218,7 +218,9 @@ pub struct VulkanRenderer {
     tris_buf: VkBuffer,
     tris_mem: VkDeviceMemory,
     tris_size: u64,
-    mats_upload: PersistentUploadBuf,
+    mats_cap_bytes: usize,
+    cached_materials: Vec<GpuMaterial>,
+    materials_generation: u64,
     radiance_cache_buf: VkBuffer,
     radiance_cache_mem: VkDeviceMemory,
     radiance_cache_size: u64,
@@ -322,7 +324,7 @@ impl VulkanRenderer {
 
         let mut packed_vertices: Vec<RendererVertex> = Vec::new();
         let mut packed_triangles: Vec<[u32; 4]> = Vec::new();
-        let mut blas_entries = Vec::with_capacity(desc.meshes.len());
+        let mut blas_entries: Vec<PersistentBlasEntry> = Vec::with_capacity(desc.meshes.len());
         let mut blas_opaque_flags = Vec::with_capacity(desc.meshes.len());
         let mut blas_deform_offsets = Vec::with_capacity(desc.meshes.len());
         let mut deform_pos_total_bytes = 0usize;
@@ -330,104 +332,8 @@ impl VulkanRenderer {
         let mut max_deform_scratch = 0u64;
         let mut sum_deform_scratch = 0u64;
 
-        let flush_blas_batch = |batch: &mut Vec<UnbuiltBlasBuildDesc>| {
-            if batch.is_empty() {
-                return;
-            }
-            // SAFETY: Submits up to 64 independent BLAS builds in a single GPU command buffer,
-            // waits once for completion, and frees temporary per-BLAS scratch buffers.
-            unsafe {
-                let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
-                let begin = VkCommandBufferBeginInfo {
-                    s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
-                    p_next: null(),
-                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                    p_inheritance_info: null(),
-                };
-                let _ = (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
-                let mut geoms = Vec::with_capacity(batch.len());
-                let mut ranges = Vec::with_capacity(batch.len());
-                for b in batch.iter() {
-                    geoms.push(VkAsGeometryKHR {
-                        s_type: STYPE_AS_GEOMETRY_KHR,
-                        p_next: null(),
-                        geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                        geometry: VkAsGeometryDataKHR {
-                            triangles: VkAsGeometryTrianglesDataKHR {
-                                s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
-                                p_next: null(),
-                                vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
-                                vertex_data: b.vtx_addr,
-                                vertex_stride: 12,
-                                max_vertex: b.vertex_count - 1,
-                                index_type: VK_INDEX_TYPE_UINT32,
-                                index_data: b.idx_addr,
-                                transform_data: 0,
-                            },
-                        },
-                        flags: if b.opaque_geometry {
-                            VK_GEOMETRY_OPAQUE_BIT_KHR
-                        } else {
-                            0
-                        },
-                    });
-                    ranges.push(VkAsBuildRangeInfoKHR {
-                        primitive_count: b.prim_count,
-                        primitive_offset: 0,
-                        first_vertex: 0,
-                        transform_offset: 0,
-                    });
-                }
-                let mut infos = Vec::with_capacity(batch.len());
-                let mut range_ptrs = Vec::with_capacity(batch.len());
-                for (i, b) in batch.iter().enumerate() {
-                    let flags = if b.deformable {
-                        VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR
-                    } else {
-                        VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
-                    };
-                    infos.push(VkAsBuildGeometryInfoKHR {
-                        s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
-                        p_next: null(),
-                        ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
-                        flags,
-                        mode: VK_BUILD_AS_MODE_BUILD_KHR,
-                        src_as: 0,
-                        dst_as: b.blas,
-                        geometry_count: 1,
-                        p_geometries: addr_of!(geoms[i]),
-                        pp_geometries: null(),
-                        scratch_data: b.scratch_aligned_addr,
-                    });
-                    range_ptrs.push(addr_of!(ranges[i]));
-                }
-                (rt.cmd_build_as)(
-                    guard.command_buffer,
-                    infos.len() as u32,
-                    infos.as_ptr(),
-                    range_ptrs.as_ptr(),
-                );
-                let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
-                let submit = VkSubmitInfo {
-                    s_type: STYPE_SUBMIT_INFO,
-                    p_next: null(),
-                    wait_semaphore_count: 0,
-                    p_wait_semaphores: null(),
-                    p_wait_dst_stage_mask: null(),
-                    command_buffer_count: 1,
-                    p_command_buffers: addr_of!(guard.command_buffer),
-                    signal_semaphore_count: 0,
-                    p_signal_semaphores: null(),
-                };
-                let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
-                let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
-                for b in batch.drain(..) {
-                    (guard.dev_fns.destroy_buffer)(guard.device, b.scratch_buf, null());
-                    (guard.dev_fns.free_memory)(guard.device, b.scratch_mem, null());
-                }
-            }
-        };
-        let mut pending_blas_batch = Vec::with_capacity(64);
+        let mut pending_blas_batch: Vec<UnbuiltBlasBuildDesc> =
+            Vec::with_capacity(desc.meshes.len());
 
         for (mi, mesh) in desc.meshes.iter().enumerate() {
             let first_vtx = packed_vertices.len() as u32;
@@ -459,14 +365,24 @@ impl VulkanRenderer {
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    flush_blas_batch(&mut pending_blas_batch);
+                    // SAFETY: Releases all previously created BLAS handles/buffers on partial-init error.
+                    unsafe {
+                        for b in &blas_entries {
+                            (rt.destroy_as)(guard.device, b.blas, null());
+                            for (buf, alloc) in [
+                                (b.blas_buf, b.blas_alloc),
+                                (b.vtx_buf, b.vtx_alloc),
+                                (b.idx_buf, b.idx_alloc),
+                            ] {
+                                (guard.dev_fns.destroy_buffer)(guard.device, buf, null());
+                                guard.free_pooled_memory(alloc);
+                            }
+                        }
+                    }
                     return Err(err);
                 }
             };
             pending_blas_batch.push(build_desc);
-            if pending_blas_batch.len() >= 64 {
-                flush_blas_batch(&mut pending_blas_batch);
-            }
             if deformable {
                 blas_deform_offsets.push((deform_pos_total_bytes, deform_ssbo_total_bytes));
                 deform_pos_total_bytes += mesh.positions.len() * 12;
@@ -480,7 +396,145 @@ impl VulkanRenderer {
             blas_entries.push(entry);
             blas_opaque_flags.push(opaque);
         }
-        flush_blas_batch(&mut pending_blas_batch);
+
+        // Batch all initial BLAS builds through ONE shared ring scratch buffer instead of
+        // allocating a separate `VkDeviceMemory` scratch buffer per mesh.
+        if !pending_blas_batch.is_empty() {
+            let max_single_scratch = pending_blas_batch
+                .iter()
+                .map(|b| (b.build_scratch_size.max(256) + 255) & !255)
+                .max()
+                .unwrap_or(256);
+            let sum_all_scratch: u64 = pending_blas_batch
+                .iter()
+                .map(|b| (b.build_scratch_size.max(256) + 255) & !255)
+                .sum();
+            let ring_scratch_cap = sum_all_scratch
+                .min(16 * 1024 * 1024)
+                .max(max_single_scratch);
+            let (ring_scr_buf, ring_scr_mem, ring_scr_raw) = guard.create_bda_buffer(
+                &rt,
+                ring_scratch_cap + 256,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?;
+            let ring_scr_addr = (ring_scr_raw + 255) & !255;
+
+            let mut cursor = 0usize;
+            while cursor < pending_blas_batch.len() {
+                let mut used_scratch = 0u64;
+                let mut chunk_end = cursor;
+                while chunk_end < pending_blas_batch.len() && (chunk_end - cursor) < 128 {
+                    let req =
+                        (pending_blas_batch[chunk_end].build_scratch_size.max(256) + 255) & !255;
+                    if chunk_end > cursor && used_scratch + req > ring_scratch_cap {
+                        break;
+                    }
+                    used_scratch += req;
+                    chunk_end += 1;
+                }
+                let slice = &pending_blas_batch[cursor..chunk_end];
+                // SAFETY: Submits one batched `vkCmdBuildAccelerationStructuresKHR` using disjoint
+                // 256B-aligned slices of the single shared ring scratch buffer.
+                unsafe {
+                    let _ = (guard.dev_fns.reset_command_pool)(guard.device, guard.command_pool, 0);
+                    let begin = VkCommandBufferBeginInfo {
+                        s_type: STYPE_COMMAND_BUFFER_BEGIN_INFO,
+                        p_next: null(),
+                        flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                        p_inheritance_info: null(),
+                    };
+                    let _ =
+                        (guard.dev_fns.begin_command_buffer)(guard.command_buffer, addr_of!(begin));
+                    let mut geoms = Vec::with_capacity(slice.len());
+                    let mut ranges = Vec::with_capacity(slice.len());
+                    let mut scr_offs = Vec::with_capacity(slice.len());
+                    let mut off = 0u64;
+                    for b in slice {
+                        geoms.push(VkAsGeometryKHR {
+                            s_type: STYPE_AS_GEOMETRY_KHR,
+                            p_next: null(),
+                            geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                            geometry: VkAsGeometryDataKHR {
+                                triangles: VkAsGeometryTrianglesDataKHR {
+                                    s_type: STYPE_AS_GEOMETRY_TRIANGLES_DATA_KHR,
+                                    p_next: null(),
+                                    vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
+                                    vertex_data: b.vtx_addr,
+                                    vertex_stride: 12,
+                                    max_vertex: b.vertex_count - 1,
+                                    index_type: VK_INDEX_TYPE_UINT32,
+                                    index_data: b.idx_addr,
+                                    transform_data: 0,
+                                },
+                            },
+                            flags: if b.opaque_geometry {
+                                VK_GEOMETRY_OPAQUE_BIT_KHR
+                            } else {
+                                0
+                            },
+                        });
+                        ranges.push(VkAsBuildRangeInfoKHR {
+                            primitive_count: b.prim_count,
+                            primitive_offset: 0,
+                            first_vertex: 0,
+                            transform_offset: 0,
+                        });
+                        scr_offs.push(off);
+                        off += (b.build_scratch_size.max(256) + 255) & !255;
+                    }
+                    let mut infos = Vec::with_capacity(slice.len());
+                    let mut range_ptrs = Vec::with_capacity(slice.len());
+                    for (i, b) in slice.iter().enumerate() {
+                        let flags = if b.deformable {
+                            VK_BUILD_AS_ALLOW_UPDATE_BIT_KHR | VK_BUILD_AS_PREFER_FAST_BUILD_BIT_KHR
+                        } else {
+                            VK_BUILD_AS_PREFER_FAST_TRACE_BIT_KHR
+                        };
+                        infos.push(VkAsBuildGeometryInfoKHR {
+                            s_type: STYPE_AS_BUILD_GEOMETRY_INFO_KHR,
+                            p_next: null(),
+                            ty: VK_AS_TYPE_BOTTOM_LEVEL_KHR,
+                            flags,
+                            mode: VK_BUILD_AS_MODE_BUILD_KHR,
+                            src_as: 0,
+                            dst_as: b.blas,
+                            geometry_count: 1,
+                            p_geometries: addr_of!(geoms[i]),
+                            pp_geometries: null(),
+                            scratch_data: ring_scr_addr + scr_offs[i],
+                        });
+                        range_ptrs.push(addr_of!(ranges[i]));
+                    }
+                    (rt.cmd_build_as)(
+                        guard.command_buffer,
+                        infos.len() as u32,
+                        infos.as_ptr(),
+                        range_ptrs.as_ptr(),
+                    );
+                    let _ = (guard.dev_fns.end_command_buffer)(guard.command_buffer);
+                    let submit = VkSubmitInfo {
+                        s_type: STYPE_SUBMIT_INFO,
+                        p_next: null(),
+                        wait_semaphore_count: 0,
+                        p_wait_semaphores: null(),
+                        p_wait_dst_stage_mask: null(),
+                        command_buffer_count: 1,
+                        p_command_buffers: addr_of!(guard.command_buffer),
+                        signal_semaphore_count: 0,
+                        p_signal_semaphores: null(),
+                    };
+                    let _ = (guard.dev_fns.queue_submit)(guard.queue, 1, addr_of!(submit), 0);
+                    let _ = (guard.dev_fns.queue_wait_idle)(guard.queue);
+                }
+                cursor = chunk_end;
+            }
+            // SAFETY: All initial BLAS builds finished above; frees the single shared scratch buffer.
+            unsafe {
+                (guard.dev_fns.destroy_buffer)(guard.device, ring_scr_buf, null());
+                (guard.dev_fns.free_memory)(guard.device, ring_scr_mem, null());
+            }
+        }
 
         let interactive_slack = desc.width >= 640;
         let deform_scratch_cap = if max_deform_scratch == 0 && !interactive_slack {
@@ -551,15 +605,13 @@ impl VulkanRenderer {
             Some(tris_bytes),
             false,
         )?;
-        // Persistently mapped materials buffer (`update_materials` is a single `memcpy`!).
+        // Per-slot persistently mapped materials capacity (allocated inside each `FrameInFlightSlot`
+        // so CPU updates never race against frame `N-1`'s live material reads!).
         let mats_cap = if interactive_slack {
             mats_bytes.len().max(4_096 * size_of::<GpuMaterial>())
         } else {
             mats_bytes.len().max(1_024 * size_of::<GpuMaterial>())
         };
-        let mats_upload =
-            alloc_persistent_upload(&guard, mats_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, None)?;
-        mats_upload.write_bytes(mats_bytes);
 
         // Pure `DEVICE_LOCAL` GDDR7 VRAM buffers (zeroed on GPU via `vkCmdFillBuffer`)!
         let radiance_cache_size = (SHARC_CACHE_CELLS * 16) as u64;
@@ -1349,6 +1401,14 @@ impl VulkanRenderer {
                 (None, None, None, None, None)
             };
 
+            let mats_upload = alloc_persistent_upload(
+                &guard,
+                mats_cap,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                None,
+            )?;
+            mats_upload.write_bytes(mats_bytes);
+
             ring_slots.push(FrameInFlightSlot {
                 cmd_pool,
                 cmd_buf,
@@ -1362,6 +1422,8 @@ impl VulkanRenderer {
                 tlas_scratch_addr: (raw_scratch + 255) & !255,
                 inst_upload,
                 meta_upload,
+                mats_upload,
+                mats_synced_gen: 1,
                 uni_upload,
                 lights_upload,
                 stamps_upload,
@@ -1474,7 +1536,9 @@ impl VulkanRenderer {
             tris_buf,
             tris_mem,
             tris_size,
-            mats_upload,
+            mats_cap_bytes: mats_cap,
+            cached_materials: desc.materials.to_vec(),
+            materials_generation: 1,
             radiance_cache_buf,
             radiance_cache_mem,
             radiance_cache_size,
@@ -1625,7 +1689,7 @@ impl VulkanRenderer {
         self.atrous_size = 0;
         self.ui_tile_bins_size = 0;
         self.final_rgba_size = 0;
-        for (_, img, mem, view) in self.retired_bindless_images.drain(..) {
+        for (_, img, alloc, view) in self.retired_bindless_images.drain(..) {
             // SAFETY: `device_wait_idle` completed above; safe to destroy retired bindless images.
             unsafe {
                 if view != 0 {
@@ -1634,10 +1698,8 @@ impl VulkanRenderer {
                 if img != 0 {
                     (guard.dev_fns.destroy_image)(guard.device, img, null());
                 }
-                if mem != 0 {
-                    (guard.dev_fns.free_memory)(guard.device, mem, null());
-                }
             }
+            guard.free_pooled_memory(alloc);
         }
         for slot in &mut self.ring_slots {
             slot.in_flight_timeline = 0;
@@ -1835,6 +1897,7 @@ impl Drop for VulkanRenderer {
                 for up in [
                     Some(&slot.inst_upload),
                     Some(&slot.meta_upload),
+                    Some(&slot.mats_upload),
                     Some(&slot.uni_upload),
                     Some(&slot.lights_upload),
                     Some(&slot.stamps_upload),
@@ -1905,20 +1968,13 @@ impl Drop for VulkanRenderer {
                 if ms.stage_mem != 0 {
                     (guard.dev_fns.free_memory)(guard.device, ms.stage_mem, null());
                 }
-                for b in &ms.blas_builds {
-                    if b.scratch_buf != 0 {
-                        (guard.dev_fns.destroy_buffer)(guard.device, b.scratch_buf, null());
-                    }
-                    if b.scratch_mem != 0 {
-                        (guard.dev_fns.free_memory)(guard.device, b.scratch_mem, null());
-                    }
+                if ms.scratch_buf != 0 {
+                    (guard.dev_fns.destroy_buffer)(guard.device, ms.scratch_buf, null());
+                }
+                if ms.scratch_mem != 0 {
+                    (guard.dev_fns.free_memory)(guard.device, ms.scratch_mem, null());
                 }
             }
-            if self.mats_upload.mapped_addr != 0 {
-                (guard.dev_fns.unmap_memory)(guard.device, self.mats_upload.mem);
-            }
-            (guard.dev_fns.destroy_buffer)(guard.device, self.mats_upload.buf, null());
-            (guard.dev_fns.free_memory)(guard.device, self.mats_upload.mem, null());
             if let Some(ref sb_up) = self.skin_bind_upload {
                 if sb_up.mapped_addr != 0 {
                     (guard.dev_fns.unmap_memory)(guard.device, sb_up.mem);
@@ -2000,27 +2056,23 @@ impl Drop for VulkanRenderer {
                     }
                 }
             }
-            for &(img, mem, view) in self.bindless_textures.iter().flatten() {
+            for &(img, alloc, view) in self.bindless_textures.iter().flatten() {
                 if view != 0 {
                     (guard.dev_fns.destroy_image_view)(guard.device, view, null());
                 }
                 if img != 0 {
                     (guard.dev_fns.destroy_image)(guard.device, img, null());
                 }
-                if mem != 0 {
-                    (guard.dev_fns.free_memory)(guard.device, mem, null());
-                }
+                guard.free_pooled_memory(alloc);
             }
-            for &(_, img, mem, view) in &self.retired_bindless_images {
+            for &(_, img, alloc, view) in &self.retired_bindless_images {
                 if view != 0 {
                     (guard.dev_fns.destroy_image_view)(guard.device, view, null());
                 }
                 if img != 0 {
                     (guard.dev_fns.destroy_image)(guard.device, img, null());
                 }
-                if mem != 0 {
-                    (guard.dev_fns.free_memory)(guard.device, mem, null());
-                }
+                guard.free_pooled_memory(alloc);
             }
 
             for pso in [
@@ -2141,13 +2193,13 @@ impl Drop for VulkanRenderer {
             if let Some(rt) = rt_opt {
                 for b in &self.blas_entries {
                     (rt.destroy_as)(guard.device, b.blas, null());
-                    for (buf, mem) in [
-                        (b.blas_buf, b.blas_mem),
-                        (b.vtx_buf, b.vtx_mem),
-                        (b.idx_buf, b.idx_mem),
+                    for (buf, alloc) in [
+                        (b.blas_buf, b.blas_alloc),
+                        (b.vtx_buf, b.vtx_alloc),
+                        (b.idx_buf, b.idx_alloc),
                     ] {
                         (guard.dev_fns.destroy_buffer)(guard.device, buf, null());
-                        (guard.dev_fns.free_memory)(guard.device, mem, null());
+                        guard.free_pooled_memory(alloc);
                     }
                 }
             }

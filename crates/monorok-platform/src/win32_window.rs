@@ -49,6 +49,11 @@ impl Win32Window {
     }
 
     #[must_use]
+    pub fn is_minimized(&self) -> bool {
+        self.inner.is_minimized()
+    }
+
+    #[must_use]
     pub fn dpi_scale_percent(&self) -> u16 {
         self.inner.dpi_scale_percent()
     }
@@ -167,8 +172,10 @@ mod imp {
     const SWP_NOSIZE: Uint = 0x0001;
     const SWP_NOMOVE: Uint = 0x0002;
     const SWP_NOZORDER: Uint = 0x0004;
+    const SWP_NOACTIVATE: Uint = 0x0010;
     const SWP_FRAMECHANGED: Uint = 0x0020;
     const SWP_SHOWWINDOW: Uint = 0x0040;
+    const SIZE_MINIMIZED: Wparam = 1;
 
     const WM_DESTROY: Uint = 0x0002;
     const WM_SIZE: Uint = 0x0005;
@@ -282,14 +289,15 @@ mod imp {
     }
 
     #[repr(C)]
-    struct RawMouse {
-        us_flags: u16,
-        us_button_flags: u16,
-        us_button_data: u16,
-        ul_raw_buttons: u32,
-        l_last_x: i32,
-        l_last_y: i32,
-        ul_extra_information: u32,
+    pub(super) struct RawMouse {
+        pub(super) us_flags: u16,
+        pub(super) _pad0: u16,
+        pub(super) us_button_flags: u16,
+        pub(super) us_button_data: u16,
+        pub(super) ul_raw_buttons: u32,
+        pub(super) l_last_x: i32,
+        pub(super) l_last_y: i32,
+        pub(super) ul_extra_information: u32,
     }
 
     #[repr(C)]
@@ -430,11 +438,15 @@ mod imp {
         (f32::from(x), f32::from(y))
     }
 
+    #[allow(clippy::struct_excessive_bools)]
     struct WindowCallbackState {
         width: u32,
         height: u32,
+        minimized: bool,
         dpi_scale_percent: u16,
         close_requested: bool,
+        visible: bool,
+        cursor_locked: bool,
         cursor_visible: bool,
         tracking_mouse_leave: bool,
         dark_brush: Hbrush,
@@ -718,48 +730,82 @@ mod imp {
         let user_ptr =
             unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowCallbackState;
         if !user_ptr.is_null() {
-            // SAFETY: `user_ptr` points to the heap-pinned `WindowCallbackState` owned by `Win32Window`
-            // on this thread and is never aliased re-entrantly while borrowing below.
-            let state = unsafe { &mut *user_ptr };
             match msg {
                 WM_CLOSE | WM_DESTROY => {
-                    state.close_requested = true;
+                    // SAFETY: Scoped non-reentrant mutation of `WindowCallbackState`.
+                    unsafe {
+                        (*user_ptr).close_requested = true;
+                    }
                     return 0;
                 }
                 WM_SIZE => {
                     let w = (l_param as usize & 0xFFFF) as u32;
                     let h = ((l_param as usize >> 16) & 0xFFFF) as u32;
-                    if w > 0 && h > 0 {
-                        state.width = w;
-                        state.height = h;
+                    // SAFETY: Scoped non-reentrant mutation of `WindowCallbackState`.
+                    unsafe {
+                        let state = &mut *user_ptr;
+                        if w_param == SIZE_MINIMIZED || w == 0 || h == 0 {
+                            state.minimized = true;
+                        } else {
+                            state.minimized = false;
+                            state.width = w;
+                            state.height = h;
+                        }
                     }
                     return 0;
                 }
                 WM_DPICHANGED => {
                     let new_dpi = (w_param & 0xFFFF) as u32;
                     if new_dpi > 0 {
-                        state.dpi_scale_percent = ((new_dpi * 100 + 48) / 96) as u16;
+                        // SAFETY: Scoped mutation dropped before invoking `SetWindowPos`.
+                        unsafe {
+                            (*user_ptr).dpi_scale_percent = ((new_dpi * 100 + 48) / 96) as u16;
+                        }
+                    }
+                    if l_param != 0 {
+                        // SAFETY: Win32 guarantees `l_param` in `WM_DPICHANGED` points to the
+                        // OS-suggested `RECT`; no `&mut WindowCallbackState` borrow is live
+                        // during `SetWindowPos` so re-entrant `WM_SIZE` cannot alias.
+                        unsafe {
+                            let suggested = *(l_param as *const Rect);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                0,
+                                suggested.left,
+                                suggested.top,
+                                suggested.right - suggested.left,
+                                suggested.bottom - suggested.top,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
                     }
                     return 0;
                 }
                 WM_ERASEBKGND => {
-                    if state.dark_brush != 0 && w_param != 0 {
+                    // SAFETY: Copies primitive fields and drops borrow before Win32 calls.
+                    let (dark_brush, width, height) = unsafe {
+                        let state = &*user_ptr;
+                        (state.dark_brush, state.width, state.height)
+                    };
+                    if dark_brush != 0 && w_param != 0 {
                         let mut rc = Rect {
                             left: 0,
                             top: 0,
-                            right: state.width as i32,
-                            bottom: state.height as i32,
+                            right: width as i32,
+                            bottom: height as i32,
                         };
                         // SAFETY: Fills client background with dark obsidian brush prior to swapchain presentation.
                         unsafe {
                             let _ = GetClientRect(hwnd, addr_of_mut!(rc));
-                            let _ = FillRect(w_param as isize, addr_of!(rc), state.dark_brush);
+                            let _ = FillRect(w_param as isize, addr_of!(rc), dark_brush);
                         }
                     }
                     return 1;
                 }
                 WM_SETCURSOR => {
-                    if !state.cursor_visible && (l_param as usize & 0xFFFF) == HTCLIENT {
+                    // SAFETY: Copies `cursor_visible` and drops borrow before calling `SetCursor`.
+                    let cursor_visible = unsafe { (*user_ptr).cursor_visible };
+                    if !cursor_visible && (l_param as usize & 0xFFFF) == HTCLIENT {
                         // SAFETY: Hides the OS cursor inside the client area so custom software/GPU cursors render cleanly.
                         unsafe {
                             let _ = SetCursor(0);
@@ -768,31 +814,77 @@ mod imp {
                     }
                 }
                 WM_KILLFOCUS => {
-                    state.events.push(QueuedEvent::ReleaseAll);
-                    return 0;
-                }
-                WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    if let Some(kc) = map_vk_to_keycode(w_param, l_param) {
-                        state.events.push(QueuedEvent::KeyDown(kc));
+                    // SAFETY: Updates queued events and cursor-lock flag, then drops borrow before Win32 calls.
+                    let release_cursor = unsafe {
+                        let state = &mut *user_ptr;
+                        state.events.push(QueuedEvent::ReleaseAll);
+                        if state.cursor_locked && state.visible {
+                            state.cursor_locked = false;
+                            true
+                        } else {
+                            state.cursor_locked = false;
+                            false
+                        }
+                    };
+                    if release_cursor {
+                        // SAFETY: Releases active cursor confinement/hiding when the window loses focus.
+                        unsafe {
+                            let _ = ClipCursor(null());
+                            let _ = ShowCursor(1);
+                        }
                     }
                     return 0;
                 }
+                WM_KEYDOWN => {
+                    if let Some(kc) = map_vk_to_keycode(w_param, l_param) {
+                        // SAFETY: Scoped non-reentrant push to event queue.
+                        unsafe {
+                            (*user_ptr).events.push(QueuedEvent::KeyDown(kc));
+                        }
+                    }
+                    return 0;
+                }
+                WM_SYSKEYDOWN => {
+                    if let Some(kc) = map_vk_to_keycode(w_param, l_param) {
+                        // SAFETY: Scoped non-reentrant push dropped before forwarding to `DefWindowProcW`.
+                        unsafe {
+                            (*user_ptr).events.push(QueuedEvent::KeyDown(kc));
+                        }
+                    }
+                    // Forward `Alt+F4`, `Alt+Space`, and other system accelerators to `DefWindowProcW`.
+                }
                 WM_KEYUP | WM_SYSKEYUP => {
                     if let Some(kc) = map_vk_to_keycode(w_param, l_param) {
-                        state.events.push(QueuedEvent::KeyUp(kc));
+                        // SAFETY: Scoped non-reentrant push to event queue.
+                        unsafe {
+                            (*user_ptr).events.push(QueuedEvent::KeyUp(kc));
+                        }
                     }
                     return 0;
                 }
                 WM_CHAR => {
                     if let Some(ch) = char::from_u32(w_param as u32) {
                         if !ch.is_control() {
-                            state.events.push(QueuedEvent::Char(ch));
+                            // SAFETY: Scoped non-reentrant push to event queue.
+                            unsafe {
+                                (*user_ptr).events.push(QueuedEvent::Char(ch));
+                            }
                         }
                     }
                     return 0;
                 }
                 WM_MOUSEMOVE => {
-                    if !state.tracking_mouse_leave {
+                    // SAFETY: Checks and updates tracking flag before invoking `TrackMouseEvent`.
+                    let need_track = unsafe {
+                        let state = &mut *user_ptr;
+                        if state.tracking_mouse_leave {
+                            false
+                        } else {
+                            state.tracking_mouse_leave = true;
+                            true
+                        }
+                    };
+                    if need_track {
                         let mut tme = TrackMouseEventDesc {
                             cb_size: size_of::<TrackMouseEventDesc>() as Dword,
                             dw_flags: TME_LEAVE,
@@ -803,51 +895,81 @@ mod imp {
                         unsafe {
                             let _ = TrackMouseEvent(addr_of_mut!(tme));
                         }
-                        state.tracking_mouse_leave = true;
                     }
                     let (cx, cy) = decode_mouse_lparam(l_param);
-                    state.events.push(QueuedEvent::CursorPos(cx, cy));
+                    // SAFETY: Scoped non-reentrant push to event queue.
+                    unsafe {
+                        (*user_ptr).events.push(QueuedEvent::CursorPos(cx, cy));
+                    }
                     return 0;
                 }
                 WM_MOUSELEAVE => {
-                    state.tracking_mouse_leave = false;
-                    state.events.push(QueuedEvent::CursorLeft);
+                    // SAFETY: Scoped non-reentrant mutation of `WindowCallbackState`.
+                    unsafe {
+                        let state = &mut *user_ptr;
+                        state.tracking_mouse_leave = false;
+                        state.events.push(QueuedEvent::CursorLeft);
+                    }
                     return 0;
                 }
                 WM_LBUTTONDOWN => {
                     let (cx, cy) = decode_mouse_lparam(l_param);
-                    state.events.push(QueuedEvent::CursorPos(cx, cy));
-                    state.events.push(QueuedEvent::MouseDown(MouseButton::Left));
+                    // SAFETY: Scoped non-reentrant push to event queue.
+                    unsafe {
+                        let state = &mut *user_ptr;
+                        state.events.push(QueuedEvent::CursorPos(cx, cy));
+                        state.events.push(QueuedEvent::MouseDown(MouseButton::Left));
+                    }
                     return 0;
                 }
                 WM_LBUTTONUP => {
                     let (cx, cy) = decode_mouse_lparam(l_param);
-                    state.events.push(QueuedEvent::CursorPos(cx, cy));
-                    state.events.push(QueuedEvent::MouseUp(MouseButton::Left));
+                    // SAFETY: Scoped non-reentrant push to event queue.
+                    unsafe {
+                        let state = &mut *user_ptr;
+                        state.events.push(QueuedEvent::CursorPos(cx, cy));
+                        state.events.push(QueuedEvent::MouseUp(MouseButton::Left));
+                    }
                     return 0;
                 }
                 WM_RBUTTONDOWN => {
                     let (cx, cy) = decode_mouse_lparam(l_param);
-                    state.events.push(QueuedEvent::CursorPos(cx, cy));
-                    state
-                        .events
-                        .push(QueuedEvent::MouseDown(MouseButton::Right));
+                    // SAFETY: Scoped non-reentrant push to event queue.
+                    unsafe {
+                        let state = &mut *user_ptr;
+                        state.events.push(QueuedEvent::CursorPos(cx, cy));
+                        state
+                            .events
+                            .push(QueuedEvent::MouseDown(MouseButton::Right));
+                    }
                     return 0;
                 }
                 WM_RBUTTONUP => {
                     let (cx, cy) = decode_mouse_lparam(l_param);
-                    state.events.push(QueuedEvent::CursorPos(cx, cy));
-                    state.events.push(QueuedEvent::MouseUp(MouseButton::Right));
+                    // SAFETY: Scoped non-reentrant push to event queue.
+                    unsafe {
+                        let state = &mut *user_ptr;
+                        state.events.push(QueuedEvent::CursorPos(cx, cy));
+                        state.events.push(QueuedEvent::MouseUp(MouseButton::Right));
+                    }
                     return 0;
                 }
                 WM_MBUTTONDOWN => {
-                    state
-                        .events
-                        .push(QueuedEvent::MouseDown(MouseButton::Middle));
+                    // SAFETY: Scoped non-reentrant push to event queue.
+                    unsafe {
+                        (*user_ptr)
+                            .events
+                            .push(QueuedEvent::MouseDown(MouseButton::Middle));
+                    }
                     return 0;
                 }
                 WM_MBUTTONUP => {
-                    state.events.push(QueuedEvent::MouseUp(MouseButton::Middle));
+                    // SAFETY: Scoped non-reentrant push to event queue.
+                    unsafe {
+                        (*user_ptr)
+                            .events
+                            .push(QueuedEvent::MouseUp(MouseButton::Middle));
+                    }
                     return 0;
                 }
                 WM_XBUTTONDOWN => {
@@ -857,7 +979,10 @@ mod imp {
                     } else {
                         MouseButton::Back
                     };
-                    state.events.push(QueuedEvent::MouseDown(mb));
+                    // SAFETY: Scoped non-reentrant push to event queue.
+                    unsafe {
+                        (*user_ptr).events.push(QueuedEvent::MouseDown(mb));
+                    }
                     return 1;
                 }
                 WM_XBUTTONUP => {
@@ -867,26 +992,36 @@ mod imp {
                     } else {
                         MouseButton::Back
                     };
-                    state.events.push(QueuedEvent::MouseUp(mb));
+                    // SAFETY: Scoped non-reentrant push to event queue.
+                    unsafe {
+                        (*user_ptr).events.push(QueuedEvent::MouseUp(mb));
+                    }
                     return 1;
                 }
                 WM_MOUSEWHEEL => {
                     let wheel_delta = ((w_param >> 16) & 0xFFFF) as i16;
-                    state
-                        .events
-                        .push(QueuedEvent::MouseWheel(f32::from(wheel_delta) / 120.0));
+                    // SAFETY: Scoped non-reentrant push to event queue.
+                    unsafe {
+                        (*user_ptr)
+                            .events
+                            .push(QueuedEvent::MouseWheel(f32::from(wheel_delta) / 120.0));
+                    }
                     return 0;
                 }
                 WM_INPUT => {
                     if let Some((dx, dy)) = read_raw_mouse_delta(l_param) {
-                        state.events.push(QueuedEvent::MouseDelta(dx, dy));
+                        // SAFETY: Scoped non-reentrant push after `GetRawInputData` completed.
+                        unsafe {
+                            (*user_ptr).events.push(QueuedEvent::MouseDelta(dx, dy));
+                        }
                     }
                     return 0;
                 }
                 _ => {}
             }
         }
-        // SAFETY: Forwards unhandled messages to Windows default window procedure.
+        // SAFETY: Forwards unhandled messages to Windows default window procedure with no live
+        // Rust borrow of `WindowCallbackState`.
         unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
     }
 
@@ -991,7 +1126,6 @@ mod imp {
         state_ptr: *mut WindowCallbackState,
         xinput: XInputLoader,
         visible: bool,
-        cursor_locked: bool,
         borderless_fullscreen: bool,
         windowed_rect: Rect,
     }
@@ -1083,8 +1217,11 @@ mod imp {
             let cb_state = Box::new(WindowCallbackState {
                 width: config.width.max(64),
                 height: config.height.max(64),
+                minimized: false,
                 dpi_scale_percent,
                 close_requested: false,
+                visible,
+                cursor_locked: false,
                 cursor_visible: true,
                 tracking_mouse_leave: false,
                 dark_brush,
@@ -1179,21 +1316,30 @@ mod imp {
                 state_ptr,
                 xinput: XInputLoader::load(),
                 visible,
-                cursor_locked: false,
                 borderless_fullscreen: config.borderless_fullscreen,
                 windowed_rect,
             })
         }
 
-        pub(super) const fn is_cursor_locked(&self) -> bool {
-            self.cursor_locked
+        pub(super) fn is_cursor_locked(&self) -> bool {
+            // SAFETY: `self.state_ptr` is valid for the lifetime of `self`.
+            unsafe { (*self.state_ptr).cursor_locked }
         }
 
         pub(super) fn set_cursor_locked(&mut self, locked: bool) {
-            if self.cursor_locked == locked {
+            // SAFETY: Updates `cursor_locked` in a narrow scope dropped before Win32 calls.
+            let changed = unsafe {
+                let s = &mut *self.state_ptr;
+                if s.cursor_locked == locked {
+                    false
+                } else {
+                    s.cursor_locked = locked;
+                    true
+                }
+            };
+            if !changed {
                 return;
             }
-            self.cursor_locked = locked;
             if self.visible && self.hwnd != 0 {
                 // SAFETY: Confines and hides OS cursor only on visible interactive windows so
                 // headless automated tests never steal the desktop cursor.
@@ -1235,17 +1381,23 @@ mod imp {
 
         pub(super) fn is_cursor_visible(&self) -> bool {
             // SAFETY: `self.state_ptr` is valid for the lifetime of `self`.
-            let s = unsafe { &*self.state_ptr };
-            s.cursor_visible
+            unsafe { (*self.state_ptr).cursor_visible }
         }
 
         pub(super) fn set_cursor_visible(&mut self, visible: bool) {
-            // SAFETY: `self.state_ptr` is valid for the lifetime of `self`.
-            let s = unsafe { &mut *self.state_ptr };
-            if s.cursor_visible == visible {
+            // SAFETY: Updates `cursor_visible` in a narrow scope dropped before Win32 calls.
+            let changed = unsafe {
+                let s = &mut *self.state_ptr;
+                if s.cursor_visible == visible {
+                    false
+                } else {
+                    s.cursor_visible = visible;
+                    true
+                }
+            };
+            if !changed {
                 return;
             }
-            s.cursor_visible = visible;
             if self.visible && self.hwnd != 0 {
                 // SAFETY: Updates cursor immediately on visible interactive windows without touching global ShowCursor reference count.
                 unsafe {
@@ -1369,6 +1521,11 @@ mod imp {
             (s.width, s.height)
         }
 
+        pub(super) fn is_minimized(&self) -> bool {
+            // SAFETY: `self.state_ptr` is valid for the lifetime of `self`.
+            unsafe { (*self.state_ptr).minimized }
+        }
+
         pub(super) fn dpi_scale_percent(&self) -> u16 {
             // SAFETY: `self.state_ptr` is valid for the lifetime of `self`.
             let s = unsafe { &*self.state_ptr };
@@ -1449,13 +1606,22 @@ mod imp {
 
     impl Drop for PlatformWindowInner {
         fn drop(&mut self) {
-            if self.cursor_locked && self.visible {
+            let cursor_locked = if self.state_ptr.is_null() {
+                false
+            } else {
+                // SAFETY: `self.state_ptr` is still alive until freed below.
+                unsafe {
+                    let was = (*self.state_ptr).cursor_locked;
+                    (*self.state_ptr).cursor_locked = false;
+                    was
+                }
+            };
+            if cursor_locked && self.visible {
                 // SAFETY: Releases any active cursor clip/hide before destroying the window.
                 unsafe {
                     let _ = ClipCursor(null());
                     let _ = ShowCursor(1);
                 }
-                self.cursor_locked = false;
             }
             if self.hwnd != 0 {
                 // SAFETY: Detaches `GWLP_USERDATA` before destroying `hwnd` so `WM_DESTROY` cannot
@@ -1795,6 +1961,10 @@ mod imp {
             (self.width, self.height)
         }
 
+        pub(super) const fn is_minimized(&self) -> bool {
+            false
+        }
+
         pub(super) const fn dpi_scale_percent(&self) -> u16 {
             self.dpi_scale_percent
         }
@@ -2047,6 +2217,10 @@ mod imp {
             (self.width, self.height)
         }
 
+        pub(super) const fn is_minimized(&self) -> bool {
+            false
+        }
+
         pub(super) const fn dpi_scale_percent(&self) -> u16 {
             self.dpi_scale_percent
         }
@@ -2094,5 +2268,24 @@ mod imp {
             }
             !self.close_requested
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::imp::RawMouse;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn win32_raw_mouse_layout_matches_winuser_abi() {
+        assert_eq!(size_of::<RawMouse>(), 24);
+        assert_eq!(offset_of!(RawMouse, us_flags), 0);
+        assert_eq!(offset_of!(RawMouse, _pad0), 2);
+        assert_eq!(offset_of!(RawMouse, us_button_flags), 4);
+        assert_eq!(offset_of!(RawMouse, us_button_data), 6);
+        assert_eq!(offset_of!(RawMouse, ul_raw_buttons), 8);
+        assert_eq!(offset_of!(RawMouse, l_last_x), 12);
+        assert_eq!(offset_of!(RawMouse, l_last_y), 16);
+        assert_eq!(offset_of!(RawMouse, ul_extra_information), 20);
     }
 }

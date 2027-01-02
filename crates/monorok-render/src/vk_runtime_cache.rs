@@ -2,12 +2,81 @@
 //! (`VulkanModernRasterPipeline`) GPU runtime cache (`WindowedPersistentGpuCache`,
 //! `REN-H02`..`REN-H06`).
 
-#[cfg(all(
-    feature = "backend-vulkan",
-    feature = "shaders",
-    any(target_os = "windows", target_os = "linux")
+#[cfg(any(
+    test,
+    all(
+        feature = "backend-vulkan",
+        feature = "shaders",
+        any(target_os = "windows", target_os = "linux")
+    )
 ))]
 use std::collections::BTreeMap;
+
+#[cfg(any(
+    test,
+    all(
+        feature = "backend-vulkan",
+        feature = "shaders",
+        any(target_os = "windows", target_os = "linux")
+    )
+))]
+const MESH_SLOT_DENSE_LIMIT: usize = 65_536;
+
+/// Hybrid dense/sparse mesh-ID to GPU-slot lookup table.
+///
+/// Low dense IDs (`< 65_536`) hit a compact `O(1)` `Vec<u32>` (<= 256 KiB max), while reserved
+/// high IDs (`0x7FFF_xxxx` for terrain/foliage/VFX) route to a small `BTreeMap` instead of
+/// resizing a `Vec` to 8.0 GiB!
+#[cfg(any(
+    test,
+    all(
+        feature = "backend-vulkan",
+        feature = "shaders",
+        any(target_os = "windows", target_os = "linux")
+    )
+))]
+#[derive(Default, Debug)]
+struct MeshSlotTable {
+    dense: Vec<u32>,
+    sparse: BTreeMap<u32, u32>,
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "backend-vulkan",
+        feature = "shaders",
+        any(target_os = "windows", target_os = "linux")
+    )
+))]
+impl MeshSlotTable {
+    fn clear(&mut self) {
+        self.dense.fill(u32::MAX);
+        self.sparse.clear();
+    }
+
+    fn insert(&mut self, mesh_id: u32, slot: u32) {
+        let id_usize = mesh_id as usize;
+        if id_usize < MESH_SLOT_DENSE_LIMIT {
+            if id_usize >= self.dense.len() {
+                self.dense.resize(id_usize + 1, u32::MAX);
+            }
+            self.dense[id_usize] = slot;
+        } else {
+            self.sparse.insert(mesh_id, slot);
+        }
+    }
+
+    #[inline]
+    fn get(&self, mesh_id: u32) -> Option<u32> {
+        let id_usize = mesh_id as usize;
+        if id_usize < MESH_SLOT_DENSE_LIMIT {
+            self.dense.get(id_usize).copied().filter(|&s| s != u32::MAX)
+        } else {
+            self.sparse.get(&mesh_id).copied()
+        }
+    }
+}
 
 #[cfg(all(
     feature = "backend-vulkan",
@@ -104,13 +173,6 @@ const IDENTITY_3X4: [[f32; 4]; 3] = [
     [0.0, 1.0, 0.0, 0.0],
     [0.0, 0.0, 1.0, 0.0],
 ];
-
-#[cfg(all(
-    feature = "backend-vulkan",
-    feature = "shaders",
-    any(target_os = "windows", target_os = "linux")
-))]
-type AsyncBc7LayerResult = (u32, Vec<(u32, u32, Vec<u8>)>);
 
 #[cfg(all(
     feature = "backend-vulkan",
@@ -266,10 +328,8 @@ pub struct WindowedPersistentGpuCache {
     modern_two_phase_spirvs: Option<[Vec<u8>; 5]>,
     ui_bin_spirv: Option<Vec<u8>>,
     ui_spirv: Option<Vec<u8>>,
-    skin_spirv: Option<Vec<u8>>,
     skin_batch_spirv: Option<Vec<u8>>,
     modern_skin_batch_spirv: Option<Vec<u8>>,
-    hiz_spirv: Option<Vec<u8>>,
     fsr_spirv: Option<Vec<u8>>,
     gpu_vfx_spirvs: Option<[Vec<u8>; 3]>,
     decal_spirv: Option<Vec<u8>>,
@@ -283,15 +343,13 @@ pub struct WindowedPersistentGpuCache {
     pipeline: Option<monorok_rhi_vk::VulkanRenderer>,
     modern_pipeline: Option<monorok_rhi_vk::VulkanModernRasterPipeline>,
     mesh_id_to_slot: BTreeMap<u32, u32>,
-    mesh_slot_vec: Vec<u32>,
+    mesh_slots: MeshSlotTable,
     mesh_id_meta: BTreeMap<u32, (usize, usize, bool)>,
     tex_slot_to_tile: Vec<u32>,
     skin_bind_cache: BTreeMap<u32, Vec<monorok_rhi::GpuBindSkinVertex>>,
     ui_tex_uploaded_count: usize,
     hires_tex_uploaded_count: usize,
     compressed_tex_uploaded_count: usize,
-    bc7_uploaded_count: usize,
-    bc7_array: Option<monorok_rhi_vk::VulkanBc7MaterialArray>,
     instances_scratch: Vec<monorok_rhi_vk::GpuRtMeshInstance>,
     lights_scratch: Vec<monorok_rhi_vk::GpuPunctualLight>,
     stamps_scratch: Vec<monorok_rhi_vk::GpuPhysicsSurfaceStamp>,
@@ -312,13 +370,9 @@ pub struct WindowedPersistentGpuCache {
     interp_transforms_scratch: Vec<(monorok_ecs::Transform, monorok_ecs::Transform)>,
     cand_renderables_scratch: Vec<(monorok_ecs::Entity, monorok_ecs::Renderable)>,
     static_3x4_cache: Vec<Static3x4CacheEntry>,
-    async_bc7_tx: std::sync::mpsc::Sender<AsyncBc7LayerResult>,
-    async_bc7_rx: std::sync::mpsc::Receiver<AsyncBc7LayerResult>,
-    bc7_queued_count: usize,
     built_generation: u64,
     built_extent: (u32, u32),
     built_modern_mode: bool,
-    bc7_array_vram_bytes: u64,
     gpu_skin_dispatches: u64,
     modern_frames_rendered: u64,
     culled_instances_last_frame: u32,
@@ -417,10 +471,8 @@ impl WindowedPersistentGpuCache {
         };
         let skin_ids = if skin_path.is_file() {
             Some([
-                push_req!("skin", &skin_path, "csSkinVertices"),
                 push_req!("skin", &skin_path, "csSkinVerticesBatch"),
                 push_req!("skin", &skin_path, "csSkinModernVerticesBatch"),
-                push_req!("skin", &skin_path, "csDownsampleHiZMip"),
             ])
         } else {
             None
@@ -554,12 +606,11 @@ impl WindowedPersistentGpuCache {
         } else {
             (None, None, None, None, None, None)
         };
-        let (skin_spirv, skin_batch_spirv, modern_skin_batch_spirv, hiz_spirv) =
-            if let Some(ids) = skin_ids {
-                (take(ids[0]), take(ids[1]), take(ids[2]), take(ids[3]))
-            } else {
-                (None, None, None, None)
-            };
+        let (skin_batch_spirv, modern_skin_batch_spirv) = if let Some(ids) = skin_ids {
+            (take(ids[0]), take(ids[1]))
+        } else {
+            (None, None)
+        };
         let fsr_spirv = fsr_id.and_then(&mut take);
         let gpu_vfx_spirvs =
             vfx_ids.and_then(|ids| match (take(ids[0]), take(ids[1]), take(ids[2])) {
@@ -608,7 +659,6 @@ impl WindowedPersistentGpuCache {
         let msdf_atlas = monorok_2d::build_default_msdf_atlas(48, 6.0);
         let msdf_atlas_rgba = msdf_atlas.to_rgba8_bytes();
         let (msdf_atlas_w, msdf_atlas_h) = (msdf_atlas.width, msdf_atlas.height);
-        let (async_bc7_tx, async_bc7_rx) = std::sync::mpsc::channel();
 
         Self {
             photon_spirv,
@@ -626,10 +676,8 @@ impl WindowedPersistentGpuCache {
             modern_two_phase_spirvs,
             ui_bin_spirv,
             ui_spirv,
-            skin_spirv,
             skin_batch_spirv,
             modern_skin_batch_spirv,
-            hiz_spirv,
             fsr_spirv,
             gpu_vfx_spirvs,
             decal_spirv,
@@ -643,15 +691,13 @@ impl WindowedPersistentGpuCache {
             pipeline: None,
             modern_pipeline: None,
             mesh_id_to_slot: BTreeMap::new(),
-            mesh_slot_vec: Vec::new(),
+            mesh_slots: MeshSlotTable::default(),
             mesh_id_meta: BTreeMap::new(),
             tex_slot_to_tile: Vec::new(),
             skin_bind_cache: BTreeMap::new(),
             ui_tex_uploaded_count: 0,
             hires_tex_uploaded_count: 0,
             compressed_tex_uploaded_count: 0,
-            bc7_uploaded_count: 0,
-            bc7_array: None,
             instances_scratch: Vec::with_capacity(256),
             lights_scratch: Vec::with_capacity(32),
             stamps_scratch: Vec::with_capacity(32),
@@ -672,13 +718,9 @@ impl WindowedPersistentGpuCache {
             interp_transforms_scratch: Vec::with_capacity(256),
             cand_renderables_scratch: Vec::with_capacity(256),
             static_3x4_cache: Vec::new(),
-            async_bc7_tx,
-            async_bc7_rx,
-            bc7_queued_count: 0,
             built_generation: 0,
             built_extent: (0, 0),
             built_modern_mode: false,
-            bc7_array_vram_bytes: 0,
             gpu_skin_dispatches: 0,
             modern_frames_rendered: 0,
             culled_instances_last_frame: 0,
@@ -698,7 +740,7 @@ impl WindowedPersistentGpuCache {
 
     #[must_use]
     pub const fn bc7_array_vram_bytes(&self) -> u64 {
-        self.bc7_array_vram_bytes
+        0
     }
 
     #[must_use]
@@ -808,10 +850,8 @@ impl WindowedPersistentGpuCache {
         self.modern_two_phase_spirvs = fresh.modern_two_phase_spirvs;
         self.ui_bin_spirv = fresh.ui_bin_spirv;
         self.ui_spirv = fresh.ui_spirv;
-        self.skin_spirv = fresh.skin_spirv;
         self.skin_batch_spirv = fresh.skin_batch_spirv;
         self.modern_skin_batch_spirv = fresh.modern_skin_batch_spirv;
-        self.hiz_spirv = fresh.hiz_spirv;
         self.fsr_spirv = fresh.fsr_spirv;
         self.gpu_vfx_spirvs = fresh.gpu_vfx_spirvs;
         self.decal_spirv = fresh.decal_spirv;
@@ -872,7 +912,7 @@ impl WindowedPersistentGpuCache {
             return FrameOutcome::Unavailable;
         };
 
-        self.sync_scene_meshes_and_materials(vk_gpu, store, want_modern);
+        self.sync_scene_meshes_and_materials(store, want_modern);
 
         let basis = crate::frame_prep::PreparedCameraBasis::from_env(env, width, height);
         self.extract_and_cull_vk_instances(
@@ -944,11 +984,7 @@ impl WindowedPersistentGpuCache {
         for (idx, (mesh_id, meta)) in new_ids.into_iter().enumerate() {
             let slot = base_slot + idx as u32;
             self.mesh_id_to_slot.insert(mesh_id, slot);
-            let id_usize = mesh_id as usize;
-            if id_usize >= self.mesh_slot_vec.len() {
-                self.mesh_slot_vec.resize(id_usize + 1, u32::MAX);
-            }
-            self.mesh_slot_vec[id_usize] = slot;
+            self.mesh_slots.insert(mesh_id, slot);
             self.mesh_id_meta.insert(mesh_id, meta);
         }
     }
@@ -1305,19 +1341,6 @@ impl WindowedPersistentGpuCache {
             tex_slot_to_tile.push(packer.add_rgba8_texture(tex.width, tex.height, &tex.rgba8));
         }
 
-        if store.bc7_material_array_enabled() {
-            if self.bc7_array.is_none() {
-                self.bc7_array = vk_gpu.create_bc7_material_array(16, 16, 3, 64).ok();
-            }
-            self.bc7_uploaded_count = 0;
-            if let Some(ref arr) = self.bc7_array {
-                self.bc7_array_vram_bytes = arr.vram_bytes();
-            }
-        } else {
-            self.bc7_array = None;
-            self.bc7_uploaded_count = 0;
-            self.bc7_array_vram_bytes = 0;
-        }
         self.skin_bind_cache.clear();
 
         let cutout_meshes = collect_cutout_mesh_ids(store, world);
@@ -1386,13 +1409,9 @@ impl WindowedPersistentGpuCache {
             self.pipeline = created;
         }
 
-        self.mesh_slot_vec.fill(u32::MAX);
+        self.mesh_slots.clear();
         for (&mesh_id, &slot) in &id_map {
-            let id_usize = mesh_id as usize;
-            if id_usize >= self.mesh_slot_vec.len() {
-                self.mesh_slot_vec.resize(id_usize + 1, u32::MAX);
-            }
-            self.mesh_slot_vec[id_usize] = slot;
+            self.mesh_slots.insert(mesh_id, slot);
         }
         self.mesh_id_to_slot = id_map;
         self.mesh_id_meta = meta_map;
@@ -1510,70 +1529,6 @@ impl WindowedPersistentGpuCache {
             self.pipeline.is_some()
         };
         active_ready.then_some(gpu_vfx_ready)
-    }
-
-    fn stream_async_bc7_layers(
-        &mut self,
-        vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
-        store: &monorok_scene::EngineAssetStore,
-        frame_stream_budget: usize,
-        streamed_bytes_this_frame: &mut usize,
-    ) {
-        if !store.bc7_material_array_enabled() {
-            return;
-        }
-        if self.bc7_array.is_none() {
-            self.bc7_array = vk_gpu.create_bc7_material_array(16, 16, 3, 64).ok();
-        }
-        let Some(ref mut bc7_arr) = self.bc7_array else {
-            return;
-        };
-        self.bc7_array_vram_bytes = bc7_arr.vram_bytes();
-        let max_l = bc7_arr.max_layers() as usize;
-        if store.textures().len() < self.bc7_queued_count {
-            self.bc7_queued_count = 0;
-            self.bc7_uploaded_count = 0;
-        }
-        while let Ok((done_slot, done_chain)) = self.async_bc7_rx.try_recv() {
-            if (done_slot as usize) < max_l && done_chain.len() == 3 {
-                let _ = bc7_arr.upload_layer_mips(done_slot, &done_chain);
-                self.bc7_uploaded_count = self.bc7_uploaded_count.saturating_add(1);
-                *streamed_bytes_this_frame += 512;
-            }
-        }
-        let end_bc7 = store.textures().len().min(max_l);
-        while self.bc7_queued_count < end_bc7 {
-            if *streamed_bytes_this_frame > 0
-                && *streamed_bytes_this_frame + 1_024 > frame_stream_budget
-            {
-                break;
-            }
-            let slot = self.bc7_queued_count;
-            self.bc7_queued_count += 1;
-            let tex = &store.textures()[slot];
-            let base_rgba = downsample_rgba8_to_16x16(tex.width, tex.height, &tex.rgba8);
-            let tx = self.async_bc7_tx.clone();
-            monorok_core::global_job_pool().spawn_background(move || {
-                let mut bc7_chain = Vec::with_capacity(3);
-                if let Ok(mips_rgba) = monorok_codecs::generate_rgba8_mip_chain(16, 16, &base_rgba)
-                {
-                    for mip in mips_rgba {
-                        let (mw, mh) = (mip.width, mip.height);
-                        if mw >= 4 && mh >= 4 && mw % 4 == 0 && mh % 4 == 0 {
-                            if let Ok(bc7) =
-                                monorok_codecs::compress_rgba8_to_bc7_mode6(mw, mh, &mip.rgba)
-                            {
-                                bc7_chain.push((mw, mh, bc7));
-                            }
-                        }
-                    }
-                }
-                if bc7_chain.len() == 3 {
-                    let _ = tx.send((slot as u32, bc7_chain));
-                }
-            });
-            *streamed_bytes_this_frame += 512;
-        }
     }
 
     fn stream_ui_atlas_textures(
@@ -1791,13 +1746,10 @@ impl WindowedPersistentGpuCache {
             self.xray_dispatches_scratch.clear();
             return;
         };
-        let slot_vec = &self.mesh_slot_vec;
+        let mesh_slots = &self.mesh_slots;
         for mut disp in self.xray_dispatches_scratch.drain(..) {
             disp.quad_spans.retain_mut(|sp| {
-                if let Some(&slot) = slot_vec
-                    .get(sp.mesh_id_or_slot as usize)
-                    .filter(|&&s| s != u32::MAX)
-                {
+                if let Some(slot) = mesh_slots.get(sp.mesh_id_or_slot) {
                     sp.mesh_id_or_slot = slot;
                     true
                 } else {
@@ -1805,10 +1757,7 @@ impl WindowedPersistentGpuCache {
                 }
             });
             disp.pool_clears.retain_mut(|clr| {
-                if let Some(&slot) = slot_vec
-                    .get(clr.mesh_id_or_slot as usize)
-                    .filter(|&&s| s != u32::MAX)
-                {
+                if let Some(slot) = mesh_slots.get(clr.mesh_id_or_slot) {
                     clr.mesh_id_or_slot = slot;
                     true
                 } else {
@@ -1821,7 +1770,6 @@ impl WindowedPersistentGpuCache {
 
     fn try_dispatch_gpu_skinning_for_mesh(
         &mut self,
-        vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
         store: &monorok_scene::EngineAssetStore,
         dirty_id: u32,
         slot: usize,
@@ -1868,48 +1816,22 @@ impl WindowedPersistentGpuCache {
                 self.gpu_skin_dispatches += 1;
                 return true;
             }
-            if let (Some(skin_spv), Some(hiz_spv)) =
-                (self.skin_spirv.as_deref(), self.hiz_spirv.as_deref())
-            {
-                if let Ok((gpu_pos, _)) = vk_gpu.execute_gpu_skinning_and_hiz_pass(
-                    skin_spv,
-                    hiz_spv,
-                    bind_verts,
-                    &stream.curr_bones,
-                    &stream.prev_bones,
-                    &[1.0; 4],
-                    2,
-                    2,
-                ) {
-                    let _ = mpipe.update_deformable_mesh(slot, &gpu_pos, &m.normals);
-                    self.gpu_skin_dispatches += 1;
-                    return true;
-                }
-            }
         }
         false
     }
 
-    fn sync_dirty_deformable_meshes(
-        &mut self,
-        vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
-        store: &mut monorok_scene::EngineAssetStore,
-    ) {
+    fn sync_dirty_deformable_meshes(&mut self, store: &mut monorok_scene::EngineAssetStore) {
         let mut dirty_ids = std::mem::take(&mut self.dirty_ids_scratch);
         store.drain_dirty_deformable_meshes_into(&mut dirty_ids);
         for &dirty_id in &dirty_ids {
             let needs_full_rebuild = store.take_deformable_full_rebuild(dirty_id);
-            let Some(&slot) = self
-                .mesh_slot_vec
-                .get(dirty_id as usize)
-                .filter(|&&s| s != u32::MAX)
-            else {
+            let Some(slot) = self.mesh_slots.get(dirty_id) else {
                 continue;
             };
             let Some(m) = store.meshes().get(&dirty_id) else {
                 continue;
             };
-            if self.try_dispatch_gpu_skinning_for_mesh(vk_gpu, store, dirty_id, slot as usize, m) {
+            if self.try_dispatch_gpu_skinning_for_mesh(store, dirty_id, slot as usize, m) {
                 continue;
             }
             let prev_pos = store
@@ -1935,19 +1857,12 @@ impl WindowedPersistentGpuCache {
 
     fn sync_scene_meshes_and_materials(
         &mut self,
-        vk_gpu: &mut monorok_rhi_vk::Vulkan13Device,
         store: &mut monorok_scene::EngineAssetStore,
         want_modern: bool,
     ) {
         let frame_stream_budget = store.streaming_upload_budget_bytes();
         let mut streamed_bytes_this_frame = 0usize;
 
-        self.stream_async_bc7_layers(
-            vk_gpu,
-            store,
-            frame_stream_budget,
-            &mut streamed_bytes_this_frame,
-        );
         let ui_cap = self.active_ui_tile_capacity(want_modern);
         self.stream_ui_atlas_textures(
             store,
@@ -1973,7 +1888,7 @@ impl WindowedPersistentGpuCache {
         );
         self.sync_dirty_textures_and_materials(store, hires_cap, bindless_cap);
         self.sync_xray_particle_dispatches(store);
-        self.sync_dirty_deformable_meshes(vk_gpu, store);
+        self.sync_dirty_deformable_meshes(store);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2040,16 +1955,41 @@ impl WindowedPersistentGpuCache {
         interpolation_alpha: f32,
         time_seconds: f32,
     ) {
+        const MAX_VK_INSTANCES: usize = 8_192;
+        const RESERVED_TERRAIN_CAPACITY: usize = 2_048;
+
         self.instances_scratch.clear();
         self.collect_and_cull_vk_renderables(store, world, env, basis, interpolation_alpha);
+
+        // Emit terrain & foliage candidates first so high ECS entity counts (`>= 8_192`) can
+        // never starve terrain chunks out of the TLAS / visibility instance budget.
+        let prev_time = self.prev_time_seconds.unwrap_or(time_seconds);
+        self.prev_time_seconds = Some(time_seconds);
+        store.emit_terrain_and_foliage_instances(
+            env.camera_eye,
+            basis.forward,
+            time_seconds,
+            prev_time,
+            MAX_VK_INSTANCES,
+            &mut self.direct_instances_scratch,
+        );
+        let terrain_reserved = self
+            .direct_instances_scratch
+            .len()
+            .min(RESERVED_TERRAIN_CAPACITY);
+        let ecs_instance_cap = MAX_VK_INSTANCES.saturating_sub(terrain_reserved);
 
         let mats_slice = store.materials();
         let max_mat = (mats_slice.len().saturating_sub(1)) as u32;
         let mut culled_cnt = 0u32;
         let mut lod_switches = 0u32;
-        let slot_vec = &self.mesh_slot_vec;
+        let mesh_slots = &self.mesh_slots;
         let wind_shears = world.custom_column::<monorok_ecs::WindShear>();
         for (cand_idx, &(e, ref r)) in self.cand_renderables_scratch.iter().enumerate() {
+            if self.instances_scratch.len() >= ecs_instance_cap {
+                culled_cnt += 1;
+                continue;
+            }
             let mat_idx = r.material_slot.min(max_mat);
             let is_particle_pool = mats_slice
                 .get(mat_idx as usize)
@@ -2082,16 +2022,9 @@ impl WindowedPersistentGpuCache {
             if resolved_mesh_id != r.meshlet_asset_id {
                 lod_switches += 1;
             }
-            let mesh_slot = slot_vec
-                .get(resolved_mesh_id as usize)
-                .copied()
-                .filter(|&s| s != u32::MAX)
-                .or_else(|| {
-                    slot_vec
-                        .get(r.meshlet_asset_id as usize)
-                        .copied()
-                        .filter(|&s| s != u32::MAX)
-                })
+            let mesh_slot = mesh_slots
+                .get(resolved_mesh_id)
+                .or_else(|| mesh_slots.get(r.meshlet_asset_id))
                 .unwrap_or(0);
             let force_opaque = mats_slice
                 .get(mat_idx as usize)
@@ -2109,39 +2042,13 @@ impl WindowedPersistentGpuCache {
         }
         self.culled_instances_last_frame = culled_cnt;
         self.lod_switches_last_frame = lod_switches;
-        self.append_vk_terrain_and_foliage_instances(
-            store,
-            env,
-            basis.forward,
-            time_seconds,
-            max_mat,
-        );
+        self.append_vk_terrain_and_foliage_instances(MAX_VK_INSTANCES, max_mat);
     }
 
-    fn append_vk_terrain_and_foliage_instances(
-        &mut self,
-        store: &monorok_scene::EngineAssetStore,
-        env: &monorok_scene::SceneEnvironment,
-        forward: monorok_math::Vec3,
-        time_seconds: f32,
-        max_mat: u32,
-    ) {
-        let prev_time = self.prev_time_seconds.unwrap_or(time_seconds);
-        self.prev_time_seconds = Some(time_seconds);
-        store.emit_terrain_and_foliage_instances(
-            env.camera_eye,
-            forward,
-            time_seconds,
-            prev_time,
-            8_192usize.saturating_sub(self.instances_scratch.len()),
-            &mut self.direct_instances_scratch,
-        );
-        for d in &self.direct_instances_scratch {
-            if let Some(&mesh_slot) = self
-                .mesh_slot_vec
-                .get(d.mesh_asset_id as usize)
-                .filter(|&&s| s != u32::MAX)
-            {
+    fn append_vk_terrain_and_foliage_instances(&mut self, max_instances: usize, max_mat: u32) {
+        let remaining = max_instances.saturating_sub(self.instances_scratch.len());
+        for d in self.direct_instances_scratch.iter().take(remaining) {
+            if let Some(mesh_slot) = self.mesh_slots.get(d.mesh_asset_id) {
                 let mat_idx = d.material_slot.min(max_mat);
                 self.instances_scratch.push(monorok_rhi::GpuRtMeshInstance {
                     mesh_index: mesh_slot,
@@ -2435,30 +2342,6 @@ fn upload_initial_rt_store_assets(
     feature = "shaders",
     any(target_os = "windows", target_os = "linux")
 ))]
-fn downsample_rgba8_to_16x16(width: u32, height: u32, rgba8: &[u8]) -> Vec<u8> {
-    let bc7_dim = 16u32;
-    let mut base_rgba = vec![255u8; (bc7_dim * bc7_dim * 4) as usize];
-    let sw = width.max(1);
-    let sh = height.max(1);
-    for y in 0..bc7_dim {
-        for x in 0..bc7_dim {
-            let sx = (x * sw / bc7_dim).min(sw - 1);
-            let sy = (y * sh / bc7_dim).min(sh - 1);
-            let s_off = ((sy * sw + sx) * 4) as usize;
-            let d_off = ((y * bc7_dim + x) * 4) as usize;
-            if s_off + 4 <= rgba8.len() {
-                base_rgba[d_off..d_off + 4].copy_from_slice(&rgba8[s_off..s_off + 4]);
-            }
-        }
-    }
-    base_rgba
-}
-
-#[cfg(all(
-    feature = "backend-vulkan",
-    feature = "shaders",
-    any(target_os = "windows", target_os = "linux")
-))]
 fn resolve_instance_transforms(
     static_cache: &mut Vec<Static3x4CacheEntry>,
     world: &monorok_ecs::World,
@@ -2531,5 +2414,30 @@ mod tests {
         assert!((mat_b[0][3] - 4.5).abs() < 1e-6);
         assert!((mat_b[1][3] - (-1.25)).abs() < 1e-6);
         assert!((mat_b[2][3] - 9.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mesh_slot_table_handles_reserved_high_ids_without_8gib_oom() {
+        let mut table = MeshSlotTable::default();
+        table.insert(0, 0);
+        table.insert(42, 1);
+        table.insert(0x7FFF_0000, 2);
+        table.insert(0x7FFF_0001, 3);
+        table.insert(0x7FFF_0002, 4);
+
+        // Dense backing array must remain tiny (bounded by low IDs < 65_536), never ~8 GiB!
+        assert_eq!(table.dense.len(), 43);
+        assert_eq!(table.sparse.len(), 3);
+        assert_eq!(table.get(0), Some(0));
+        assert_eq!(table.get(42), Some(1));
+        assert_eq!(table.get(41), None);
+        assert_eq!(table.get(0x7FFF_0000), Some(2));
+        assert_eq!(table.get(0x7FFF_0001), Some(3));
+        assert_eq!(table.get(0x7FFF_0002), Some(4));
+        assert_eq!(table.get(0x7FFF_0003), None);
+
+        table.clear();
+        assert_eq!(table.get(0), None);
+        assert_eq!(table.get(0x7FFF_0000), None);
     }
 }
