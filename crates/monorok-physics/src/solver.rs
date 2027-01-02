@@ -2,21 +2,53 @@
 //! continuous collision detection (CCD), symplectic integration, contact lifecycle events,
 //! and replay state hashing (`PHY-002`..`PHY-005`, `DET-001`..`DET-004`).
 
-use monorok_core::{Fnv64Hasher, JobPool, Quat, Vec2, Vec3};
+use monorok_core::{F32x8, Fnv64Hasher, JobPool, Quat, Vec2, Vec3, Vec3x8};
 
 use crate::dynamics6dof::{
     apply_manifold_warmstart, decompose_swing_twist, integrate_orientation,
-    solve_6dof_contact_impulse, solve_6dof_position_ngs, solve_joint_pair,
+    solve_6dof_contact_impulse, solve_6dof_position_ngs_with_inertia, solve_joint_pair,
     solve_joint_position_ngs, unwrap_continuous_angle, world_inv_inertia_tensor, CollisionEvent,
-    CollisionLayers, JointConstraint, JointLambdaState, JointRestFrame, SpatialQueryFilter,
+    CollisionLayers, JointConstraint, JointLambdaState, JointRestFrame, Mat3, SpatialQueryFilter,
 };
-use crate::islands::{evaluate_island_sleep, IslandSleepAction};
+use crate::islands::{
+    color_island_manifold_batches_dynamic, evaluate_island_sleep, IslandSleepAction,
+};
 use crate::narrowphase::{NarrowphaseManifold, NarrowphaseManifoldList};
 use crate::types::{
     Aabb, BodyHandle, CachedContactPoint, CachedManifold, ColliderShape, ContactManifold,
     RigidBodyState, StepTelemetry,
 };
 use crate::PhysicsWorld;
+
+/// Large-island threshold (`manifolds + joints >= 64`) activating deterministic graph-colored
+/// intra-island parallel batch solving (`PHY-004`, `DET-004`).
+const INTRA_ISLAND_COLOR_THRESHOLD: usize = 64;
+
+/// Minimum conflict-free contacts inside a single color batch before fanning out across `JobPool`.
+const COLOR_BATCH_PARALLEL_MIN: usize = 16;
+
+/// Contiguous L1-friendly contact job for parallel conflict-free color-batch solving (`0` `unsafe`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColorBatchContactJob {
+    local_m_idx: usize,
+    ia: usize,
+    ib: usize,
+    body_a: RigidBodyState,
+    body_b: RigidBodyState,
+    i_a: Mat3,
+    i_b: Mat3,
+    manifold: ContactManifold,
+}
+
+/// Disjoint per-island mutable slice view partitioned in-place via `split_at_mut` (`0` clones!).
+struct IslandSolveSlice<'a> {
+    bodies: &'a mut [RigidBodyState],
+    inv_inertias: &'a [Mat3],
+    dyn_count: usize,
+    manifolds: &'a mut [(usize, ContactManifold, usize, usize)],
+    joint_links: &'a [(usize, usize, usize)],
+    joint_lambdas: &'a mut [JointLambdaState],
+}
 
 impl PhysicsWorld {
     #[inline]
@@ -192,10 +224,10 @@ impl PhysicsWorld {
     fn collect_manifolds(&mut self, pool: Option<&JobPool>) {
         self.rebuild_broadphase();
         self.moving_broadphase
-            .query_overlapping_pairs(&mut self.pairs_scratch);
+            .query_overlapping_pairs_unsorted(&mut self.pairs_scratch);
         self.moving_broadphase
             .append_overlapping_pairs_against(&self.non_moving_broadphase, &mut self.pairs_scratch);
-        self.pairs_scratch.sort_by(|(a0, a1), (b0, b1)| {
+        self.pairs_scratch.sort_unstable_by(|(a0, a1), (b0, b1)| {
             a0.index
                 .cmp(&b0.index)
                 .then_with(|| a0.generation.cmp(&b0.generation))
@@ -212,9 +244,11 @@ impl PhysicsWorld {
                 let chunk_size = pair_count
                     .div_ceil((job_pool.worker_count() * 2).max(4))
                     .max(1);
-                let hits = job_pool.parallel_map_deterministic(
+                let mut hits = std::mem::take(&mut self.narrowphase_hits_scratch);
+                job_pool.parallel_map_into_deterministic(
                     &self.pairs_scratch,
                     chunk_size,
+                    &mut hits,
                     |_, &(ha, hb)| self.eval_pair_narrowphase_multi(ha, hb),
                 );
                 for (p_idx, list) in hits.iter().copied().enumerate() {
@@ -274,9 +308,22 @@ impl PhysicsWorld {
         }
     }
 
+    #[inline]
+    fn body_solver_inv_inertia(b: &RigidBodyState) -> Mat3 {
+        if b.inv_mass <= 0.0 {
+            Mat3::ZERO
+        } else {
+            world_inv_inertia_tensor(
+                b.orientation,
+                b.locked_axes.filter_angular(b.inv_inertia_local),
+            )
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn solve_island_flat_arrays(
         bodies: &mut [RigidBodyState],
+        inv_inertias: &[Mat3],
         manifolds: &mut [(usize, ContactManifold, usize, usize)],
         joint_links: &[(usize, usize, usize)],
         constraints: &[JointConstraint],
@@ -288,7 +335,7 @@ impl PhysicsWorld {
     ) {
         for &(_, ref m, ia, ib) in manifolds.iter() {
             if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
-                apply_manifold_warmstart(m, a, b);
+                apply_manifold_warmstart(m, a, b, inv_inertias[ia], inv_inertias[ib]);
             }
         }
         joint_lambdas.fill(JointLambdaState::default());
@@ -296,14 +343,23 @@ impl PhysicsWorld {
         for _ in 0..solver_iterations {
             for &mut (_, ref mut m, ia, ib) in manifolds.iter_mut() {
                 if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
-                    solve_6dof_contact_impulse(m, a, b);
+                    solve_6dof_contact_impulse(m, a, b, inv_inertias[ia], inv_inertias[ib]);
                 }
             }
             for (j_i, &(c_idx, ia, ib)) in joint_links.iter().enumerate() {
                 let joint = constraints[c_idx];
                 let rest = rest_frames.get(c_idx).unwrap_or(&default_rest);
                 if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
-                    solve_joint_pair(&joint, rest, &mut joint_lambdas[j_i], a, b, sub_dt);
+                    solve_joint_pair(
+                        &joint,
+                        rest,
+                        &mut joint_lambdas[j_i],
+                        a,
+                        b,
+                        inv_inertias[ia],
+                        inv_inertias[ib],
+                        sub_dt,
+                    );
                 }
             }
         }
@@ -312,26 +368,269 @@ impl PhysicsWorld {
         for _ in 0..pos_iters {
             for &(_, ref m, ia, ib) in manifolds.iter() {
                 if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
-                    solve_6dof_position_ngs(m, a, b, 0.50);
+                    solve_6dof_position_ngs_with_inertia(
+                        m,
+                        a,
+                        b,
+                        inv_inertias[ia],
+                        inv_inertias[ib],
+                        0.50,
+                    );
                 }
             }
             for &(c_idx, ia, ib) in joint_links {
                 let joint = constraints[c_idx];
                 let rest = rest_frames.get(c_idx).unwrap_or(&default_rest);
                 if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
-                    solve_joint_position_ngs(&joint, rest, a, b);
+                    solve_joint_position_ngs(
+                        &joint,
+                        rest,
+                        a,
+                        b,
+                        inv_inertias[ia],
+                        inv_inertias[ib],
+                    );
                 }
             }
         }
     }
 
     #[inline]
-    fn lookup_solver_slot(smap: &[u32], sgen: &[u32], h: BodyHandle) -> Option<usize> {
-        let s = h.index as usize;
-        if s < smap.len() && sgen[s] == h.generation && smap[s] != u32::MAX {
-            Some(smap[s] as usize)
-        } else {
-            None
+    fn pack_color_batch_jobs(
+        batch: &[usize],
+        bodies: &[RigidBodyState],
+        inv_inertias: &[Mat3],
+        manifolds: &[(usize, ContactManifold, usize, usize)],
+        jobs_out: &mut Vec<ColorBatchContactJob>,
+    ) {
+        jobs_out.clear();
+        jobs_out.reserve(batch.len());
+        let body_len = bodies.len();
+        for &local_m_idx in batch {
+            let (_, m, ia, ib) = manifolds[local_m_idx];
+            if ia == ib || ia >= body_len || ib >= body_len {
+                continue;
+            }
+            jobs_out.push(ColorBatchContactJob {
+                local_m_idx,
+                ia,
+                ib,
+                body_a: bodies[ia],
+                body_b: bodies[ib],
+                i_a: inv_inertias[ia],
+                i_b: inv_inertias[ib],
+                manifold: m,
+            });
+        }
+    }
+
+    #[inline]
+    fn scatter_color_batch_bodies(
+        jobs: &[ColorBatchContactJob],
+        dyn_count: usize,
+        bodies: &mut [RigidBodyState],
+    ) {
+        for job in jobs {
+            if job.ia < dyn_count {
+                bodies[job.ia] = job.body_a;
+            }
+            if job.ib < dyn_count {
+                bodies[job.ib] = job.body_b;
+            }
+        }
+    }
+
+    /// Deterministic intra-island graph-colored solver for large single islands (`manifolds + joints >= 64`).
+    ///
+    /// Runs `color_island_manifold_batches_dynamic` once per substep in BOTH sequential and
+    /// parallel paths; conflict-free color batches fan out across `intra_pool` when `batch.len() >= 16`
+    /// while preserving bit-exact `DET-004` parity with single-threaded execution.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn solve_island_graph_colored(
+        bodies: &mut [RigidBodyState],
+        inv_inertias: &[Mat3],
+        dyn_count: usize,
+        manifolds: &mut [(usize, ContactManifold, usize, usize)],
+        joint_links: &[(usize, usize, usize)],
+        constraints: &[JointConstraint],
+        rest_frames: &[JointRestFrame],
+        joint_lambdas: &mut [JointLambdaState],
+        solver_iterations: usize,
+        position_iterations: usize,
+        sub_dt: f32,
+        intra_pool: Option<&JobPool>,
+        edges_scratch: &mut Vec<(usize, usize, usize)>,
+        masks_scratch: &mut Vec<u64>,
+        batches_scratch: &mut Vec<Vec<usize>>,
+        jobs_scratch: &mut Vec<ColorBatchContactJob>,
+    ) {
+        edges_scratch.clear();
+        edges_scratch.reserve(manifolds.len());
+        for (local_m_idx, &(_, _, ia, ib)) in manifolds.iter().enumerate() {
+            edges_scratch.push((local_m_idx, ia, ib));
+        }
+        let num_colors = color_island_manifold_batches_dynamic(
+            bodies.len(),
+            dyn_count,
+            edges_scratch,
+            masks_scratch,
+            batches_scratch,
+        );
+        let par_pool = intra_pool.filter(|p| p.worker_count() > 1);
+
+        // 1. Warmstart in canonical color-batch order (bit-exact across 1 vs N threads).
+        for batch in &batches_scratch[..num_colors] {
+            if let Some(pool) = par_pool.filter(|_| batch.len() >= COLOR_BATCH_PARALLEL_MIN) {
+                Self::pack_color_batch_jobs(batch, bodies, inv_inertias, manifolds, jobs_scratch);
+                let chunk_sz = jobs_scratch
+                    .len()
+                    .div_ceil((pool.worker_count() * 2).max(2))
+                    .max(1);
+                pool.for_each_chunk_deterministic(jobs_scratch, chunk_sz, |_, chunk| {
+                    for job in chunk {
+                        apply_manifold_warmstart(
+                            &job.manifold,
+                            &mut job.body_a,
+                            &mut job.body_b,
+                            job.i_a,
+                            job.i_b,
+                        );
+                    }
+                });
+                Self::scatter_color_batch_bodies(jobs_scratch, dyn_count, bodies);
+            } else {
+                for &local_m_idx in batch {
+                    let (_, ref m, ia, ib) = manifolds[local_m_idx];
+                    if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
+                        apply_manifold_warmstart(m, a, b, inv_inertias[ia], inv_inertias[ib]);
+                    }
+                }
+            }
+        }
+
+        // 2. Velocity Sequential Impulses + XPBD joints.
+        joint_lambdas.fill(JointLambdaState::default());
+        let default_rest = JointRestFrame::default();
+        for _ in 0..solver_iterations {
+            for batch in &batches_scratch[..num_colors] {
+                if let Some(pool) = par_pool.filter(|_| batch.len() >= COLOR_BATCH_PARALLEL_MIN) {
+                    Self::pack_color_batch_jobs(
+                        batch,
+                        bodies,
+                        inv_inertias,
+                        manifolds,
+                        jobs_scratch,
+                    );
+                    let chunk_sz = jobs_scratch
+                        .len()
+                        .div_ceil((pool.worker_count() * 2).max(2))
+                        .max(1);
+                    pool.for_each_chunk_deterministic(jobs_scratch, chunk_sz, |_, chunk| {
+                        for job in chunk {
+                            solve_6dof_contact_impulse(
+                                &mut job.manifold,
+                                &mut job.body_a,
+                                &mut job.body_b,
+                                job.i_a,
+                                job.i_b,
+                            );
+                        }
+                    });
+                    for job in jobs_scratch.iter() {
+                        manifolds[job.local_m_idx].1 = job.manifold;
+                        if job.ia < dyn_count {
+                            bodies[job.ia] = job.body_a;
+                        }
+                        if job.ib < dyn_count {
+                            bodies[job.ib] = job.body_b;
+                        }
+                    }
+                } else {
+                    for &local_m_idx in batch {
+                        let (_, ref mut m, ia, ib) = manifolds[local_m_idx];
+                        if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
+                            solve_6dof_contact_impulse(m, a, b, inv_inertias[ia], inv_inertias[ib]);
+                        }
+                    }
+                }
+            }
+            for (j_i, &(c_idx, ia, ib)) in joint_links.iter().enumerate() {
+                let joint = constraints[c_idx];
+                let rest = rest_frames.get(c_idx).unwrap_or(&default_rest);
+                if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
+                    solve_joint_pair(
+                        &joint,
+                        rest,
+                        &mut joint_lambdas[j_i],
+                        a,
+                        b,
+                        inv_inertias[ia],
+                        inv_inertias[ib],
+                        sub_dt,
+                    );
+                }
+            }
+        }
+
+        // 3. Split-impulse Nonlinear Gauss-Seidel (NGS) position stabilization.
+        let pos_iters = position_iterations.max(1);
+        for _ in 0..pos_iters {
+            for batch in &batches_scratch[..num_colors] {
+                if let Some(pool) = par_pool.filter(|_| batch.len() >= COLOR_BATCH_PARALLEL_MIN) {
+                    Self::pack_color_batch_jobs(
+                        batch,
+                        bodies,
+                        inv_inertias,
+                        manifolds,
+                        jobs_scratch,
+                    );
+                    let chunk_sz = jobs_scratch
+                        .len()
+                        .div_ceil((pool.worker_count() * 2).max(2))
+                        .max(1);
+                    pool.for_each_chunk_deterministic(jobs_scratch, chunk_sz, |_, chunk| {
+                        for job in chunk {
+                            solve_6dof_position_ngs_with_inertia(
+                                &job.manifold,
+                                &mut job.body_a,
+                                &mut job.body_b,
+                                job.i_a,
+                                job.i_b,
+                                0.50,
+                            );
+                        }
+                    });
+                    Self::scatter_color_batch_bodies(jobs_scratch, dyn_count, bodies);
+                } else {
+                    for &local_m_idx in batch {
+                        let (_, ref m, ia, ib) = manifolds[local_m_idx];
+                        if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
+                            solve_6dof_position_ngs_with_inertia(
+                                m,
+                                a,
+                                b,
+                                inv_inertias[ia],
+                                inv_inertias[ib],
+                                0.50,
+                            );
+                        }
+                    }
+                }
+            }
+            for &(c_idx, ia, ib) in joint_links {
+                let joint = constraints[c_idx];
+                let rest = rest_frames.get(c_idx).unwrap_or(&default_rest);
+                if let Some((a, b)) = Self::solve_pair_indices_mut(bodies, ia, ib) {
+                    solve_joint_position_ngs(
+                        &joint,
+                        rest,
+                        a,
+                        b,
+                        inv_inertias[ia],
+                        inv_inertias[ib],
+                    );
+                }
+            }
         }
     }
 
@@ -377,448 +676,269 @@ impl PhysicsWorld {
         let solver_iters = self.solver_iterations;
         let pos_iters = self.position_iterations;
 
-        if let Some(job_pool) = pool.filter(|p| p.worker_count() > 1) {
-            // Pack islands contiguously using the already-built `self.island_builder.islands()`,
-            // running inline for small scenes and dispatching large multi-island workloads onto
-            // the caller-supplied `job_pool`.
-            let max_slot = self
-                .handles_scratch
-                .iter()
-                .map(|h| h.index as usize)
-                .max()
-                .unwrap_or(0);
-            if self.solver_slot_map.len() <= max_slot {
-                self.solver_slot_map.resize(max_slot + 1, u32::MAX);
-                self.solver_slot_gen.resize(max_slot + 1, 0);
-            }
+        // Pack all islands contiguously into flat reusable scratch arrays (precomputing `i_world: Mat3`
+        // once per body per substep!), then dispatch either:
+        // 1. Multi-island parallel via zero-clone `split_at_mut` + `JobPool::parallel_for_slices`, OR
+        // 2. Per-island loop using intra-island graph-colored parallel batches for large single islands
+        //    (`manifolds + joints >= 64`), guaranteeing bit-exact `DET-004` parity across 1..N threads.
+        let max_slot = self
+            .handles_scratch
+            .iter()
+            .map(|h| h.index as usize)
+            .max()
+            .unwrap_or(0);
+        if self.solver_slot_map.len() <= max_slot {
+            self.solver_slot_map.resize(max_slot + 1, u32::MAX);
+            self.solver_slot_gen.resize(max_slot + 1, 0);
+        }
 
-            self.solver_bodies_scratch.clear();
-            self.solver_handles_scratch.clear();
-            self.par_manifolds_scratch.clear();
-            self.par_joints_scratch.clear();
-            self.par_island_ranges.clear();
+        self.solver_bodies_scratch.clear();
+        self.solver_inv_inertias_scratch.clear();
+        self.solver_handles_scratch.clear();
+        self.par_manifolds_scratch.clear();
+        self.par_joints_scratch.clear();
+        self.par_island_ranges.clear();
 
-            {
-                let bodies_ref = &self.bodies;
-                let manifolds_ref = &self.manifolds_scratch;
-                let constraints_ref = &self.constraints;
-                let islands_slice = self.island_builder.islands();
+        {
+            let bodies_ref = &self.bodies;
+            let manifolds_ref = &self.manifolds_scratch;
+            let constraints_ref = &self.constraints;
+            let islands_slice = self.island_builder.islands();
 
-                for isl in islands_slice {
-                    let b_start = self.solver_bodies_scratch.len();
-                    let m_start = self.par_manifolds_scratch.len();
-                    let j_start = self.par_joints_scratch.len();
-                    let dyn_count = isl.dynamic_bodies.len();
-
-                    let mut ensure_local = |h: BodyHandle,
-                                            sb: &mut Vec<RigidBodyState>,
-                                            sh: &mut Vec<BodyHandle>|
-                     -> Option<usize> {
-                        let s = h.index as usize;
-                        if s < self.solver_slot_map.len()
-                            && self.solver_slot_gen[s] == h.generation
-                            && self.solver_slot_map[s] != u32::MAX
-                        {
-                            return Some(self.solver_slot_map[s] as usize);
-                        }
-                        let b = *bodies_ref.get(h)?;
-                        let local_idx = sb.len() - b_start;
-                        sb.push(b);
-                        sh.push(h);
-                        if s >= self.solver_slot_map.len() {
-                            self.solver_slot_map.resize(s + 1, u32::MAX);
-                            self.solver_slot_gen.resize(s + 1, 0);
-                        }
-                        self.solver_slot_map[s] = local_idx as u32;
-                        self.solver_slot_gen[s] = h.generation;
-                        Some(local_idx)
-                    };
-
-                    for &h in &isl.dynamic_bodies {
-                        let _ = ensure_local(
-                            h,
-                            &mut self.solver_bodies_scratch,
-                            &mut self.solver_handles_scratch,
-                        );
-                    }
-                    for &m_idx in &isl.manifold_indices {
-                        let m = manifolds_ref[m_idx];
-                        let ia = ensure_local(
-                            m.body_a,
-                            &mut self.solver_bodies_scratch,
-                            &mut self.solver_handles_scratch,
-                        );
-                        let ib = ensure_local(
-                            m.body_b,
-                            &mut self.solver_bodies_scratch,
-                            &mut self.solver_handles_scratch,
-                        );
-                        if let (Some(ia), Some(ib)) = (ia, ib) {
-                            self.par_manifolds_scratch.push((m_idx, m, ia, ib));
-                        }
-                    }
-                    for &c_idx in &isl.constraint_indices {
-                        let (ha, hb) = constraints_ref[c_idx].bodies();
-                        let ia = ensure_local(
-                            ha,
-                            &mut self.solver_bodies_scratch,
-                            &mut self.solver_handles_scratch,
-                        );
-                        let ib = ensure_local(
-                            hb,
-                            &mut self.solver_bodies_scratch,
-                            &mut self.solver_handles_scratch,
-                        );
-                        if let (Some(ia), Some(ib)) = (ia, ib) {
-                            self.par_joints_scratch.push((c_idx, ia, ib));
-                        }
-                    }
-
-                    let b_end = self.solver_bodies_scratch.len();
-                    for &h in &self.solver_handles_scratch[b_start..b_end] {
-                        let s = h.index as usize;
-                        if s < self.solver_slot_map.len() {
-                            self.solver_slot_map[s] = u32::MAX;
-                        }
-                    }
-                    let m_len = self.par_manifolds_scratch.len() - m_start;
-                    let j_len = self.par_joints_scratch.len() - j_start;
-                    self.par_island_ranges.push((
-                        b_start,
-                        b_end - b_start,
-                        dyn_count,
-                        m_start,
-                        m_len,
-                        j_start,
-                        j_len,
-                    ));
-                }
-            }
-
-            {
-                const MAX_SOLVER_WORKERS: usize = 32;
-                let num_islands = self.par_island_ranges.len();
-                let total_work = self.par_manifolds_scratch.len() + self.par_joints_scratch.len();
-                let worker_n = job_pool
-                    .worker_count()
-                    .clamp(1, MAX_SOLVER_WORKERS)
-                    .min(num_islands.max(1));
-
-                if worker_n > 1 && num_islands >= 4 && total_work >= 64 {
-                    let chunk_size = (num_islands / (worker_n * 2).max(4)).max(1);
-                    let bodies_ro = &self.solver_bodies_scratch;
-                    let manifolds_ro = &self.par_manifolds_scratch;
-                    let joints_ro = &self.par_joints_scratch;
-                    let constraints_ro = &self.constraints;
-                    let rest_frames_ro = &self.constraint_rest_frames;
-
-                    let solved_islands = job_pool.parallel_map_deterministic(
-                        &self.par_island_ranges,
-                        chunk_size,
-                        |_, &(b_start, b_len, _, m_start, m_len, j_start, j_len)| {
-                            let mut local_bodies = bodies_ro[b_start..b_start + b_len].to_vec();
-                            let mut local_manifolds =
-                                manifolds_ro[m_start..m_start + m_len].to_vec();
-                            let mut lambdas = vec![JointLambdaState::default(); j_len];
-                            Self::solve_island_flat_arrays(
-                                &mut local_bodies,
-                                &mut local_manifolds,
-                                &joints_ro[j_start..j_start + j_len],
-                                constraints_ro,
-                                rest_frames_ro,
-                                &mut lambdas,
-                                solver_iters,
-                                pos_iters,
-                                sub_dt,
-                            );
-                            (b_start, local_bodies, m_start, local_manifolds)
-                        },
-                    );
-
-                    for (b_start, local_bodies, m_start, local_manifolds) in solved_islands {
-                        let b_end = b_start + local_bodies.len();
-                        self.solver_bodies_scratch[b_start..b_end].copy_from_slice(&local_bodies);
-                        let m_end = m_start + local_manifolds.len();
-                        self.par_manifolds_scratch[m_start..m_end]
-                            .copy_from_slice(&local_manifolds);
-                    }
-                } else {
-                    self.joint_lambdas_scratch.clear();
-                    self.joint_lambdas_scratch
-                        .resize(self.par_joints_scratch.len(), JointLambdaState::default());
-                    let mut b_base = 0usize;
-                    let mut m_base = 0usize;
-                    for &(_, b_len, _, _, m_len, j_start, j_len) in &self.par_island_ranges {
-                        Self::solve_island_flat_arrays(
-                            &mut self.solver_bodies_scratch[b_base..b_base + b_len],
-                            &mut self.par_manifolds_scratch[m_base..m_base + m_len],
-                            &self.par_joints_scratch[j_start..j_start + j_len],
-                            &self.constraints,
-                            &self.constraint_rest_frames,
-                            &mut self.joint_lambdas_scratch[j_start..j_start + j_len],
-                            solver_iters,
-                            pos_iters,
-                            sub_dt,
-                        );
-                        b_base += b_len;
-                        m_base += m_len;
-                    }
-                }
-            }
-
-            for &(b_start, _, dyn_count, _, _, _, _) in &self.par_island_ranges {
-                for local_i in 0..dyn_count {
-                    let h = self.solver_handles_scratch[b_start + local_i];
-                    if let Some(slot) = self.bodies.get_mut(h) {
-                        *slot = self.solver_bodies_scratch[b_start + local_i];
-                    }
-                }
-            }
-            for &(m_idx, m, _, _) in &self.par_manifolds_scratch {
-                self.manifolds_scratch[m_idx] = m;
-            }
-        } else {
-            // Zero-steady-state-allocation sequential island solver reusing `self.island_builder.islands()`!
-            let max_slot = self
-                .handles_scratch
-                .iter()
-                .map(|h| h.index as usize)
-                .max()
-                .unwrap_or(0);
-            if self.solver_slot_map.len() <= max_slot {
-                self.solver_slot_map.resize(max_slot + 1, u32::MAX);
-                self.solver_slot_gen.resize(max_slot + 1, 0);
-            }
-
-            self.joint_lambdas_scratch.clear();
-            self.joint_lambdas_scratch
-                .resize(self.constraints.len(), JointLambdaState::default());
-
-            let default_rest = JointRestFrame::default();
-            let island_count = self.island_builder.islands().len();
-            for isl_idx in 0..island_count {
-                self.solver_bodies_scratch.clear();
-                self.solver_handles_scratch.clear();
-                let isl = &self.island_builder.islands()[isl_idx];
+            for isl in islands_slice {
+                let b_start = self.solver_bodies_scratch.len();
+                let m_start = self.par_manifolds_scratch.len();
+                let j_start = self.par_joints_scratch.len();
                 let dyn_count = isl.dynamic_bodies.len();
 
-                {
-                    let bodies_ro = &self.bodies;
-                    let map_body = |h: BodyHandle,
-                                    sb: &mut Vec<RigidBodyState>,
-                                    sh: &mut Vec<BodyHandle>,
-                                    smap: &mut Vec<u32>,
-                                    sgen: &mut Vec<u32>|
-                     -> Option<usize> {
-                        let s = h.index as usize;
-                        if s < smap.len() && sgen[s] == h.generation && smap[s] != u32::MAX {
-                            return Some(smap[s] as usize);
-                        }
-                        let b = *bodies_ro.get(h)?;
-                        let idx = sb.len();
-                        sb.push(b);
-                        sh.push(h);
-                        if s >= smap.len() {
-                            smap.resize(s + 1, u32::MAX);
-                            sgen.resize(s + 1, 0);
-                        }
-                        smap[s] = idx as u32;
-                        sgen[s] = h.generation;
-                        Some(idx)
-                    };
-
-                    for &h in &isl.dynamic_bodies {
-                        let _ = map_body(
-                            h,
-                            &mut self.solver_bodies_scratch,
-                            &mut self.solver_handles_scratch,
-                            &mut self.solver_slot_map,
-                            &mut self.solver_slot_gen,
-                        );
-                    }
-                    for &m_idx in &isl.manifold_indices {
-                        let m = self.manifolds_scratch[m_idx];
-                        let _ = map_body(
-                            m.body_a,
-                            &mut self.solver_bodies_scratch,
-                            &mut self.solver_handles_scratch,
-                            &mut self.solver_slot_map,
-                            &mut self.solver_slot_gen,
-                        );
-                        let _ = map_body(
-                            m.body_b,
-                            &mut self.solver_bodies_scratch,
-                            &mut self.solver_handles_scratch,
-                            &mut self.solver_slot_map,
-                            &mut self.solver_slot_gen,
-                        );
-                    }
-                    for &c_idx in &isl.constraint_indices {
-                        let (ha, hb) = self.constraints[c_idx].bodies();
-                        let _ = map_body(
-                            ha,
-                            &mut self.solver_bodies_scratch,
-                            &mut self.solver_handles_scratch,
-                            &mut self.solver_slot_map,
-                            &mut self.solver_slot_gen,
-                        );
-                        let _ = map_body(
-                            hb,
-                            &mut self.solver_bodies_scratch,
-                            &mut self.solver_handles_scratch,
-                            &mut self.solver_slot_map,
-                            &mut self.solver_slot_gen,
-                        );
-                    }
-                }
-
-                for &m_idx in &isl.manifold_indices {
-                    let m = &self.manifolds_scratch[m_idx];
-                    let (Some(ia), Some(ib)) = (
-                        Self::lookup_solver_slot(
-                            &self.solver_slot_map,
-                            &self.solver_slot_gen,
-                            m.body_a,
-                        ),
-                        Self::lookup_solver_slot(
-                            &self.solver_slot_map,
-                            &self.solver_slot_gen,
-                            m.body_b,
-                        ),
-                    ) else {
-                        continue;
-                    };
-                    if let Some((a, b)) =
-                        Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
+                let mut ensure_local = |h: BodyHandle,
+                                        sb: &mut Vec<RigidBodyState>,
+                                        si: &mut Vec<Mat3>,
+                                        sh: &mut Vec<BodyHandle>|
+                 -> Option<usize> {
+                    let s = h.index as usize;
+                    if s < self.solver_slot_map.len()
+                        && self.solver_slot_gen[s] == h.generation
+                        && self.solver_slot_map[s] != u32::MAX
                     {
-                        apply_manifold_warmstart(m, a, b);
+                        return Some(self.solver_slot_map[s] as usize);
+                    }
+                    let b = *bodies_ref.get(h)?;
+                    let local_idx = sb.len() - b_start;
+                    sb.push(b);
+                    si.push(Self::body_solver_inv_inertia(&b));
+                    sh.push(h);
+                    if s >= self.solver_slot_map.len() {
+                        self.solver_slot_map.resize(s + 1, u32::MAX);
+                        self.solver_slot_gen.resize(s + 1, 0);
+                    }
+                    self.solver_slot_map[s] = local_idx as u32;
+                    self.solver_slot_gen[s] = h.generation;
+                    Some(local_idx)
+                };
+
+                for &h in &isl.dynamic_bodies {
+                    let _ = ensure_local(
+                        h,
+                        &mut self.solver_bodies_scratch,
+                        &mut self.solver_inv_inertias_scratch,
+                        &mut self.solver_handles_scratch,
+                    );
+                }
+                for &m_idx in &isl.manifold_indices {
+                    let m = manifolds_ref[m_idx];
+                    let ia = ensure_local(
+                        m.body_a,
+                        &mut self.solver_bodies_scratch,
+                        &mut self.solver_inv_inertias_scratch,
+                        &mut self.solver_handles_scratch,
+                    );
+                    let ib = ensure_local(
+                        m.body_b,
+                        &mut self.solver_bodies_scratch,
+                        &mut self.solver_inv_inertias_scratch,
+                        &mut self.solver_handles_scratch,
+                    );
+                    if let (Some(ia), Some(ib)) = (ia, ib) {
+                        self.par_manifolds_scratch.push((m_idx, m, ia, ib));
+                    }
+                }
+                for &c_idx in &isl.constraint_indices {
+                    let (ha, hb) = constraints_ref[c_idx].bodies();
+                    let ia = ensure_local(
+                        ha,
+                        &mut self.solver_bodies_scratch,
+                        &mut self.solver_inv_inertias_scratch,
+                        &mut self.solver_handles_scratch,
+                    );
+                    let ib = ensure_local(
+                        hb,
+                        &mut self.solver_bodies_scratch,
+                        &mut self.solver_inv_inertias_scratch,
+                        &mut self.solver_handles_scratch,
+                    );
+                    if let (Some(ia), Some(ib)) = (ia, ib) {
+                        self.par_joints_scratch.push((c_idx, ia, ib));
                     }
                 }
 
-                for _ in 0..solver_iters {
-                    for &m_idx in &isl.manifold_indices {
-                        let m = &mut self.manifolds_scratch[m_idx];
-                        let (Some(ia), Some(ib)) = (
-                            Self::lookup_solver_slot(
-                                &self.solver_slot_map,
-                                &self.solver_slot_gen,
-                                m.body_a,
-                            ),
-                            Self::lookup_solver_slot(
-                                &self.solver_slot_map,
-                                &self.solver_slot_gen,
-                                m.body_b,
-                            ),
-                        ) else {
-                            continue;
-                        };
-                        if let Some((a, b)) =
-                            Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
-                        {
-                            solve_6dof_contact_impulse(m, a, b);
-                        }
-                    }
-                    for &c_idx in &isl.constraint_indices {
-                        let joint = self.constraints[c_idx];
-                        let rest = self
-                            .constraint_rest_frames
-                            .get(c_idx)
-                            .unwrap_or(&default_rest);
-                        let (ha, hb) = joint.bodies();
-                        let (Some(ia), Some(ib)) = (
-                            Self::lookup_solver_slot(
-                                &self.solver_slot_map,
-                                &self.solver_slot_gen,
-                                ha,
-                            ),
-                            Self::lookup_solver_slot(
-                                &self.solver_slot_map,
-                                &self.solver_slot_gen,
-                                hb,
-                            ),
-                        ) else {
-                            continue;
-                        };
-                        if let Some((a, b)) =
-                            Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
-                        {
-                            solve_joint_pair(
-                                &joint,
-                                rest,
-                                &mut self.joint_lambdas_scratch[c_idx],
-                                a,
-                                b,
-                                sub_dt,
-                            );
-                        }
-                    }
-                }
-
-                for _ in 0..pos_iters.max(1) {
-                    for &m_idx in &isl.manifold_indices {
-                        let m = &self.manifolds_scratch[m_idx];
-                        let (Some(ia), Some(ib)) = (
-                            Self::lookup_solver_slot(
-                                &self.solver_slot_map,
-                                &self.solver_slot_gen,
-                                m.body_a,
-                            ),
-                            Self::lookup_solver_slot(
-                                &self.solver_slot_map,
-                                &self.solver_slot_gen,
-                                m.body_b,
-                            ),
-                        ) else {
-                            continue;
-                        };
-                        if let Some((a, b)) =
-                            Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
-                        {
-                            solve_6dof_position_ngs(m, a, b, 0.50);
-                        }
-                    }
-                    for &c_idx in &isl.constraint_indices {
-                        let joint = self.constraints[c_idx];
-                        let rest = self
-                            .constraint_rest_frames
-                            .get(c_idx)
-                            .unwrap_or(&default_rest);
-                        let (ha, hb) = joint.bodies();
-                        let (Some(ia), Some(ib)) = (
-                            Self::lookup_solver_slot(
-                                &self.solver_slot_map,
-                                &self.solver_slot_gen,
-                                ha,
-                            ),
-                            Self::lookup_solver_slot(
-                                &self.solver_slot_map,
-                                &self.solver_slot_gen,
-                                hb,
-                            ),
-                        ) else {
-                            continue;
-                        };
-                        if let Some((a, b)) =
-                            Self::solve_pair_indices_mut(&mut self.solver_bodies_scratch, ia, ib)
-                        {
-                            solve_joint_position_ngs(&joint, rest, a, b);
-                        }
-                    }
-                }
-
-                for i in 0..dyn_count {
-                    let h = self.solver_handles_scratch[i];
-                    if let Some(slot) = self.bodies.get_mut(h) {
-                        *slot = self.solver_bodies_scratch[i];
-                    }
-                }
-                for &h in &self.solver_handles_scratch {
+                let b_end = self.solver_bodies_scratch.len();
+                for &h in &self.solver_handles_scratch[b_start..b_end] {
                     let s = h.index as usize;
                     if s < self.solver_slot_map.len() {
                         self.solver_slot_map[s] = u32::MAX;
                     }
                 }
+                let m_len = self.par_manifolds_scratch.len() - m_start;
+                let j_len = self.par_joints_scratch.len() - j_start;
+                self.par_island_ranges.push((
+                    b_start,
+                    b_end - b_start,
+                    dyn_count,
+                    m_start,
+                    m_len,
+                    j_start,
+                    j_len,
+                ));
             }
+        }
+
+        self.joint_lambdas_scratch.clear();
+        self.joint_lambdas_scratch
+            .resize(self.par_joints_scratch.len(), JointLambdaState::default());
+
+        let par_pool = pool.filter(|p| p.worker_count() > 1);
+        let num_islands = self.par_island_ranges.len();
+        let total_work = self.par_manifolds_scratch.len() + self.par_joints_scratch.len();
+
+        if let Some(job_pool) = par_pool.filter(|_| num_islands >= 4 && total_work >= 64) {
+            // Zero-clone in-place partitioning via `split_at_mut`: each worker mutates its own
+            // island's disjoint slices directly with ZERO `local_bodies`/`local_manifolds`/`lambdas` clones!
+            let mut rem_bodies = self.solver_bodies_scratch.as_mut_slice();
+            let mut rem_inertias = self.solver_inv_inertias_scratch.as_slice();
+            let mut rem_manifolds = self.par_manifolds_scratch.as_mut_slice();
+            let mut rem_joints = self.par_joints_scratch.as_slice();
+            let mut rem_lambdas = self.joint_lambdas_scratch.as_mut_slice();
+
+            let mut island_slices: Vec<IslandSolveSlice<'_>> = Vec::with_capacity(num_islands);
+            for &(_, b_len, dyn_count, _, m_len, _, j_len) in &self.par_island_ranges {
+                let (b_s, b_rest) = rem_bodies.split_at_mut(b_len);
+                let (i_s, i_rest) = rem_inertias.split_at(b_len);
+                let (m_s, m_rest) = rem_manifolds.split_at_mut(m_len);
+                let (j_s, j_rest) = rem_joints.split_at(j_len);
+                let (l_s, l_rest) = rem_lambdas.split_at_mut(j_len);
+                rem_bodies = b_rest;
+                rem_inertias = i_rest;
+                rem_manifolds = m_rest;
+                rem_joints = j_rest;
+                rem_lambdas = l_rest;
+                island_slices.push(IslandSolveSlice {
+                    bodies: b_s,
+                    inv_inertias: i_s,
+                    dyn_count,
+                    manifolds: m_s,
+                    joint_links: j_s,
+                    joint_lambdas: l_s,
+                });
+            }
+
+            let constraints_ro = &self.constraints;
+            let rest_frames_ro = &self.constraint_rest_frames;
+            job_pool.parallel_for_slices(&mut island_slices, |_, isl| {
+                if isl.manifolds.len() + isl.joint_links.len() >= INTRA_ISLAND_COLOR_THRESHOLD {
+                    let mut edges = Vec::new();
+                    let mut masks = Vec::new();
+                    let mut batches = Vec::new();
+                    let mut jobs = Vec::new();
+                    Self::solve_island_graph_colored(
+                        isl.bodies,
+                        isl.inv_inertias,
+                        isl.dyn_count,
+                        isl.manifolds,
+                        isl.joint_links,
+                        constraints_ro,
+                        rest_frames_ro,
+                        isl.joint_lambdas,
+                        solver_iters,
+                        pos_iters,
+                        sub_dt,
+                        None,
+                        &mut edges,
+                        &mut masks,
+                        &mut batches,
+                        &mut jobs,
+                    );
+                } else {
+                    Self::solve_island_flat_arrays(
+                        isl.bodies,
+                        isl.inv_inertias,
+                        isl.manifolds,
+                        isl.joint_links,
+                        constraints_ro,
+                        rest_frames_ro,
+                        isl.joint_lambdas,
+                        solver_iters,
+                        pos_iters,
+                        sub_dt,
+                    );
+                }
+            });
+        } else {
+            for &(b_start, b_len, dyn_count, m_start, m_len, j_start, j_len) in
+                &self.par_island_ranges
+            {
+                let bodies = &mut self.solver_bodies_scratch[b_start..b_start + b_len];
+                let inv_inertias = &self.solver_inv_inertias_scratch[b_start..b_start + b_len];
+                let manifolds = &mut self.par_manifolds_scratch[m_start..m_start + m_len];
+                let joints = &self.par_joints_scratch[j_start..j_start + j_len];
+                let lambdas = &mut self.joint_lambdas_scratch[j_start..j_start + j_len];
+
+                if m_len + j_len >= INTRA_ISLAND_COLOR_THRESHOLD {
+                    Self::solve_island_graph_colored(
+                        bodies,
+                        inv_inertias,
+                        dyn_count,
+                        manifolds,
+                        joints,
+                        &self.constraints,
+                        &self.constraint_rest_frames,
+                        lambdas,
+                        solver_iters,
+                        pos_iters,
+                        sub_dt,
+                        par_pool,
+                        &mut self.color_edges_scratch,
+                        &mut self.color_masks_scratch,
+                        &mut self.color_batches_scratch,
+                        &mut self.color_batch_jobs_scratch,
+                    );
+                } else {
+                    Self::solve_island_flat_arrays(
+                        bodies,
+                        inv_inertias,
+                        manifolds,
+                        joints,
+                        &self.constraints,
+                        &self.constraint_rest_frames,
+                        lambdas,
+                        solver_iters,
+                        pos_iters,
+                        sub_dt,
+                    );
+                }
+            }
+        }
+
+        for &(b_start, _, dyn_count, _, _, _, _) in &self.par_island_ranges {
+            for local_i in 0..dyn_count {
+                let h = self.solver_handles_scratch[b_start + local_i];
+                if let Some(slot) = self.bodies.get_mut(h) {
+                    *slot = self.solver_bodies_scratch[b_start + local_i];
+                }
+            }
+        }
+        for &(m_idx, m, _, _) in &self.par_manifolds_scratch {
+            self.manifolds_scratch[m_idx] = m;
         }
 
         // Update continuous unwrapped joint angles post-NGS so limits track seamlessly across `±PI`.
@@ -1054,145 +1174,321 @@ impl PhysicsWorld {
             self.rebuild_broadphase();
         }
 
+        // Vectorized 8-wide (`Vec3x8`) symplectic Euler velocity + position integration for awake
+        // non-CCD dynamic bodies, preserving exact scalar fallback for CCD & tail bodies.
+        let grav8 = Vec3x8::splat(self.gravity);
+        let dt8 = F32x8::splat(sub_dt);
+        let ang_damp8 = F32x8::splat(ang_damp);
+        let mut simd_handles = [BodyHandle {
+            index: 0,
+            generation: 0,
+        }; 8];
+        let mut simd_len = 0usize;
+
+        let flush_simd8 = |bodies: &mut monorok_core::Arena<RigidBodyState>,
+                           handles: &[BodyHandle; 8]| {
+            let mut st = [None; 8];
+            for lane in 0..8 {
+                st[lane] = bodies.get(handles[lane]).copied();
+            }
+            let (
+                Some(mut b0),
+                Some(mut b1),
+                Some(mut b2),
+                Some(mut b3),
+                Some(mut b4),
+                Some(mut b5),
+                Some(mut b6),
+                Some(mut b7),
+            ) = (st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7])
+            else {
+                return;
+            };
+            let pos8 = Vec3x8::from_aos(&[
+                b0.position,
+                b1.position,
+                b2.position,
+                b3.position,
+                b4.position,
+                b5.position,
+                b6.position,
+                b7.position,
+            ]);
+            let vel8 = Vec3x8::from_aos(&[
+                b0.velocity,
+                b1.velocity,
+                b2.velocity,
+                b3.velocity,
+                b4.velocity,
+                b5.velocity,
+                b6.velocity,
+                b7.velocity,
+            ]);
+            let force8 = Vec3x8::from_aos(&[
+                b0.external_force,
+                b1.external_force,
+                b2.external_force,
+                b3.external_force,
+                b4.external_force,
+                b5.external_force,
+                b6.external_force,
+                b7.external_force,
+            ]);
+            let gscale8 = F32x8::new(
+                b0.gravity_scale,
+                b1.gravity_scale,
+                b2.gravity_scale,
+                b3.gravity_scale,
+                b4.gravity_scale,
+                b5.gravity_scale,
+                b6.gravity_scale,
+                b7.gravity_scale,
+            );
+            let invm8 = F32x8::new(
+                b0.inv_mass,
+                b1.inv_mass,
+                b2.inv_mass,
+                b3.inv_mass,
+                b4.inv_mass,
+                b5.inv_mass,
+                b6.inv_mass,
+                b7.inv_mass,
+            );
+            let lin_acc8 = grav8.mul_scalar(gscale8) + force8.mul_scalar(invm8);
+            let mut next_vel = vel8.mul_add_scalar(lin_acc8, dt8).to_aos();
+            let bs = [
+                &mut b0, &mut b1, &mut b2, &mut b3, &mut b4, &mut b5, &mut b6, &mut b7,
+            ];
+            for lane in 0..8 {
+                if bs[lane].locked_axes.0 != 0 {
+                    next_vel[lane] = bs[lane].locked_axes.filter_linear(next_vel[lane]);
+                }
+            }
+            let next_pos = pos8
+                .mul_add_scalar(Vec3x8::from_aos(&next_vel), dt8)
+                .to_aos();
+            let mut ang_acc = [Vec3::ZERO; 8];
+            for lane in 0..8 {
+                let b = &*bs[lane];
+                if b.external_torque != Vec3::ZERO {
+                    let iw = world_inv_inertia_tensor(b.orientation, b.inv_inertia_local);
+                    ang_acc[lane] = iw.mul_vec3(b.external_torque);
+                }
+            }
+            let ang_vel8 = Vec3x8::from_aos(&[
+                bs[0].angular_velocity,
+                bs[1].angular_velocity,
+                bs[2].angular_velocity,
+                bs[3].angular_velocity,
+                bs[4].angular_velocity,
+                bs[5].angular_velocity,
+                bs[6].angular_velocity,
+                bs[7].angular_velocity,
+            ]);
+            let next_ang = ang_vel8
+                .mul_add_scalar(Vec3x8::from_aos(&ang_acc), dt8)
+                .mul_scalar(ang_damp8)
+                .to_aos();
+            for lane in 0..8 {
+                let b = &mut *bs[lane];
+                b.velocity = next_vel[lane];
+                b.position = next_pos[lane];
+                b.angular_velocity = if b.locked_axes.0 != 0 {
+                    b.locked_axes.filter_angular(next_ang[lane])
+                } else {
+                    next_ang[lane]
+                };
+                b.orientation = integrate_orientation(b.orientation, b.angular_velocity, sub_dt);
+                if let Some(slot) = bodies.get_mut(handles[lane]) {
+                    *slot = *b;
+                }
+            }
+        };
+
+        let integrate_scalar_non_ccd = |bodies: &mut monorok_core::Arena<RigidBodyState>,
+                                        gravity: Vec3,
+                                        h: BodyHandle| {
+            let Some(mut body) = bodies.get(h).copied() else {
+                return;
+            };
+            let lin_acc = gravity * body.gravity_scale + body.external_force * body.inv_mass;
+            body.velocity = body
+                .locked_axes
+                .filter_linear(body.velocity + lin_acc * sub_dt);
+            body.position += body.velocity * sub_dt;
+            let ang_acc = if body.external_torque == Vec3::ZERO {
+                Vec3::ZERO
+            } else {
+                let i_world = world_inv_inertia_tensor(body.orientation, body.inv_inertia_local);
+                i_world.mul_vec3(body.external_torque)
+            };
+            body.angular_velocity = body
+                .locked_axes
+                .filter_angular((body.angular_velocity + ang_acc * sub_dt) * ang_damp);
+            body.orientation =
+                integrate_orientation(body.orientation, body.angular_velocity, sub_dt);
+            if let Some(slot) = bodies.get_mut(h) {
+                *slot = body;
+            }
+        };
+
         for idx in 0..self.handles_scratch.len() {
             let h = self.handles_scratch[idx];
             let Some(mut body) = self.bodies.get(h).copied() else {
                 continue;
             };
-            if body.inv_mass > 0.0 && !body.sleeping {
-                let start_pos = body.position;
-                let lin_acc =
-                    self.gravity * body.gravity_scale + body.external_force * body.inv_mass;
-                body.velocity = body
-                    .locked_axes
-                    .filter_linear(body.velocity + lin_acc * sub_dt);
-                let step_vec = body.velocity * sub_dt;
-                let step_len = step_vec.length();
-                let core_r = self.shape_ccd_core_radius(body.shape);
+            if body.inv_mass <= 0.0 || body.sleeping {
+                continue;
+            }
+            if !body.ccd_enabled {
+                simd_handles[simd_len] = h;
+                simd_len += 1;
+                if simd_len == 8 {
+                    flush_simd8(&mut self.bodies, &simd_handles);
+                    simd_len = 0;
+                }
+                continue;
+            }
 
-                if body.ccd_enabled && step_len > core_r * 0.5 && step_len > 1e-5 {
-                    let dir = step_vec / step_len;
-                    if let Some(toi) = self.sweep_ccd_toi(
-                        h,
-                        start_pos,
-                        core_r * 0.85,
-                        body.velocity,
-                        sub_dt,
-                        max_other_step,
-                        body.layers,
-                    ) {
-                        // Place slightly inside contact skin so `collect_manifolds` generates normal/friction!
-                        body.position = start_pos + dir * (toi + core_r * 0.20).min(step_len);
-                    } else {
-                        body.position += step_vec;
-                    }
+            // Flush any queued non-CCD bodies before evaluating CCD so swept poses stay up to date.
+            for &pending_h in &simd_handles[..simd_len] {
+                integrate_scalar_non_ccd(&mut self.bodies, self.gravity, pending_h);
+            }
+            simd_len = 0;
+
+            let start_pos = body.position;
+            let lin_acc = self.gravity * body.gravity_scale + body.external_force * body.inv_mass;
+            body.velocity = body
+                .locked_axes
+                .filter_linear(body.velocity + lin_acc * sub_dt);
+            let step_vec = body.velocity * sub_dt;
+            let step_len = step_vec.length();
+            let core_r = self.shape_ccd_core_radius(body.shape);
+
+            if step_len > core_r * 0.5 && step_len > 1e-5 {
+                let dir = step_vec / step_len;
+                if let Some(toi) = self.sweep_ccd_toi(
+                    h,
+                    start_pos,
+                    core_r * 0.85,
+                    body.velocity,
+                    sub_dt,
+                    max_other_step,
+                    body.layers,
+                ) {
+                    // Place slightly inside contact skin so `collect_manifolds` generates normal/friction!
+                    body.position = start_pos + dir * (toi + core_r * 0.20).min(step_len);
                 } else {
                     body.position += step_vec;
                 }
+            } else {
+                body.position += step_vec;
+            }
 
+            let ang_acc = if body.external_torque == Vec3::ZERO {
+                Vec3::ZERO
+            } else {
                 let i_world = world_inv_inertia_tensor(body.orientation, body.inv_inertia_local);
-                let ang_acc = i_world.mul_vec3(body.external_torque);
-                body.angular_velocity = body
-                    .locked_axes
-                    .filter_angular((body.angular_velocity + ang_acc * sub_dt) * ang_damp);
-                let max_r = self.shape_bounding_radius(body.shape);
-                let ang_arc = body.angular_velocity.length() * max_r * sub_dt;
-                if body.ccd_enabled && ang_arc > core_r * 0.5 && max_r > 1e-4 {
-                    let steps =
-                        ((ang_arc / (core_r * 0.45).max(0.02)).ceil() as usize).clamp(2, 16);
-                    let query_box =
-                        Aabb::from_center_extents(body.position, Vec3::splat(max_r + 0.1));
-                    let filter = SpatialQueryFilter {
-                        mask: body.layers.memberships | body.layers.filters,
-                        excluded: Some(h),
-                        exclude_sensors: true,
-                    };
-                    // Gather candidate neighbors ONCE via coherent BVH instead of scanning up to 16 times!
-                    let mut candidates = std::mem::take(&mut self.depen_candidates_scratch);
-                    candidates.clear();
-                    self.visit_aabb_intersections(query_box, filter, |oh| {
-                        if !self.is_collision_pair_disabled(h, oh)
-                            && self.bodies.get(oh).is_some_and(|ob| {
-                                !ob.is_sensor && body.layers.interacts_with(ob.layers)
-                            })
-                        {
-                            candidates.push(oh);
+                i_world.mul_vec3(body.external_torque)
+            };
+            body.angular_velocity = body
+                .locked_axes
+                .filter_angular((body.angular_velocity + ang_acc * sub_dt) * ang_damp);
+            let max_r = self.shape_bounding_radius(body.shape);
+            let ang_arc = body.angular_velocity.length() * max_r * sub_dt;
+            if ang_arc > core_r * 0.5 && max_r > 1e-4 {
+                let steps = ((ang_arc / (core_r * 0.45).max(0.02)).ceil() as usize).clamp(2, 16);
+                let query_box = Aabb::from_center_extents(body.position, Vec3::splat(max_r + 0.1));
+                let filter = SpatialQueryFilter {
+                    mask: body.layers.memberships | body.layers.filters,
+                    excluded: Some(h),
+                    exclude_sensors: true,
+                };
+                // Gather candidate neighbors ONCE via coherent BVH instead of scanning up to 16 times!
+                let mut candidates = std::mem::take(&mut self.depen_candidates_scratch);
+                candidates.clear();
+                self.visit_aabb_intersections(query_box, filter, |oh| {
+                    if !self.is_collision_pair_disabled(h, oh)
+                        && self.bodies.get(oh).is_some_and(|ob| {
+                            !ob.is_sensor && body.layers.interacts_with(ob.layers)
+                        })
+                    {
+                        candidates.push(oh);
+                    }
+                });
+                let step_dt = sub_dt / (steps as f32);
+                let mut orient = body.orientation;
+                for _ in 0..steps {
+                    let next_q = integrate_orientation(orient, body.angular_velocity, step_dt);
+                    let mut hit_handle: Option<BodyHandle> = None;
+                    for &oh in &candidates {
+                        if let Some(ob) = self.bodies.get(oh) {
+                            if self
+                                .collide_shapes_full(
+                                    body.shape,
+                                    body.position,
+                                    next_q,
+                                    ob.shape,
+                                    ob.position,
+                                    ob.orientation,
+                                )
+                                .is_some()
+                            {
+                                hit_handle = Some(oh);
+                                break;
+                            }
                         }
-                    });
-                    let step_dt = sub_dt / (steps as f32);
-                    let mut orient = body.orientation;
-                    for _ in 0..steps {
-                        let next_q = integrate_orientation(orient, body.angular_velocity, step_dt);
-                        let mut hit_handle: Option<BodyHandle> = None;
-                        for &oh in &candidates {
-                            if let Some(ob) = self.bodies.get(oh) {
-                                if self
+                    }
+                    if let Some(oh) = hit_handle {
+                        // Rotational TOI: keep a pose just inside the first overlap, the way
+                        // linear CCD stops inside the contact skin instead of tunneling through.
+                        let mut lo = 0.0f32;
+                        let mut hi = 1.0f32;
+                        if let Some(ob) = self.bodies.get(oh).copied() {
+                            for _ in 0..8 {
+                                let mid = f32::midpoint(lo, hi);
+                                let q = integrate_orientation(
+                                    orient,
+                                    body.angular_velocity,
+                                    step_dt * mid,
+                                );
+                                let overlaps = self
                                     .collide_shapes_full(
                                         body.shape,
                                         body.position,
-                                        next_q,
+                                        q,
                                         ob.shape,
                                         ob.position,
                                         ob.orientation,
                                     )
-                                    .is_some()
-                                {
-                                    hit_handle = Some(oh);
-                                    break;
+                                    .is_some();
+                                if overlaps {
+                                    hi = mid;
+                                } else {
+                                    lo = mid;
                                 }
                             }
                         }
-                        if let Some(oh) = hit_handle {
-                            // Rotational TOI: keep a pose just inside the first overlap, the way
-                            // linear CCD stops inside the contact skin instead of tunneling through.
-                            let mut lo = 0.0f32;
-                            let mut hi = 1.0f32;
-                            if let Some(ob) = self.bodies.get(oh).copied() {
-                                for _ in 0..8 {
-                                    let mid = f32::midpoint(lo, hi);
-                                    let q = integrate_orientation(
-                                        orient,
-                                        body.angular_velocity,
-                                        step_dt * mid,
-                                    );
-                                    let overlaps = self
-                                        .collide_shapes_full(
-                                            body.shape,
-                                            body.position,
-                                            q,
-                                            ob.shape,
-                                            ob.position,
-                                            ob.orientation,
-                                        )
-                                        .is_some();
-                                    if overlaps {
-                                        hi = mid;
-                                    } else {
-                                        lo = mid;
-                                    }
-                                }
-                            }
-                            let advance = (hi + 0.08).min(1.0);
-                            orient = integrate_orientation(
-                                orient,
-                                body.angular_velocity,
-                                step_dt * advance,
-                            );
-                            break;
-                        }
-                        orient = next_q;
+                        let advance = (hi + 0.08).min(1.0);
+                        orient =
+                            integrate_orientation(orient, body.angular_velocity, step_dt * advance);
+                        break;
                     }
-                    self.depen_candidates_scratch = candidates;
-                    body.orientation = orient;
-                } else {
-                    body.orientation =
-                        integrate_orientation(body.orientation, body.angular_velocity, sub_dt);
+                    orient = next_q;
                 }
-
-                if let Some(slot) = self.bodies.get_mut(h) {
-                    *slot = body;
-                }
+                self.depen_candidates_scratch = candidates;
+                body.orientation = orient;
+            } else {
+                body.orientation =
+                    integrate_orientation(body.orientation, body.angular_velocity, sub_dt);
             }
+
+            if let Some(slot) = self.bodies.get_mut(h) {
+                *slot = body;
+            }
+        }
+        for &pending_h in &simd_handles[..simd_len] {
+            integrate_scalar_non_ccd(&mut self.bodies, self.gravity, pending_h);
         }
         self.moving_dirty = true;
     }

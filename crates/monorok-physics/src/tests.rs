@@ -2767,3 +2767,198 @@ fn ecs_sync_preserves_kinematic_prev_position_and_updates_grounded_with_nan_guar
     ));
     assert!(!cv.can_stand_up(&physics, Vec3::Y, f32::NAN, SpatialQueryFilter::DEFAULT));
 }
+
+#[test]
+fn large_single_island_graph_colored_parallel_solver_is_bit_identical_to_single_thread() {
+    // Single huge connected island: 4x4x4 = 64 tightly-packed crates resting on a static floor
+    // (> 150 active manifolds in ONE island -> triggers intra-island graph coloring + parallel batches!).
+    let mut w_seq = PhysicsWorld::new();
+    let _floor = w_seq.add_body(RigidBodyDesc {
+        position: Vec3::new(0.0, -0.5, 0.0),
+        velocity: Vec3::ZERO,
+        half_extents: Vec3::new(40.0, 0.5, 40.0),
+        inv_mass: 0.0,
+        restitution: 0.1,
+        friction: 0.65,
+    });
+    for y in 0..4 {
+        for x in 0..4 {
+            for z in 0..4 {
+                let _ = w_seq.add_body(RigidBodyDesc {
+                    position: Vec3::new(
+                        (x as f32 - 1.5) * 0.96,
+                        0.48 + (y as f32) * 0.96,
+                        (z as f32 - 1.5) * 0.96,
+                    ),
+                    velocity: Vec3::new(0.05 * ((x + z) as f32 - 3.0), -0.1, 0.0),
+                    half_extents: Vec3::splat(0.5),
+                    inv_mass: 1.0,
+                    restitution: 0.1,
+                    friction: 0.65,
+                });
+            }
+        }
+    }
+    let mut w_p1 = w_seq.clone();
+    let mut w_p4 = w_seq.clone();
+    let pool1 = JobPool::new(1);
+    let pool4 = JobPool::new(4);
+
+    let mut max_contacts = 0u32;
+    for _ in 0..8 {
+        let t_seq = w_seq.step_deterministic(1.0 / 60.0);
+        let t_p1 = w_p1.step_deterministic_parallel(&pool1, 1.0 / 60.0);
+        let t_p4 = w_p4.step_deterministic_parallel(&pool4, 1.0 / 60.0);
+        assert_eq!(t_seq.state_hash, t_p1.state_hash);
+        assert_eq!(
+            t_seq.state_hash, t_p4.state_hash,
+            "intra-island graph-colored parallel solve must be bit-identical to single-thread"
+        );
+        max_contacts = max_contacts.max(t_p4.contacts_solved);
+    }
+    assert_eq!(
+        w_p4.last_island_count(),
+        1,
+        "all 64 stacked crates should form one single large island"
+    );
+    assert!(
+        max_contacts >= 64,
+        "expected >= 64 manifolds in the single island, got {max_contacts}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bvh_parent_refit_sah_drift_front_to_back_ray_arc_fork_and_simd_hull_support() {
+    // 1. `BvhAabbTree` O(log N) parent-refit + SAH-drift periodic rebuild + front-to-back ray tightening.
+    let mut tree = BvhAabbTree::new();
+    let mut items: Vec<(BodyHandle, Aabb)> = (0..32u32)
+        .map(|i| {
+            let h = BodyHandle {
+                index: i,
+                generation: 1,
+            };
+            (
+                h,
+                Aabb::from_center_extents(Vec3::new((i as f32) * 2.0, 0.0, 0.0), Vec3::splat(0.4)),
+            )
+        })
+        .collect();
+    assert!(tree.update_or_rebuild(&items));
+
+    // Move a single leaf across the entire world 32 times -> triggers SAH-drift rebuild at check 32!
+    let mut sah_rebuilt = false;
+    for step in 1..=32 {
+        let x = (step as f32) * 4.0;
+        items[0].1 = Aabb::from_center_extents(Vec3::new(x, 0.0, 0.0), Vec3::splat(0.4));
+        if tree.update_or_rebuild(&items) {
+            sah_rebuilt = true;
+            break;
+        }
+    }
+    assert!(
+        sah_rebuilt,
+        "drifting leaf stretching internal BVH AABBs must trigger SAH-drift rebuild"
+    );
+
+    // Front-to-back `visit_ray_tightening`: tightening `max_t` on the nearest box prunes farther boxes.
+    let mut visited = 0usize;
+    let mut first_hit_idx = None;
+    tree.visit_ray_tightening(Vec3::new(-5.0, 0.0, 0.0), Vec3::X, 200.0, |h, limit| {
+        visited += 1;
+        if let Some((_, aabb)) = items.iter().find(|(ih, _)| *ih == h) {
+            if let Some((t, _)) = aabb.cast_ray(Vec3::new(-5.0, 0.0, 0.0), Vec3::X, *limit) {
+                if t < *limit {
+                    *limit = t;
+                    first_hit_idx = Some(h.index);
+                }
+            }
+        }
+    });
+    assert!(first_hit_idx.is_some());
+    assert!(
+        visited < 16,
+        "front-to-back ray tightening should prune occluded subtrees (visited {visited}/32)"
+    );
+
+    // 2. `Arc` static geometry sharing in `fork_lightweight` & `fork_causal_subgraph` (O(1) refcount clone).
+    let mut world = PhysicsWorld::new();
+    let mesh = world.register_trimesh(
+        vec![
+            Vec3::new(-10.0, 0.0, -10.0),
+            Vec3::new(10.0, 0.0, -10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+            Vec3::new(-10.0, 0.0, 10.0),
+        ],
+        &[0, 1, 2, 0, 2, 3],
+    );
+    let _hf = world.register_heightfield(4, 4, 2.0, &[0.0; 16]);
+    let hull_pts: Vec<Vec3> = (0..21)
+        .map(|i| {
+            let a = (i as f32) * 0.618_033_9 * std::f32::consts::TAU;
+            Vec3::new(a.cos(), ((i % 5) as f32 - 2.0) * 0.35, a.sin())
+        })
+        .collect();
+    let hull_shape = world.register_convex_hull(hull_pts.clone());
+    let _comp = world.register_compound(vec![CompoundSubShape {
+        local_position: Vec3::ZERO,
+        local_rotation: Quat::IDENTITY,
+        shape: hull_shape,
+    }]);
+    let _floor_b = world.add_shaped_body(
+        RigidBodyDesc {
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(10.0),
+            inv_mass: 0.0,
+            restitution: 0.1,
+            friction: 0.5,
+        },
+        mesh,
+    );
+    let dyn_b = world.add_shaped_body(
+        RigidBodyDesc {
+            position: Vec3::new(0.0, 2.0, 0.0),
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass: 1.0,
+            restitution: 0.1,
+            friction: 0.5,
+        },
+        hull_shape,
+    );
+
+    let forked = world.fork_lightweight();
+    assert!(
+        world.shares_static_colliders_with(&forked),
+        "fork_lightweight must share static collider Arcs in O(1)"
+    );
+    let snap = world.capture_compact_snapshot();
+    let (causal, _) = world.fork_causal_subgraph(&snap, &[Vec3::ZERO], 5.0, 2.0, &[dyn_b]);
+    assert!(
+        world.shares_static_colliders_with(&causal),
+        "fork_causal_subgraph must share static collider Arcs in O(1)"
+    );
+
+    // 3. `ConvexHullCollider::support_world` Vec3x8 SIMD matches scalar dot across non-multiple-of-8 point cloud (21 pts).
+    let hull = ConvexHullCollider::new(hull_pts.clone());
+    let pos = Vec3::new(1.5, -2.0, 3.25);
+    let rot = Quat::from_axis_angle(Vec3::new(0.3, 0.8, -0.5).normalize_or_zero(), 1.15);
+    for dir in [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::new(0.57, -0.42, 0.70).normalize_or_zero(),
+    ] {
+        let simd_sup = hull.support_world(pos, rot, dir);
+        let local_d = rot.conjugate() * dir;
+        let scalar_best = hull_pts
+            .iter()
+            .copied()
+            .max_by(|a, b| a.dot(local_d).total_cmp(&b.dot(local_d)))
+            .unwrap();
+        let scalar_sup = pos + rot * scalar_best;
+        assert!((simd_sup - scalar_sup).length() < 1e-5);
+    }
+}

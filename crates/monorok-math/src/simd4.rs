@@ -34,15 +34,31 @@ impl F32x4 {
     }
 
     /// Computes `(self * mul) + add` across all 4 lanes.
+    ///
+    /// Uses hardware FMA (`f32::mul_add`) only when `target_feature = "fma"` is enabled at
+    /// compile time; otherwise falls back to `self * mul + add` so LLVM auto-vectorizes into
+    /// packed `mulps` + `addps` instead of 4 sequential C-library `fmaf` calls.
     #[inline]
     #[must_use]
     pub fn mul_add(self, mul: Self, add: Self) -> Self {
-        Self([
-            self.0[0].mul_add(mul.0[0], add.0[0]),
-            self.0[1].mul_add(mul.0[1], add.0[1]),
-            self.0[2].mul_add(mul.0[2], add.0[2]),
-            self.0[3].mul_add(mul.0[3], add.0[3]),
-        ])
+        #[cfg(target_feature = "fma")]
+        {
+            Self([
+                self.0[0].mul_add(mul.0[0], add.0[0]),
+                self.0[1].mul_add(mul.0[1], add.0[1]),
+                self.0[2].mul_add(mul.0[2], add.0[2]),
+                self.0[3].mul_add(mul.0[3], add.0[3]),
+            ])
+        }
+        #[cfg(not(target_feature = "fma"))]
+        {
+            Self([
+                self.0[0] * mul.0[0] + add.0[0],
+                self.0[1] * mul.0[1] + add.0[1],
+                self.0[2] * mul.0[2] + add.0[2],
+                self.0[3] * mul.0[3] + add.0[3],
+            ])
+        }
     }
 
     #[inline]
@@ -515,5 +531,38 @@ impl Quatx4 {
         };
         let t = qv.cross(v) * F32x4::splat(2.0);
         v + (t * self.w) + qv.cross(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f32x4_mul_add_accuracy_and_bit_determinism() {
+        let a = F32x4::new(-3.25, 0.125, 7.5, -0.000_976_562_5);
+        let b = F32x4::new(2.75, -4.5, 0.333_333_34, 16.0);
+        let c = F32x4::new(1.125, 9.0, -2.5, 0.5);
+
+        let r1 = a.mul_add(b, c);
+        let r2 = a.mul_add(b, c);
+        for lane in 0..4 {
+            assert_eq!(r1.0[lane].to_bits(), r2.0[lane].to_bits());
+            let expected_f64 = f64::from(a.0[lane]) * f64::from(b.0[lane]) + f64::from(c.0[lane]);
+            let err = (f64::from(r1.0[lane]) - expected_f64).abs();
+            assert!(
+                err <= 1e-6 * expected_f64.abs().max(1.0),
+                "lane {lane} error {err} exceeded tolerance"
+            );
+        }
+
+        // Verify lane permutation invariance (lane i does not depend on neighboring lanes).
+        let a_rev = F32x4::new(a.0[3], a.0[2], a.0[1], a.0[0]);
+        let b_rev = F32x4::new(b.0[3], b.0[2], b.0[1], b.0[0]);
+        let c_rev = F32x4::new(c.0[3], c.0[2], c.0[1], c.0[0]);
+        let r_rev = a_rev.mul_add(b_rev, c_rev);
+        for lane in 0..4 {
+            assert_eq!(r1.0[lane].to_bits(), r_rev.0[3 - lane].to_bits());
+        }
     }
 }

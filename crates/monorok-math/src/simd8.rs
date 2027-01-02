@@ -50,19 +50,39 @@ impl F32x8 {
     }
 
     /// Computes `(self * mul) + add` across all 8 lanes (`VFMADD213PS` on AVX2+FMA).
+    ///
+    /// Uses hardware FMA (`f32::mul_add`) only when `target_feature = "fma"` is enabled at
+    /// compile time; otherwise falls back to `self * mul + add` so LLVM auto-vectorizes into
+    /// packed vector multiply + add instead of 8 sequential C-library `fmaf` calls.
     #[inline]
     #[must_use]
     pub fn mul_add(self, mul: Self, add: Self) -> Self {
-        Self([
-            self.0[0].mul_add(mul.0[0], add.0[0]),
-            self.0[1].mul_add(mul.0[1], add.0[1]),
-            self.0[2].mul_add(mul.0[2], add.0[2]),
-            self.0[3].mul_add(mul.0[3], add.0[3]),
-            self.0[4].mul_add(mul.0[4], add.0[4]),
-            self.0[5].mul_add(mul.0[5], add.0[5]),
-            self.0[6].mul_add(mul.0[6], add.0[6]),
-            self.0[7].mul_add(mul.0[7], add.0[7]),
-        ])
+        #[cfg(target_feature = "fma")]
+        {
+            Self([
+                self.0[0].mul_add(mul.0[0], add.0[0]),
+                self.0[1].mul_add(mul.0[1], add.0[1]),
+                self.0[2].mul_add(mul.0[2], add.0[2]),
+                self.0[3].mul_add(mul.0[3], add.0[3]),
+                self.0[4].mul_add(mul.0[4], add.0[4]),
+                self.0[5].mul_add(mul.0[5], add.0[5]),
+                self.0[6].mul_add(mul.0[6], add.0[6]),
+                self.0[7].mul_add(mul.0[7], add.0[7]),
+            ])
+        }
+        #[cfg(not(target_feature = "fma"))]
+        {
+            Self([
+                self.0[0] * mul.0[0] + add.0[0],
+                self.0[1] * mul.0[1] + add.0[1],
+                self.0[2] * mul.0[2] + add.0[2],
+                self.0[3] * mul.0[3] + add.0[3],
+                self.0[4] * mul.0[4] + add.0[4],
+                self.0[5] * mul.0[5] + add.0[5],
+                self.0[6] * mul.0[6] + add.0[6],
+                self.0[7] * mul.0[7] + add.0[7],
+            ])
+        }
     }
 
     #[inline]
@@ -393,5 +413,38 @@ mod tests {
         let len_sq = v8.dot(v8).to_array();
         assert!((len_sq[3] - 29.0).abs() < 1e-5);
         assert!((len_sq[6] - 25.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn f32x8_mul_add_accuracy_and_bit_determinism() {
+        let a = F32x8::new(-3.25, 0.125, 7.5, -0.5, 1.333_333_4, 12.75, -0.0625, 9.125);
+        let b = F32x8::new(2.75, -4.5, 0.333_333_34, 16.0, -3.0, 0.25, 8.5, -1.5);
+        let c = F32x8::new(1.125, 9.0, -2.5, 0.5, 4.0, -1.75, 0.125, 3.25);
+
+        let r1 = a.mul_add(b, c);
+        let r2 = a.mul_add(b, c);
+        for lane in 0..8 {
+            assert_eq!(r1.0[lane].to_bits(), r2.0[lane].to_bits());
+            let expected_f64 = f64::from(a.0[lane]) * f64::from(b.0[lane]) + f64::from(c.0[lane]);
+            let err = (f64::from(r1.0[lane]) - expected_f64).abs();
+            assert!(
+                err <= 1e-6 * expected_f64.abs().max(1.0),
+                "lane {lane} error {err} exceeded tolerance"
+            );
+        }
+
+        // Verify lane permutation invariance (lane i produces bit-identical output regardless of position).
+        let mut ar = [0.0f32; 8];
+        let mut br = [0.0f32; 8];
+        let mut cr = [0.0f32; 8];
+        for i in 0..8 {
+            ar[i] = a.0[7 - i];
+            br[i] = b.0[7 - i];
+            cr[i] = c.0[7 - i];
+        }
+        let r_rev = F32x8::from_array(ar).mul_add(F32x8::from_array(br), F32x8::from_array(cr));
+        for lane in 0..8 {
+            assert_eq!(r1.0[lane].to_bits(), r_rev.0[7 - lane].to_bits());
+        }
     }
 }

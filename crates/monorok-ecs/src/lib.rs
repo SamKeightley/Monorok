@@ -399,6 +399,7 @@ trait ErasedColumn: fmt::Debug + Send + Sync {
     fn type_name(&self) -> &'static str;
     fn remove_entity(&mut self, entity: Entity);
     fn contains_entity(&self, entity: Entity) -> bool;
+    fn presence_word(&self, word_idx: usize) -> u64;
     fn clone_box(&self) -> Box<dyn ErasedColumn>;
     fn clone_empty(&self) -> Box<dyn ErasedColumn>;
     fn copy_entity_into(&self, dst: &mut dyn ErasedColumn, entity: Entity, tick: u64);
@@ -430,6 +431,10 @@ impl<T: Component> ErasedColumn for SparseSet<T> {
 
     fn contains_entity(&self, entity: Entity) -> bool {
         self.contains(entity)
+    }
+
+    fn presence_word(&self, word_idx: usize) -> u64 {
+        self.presence_words.get(word_idx).copied().unwrap_or(0)
     }
 
     fn clone_box(&self) -> Box<dyn ErasedColumn> {
@@ -1417,10 +1422,135 @@ impl World {
         counts
     }
 
-    /// Iterates live entities matching `filter` (`With` / `Without` component masks, `ENT-010`).
+    /// Iterates live entities matching `filter` (`With` / `Without` component masks, `ENT-010`)
+    /// in canonical ascending `Entity.index` order via 64-bit `presence_words` bitset intersection.
     pub fn query_filtered(&self, filter: ArchetypeFilter) -> impl Iterator<Item = Entity> + '_ {
-        self.entities()
-            .filter(move |&e| filter.matches(self.entity_archetype_mask(e)))
+        let mut word_count = if (filter.with_mask & filter.without_mask) != 0 {
+            0
+        } else {
+            self.alive.len().div_ceil(64)
+        };
+        let with = filter.with_mask;
+        if word_count > 0 && with != 0 {
+            if (with & ArchetypeMask::TRANSFORM) != 0 {
+                word_count = word_count.min(self.transforms.presence_words().len());
+            }
+            if (with & ArchetypeMask::VELOCITY) != 0 {
+                word_count = word_count.min(self.velocities.presence_words().len());
+            }
+            if (with & ArchetypeMask::PHYSICS) != 0 {
+                word_count = word_count.min(self.physics_bodies.presence_words().len());
+            }
+            if (with & ArchetypeMask::RENDERABLE) != 0 {
+                word_count = word_count.min(self.renderables.presence_words().len());
+            }
+            if (with & ArchetypeMask::AUDIO) != 0 {
+                word_count = word_count.min(self.audio_emitters.presence_words().len());
+            }
+            if (with & ArchetypeMask::LIGHT) != 0 {
+                let lw = self
+                    .point_lights
+                    .presence_words()
+                    .len()
+                    .max(self.spot_lights.presence_words().len());
+                word_count = word_count.min(lw);
+            }
+            if (with & ArchetypeMask::HIERARCHY) != 0 {
+                let hw = self
+                    .parents
+                    .presence_words()
+                    .len()
+                    .max(self.children.presence_words().len())
+                    .max(self.local_transforms.presence_words().len());
+                word_count = word_count.min(hw);
+            }
+            if (with & ArchetypeMask::CUSTOM) != 0 && self.custom_columns.is_empty() {
+                word_count = 0;
+            }
+        }
+        let mut iter = FilteredEntityIter {
+            world: self,
+            filter,
+            word_idx: 0,
+            word_count,
+            current_bits: 0,
+        };
+        if word_count > 0 {
+            iter.current_bits = iter.compute_word(0);
+        }
+        iter
+    }
+
+    #[inline]
+    fn presence_word_for_mask_bit(&self, bit: u16, w: usize) -> u64 {
+        let word_at = |words: &[u64]| words.get(w).copied().unwrap_or(0);
+        match bit {
+            ArchetypeMask::TRANSFORM => word_at(self.transforms.presence_words()),
+            ArchetypeMask::VELOCITY => word_at(self.velocities.presence_words()),
+            ArchetypeMask::PHYSICS => word_at(self.physics_bodies.presence_words()),
+            ArchetypeMask::RENDERABLE => word_at(self.renderables.presence_words()),
+            ArchetypeMask::AUDIO => word_at(self.audio_emitters.presence_words()),
+            ArchetypeMask::LIGHT => {
+                word_at(self.point_lights.presence_words())
+                    | word_at(self.spot_lights.presence_words())
+            }
+            ArchetypeMask::HIERARCHY => {
+                word_at(self.parents.presence_words())
+                    | word_at(self.children.presence_words())
+                    | word_at(self.local_transforms.presence_words())
+            }
+            ArchetypeMask::CUSTOM => {
+                let mut custom = 0u64;
+                for col in self.custom_columns.values() {
+                    custom |= col.presence_word(w);
+                }
+                custom
+            }
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn entity_matches_filter_exact(&self, entity: Entity, filter: ArchetypeFilter) -> bool {
+        let check_bit = |bit: u16| -> bool {
+            match bit {
+                ArchetypeMask::TRANSFORM => self.transforms.contains(entity),
+                ArchetypeMask::VELOCITY => self.velocities.contains(entity),
+                ArchetypeMask::PHYSICS => self.physics_bodies.contains(entity),
+                ArchetypeMask::RENDERABLE => self.renderables.contains(entity),
+                ArchetypeMask::AUDIO => self.audio_emitters.contains(entity),
+                ArchetypeMask::LIGHT => {
+                    self.point_lights.contains(entity) || self.spot_lights.contains(entity)
+                }
+                ArchetypeMask::HIERARCHY => {
+                    self.parents.contains(entity)
+                        || self.children.contains(entity)
+                        || self.local_transforms.contains(entity)
+                }
+                ArchetypeMask::CUSTOM => self
+                    .custom_columns
+                    .values()
+                    .any(|col| col.contains_entity(entity)),
+                _ => false,
+            }
+        };
+        let mut rem_with = filter.with_mask;
+        while rem_with != 0 {
+            let bit = 1u16 << rem_with.trailing_zeros();
+            rem_with &= rem_with - 1;
+            if !check_bit(bit) {
+                return false;
+            }
+        }
+        let mut rem_without = filter.without_mask;
+        while rem_without != 0 {
+            let bit = 1u16 << rem_without.trailing_zeros();
+            rem_without &= rem_without - 1;
+            if check_bit(bit) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Zero-allocation 2-component query over arbitrary custom `Component` columns (`ENT-003`).
@@ -1816,6 +1946,81 @@ impl World {
         let mut world = Self::default();
         world.restore_snapshot(snap);
         world
+    }
+}
+
+/// Zero-allocation 64-bit `presence_words` bitset iterator backing [`World::query_filtered`].
+struct FilteredEntityIter<'a> {
+    world: &'a World,
+    filter: ArchetypeFilter,
+    word_idx: usize,
+    word_count: usize,
+    current_bits: u64,
+}
+
+impl FilteredEntityIter<'_> {
+    #[inline]
+    fn compute_word(&self, w: usize) -> u64 {
+        let base = w << 6;
+        let rem = self.world.alive.len().saturating_sub(base);
+        let mut bits = if rem >= 64 {
+            u64::MAX
+        } else if rem == 0 {
+            return 0;
+        } else {
+            (1u64 << rem) - 1
+        };
+
+        let mut with = self.filter.with_mask;
+        while with != 0 {
+            let mask_bit = 1u16 << with.trailing_zeros();
+            with &= with - 1;
+            bits &= self.world.presence_word_for_mask_bit(mask_bit, w);
+            if bits == 0 {
+                return 0;
+            }
+        }
+
+        let mut without = self.filter.without_mask;
+        while without != 0 {
+            let mask_bit = 1u16 << without.trailing_zeros();
+            without &= without - 1;
+            bits &= !self.world.presence_word_for_mask_bit(mask_bit, w);
+            if bits == 0 {
+                return 0;
+            }
+        }
+
+        bits
+    }
+}
+
+impl Iterator for FilteredEntityIter<'_> {
+    type Item = Entity;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            while self.current_bits == 0 {
+                self.word_idx += 1;
+                if self.word_idx >= self.word_count {
+                    return None;
+                }
+                self.current_bits = self.compute_word(self.word_idx);
+            }
+            let bit = self.current_bits.trailing_zeros() as usize;
+            self.current_bits &= self.current_bits - 1;
+            let idx = (self.word_idx << 6) | bit;
+            if idx < self.world.alive.len() && self.world.alive[idx] {
+                let entity = Entity {
+                    index: idx as u32,
+                    generation: self.world.generations[idx],
+                };
+                if self.world.entity_matches_filter_exact(entity, self.filter) {
+                    return Some(entity);
+                }
+            }
+        }
     }
 }
 
@@ -2230,21 +2435,39 @@ impl DeterministicSystem for RenderCullAndSortSystem {
     }
 }
 
-/// Stage 4: Zero-steady-state-allocation topological hierarchy transform propagator (`ENT-006`).
+/// Reusable per-system scratch buffers for [`HierarchyPropagateSystem`], avoiding steady-state
+/// heap allocations in both sequential (`DeterministicSystem`) and parallel (`ParallelWaveSystem`)
+/// execution paths.
 #[derive(Clone, Debug, Default)]
+pub(crate) struct HierarchyScratch {
+    pub(crate) stack: Vec<Entity>,
+    pub(crate) resolved_words: Vec<u64>,
+    pub(crate) on_stack_words: Vec<u64>,
+    pub(crate) resolved_transforms: Vec<Option<Transform>>,
+}
+
+/// Stage 4: Zero-steady-state-allocation topological hierarchy transform propagator (`ENT-006`).
+#[derive(Debug, Default)]
 pub struct HierarchyPropagateSystem {
-    stack: Vec<Entity>,
-    resolved_words: Vec<u64>,
-    on_stack_words: Vec<u64>,
+    pub(crate) scratch: std::sync::Mutex<HierarchyScratch>,
+}
+
+impl Clone for HierarchyPropagateSystem {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
 }
 
 impl HierarchyPropagateSystem {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            stack: Vec::new(),
-            resolved_words: Vec::new(),
-            on_stack_words: Vec::new(),
+            scratch: std::sync::Mutex::new(HierarchyScratch {
+                stack: Vec::new(),
+                resolved_words: Vec::new(),
+                on_stack_words: Vec::new(),
+                resolved_transforms: Vec::new(),
+            }),
         }
     }
 }
@@ -2255,10 +2478,14 @@ impl DeterministicSystem for HierarchyPropagateSystem {
     }
 
     fn run(&mut self, world: &mut World, _fixed_dt: f32) {
+        let scratch = match self.scratch.get_mut() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let _ = world.propagate_hierarchy_with_scratch(
-            &mut self.stack,
-            &mut self.resolved_words,
-            &mut self.on_stack_words,
+            &mut scratch.stack,
+            &mut scratch.resolved_words,
+            &mut scratch.on_stack_words,
         );
     }
 }
@@ -2739,5 +2966,95 @@ mod tests {
         assert!(dst.parents.get(c).is_none());
         assert!(!dst.children.get(p).is_some_and(|ch| ch.0.contains(&c)));
         assert_eq!(dst.resolve_stable_id(extra_sid), None);
+    }
+
+    #[test]
+    fn query_filtered_bitset_matches_mask_across_multiword_sparse_world_and_in_place_systems() {
+        #[derive(Clone, Debug, PartialEq)]
+        struct Tag(u32);
+
+        let mut world = World::new();
+        let mut all_entities = Vec::new();
+        for i in 0..160u32 {
+            let e = world.spawn();
+            all_entities.push(e);
+            if i % 2 == 0 {
+                world
+                    .transforms
+                    .insert(e, Transform::from_xyz(i as f32, 0.0, -20.0));
+            }
+            if i % 3 == 0 {
+                world.renderables.insert(
+                    e,
+                    Renderable {
+                        meshlet_asset_id: i,
+                        material_slot: 0,
+                        cast_shadows: true,
+                        visible: true,
+                        culled: false,
+                    },
+                );
+            }
+            if i % 5 == 0 {
+                world.audio_emitters.insert(
+                    e,
+                    AudioEmitter {
+                        bus_id: 1,
+                        gain_db: 0.0,
+                        occluded: false,
+                        attenuation: 1.0,
+                    },
+                );
+            }
+            if i % 7 == 0 {
+                world.point_lights.insert(e, PointLight::default());
+            }
+            if i % 11 == 0 {
+                world.insert_custom(e, Tag(i));
+            }
+        }
+        // Despawn every 13th entity to exercise holes across 3 presence_words.
+        for (i, &e) in all_entities.iter().enumerate() {
+            if i % 13 == 0 {
+                world.despawn(e);
+            }
+        }
+
+        let filters = [
+            ArchetypeFilter::new()
+                .with(ArchetypeMask::TRANSFORM | ArchetypeMask::RENDERABLE)
+                .without(ArchetypeMask::AUDIO),
+            ArchetypeFilter::new()
+                .with(ArchetypeMask::CUSTOM)
+                .without(ArchetypeMask::LIGHT),
+            ArchetypeFilter::new()
+                .with(ArchetypeMask::LIGHT | ArchetypeMask::TRANSFORM)
+                .without(ArchetypeMask::CUSTOM),
+            ArchetypeFilter::new().without(ArchetypeMask::AUDIO | ArchetypeMask::RENDERABLE),
+            ArchetypeFilter::new()
+                .with(ArchetypeMask::TRANSFORM)
+                .without(ArchetypeMask::TRANSFORM),
+        ];
+
+        for filter in filters {
+            let fast: Vec<Entity> = world.query_filtered(filter).collect();
+            let expected: Vec<Entity> = world
+                .entities()
+                .filter(|&e| filter.matches(world.entity_archetype_mask(e)))
+                .collect();
+            assert_eq!(fast, expected, "mismatch for filter {filter:?}");
+        }
+
+        // Verify AcousticOcclusionSystem::execute_in_place & HierarchyPropagateSystem::execute_in_place.
+        let ac = AcousticOcclusionSystem::default();
+        assert!(ac.execute_in_place(&mut world, 1.0 / 60.0));
+        for (e, em) in world.audio_emitters.iter() {
+            if world.transforms.contains(e) {
+                assert!(em.occluded);
+                assert!(em.attenuation < 1.0);
+            }
+        }
+        let hp = HierarchyPropagateSystem::new();
+        assert!(hp.execute_in_place(&mut world, 1.0 / 60.0));
     }
 }

@@ -143,14 +143,27 @@ pub fn compute_local_inv_inertia(shape: ColliderShape, inv_mass: f32) -> Vec3 {
 }
 
 /// Transforms local diagonal inverse inertia into world space: `R * diag(I_local^-1) * R^T` (`PHY-004`).
+#[inline]
 #[must_use]
 pub fn world_inv_inertia_tensor(orientation: Quat, inv_inertia_local: Vec3) -> Mat3 {
     if inv_inertia_local == Vec3::ZERO {
         return Mat3::ZERO;
     }
     let r = Mat3::from_quat(orientation);
-    r.mul_mat3(Mat3::from_diagonal(inv_inertia_local))
-        .mul_mat3(r.transpose())
+    let c0 = r.cols[0];
+    let c1 = r.cols[1];
+    let c2 = r.cols[2];
+    let s0 = c0 * inv_inertia_local.x;
+    let s1 = c1 * inv_inertia_local.y;
+    let s2 = c2 * inv_inertia_local.z;
+    // `M = [s0, s1, s2] * R^T` where row k of R^T is `(c0[k], c1[k], c2[k])`.
+    Mat3 {
+        cols: [
+            s0 * c0.x + s1 * c1.x + s2 * c2.x,
+            s0 * c0.y + s1 * c1.y + s2 * c2.y,
+            s0 * c0.z + s1 * c1.z + s2 * c2.z,
+        ],
+    }
 }
 
 /// Integrates world-space `angular_velocity` (rad/s) into unit `orientation` over `dt` (`PHY-004`).
@@ -495,23 +508,18 @@ pub(crate) fn manifold_tangent_basis(normal: Vec3) -> (Vec3, Vec3) {
     (t1, t2)
 }
 
-/// Applies cached previous-frame normal and tangential impulses at substep start (`PHY-004`).
+/// Applies cached previous-frame normal and tangential impulses at substep start (`PHY-004`),
+/// using precomputed world-space inverse inertia tensors `(i_a, i_b)`.
 pub(crate) fn apply_manifold_warmstart(
     m: &ContactManifold,
     a: &mut RigidBodyState,
     b: &mut RigidBodyState,
+    i_a: Mat3,
+    i_b: Mat3,
 ) {
     if a.inv_mass + b.inv_mass <= 0.0 {
         return;
     }
-    let i_a = world_inv_inertia_tensor(
-        a.orientation,
-        a.locked_axes.filter_angular(a.inv_inertia_local),
-    );
-    let i_b = world_inv_inertia_tensor(
-        b.orientation,
-        b.locked_axes.filter_angular(b.inv_inertia_local),
-    );
     let (t1, t2) = manifold_tangent_basis(m.normal);
 
     for idx in 0..usize::from(m.point_count) {
@@ -535,24 +543,19 @@ pub(crate) fn apply_manifold_warmstart(
     }
 }
 
-/// Solves multi-point 6-DOF Sequential Impulses with accumulated normal & 2D Coulomb friction clamping (`PHY-004`).
+/// Solves multi-point 6-DOF Sequential Impulses with accumulated normal & 2D Coulomb friction
+/// clamping (`PHY-004`), using precomputed world-space inverse inertia tensors `(i_a, i_b)`.
 pub(crate) fn solve_6dof_contact_impulse(
     m: &mut ContactManifold,
     a: &mut RigidBodyState,
     b: &mut RigidBodyState,
+    i_a: Mat3,
+    i_b: Mat3,
 ) {
     let inv_mass_sum = a.inv_mass + b.inv_mass;
     if inv_mass_sum <= 0.0 {
         return;
     }
-    let i_a = world_inv_inertia_tensor(
-        a.orientation,
-        a.locked_axes.filter_angular(a.inv_inertia_local),
-    );
-    let i_b = world_inv_inertia_tensor(
-        b.orientation,
-        b.locked_axes.filter_angular(b.inv_inertia_local),
-    );
     let (t1, t2) = manifold_tangent_basis(m.normal);
     let mu = (a.friction * b.friction).sqrt();
 
@@ -860,27 +863,22 @@ fn apply_angular_position_ngs(
 }
 
 /// Solves velocity-level 6-DOF Jacobian + `XPBD` impulses for [`JointConstraint`] (`PHY-007`),
-/// handling heavy mass ratios (`100:1`) smoothly without velocity energy injection.
-#[allow(clippy::too_many_lines)]
+/// handling heavy mass ratios (`100:1`) smoothly without velocity energy injection, using
+/// precomputed world-space inverse inertia tensors `(i_a, i_b)`.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) fn solve_joint_pair(
     joint: &JointConstraint,
     rest: &JointRestFrame,
     lambdas: &mut JointLambdaState,
     a: &mut RigidBodyState,
     b: &mut RigidBodyState,
+    i_a: Mat3,
+    i_b: Mat3,
     dt: f32,
 ) {
     if a.inv_mass + b.inv_mass <= 0.0 {
         return;
     }
-    let i_a = world_inv_inertia_tensor(
-        a.orientation,
-        a.locked_axes.filter_angular(a.inv_inertia_local),
-    );
-    let i_b = world_inv_inertia_tensor(
-        b.orientation,
-        b.locked_axes.filter_angular(b.inv_inertia_local),
-    );
     let unlim_lo = f32::NEG_INFINITY;
     let unlim_hi = f32::INFINITY;
 
@@ -1390,26 +1388,21 @@ pub(crate) fn solve_joint_pair(
 }
 
 /// Split-impulse Nonlinear Gauss-Seidel (`NGS`) positional stabilization for [`JointConstraint`] (`PHY-007`),
-/// resolving residual geometric drift on `(position, orientation)` with 6-DOF lever-arm effective mass.
+/// resolving residual geometric drift on `(position, orientation)` with 6-DOF lever-arm effective mass,
+/// using precomputed world-space inverse inertia tensors `(i_a, i_b)`.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn solve_joint_position_ngs(
     joint: &JointConstraint,
     rest: &JointRestFrame,
     a: &mut RigidBodyState,
     b: &mut RigidBodyState,
+    i_a: Mat3,
+    i_b: Mat3,
 ) {
     let inv_sum = a.inv_mass + b.inv_mass;
     if inv_sum <= 0.0 {
         return;
     }
-    let i_a = world_inv_inertia_tensor(
-        a.orientation,
-        a.locked_axes.filter_angular(a.inv_inertia_local),
-    );
-    let i_b = world_inv_inertia_tensor(
-        b.orientation,
-        b.locked_axes.filter_angular(b.inv_inertia_local),
-    );
 
     let project_anchor =
         |a: &mut RigidBodyState, b: &mut RigidBodyState, wa: Vec3, wb: Vec3, gain: f32| {
@@ -1603,14 +1596,33 @@ pub(crate) fn solve_joint_position_ngs(
     }
 }
 
-/// Multi-point nonlinear Gauss-Seidel (`NGS`) split-impulse position solver (`PHY-002`, `PHY-004`):
-/// re-evaluates live world-space surface anchors `(a.pos + a.rot * local_a)` and `(b.pos + b.rot * local_b)`
-/// on every point & iteration so floor separation propagates immediately up N-high crate stacks without
-/// interpenetration or velocity energy injection.
+/// Multi-point nonlinear Gauss-Seidel (`NGS`) split-impulse position solver (`PHY-002`, `PHY-004`).
+#[cfg(test)]
 pub(crate) fn solve_6dof_position_ngs(
     m: &ContactManifold,
     a: &mut RigidBodyState,
     b: &mut RigidBodyState,
+    baumgarte: f32,
+) {
+    let i_a = world_inv_inertia_tensor(
+        a.orientation,
+        a.locked_axes.filter_angular(a.inv_inertia_local),
+    );
+    let i_b = world_inv_inertia_tensor(
+        b.orientation,
+        b.locked_axes.filter_angular(b.inv_inertia_local),
+    );
+    solve_6dof_position_ngs_with_inertia(m, a, b, i_a, i_b, baumgarte);
+}
+
+/// Multi-point nonlinear Gauss-Seidel (`NGS`) split-impulse position solver (`PHY-002`, `PHY-004`)
+/// using precomputed world-space inverse inertia tensors `(i_a, i_b)`.
+pub(crate) fn solve_6dof_position_ngs_with_inertia(
+    m: &ContactManifold,
+    a: &mut RigidBodyState,
+    b: &mut RigidBodyState,
+    i_a: Mat3,
+    i_b: Mat3,
     baumgarte: f32,
 ) {
     let inv_mass_sum = a.inv_mass + b.inv_mass;
@@ -1636,14 +1648,6 @@ pub(crate) fn solve_6dof_position_ngs(
         let pt = (world_a + world_b) * 0.5;
         let r_a = pt - a.position;
         let r_b = pt - b.position;
-        let i_a = world_inv_inertia_tensor(
-            a.orientation,
-            a.locked_axes.filter_angular(a.inv_inertia_local),
-        );
-        let i_b = world_inv_inertia_tensor(
-            b.orientation,
-            b.locked_axes.filter_angular(b.inv_inertia_local),
-        );
         let ang_n = if use_angular {
             let ra_cn = r_a.cross(m.normal);
             let rb_cn = r_b.cross(m.normal);

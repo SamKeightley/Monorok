@@ -41,18 +41,88 @@ impl Aabb {
             && inner.min.z >= self.min.z
             && inner.max.z <= self.max.z
     }
+
+    /// Half surface area (`dx*dy + dy*dz + dz*dx`) used for SAH tree quality & drift checks.
+    #[inline]
+    #[must_use]
+    pub fn half_surface_area(self) -> f32 {
+        let d = (self.max - self.min).max(Vec3::ZERO);
+        d.x * d.y + d.y * d.z + d.z * d.x
+    }
+}
+
+const INVALID_BVH_NODE: u32 = u32::MAX;
+
+/// Fast slab-test returning the non-negative ray entry parameter `t_enter` in `[0.0, max_t]`
+/// (or `Some(0.0)` when `origin` lies inside `aabb`) for front-to-back BVH ordering.
+#[inline]
+fn ray_aabb_enter_t(
+    aabb: &Aabb,
+    origin: Vec3,
+    dir: Vec3,
+    inv_dir: Vec3,
+    max_t: f32,
+) -> Option<f32> {
+    let mut t_min = 0.0_f32;
+    let mut t_max = max_t;
+
+    if dir.x.abs() < 1e-12 {
+        if origin.x < aabb.min.x || origin.x > aabb.max.x {
+            return None;
+        }
+    } else {
+        let tx1 = (aabb.min.x - origin.x) * inv_dir.x;
+        let tx2 = (aabb.max.x - origin.x) * inv_dir.x;
+        t_min = t_min.max(tx1.min(tx2));
+        t_max = t_max.min(tx1.max(tx2));
+        if t_min > t_max {
+            return None;
+        }
+    }
+
+    if dir.y.abs() < 1e-12 {
+        if origin.y < aabb.min.y || origin.y > aabb.max.y {
+            return None;
+        }
+    } else {
+        let ty1 = (aabb.min.y - origin.y) * inv_dir.y;
+        let ty2 = (aabb.max.y - origin.y) * inv_dir.y;
+        t_min = t_min.max(ty1.min(ty2));
+        t_max = t_max.min(ty1.max(ty2));
+        if t_min > t_max {
+            return None;
+        }
+    }
+
+    if dir.z.abs() < 1e-12 {
+        if origin.z < aabb.min.z || origin.z > aabb.max.z {
+            return None;
+        }
+    } else {
+        let tz1 = (aabb.min.z - origin.z) * inv_dir.z;
+        let tz2 = (aabb.max.z - origin.z) * inv_dir.z;
+        t_min = t_min.max(tz1.min(tz2));
+        t_max = t_max.min(tz1.max(tz2));
+        if t_min > t_max {
+            return None;
+        }
+    }
+
+    Some(t_min)
 }
 
 #[derive(Clone, Copy, Debug)]
 struct BvhNode {
     aabb: Aabb,
+    parent: u32,
     left: u32,
     right: u32,
     leaf_handle: Option<BodyHandle>,
 }
 
-/// Deterministic `O(N log N)` Bounding Volume Hierarchy with incremental fat-AABB refitting
-/// and zero-allocation visitor traversal (`PHY-001`, `PHY-006`, `DET-001`, `GEN-008`).
+/// Deterministic `O(N log N)` Bounding Volume Hierarchy with `O(log N)` parent-pointer
+/// incremental fat-AABB refitting, periodic/SAH-drift rebuild detection, and zero-allocation
+/// iterative front-to-back ray traversal (`PHY-001`, `PHY-006`, `DET-001`, `GEN-008`).
 #[derive(Clone, Debug, Default)]
 pub struct BvhAabbTree {
     nodes: Vec<BvhNode>,
@@ -61,10 +131,15 @@ pub struct BvhAabbTree {
     slot_gen: Vec<u32>,
     leaf_count: usize,
     root: Option<u32>,
+    refit_count: u32,
+    baseline_sah_cost: f32,
 }
 
 impl BvhAabbTree {
     pub const FAT_AABB_MARGIN: f32 = 0.12;
+    const SAH_DRIFT_CHECK_PERIOD: u32 = 32;
+    const MAX_CONSECUTIVE_REFITS: u32 = 256;
+    const SAH_DRIFT_REBUILD_RATIO: f32 = 1.35;
 
     #[must_use]
     pub const fn new() -> Self {
@@ -75,6 +150,8 @@ impl BvhAabbTree {
             slot_gen: Vec::new(),
             leaf_count: 0,
             root: None,
+            refit_count: 0,
+            baseline_sah_cost: 0.0,
         }
     }
 
@@ -83,16 +160,49 @@ impl BvhAabbTree {
         self.root.is_none()
     }
 
+    #[inline]
+    fn compute_internal_sah_cost(&self) -> f32 {
+        let mut total = 0.0_f32;
+        for n in &self.nodes {
+            if n.leaf_handle.is_none() {
+                total += n.aabb.half_surface_area();
+            }
+        }
+        total
+    }
+
+    /// Walks up `parent` pointers from a modified leaf in `O(log N)` time, stopping as soon as an
+    /// ancestor's union AABB is unchanged.
+    #[inline]
+    fn refit_ancestors_from_leaf(&mut self, leaf_idx: usize) {
+        let mut cur = self.nodes[leaf_idx].parent;
+        while cur != INVALID_BVH_NODE {
+            let n = self.nodes[cur as usize];
+            let merged = self.nodes[n.left as usize]
+                .aabb
+                .union(self.nodes[n.right as usize].aabb);
+            if merged == n.aabb {
+                break;
+            }
+            self.nodes[cur as usize].aabb = merged;
+            cur = n.parent;
+        }
+    }
+
     /// Incrementally checks all dynamic `entries` against cached leaf fat AABBs (`FAT_AABB_MARGIN`):
     /// - `0` breaches -> `O(N)` check only, zero node updates (`returns false`)!
-    /// - `<= 25%` breaches with unchanged leaf count -> `O(N)` bottom-up ancestor refit, zero sorting (`returns false`)!
-    /// - Otherwise -> full `O(N log N)` `select_nth_unstable_by` median-split rebuild in place (`returns true`).
+    /// - `<= 25%` breaches with unchanged leaf count and acceptable SAH quality -> `O(k log N)`
+    ///   parent-pointer ancestor refit, zero sorting (`returns false`)!
+    /// - Otherwise (or when periodic/SAH-drift threshold triggers) -> full `O(N log N)`
+    ///   `select_nth_unstable_by` median-split rebuild in place (`returns true`).
     pub fn update_or_rebuild(&mut self, entries: &[(BodyHandle, Aabb)]) -> bool {
         if entries.is_empty() {
             self.nodes.clear();
             self.slot_to_leaf.fill(u32::MAX);
             self.leaf_count = 0;
             self.root = None;
+            self.refit_count = 0;
+            self.baseline_sah_cost = 0.0;
             return false;
         }
 
@@ -122,12 +232,18 @@ impl BvhAabbTree {
                     let leaf_idx = self.slot_to_leaf[h.index as usize] as usize;
                     if !self.nodes[leaf_idx].aabb.contains_aabb(&tight) {
                         self.nodes[leaf_idx].aabb = tight.expanded(Self::FAT_AABB_MARGIN);
+                        self.refit_ancestors_from_leaf(leaf_idx);
                     }
                 }
-                if let Some(r) = self.root {
-                    let _ = self.refit_subtree(r);
+                self.refit_count = self.refit_count.saturating_add(1);
+                let sah_drifted = self.leaf_count >= 8
+                    && self.refit_count % Self::SAH_DRIFT_CHECK_PERIOD == 0
+                    && self.baseline_sah_cost > 1e-4
+                    && self.compute_internal_sah_cost()
+                        > self.baseline_sah_cost * Self::SAH_DRIFT_REBUILD_RATIO;
+                if !sah_drifted && self.refit_count < Self::MAX_CONSECUTIVE_REFITS {
+                    return false;
                 }
-                return false;
             }
         }
 
@@ -141,21 +257,11 @@ impl BvhAabbTree {
         }
         self.leaf_count = self.scratch_items.len();
         self.nodes.reserve(self.leaf_count * 2);
-        let root_idx = self.build_range(0, self.leaf_count);
+        let root_idx = self.build_range(0, self.leaf_count, INVALID_BVH_NODE);
         self.root = Some(root_idx);
+        self.refit_count = 0;
+        self.baseline_sah_cost = self.compute_internal_sah_cost();
         true
-    }
-
-    fn refit_subtree(&mut self, idx: u32) -> Aabb {
-        let node = self.nodes[idx as usize];
-        if node.leaf_handle.is_some() {
-            return node.aabb;
-        }
-        let lb = self.refit_subtree(node.left);
-        let rb = self.refit_subtree(node.right);
-        let merged = lb.union(rb);
-        self.nodes[idx as usize].aabb = merged;
-        merged
     }
 
     /// Rebuilds the BVH in place over `entries` without reallocating steady-state buffers (`GEN-008`).
@@ -167,12 +273,16 @@ impl BvhAabbTree {
         self.leaf_count = self.scratch_items.len();
         if self.scratch_items.is_empty() {
             self.root = None;
+            self.refit_count = 0;
+            self.baseline_sah_cost = 0.0;
             return;
         }
         let len = self.scratch_items.len();
         self.nodes.reserve(len * 2);
-        let root_idx = self.build_range(0, len);
+        let root_idx = self.build_range(0, len, INVALID_BVH_NODE);
         self.root = Some(root_idx);
+        self.refit_count = 0;
+        self.baseline_sah_cost = self.compute_internal_sah_cost();
     }
 
     fn record_leaf(&mut self, handle: BodyHandle, node_id: u32) {
@@ -185,13 +295,14 @@ impl BvhAabbTree {
         self.slot_gen[slot] = handle.generation;
     }
 
-    fn build_range(&mut self, start: usize, end: usize) -> u32 {
+    fn build_range(&mut self, start: usize, end: usize, parent: u32) -> u32 {
         let count = end - start;
         if count == 1 {
             let (handle, aabb) = self.scratch_items[start];
             let id = self.nodes.len() as u32;
             self.nodes.push(BvhNode {
                 aabb,
+                parent,
                 left: 0,
                 right: 0,
                 leaf_handle: Some(handle),
@@ -241,28 +352,37 @@ impl BvhAabbTree {
         let node_id = self.nodes.len() as u32;
         self.nodes.push(BvhNode {
             aabb: bounds,
+            parent,
             left: 0,
             right: 0,
             leaf_handle: None,
         });
-        let left_id = self.build_range(start, mid);
-        let right_id = self.build_range(mid, end);
+        let left_id = self.build_range(start, mid, node_id);
+        let right_id = self.build_range(mid, end, node_id);
         self.nodes[node_id as usize].left = left_id;
         self.nodes[node_id as usize].right = right_id;
         node_id
     }
 
-    /// Collects all overlapping `(BodyHandle, BodyHandle)` leaf pairs sorted canonically (`DET-001`).
-    pub fn query_overlapping_pairs(&self, out_pairs: &mut Vec<(BodyHandle, BodyHandle)>) {
+    /// Collects all overlapping `(BodyHandle, BodyHandle)` leaf pairs without sorting (callers
+    /// merging multiple broadphase trees sort once at the end to avoid duplicate sorts).
+    pub fn query_overlapping_pairs_unsorted(&self, out_pairs: &mut Vec<(BodyHandle, BodyHandle)>) {
         out_pairs.clear();
         let Some(root) = self.root else {
             return;
         };
         self.pair_traverse(root, root, out_pairs);
-        out_pairs.sort_by(|(a0, a1), (b0, b1)| {
+    }
+
+    /// Collects all overlapping `(BodyHandle, BodyHandle)` leaf pairs sorted canonically (`DET-001`).
+    pub fn query_overlapping_pairs(&self, out_pairs: &mut Vec<(BodyHandle, BodyHandle)>) {
+        self.query_overlapping_pairs_unsorted(out_pairs);
+        out_pairs.sort_unstable_by(|(a0, a1), (b0, b1)| {
             a0.index
                 .cmp(&b0.index)
+                .then_with(|| a0.generation.cmp(&b0.generation))
                 .then_with(|| a1.index.cmp(&b1.index))
+                .then_with(|| a1.generation.cmp(&b1.generation))
         });
     }
 
@@ -400,8 +520,20 @@ impl BvhAabbTree {
         }
     }
 
-    /// Zero-allocation ray visitor (`PHY-006`).
+    /// Zero-allocation iterative front-to-back ray visitor (`PHY-006`).
     pub fn visit_ray<F: FnMut(BodyHandle)>(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        mut visitor: F,
+    ) {
+        self.visit_ray_tightening(origin, dir, max_t, |h, _| visitor(h));
+    }
+
+    /// Zero-allocation iterative front-to-back child-ordered ray visitor tightening `&mut max_t`
+    /// live as closer hits are discovered (`PHY-006`, `GEN-008`).
+    pub fn visit_ray_tightening<F: FnMut(BodyHandle, &mut f32)>(
         &self,
         origin: Vec3,
         dir: Vec3,
@@ -411,26 +543,95 @@ impl BvhAabbTree {
         let Some(root) = self.root else {
             return;
         };
-        self.visit_ray_rec(root, origin, dir, max_t, &mut visitor);
-    }
-
-    fn visit_ray_rec<F: FnMut(BodyHandle)>(
-        &self,
-        node_idx: u32,
-        origin: Vec3,
-        dir: Vec3,
-        max_t: f32,
-        visitor: &mut F,
-    ) {
-        let n = &self.nodes[node_idx as usize];
-        if !n.aabb.contains_point(origin) && n.aabb.cast_ray(origin, dir, max_t).is_none() {
+        if !crate::vec3_is_finite(origin)
+            || !crate::vec3_is_finite(dir)
+            || max_t.is_nan()
+            || max_t < 0.0
+        {
             return;
         }
-        if let Some(h) = n.leaf_handle {
-            visitor(h);
-        } else {
-            self.visit_ray_rec(n.left, origin, dir, max_t, visitor);
-            self.visit_ray_rec(n.right, origin, dir, max_t, visitor);
+        let inv_dir = Vec3::new(
+            if dir.x.abs() < 1e-12 {
+                0.0
+            } else {
+                1.0 / dir.x
+            },
+            if dir.y.abs() < 1e-12 {
+                0.0
+            } else {
+                1.0 / dir.y
+            },
+            if dir.z.abs() < 1e-12 {
+                0.0
+            } else {
+                1.0 / dir.z
+            },
+        );
+        let mut limit = max_t;
+        let Some(root_t) =
+            ray_aabb_enter_t(&self.nodes[root as usize].aabb, origin, dir, inv_dir, limit)
+        else {
+            return;
+        };
+
+        let mut stack = [(0u32, 0.0_f32); 64];
+        let mut sp = 0usize;
+        stack[sp] = (root, root_t);
+        sp += 1;
+
+        while sp > 0 {
+            sp -= 1;
+            let (node_idx, node_t) = stack[sp];
+            if node_t > limit {
+                continue;
+            }
+            let n = &self.nodes[node_idx as usize];
+            if let Some(h) = n.leaf_handle {
+                visitor(h, &mut limit);
+            } else {
+                let tl = ray_aabb_enter_t(
+                    &self.nodes[n.left as usize].aabb,
+                    origin,
+                    dir,
+                    inv_dir,
+                    limit,
+                );
+                let tr = ray_aabb_enter_t(
+                    &self.nodes[n.right as usize].aabb,
+                    origin,
+                    dir,
+                    inv_dir,
+                    limit,
+                );
+                match (tl, tr) {
+                    (Some(l_t), Some(r_t)) => {
+                        if l_t <= r_t {
+                            if sp + 2 <= stack.len() {
+                                stack[sp] = (n.right, r_t);
+                                stack[sp + 1] = (n.left, l_t);
+                                sp += 2;
+                            }
+                        } else if sp + 2 <= stack.len() {
+                            stack[sp] = (n.left, l_t);
+                            stack[sp + 1] = (n.right, r_t);
+                            sp += 2;
+                        }
+                    }
+                    (Some(l_t), None) => {
+                        if sp < stack.len() {
+                            stack[sp] = (n.left, l_t);
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(r_t)) => {
+                        if sp < stack.len() {
+                            stack[sp] = (n.right, r_t);
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
         }
     }
 
@@ -952,6 +1153,32 @@ impl TriMeshCollider {
         }
     }
 
+    #[inline]
+    fn cast_ray_leaf(
+        &self,
+        ti: u32,
+        origin: Vec3,
+        dir: Vec3,
+        limit: &mut f32,
+        best: &mut Option<(f32, Vec3)>,
+    ) {
+        let [i0, i1, i2] = self.triangles[ti as usize];
+        let (v0, v1, v2) = (
+            self.vertices[i0 as usize],
+            self.vertices[i1 as usize],
+            self.vertices[i2 as usize],
+        );
+        if self.single_sided && (v1 - v0).cross(v2 - v0).dot(dir) > 0.0 {
+            return;
+        }
+        if let Some((t, normal)) = ray_intersect_triangle(origin, dir, v0, v1, v2, *limit) {
+            if t < *limit || best.is_none() {
+                *limit = t;
+                *best = Some((t, normal));
+            }
+        }
+    }
+
     #[must_use]
     pub fn cast_ray_local(
         &self,
@@ -960,45 +1187,73 @@ impl TriMeshCollider {
         max_distance: f32,
     ) -> Option<(f32, Vec3)> {
         let root = self.root?;
-        let mut best: Option<(f32, Vec3)> = None;
+        if !crate::vec3_is_finite(origin)
+            || !crate::vec3_is_finite(dir)
+            || max_distance.is_nan()
+            || max_distance < 0.0
+        {
+            return None;
+        }
+        let safe_inv = |v: f32| if v.abs() < 1e-12 { 0.0 } else { 1.0 / v };
+        let inv_dir = Vec3::new(safe_inv(dir.x), safe_inv(dir.y), safe_inv(dir.z));
         let mut limit = max_distance;
-        self.ray_rec(root, origin, dir, &mut limit, &mut best);
-        best
-    }
+        let root_t =
+            ray_aabb_enter_t(&self.nodes[root as usize].aabb, origin, dir, inv_dir, limit)?;
+        let mut best: Option<(f32, Vec3)> = None;
 
-    fn ray_rec(
-        &self,
-        node_idx: u32,
-        origin: Vec3,
-        dir: Vec3,
-        limit: &mut f32,
-        best: &mut Option<(f32, Vec3)>,
-    ) {
-        let n = &self.nodes[node_idx as usize];
-        if !n.aabb.contains_point(origin) && n.aabb.cast_ray(origin, dir, *limit).is_none() {
-            return;
-        }
-        if let Some(ti) = n.tri_index {
-            let [i0, i1, i2] = self.triangles[ti as usize];
-            let (v0, v1, v2) = (
-                self.vertices[i0 as usize],
-                self.vertices[i1 as usize],
-                self.vertices[i2 as usize],
+        // Iterative front-to-back child-ordered BVH traversal tightening `limit` live on every hit.
+        let mut stack = [(0u32, 0.0_f32); 64];
+        let mut sp = 1usize;
+        stack[0] = (root, root_t);
+
+        while sp > 0 {
+            sp -= 1;
+            let (node_idx, node_t) = stack[sp];
+            if node_t > limit {
+                continue;
+            }
+            let n = &self.nodes[node_idx as usize];
+            if let Some(ti) = n.tri_index {
+                self.cast_ray_leaf(ti, origin, dir, &mut limit, &mut best);
+                continue;
+            }
+            let tl = ray_aabb_enter_t(
+                &self.nodes[n.left as usize].aabb,
+                origin,
+                dir,
+                inv_dir,
+                limit,
             );
-            if self.single_sided {
-                let front_n = (v1 - v0).cross(v2 - v0);
-                if front_n.dot(dir) > 0.0 {
-                    return;
+            let tr = ray_aabb_enter_t(
+                &self.nodes[n.right as usize].aabb,
+                origin,
+                dir,
+                inv_dir,
+                limit,
+            );
+            match (tl, tr) {
+                (Some(l_t), Some(r_t)) if sp + 2 <= stack.len() => {
+                    if l_t <= r_t {
+                        stack[sp] = (n.right, r_t);
+                        stack[sp + 1] = (n.left, l_t);
+                    } else {
+                        stack[sp] = (n.left, l_t);
+                        stack[sp + 1] = (n.right, r_t);
+                    }
+                    sp += 2;
                 }
+                (Some(l_t), None) if sp < stack.len() => {
+                    stack[sp] = (n.left, l_t);
+                    sp += 1;
+                }
+                (None, Some(r_t)) if sp < stack.len() => {
+                    stack[sp] = (n.right, r_t);
+                    sp += 1;
+                }
+                _ => {}
             }
-            if let Some((t, normal)) = ray_intersect_triangle(origin, dir, v0, v1, v2, *limit) {
-                *limit = t;
-                *best = Some((t, normal));
-            }
-        } else {
-            self.ray_rec(n.left, origin, dir, limit, best);
-            self.ray_rec(n.right, origin, dir, limit, best);
         }
+        best
     }
 
     /// Collides a sphere `(center_local, radius)` against the BVH triangle mesh, returning

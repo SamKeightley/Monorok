@@ -1,6 +1,8 @@
 //! Compact deterministic rollback snapshots, lightweight/causal-subgraph world forks,
 //! causal splicing, and open-addressed warm-start manifold hash indexing (`DET-004`, `NET-005`).
 
+use std::sync::Arc;
+
 use monorok_core::{Arena, Vec3};
 
 use crate::dynamics6dof::{JointConstraint, JointRestFrame};
@@ -93,10 +95,10 @@ impl PhysicsWorld {
     pub fn fork_lightweight(&self) -> Self {
         let mut forked = Self::new();
         forked.compute_state_hash = self.compute_state_hash;
-        forked.convex_hulls.clone_from(&self.convex_hulls);
-        forked.compounds.clone_from(&self.compounds);
-        forked.trimeshes.clone_from(&self.trimeshes);
-        forked.heightfields.clone_from(&self.heightfields);
+        forked.convex_hulls = Arc::clone(&self.convex_hulls);
+        forked.compounds = Arc::clone(&self.compounds);
+        forked.trimeshes = Arc::clone(&self.trimeshes);
+        forked.heightfields = Arc::clone(&self.heightfields);
         forked
             .non_moving_broadphase
             .clone_from(&self.non_moving_broadphase);
@@ -177,10 +179,10 @@ impl PhysicsWorld {
         sub.position_iterations = snap.position_iterations;
         sub.substeps = snap.substeps;
         sub.sleep_frames_threshold = snap.sleep_frames_threshold;
-        sub.convex_hulls.clone_from(&self.convex_hulls);
-        sub.compounds.clone_from(&self.compounds);
-        sub.trimeshes.clone_from(&self.trimeshes);
-        sub.heightfields.clone_from(&self.heightfields);
+        sub.convex_hulls = Arc::clone(&self.convex_hulls);
+        sub.compounds = Arc::clone(&self.compounds);
+        sub.trimeshes = Arc::clone(&self.trimeshes);
+        sub.heightfields = Arc::clone(&self.heightfields);
         sub.non_moving_broadphase
             .clone_from(&self.non_moving_broadphase);
         sub.non_moving_dirty = true;

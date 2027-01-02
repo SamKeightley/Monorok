@@ -5,7 +5,7 @@
 //! - Gilbert-Johnson-Keerthi (`GJK`) + Expanding Polytope Algorithm (`EPA`) for `ConvexHull`s.
 //! - Oriented `OBB`, `Capsule`, `ConvexHull`, `TriMesh`, and `HeightField` raycasts.
 
-use monorok_core::{Quat, Vec3};
+use monorok_core::{Quat, Vec3, Vec3x8};
 
 use crate::bvh::{HeightFieldCollider, TriMeshCollider};
 use crate::{Aabb, ColliderShape};
@@ -208,10 +208,12 @@ impl CompoundCollider {
     }
 }
 
-/// Convex polyhedral point cloud supporting `GJK + EPA` collision (`PHY-001`).
+/// Convex polyhedral point cloud supporting `GJK + EPA` collision with pre-packed 8-wide
+/// `Vec3x8` `SoA` vertex chunks for SIMD-vectorized support queries (`PHY-001`).
 #[derive(Clone, Debug)]
 pub struct ConvexHullCollider {
     pub points: Vec<Vec3>,
+    soa_chunks: Vec<Vec3x8>,
     bounds: Aabb,
     bounding_radius: f32,
     ccd_core_radius: f32,
@@ -223,6 +225,7 @@ impl ConvexHullCollider {
         if points.is_empty() {
             return Self {
                 points,
+                soa_chunks: Vec::new(),
                 bounds: Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.25)),
                 bounding_radius: 0.25,
                 ccd_core_radius: 0.25,
@@ -238,8 +241,15 @@ impl ConvexHullCollider {
         }
         let he = (max - min) * 0.5;
         let ccd_core_radius = he.x.min(he.y).min(he.z).max(0.05);
+        let mut soa_chunks = Vec::with_capacity(points.len() / 8);
+        for chunk in points.chunks_exact(8) {
+            soa_chunks.push(Vec3x8::from_aos(&[
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
         Self {
             points,
+            soa_chunks,
             bounds: Aabb { min, max },
             bounding_radius: max_r_sq.sqrt().max(0.05),
             ccd_core_radius,
@@ -273,17 +283,35 @@ impl ConvexHullCollider {
 
     #[must_use]
     pub fn support_world(&self, pos: Vec3, rot: Quat, dir_world: Vec3) -> Vec3 {
+        if self.points.is_empty() {
+            return pos;
+        }
         let local_dir = rot.conjugate() * dir_world;
         let mut best_dot = f32::NEG_INFINITY;
-        let mut best_pt = Vec3::ZERO;
-        for &pt in &self.points {
+        let mut best_idx = 0usize;
+
+        if !self.soa_chunks.is_empty() {
+            let dir8 = Vec3x8::splat(local_dir);
+            for (chunk_i, chunk) in self.soa_chunks.iter().enumerate() {
+                let dots = chunk.dot(dir8).to_array();
+                let base = chunk_i * 8;
+                for (lane, &d) in dots.iter().enumerate() {
+                    if d > best_dot {
+                        best_dot = d;
+                        best_idx = base + lane;
+                    }
+                }
+            }
+        }
+        let tail_start = self.soa_chunks.len() * 8;
+        for (off, &pt) in self.points[tail_start..].iter().enumerate() {
             let d = pt.dot(local_dir);
             if d > best_dot {
                 best_dot = d;
-                best_pt = pt;
+                best_idx = tail_start + off;
             }
         }
-        pos + rot * best_pt
+        pos + rot * self.points[best_idx]
     }
 }
 

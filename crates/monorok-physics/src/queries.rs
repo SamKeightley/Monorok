@@ -17,38 +17,41 @@ impl PhysicsWorld {
     }
 
     #[inline]
-    fn visit_broadphase_ray<F: FnMut(BodyHandle, &RigidBodyState)>(
+    fn visit_broadphase_ray<F: FnMut(BodyHandle, &RigidBodyState, &mut f32)>(
         &self,
         origin: Vec3,
         dir: Vec3,
         max_distance: f32,
         mut visitor: F,
     ) {
+        let mut limit = max_distance;
         if self.non_moving_dirty {
             for (h, b) in self.bodies.iter() {
                 if b.inv_mass == 0.0 {
-                    visitor(h, b);
+                    visitor(h, b, &mut limit);
                 }
             }
         } else {
             self.non_moving_broadphase
-                .visit_ray(origin, dir, max_distance, |h| {
+                .visit_ray_tightening(origin, dir, limit, |h, cur_limit| {
                     if let Some(b) = self.bodies.get(h) {
-                        visitor(h, b);
+                        visitor(h, b, cur_limit);
+                        limit = limit.min(*cur_limit);
                     }
                 });
         }
         if self.moving_dirty {
             for (h, b) in self.bodies.iter() {
                 if b.inv_mass > 0.0 {
-                    visitor(h, b);
+                    visitor(h, b, &mut limit);
                 }
             }
         } else {
             self.moving_broadphase
-                .visit_ray(origin, dir, max_distance, |h| {
+                .visit_ray_tightening(origin, dir, limit, |h, cur_limit| {
                     if let Some(b) = self.bodies.get(h) {
-                        visitor(h, b);
+                        visitor(h, b, cur_limit);
+                        limit = limit.min(*cur_limit);
                     }
                 });
         }
@@ -119,7 +122,7 @@ impl PhysicsWorld {
         let mut closest: Option<RayHit> = None;
         let mut best_dist = max_distance;
 
-        self.visit_broadphase_ray(origin, dir, max_distance, |handle, body| {
+        self.visit_broadphase_ray(origin, dir, max_distance, |handle, body, cur_limit| {
             if !filter.matches_body(handle, body.layers, body.is_sensor) {
                 return;
             }
@@ -138,6 +141,7 @@ impl PhysicsWorld {
                         }))
                 {
                     best_dist = dist;
+                    *cur_limit = (best_dist + 1e-6).min(*cur_limit);
                     closest = Some(RayHit {
                         body: handle,
                         distance: dist,
@@ -837,5 +841,104 @@ impl PhysicsWorld {
             }
         }
         best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RigidBodyDesc;
+
+    fn box_desc(pos: Vec3, inv_mass: f32) -> RigidBodyDesc {
+        RigidBodyDesc {
+            position: pos,
+            velocity: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+            inv_mass,
+            restitution: 0.0,
+            friction: 0.5,
+        }
+    }
+
+    #[test]
+    fn broadphase_ray_tightening_prunes_far_static_and_dynamic_bodies() {
+        let mut world = PhysicsWorld::new();
+        let mut static_handles = Vec::new();
+        let mut dynamic_handles = Vec::new();
+        for i in 0..32u32 {
+            let x = 2.0 + (i as f32) * 4.0;
+            let sh = world.add_body(box_desc(Vec3::new(x, 0.0, 0.0), 0.0));
+            static_handles.push(sh);
+            let dh = world.add_body(box_desc(Vec3::new(x + 2.0, 0.0, 0.0), 1.0));
+            dynamic_handles.push(dh);
+        }
+        world.rebuild_broadphase();
+
+        let origin = Vec3::new(-2.0, 0.0, 0.0);
+        let dir = Vec3::X;
+        let mut visited = 0usize;
+        let mut closest: Option<(BodyHandle, f32)> = None;
+        world.visit_broadphase_ray(origin, dir, 200.0, |h, b, cur_limit| {
+            visited += 1;
+            if let Some((t, _)) = world.cast_ray_shape_full(
+                origin,
+                dir,
+                *cur_limit,
+                b.shape,
+                b.position,
+                b.orientation,
+            ) {
+                if closest.is_none_or(|(_, bt)| t < bt) {
+                    closest = Some((h, t));
+                    *cur_limit = (t + 1e-6).min(*cur_limit);
+                }
+            }
+        });
+        assert_eq!(closest.map(|(h, _)| h), Some(static_handles[0]));
+        assert!(
+            visited < 8,
+            "expected live tightening to prune far static + dynamic bodies, visited {visited}"
+        );
+
+        // Verify `cast_ray_filtered` returns the exact nearest hit (static or dynamic).
+        let hit = world
+            .cast_ray_filtered(origin, dir, 200.0, SpatialQueryFilter::DEFAULT)
+            .expect("hit nearest static body");
+        assert_eq!(hit.body, static_handles[0]);
+        assert!((hit.distance - 3.5).abs() < 1e-4);
+
+        // Excluding the nearest static body should cleanly hit the nearest dynamic body at x = 4.0.
+        let hit_dyn = world
+            .cast_ray_filtered(
+                origin,
+                dir,
+                200.0,
+                SpatialQueryFilter {
+                    excluded: Some(static_handles[0]),
+                    ..SpatialQueryFilter::DEFAULT
+                },
+            )
+            .expect("hit nearest dynamic body");
+        assert_eq!(hit_dyn.body, dynamic_handles[0]);
+        assert!((hit_dyn.distance - 5.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn broadphase_ray_tightening_preserves_canonical_tie_break() {
+        let mut world = PhysicsWorld::new();
+        let h0 = world.add_body(box_desc(Vec3::new(5.0, 0.0, 0.0), 0.0));
+        let h1 = world.add_body(box_desc(Vec3::new(5.0, 0.0, 0.0), 1.0));
+        assert!(h0.index < h1.index);
+        world.rebuild_broadphase();
+
+        let hit = world
+            .cast_ray_filtered(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::X,
+                20.0,
+                SpatialQueryFilter::DEFAULT,
+            )
+            .expect("tie hit");
+        assert_eq!(hit.body, h0);
     }
 }

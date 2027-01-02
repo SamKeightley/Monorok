@@ -151,7 +151,7 @@ impl ParallelWaveSystem for HierarchyPropagateSystem {
         if world.local_transforms.is_empty() {
             return delta;
         }
-        // Flat `O(1)` entity-slot lookup table replacing per-tick `BTreeMap<u32, Transform>` node allocations!
+        // Flat `O(1)` entity-slot lookup table reusing system scratch buffers across ticks!
         let max_idx = world
             .local_transforms
             .entities()
@@ -160,22 +160,35 @@ impl ParallelWaveSystem for HierarchyPropagateSystem {
             .map(|e| e.index as usize)
             .max()
             .unwrap_or(0);
-        let mut resolved: Vec<Option<Transform>> = vec![None; max_idx + 1];
-        let mut stack = Vec::with_capacity(16);
+        let mut scratch = match self.scratch.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        scratch.resolved_transforms.clear();
+        scratch.resolved_transforms.resize(max_idx + 1, None);
         let max_hops = world.entity_count().max(1);
         for (leaf, _) in world.local_transforms.iter() {
-            if !world.is_alive(leaf) || resolved.get(leaf.index as usize).and_then(|&v| v).is_some()
+            if !world.is_alive(leaf)
+                || scratch
+                    .resolved_transforms
+                    .get(leaf.index as usize)
+                    .and_then(|&v| v)
+                    .is_some()
             {
                 continue;
             }
-            stack.clear();
+            scratch.stack.clear();
             let mut cur = leaf;
             let mut hops = 0usize;
             while world.is_alive(cur)
-                && resolved.get(cur.index as usize).and_then(|&v| v).is_none()
+                && scratch
+                    .resolved_transforms
+                    .get(cur.index as usize)
+                    .and_then(|&v| v)
+                    .is_none()
                 && hops <= max_hops
             {
-                stack.push(cur);
+                scratch.stack.push(cur);
                 hops += 1;
                 if let Some(Parent(p)) = world.parents.get(cur).copied() {
                     if p != cur && world.is_alive(p) {
@@ -185,19 +198,20 @@ impl ParallelWaveSystem for HierarchyPropagateSystem {
                 }
                 break;
             }
-            while let Some(node) = stack.pop() {
+            while let Some(node) = scratch.stack.pop() {
                 let n_slot = node.index as usize;
                 if let Some(Parent(p)) = world.parents.get(node).copied() {
                     if world.is_alive(p) {
                         if let Some(&LocalTransform(local)) = world.local_transforms.get(node) {
-                            let parent_world = resolved
+                            let parent_world = scratch
+                                .resolved_transforms
                                 .get(p.index as usize)
                                 .and_then(|&v| v)
                                 .or_else(|| world.transforms.get(p).copied())
                                 .unwrap_or(Transform::IDENTITY);
                             let world_tr = parent_world.mul_transform(&local);
-                            if n_slot < resolved.len() {
-                                resolved[n_slot] = Some(world_tr);
+                            if n_slot < scratch.resolved_transforms.len() {
+                                scratch.resolved_transforms[n_slot] = Some(world_tr);
                             }
                             delta.transforms.push((node, world_tr));
                         }
@@ -205,8 +219,8 @@ impl ParallelWaveSystem for HierarchyPropagateSystem {
                     }
                 }
                 if let Some(&LocalTransform(local)) = world.local_transforms.get(node) {
-                    if n_slot < resolved.len() {
-                        resolved[n_slot] = Some(local);
+                    if n_slot < scratch.resolved_transforms.len() {
+                        scratch.resolved_transforms[n_slot] = Some(local);
                     }
                     delta.transforms.push((node, local));
                 }
@@ -216,7 +230,16 @@ impl ParallelWaveSystem for HierarchyPropagateSystem {
     }
 
     fn execute_in_place(&self, world: &mut World, _dt: f32) -> bool {
-        let _ = world.propagate_hierarchy();
+        let mut scratch = match self.scratch.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let scratch = &mut *scratch;
+        let _ = world.propagate_hierarchy_with_scratch(
+            &mut scratch.stack,
+            &mut scratch.resolved_words,
+            &mut scratch.on_stack_words,
+        );
         true
     }
 }
@@ -247,6 +270,19 @@ impl ParallelWaveSystem for AcousticOcclusionSystem {
             }
         }
         delta
+    }
+
+    fn execute_in_place(&self, world: &mut World, _dt: f32) -> bool {
+        let transforms = &world.transforms;
+        let emitters = &mut world.audio_emitters;
+        for (entity, emitter) in emitters.iter_mut() {
+            if let Some(tr) = transforms.get(entity) {
+                let dist = tr.position.distance(self.listener_pos);
+                emitter.attenuation = (1.0 / (1.0 + dist * 0.05)).clamp(0.05, 1.0);
+                emitter.occluded = tr.position.z < -14.0;
+            }
+        }
+        true
     }
 }
 

@@ -45,8 +45,8 @@ pub use ecs_sync::{
     PhysicsBodyLink, PhysicsSyncBridge, Sensor,
 };
 pub use islands::{
-    color_island_manifold_batches, evaluate_island_sleep, IslandBuilder, IslandSleepAction,
-    SimulationIsland,
+    color_island_manifold_batches, color_island_manifold_batches_dynamic, evaluate_island_sleep,
+    IslandBuilder, IslandSleepAction, SimulationIsland,
 };
 pub use motor_cortex::{
     BipedMotorState, MotorControlCommand, MotorRigConfig, PredictiveMotorCortex,
@@ -79,6 +79,8 @@ pub(crate) use types::{quat_is_finite, safe_clamp, sanitize_collider_shape, vec3
 #[cfg(test)]
 pub(crate) use types::{CachedContactPoint, CachedManifold};
 
+use std::sync::Arc;
+
 use monorok_core::{Arena, Quat, Vec3};
 
 use dynamics6dof::{JointLambdaState, JointRestFrame};
@@ -105,10 +107,10 @@ pub struct PhysicsWorld {
     /// and [`Self::step_deterministic_parallel`] when deterministic replay audit hashes are unused.
     pub compute_state_hash: bool,
     bodies: Arena<RigidBodyState>,
-    convex_hulls: Vec<ConvexHullCollider>,
-    compounds: Vec<CompoundCollider>,
-    trimeshes: Vec<TriMeshCollider>,
-    heightfields: Vec<HeightFieldCollider>,
+    convex_hulls: Arc<Vec<ConvexHullCollider>>,
+    compounds: Arc<Vec<CompoundCollider>>,
+    trimeshes: Arc<Vec<TriMeshCollider>>,
+    heightfields: Arc<Vec<HeightFieldCollider>>,
     non_moving_broadphase: BvhAabbTree,
     moving_broadphase: BvhAabbTree,
     non_moving_dirty: bool,
@@ -132,11 +134,16 @@ pub struct PhysicsWorld {
     handles_scratch: Vec<BodyHandle>,
     manifolds_scratch: Vec<ContactManifold>,
     solver_bodies_scratch: Vec<RigidBodyState>,
+    solver_inv_inertias_scratch: Vec<Mat3>,
     solver_handles_scratch: Vec<BodyHandle>,
     par_manifolds_scratch: Vec<(usize, ContactManifold, usize, usize)>,
     par_joints_scratch: Vec<(usize, usize, usize)>,
     par_island_ranges: Vec<(usize, usize, usize, usize, usize, usize, usize)>,
     narrowphase_hits_scratch: Vec<NarrowphaseManifoldList>,
+    color_edges_scratch: Vec<(usize, usize, usize)>,
+    color_masks_scratch: Vec<u64>,
+    color_batches_scratch: Vec<Vec<usize>>,
+    color_batch_jobs_scratch: Vec<solver::ColorBatchContactJob>,
     solver_slot_map: Vec<u32>,
     solver_slot_gen: Vec<u32>,
     grounded_flags: Vec<u32>,
@@ -174,10 +181,10 @@ impl PhysicsWorld {
             sleep_frames_threshold: 30,
             compute_state_hash: true,
             bodies: Arena::new(),
-            convex_hulls: Vec::new(),
-            compounds: Vec::new(),
-            trimeshes: Vec::new(),
-            heightfields: Vec::new(),
+            convex_hulls: Arc::new(Vec::new()),
+            compounds: Arc::new(Vec::new()),
+            trimeshes: Arc::new(Vec::new()),
+            heightfields: Arc::new(Vec::new()),
             non_moving_broadphase: BvhAabbTree::new(),
             moving_broadphase: BvhAabbTree::new(),
             non_moving_dirty: false,
@@ -217,11 +224,16 @@ impl PhysicsWorld {
             handles_scratch: Vec::with_capacity(64),
             manifolds_scratch: Vec::with_capacity(64),
             solver_bodies_scratch: Vec::with_capacity(64),
+            solver_inv_inertias_scratch: Vec::with_capacity(64),
             solver_handles_scratch: Vec::with_capacity(64),
             par_manifolds_scratch: Vec::with_capacity(64),
             par_joints_scratch: Vec::with_capacity(32),
             par_island_ranges: Vec::with_capacity(16),
             narrowphase_hits_scratch: Vec::with_capacity(128),
+            color_edges_scratch: Vec::new(),
+            color_masks_scratch: Vec::new(),
+            color_batches_scratch: Vec::new(),
+            color_batch_jobs_scratch: Vec::new(),
             solver_slot_map: Vec::new(),
             solver_slot_gen: Vec::new(),
             grounded_flags: Vec::new(),
@@ -288,25 +300,22 @@ impl PhysicsWorld {
     /// Registers a multi-part [`CompoundCollider`] (`PHY-001`).
     pub fn register_compound(&mut self, children: Vec<CompoundSubShape>) -> ColliderShape {
         let compound_id = self.compounds.len() as u32;
-        self.compounds.push(CompoundCollider::new_with_hulls(
-            children,
-            &self.convex_hulls,
-        ));
+        let comp = CompoundCollider::new_with_hulls(children, &self.convex_hulls);
+        Arc::make_mut(&mut self.compounds).push(comp);
         ColliderShape::Compound { compound_id }
     }
 
     /// Registers a convex polyhedral hull collider and returns its `ColliderShape::ConvexHull` (`PHY-001`).
     pub fn register_convex_hull(&mut self, points: Vec<Vec3>) -> ColliderShape {
         let hull_id = self.convex_hulls.len() as u32;
-        self.convex_hulls.push(ConvexHullCollider::new(points));
+        Arc::make_mut(&mut self.convex_hulls).push(ConvexHullCollider::new(points));
         ColliderShape::ConvexHull { hull_id }
     }
 
     /// Registers a BVH-accelerated static triangle mesh collider and returns its `ColliderShape::TriMesh` (`PHY-001`).
     pub fn register_trimesh(&mut self, vertices: Vec<Vec3>, indices: &[u32]) -> ColliderShape {
         let mesh_id = self.trimeshes.len() as u32;
-        self.trimeshes
-            .push(TriMeshCollider::build(vertices, indices));
+        Arc::make_mut(&mut self.trimeshes).push(TriMeshCollider::build(vertices, indices));
         ColliderShape::TriMesh { mesh_id }
     }
 
@@ -318,7 +327,7 @@ impl PhysicsWorld {
         indices: &[u32],
     ) -> ColliderShape {
         let mesh_id = self.trimeshes.len() as u32;
-        self.trimeshes
+        Arc::make_mut(&mut self.trimeshes)
             .push(TriMeshCollider::build_single_sided(vertices, indices));
         ColliderShape::TriMesh { mesh_id }
     }
@@ -344,9 +353,20 @@ impl PhysicsWorld {
         heights: &[f32],
     ) -> ColliderShape {
         let field_id = self.heightfields.len() as u32;
-        self.heightfields
+        Arc::make_mut(&mut self.heightfields)
             .push(HeightFieldCollider::new(cols, rows, cell_size, heights));
         ColliderShape::HeightField { field_id }
+    }
+
+    /// Returns `true` if `self` and `other` share the exact same `Arc` static collider storage
+    /// (`O(1)` `RefCount` fork verification).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn shares_static_colliders_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.convex_hulls, &other.convex_hulls)
+            && Arc::ptr_eq(&self.compounds, &other.compounds)
+            && Arc::ptr_eq(&self.trimeshes, &other.trimeshes)
+            && Arc::ptr_eq(&self.heightfields, &other.heightfields)
     }
 
     /// Returns the exact local-space AABB half-extents for any [`ColliderShape`], resolving
