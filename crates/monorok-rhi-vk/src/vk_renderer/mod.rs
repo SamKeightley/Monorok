@@ -8,6 +8,7 @@
 //! - **Mipmapped (`5`-mip) `256×256` Trilinear PBR/Sprite Atlas** + `VK_GEOMETRY_OPAQUE_BIT_KHR` hardware RT fast-path.
 //! - **Single-Submission 6-Kernel Compute Chain + Zero-Copy `VkSwapchainKHR` Blit** (`GPU-001`..`GPU-011`, `REN-H02`..`REN-H06`).
 
+mod aaa_passes;
 mod frame_passes;
 mod resources;
 mod types;
@@ -65,6 +66,7 @@ use crate::vk_rt::{
 };
 use crate::{GpuRtMeshAsset, GpuRtMeshInstance};
 
+use aaa_passes::{DualKawaseBloomState, FoliageWindGpuState, RtFroxelFogState};
 use types::{
     alloc_persistent_upload, create_present_blit_image, is_caustic_material, sbo_binding,
     FrameInFlightSlot, GpuSkinBatchJob, PersistentUploadBuf, QueuedGpuSkinJob, QueuedMeshStream,
@@ -72,7 +74,7 @@ use types::{
     CAUSTIC_GRID_UINT_COUNT, CLUSTERED_LIGHT_GRID_BYTES, CLUSTERED_LIGHT_GRID_UINTS,
     MAX_RING_INSTANCES, MAX_RING_LIGHTS, MAX_RING_OVERLAY_BYTES, MAX_RING_STAMPS,
     MAX_RING_UI_GLYPHS, MAX_RING_UI_QUADS, MAX_SKIN_BONES_PER_FRAME, MAX_SKIN_JOBS_PER_FRAME,
-    SHARC_CACHE_CELLS,
+    SHARC_CACHE_CELLS, SKY_LUT_BYTES,
 };
 pub(crate) use types::{resolve_slot_gpu_timings, PASS_TIMESTAMP_COUNT};
 
@@ -230,6 +232,17 @@ pub struct VulkanRenderer {
     clustered_light_buf: VkBuffer,
     clustered_light_mem: VkDeviceMemory,
     cluster_light_pso: Option<CachedComputePso>,
+    sky_lut_buf: VkBuffer,
+    sky_lut_mem: VkDeviceMemory,
+    sky_lut_pso: Option<CachedComputePso>,
+    dummy_post_f4_buf: VkBuffer,
+    dummy_post_f4_mem: VkDeviceMemory,
+    temporal_reproject_pso: Option<CachedComputePso>,
+    rt_froxel_fog: Option<RtFroxelFogState>,
+    dual_kawase_bloom: Option<DualKawaseBloomState>,
+    foliage_wind: Option<FoliageWindGpuState>,
+    rain_wetness_override: f32,
+    puddle_coverage_override: f32,
     desc_epoch: u64,
     reservoir_bufs: [(VkBuffer, VkDeviceMemory); 2],
     reservoir_size: u64,
@@ -616,9 +629,11 @@ impl VulkanRenderer {
         // Pure `DEVICE_LOCAL` GDDR7 VRAM buffers (zeroed on GPU via `vkCmdFillBuffer`)!
         let radiance_cache_size = (SHARC_CACHE_CELLS * 16) as u64;
         let caustic_photon_size = (CAUSTIC_GRID_UINT_COUNT * 4) as u64;
-        let reservoir_size = u64::from(pixel_count) * 16;
+        // 32B/pixel `GpuGiReservoir` (`irrAndM` + `depthAndNormal`) and `GpuHistorySample`
+        // (`radAndSignedDepth` + `varNormLenFlags`) for exact depth/normal disocclusion rejection!
+        let reservoir_size = u64::from(pixel_count) * 32;
         let gbuffer_size = u64::from(pixel_count) * 48;
-        let history_size = u64::from(pixel_count) * 16;
+        let history_size = u64::from(pixel_count) * 32;
         let atrous_size = u64::from(pixel_count) * 16;
         let final_rgba_size = u64::from(pixel_count) * 4;
         let tiles_x = desc.width.div_ceil(16);
@@ -651,6 +666,14 @@ impl VulkanRenderer {
             Some(cluster_sentinel_bytes),
             false,
         )?;
+        let (sky_lut_buf, sky_lut_mem) = guard.create_device_local_buffer(
+            SKY_LUT_BYTES,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            None,
+            true,
+        )?;
+        let (dummy_post_f4_buf, dummy_post_f4_mem) =
+            guard.create_device_local_buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, None, true)?;
         let res_a = guard.create_device_local_buffer(
             reservoir_size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -860,6 +883,7 @@ impl VulkanRenderer {
                 p_immutable_samplers: null(),
             },
             sbo_binding(20),
+            sbo_binding(21),
         ];
         let post_bindings = [
             sbo_binding(0),
@@ -870,6 +894,8 @@ impl VulkanRenderer {
             sbo_binding(5),
             sbo_binding(6),
             sbo_binding(7),
+            sbo_binding(8),
+            sbo_binding(9),
         ];
         let ui_bindings = [
             sbo_binding(0),
@@ -1278,7 +1304,7 @@ impl VulkanRenderer {
                     },
                     VkDescriptorPoolSize {
                         ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        descriptor_count: 80,
+                        descriptor_count: 96,
                     },
                     VkDescriptorPoolSize {
                         ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -1548,6 +1574,17 @@ impl VulkanRenderer {
             clustered_light_buf,
             clustered_light_mem,
             cluster_light_pso: None,
+            sky_lut_buf,
+            sky_lut_mem,
+            sky_lut_pso: None,
+            dummy_post_f4_buf,
+            dummy_post_f4_mem,
+            temporal_reproject_pso: None,
+            rt_froxel_fog: None,
+            dual_kawase_bloom: None,
+            foliage_wind: None,
+            rain_wetness_override: -1.0,
+            puddle_coverage_override: -1.0,
             desc_epoch: 1,
             reservoir_bufs: [res_a, res_b],
             reservoir_size,
@@ -1751,9 +1788,9 @@ impl VulkanRenderer {
             }
         }
 
-        let reservoir_size = u64::from(pixel_count) * 16;
+        let reservoir_size = u64::from(pixel_count) * 32;
         let gbuffer_size = u64::from(pixel_count) * 48;
-        let history_size = u64::from(pixel_count) * 16;
+        let history_size = u64::from(pixel_count) * 32;
         let atrous_size = u64::from(pixel_count) * 16;
         let final_rgba_size = u64::from(pixel_count) * 4;
         let tiles_x = width.div_ceil(16);
@@ -1832,6 +1869,17 @@ impl VulkanRenderer {
         let vfx_att = self.vfx_attachments();
         if let Some(ref mut vfx) = self.gpu_vfx_pool {
             vfx.resize_and_rebind(&guard, &vfx_att)?;
+        }
+        if let Some(ref mut bloom) = self.dual_kawase_bloom {
+            bloom.resize_and_rebind(
+                &guard,
+                width,
+                height,
+                self.gbuffer_buf,
+                self.gbuffer_size,
+                self.atrous_buf,
+                self.atrous_size,
+            )?;
         }
         drop(guard);
         Ok(())
@@ -2005,6 +2053,15 @@ impl Drop for VulkanRenderer {
             if let Some(ref mut vfx) = self.gpu_vfx_pool {
                 vfx.destroy(&guard);
             }
+            if let Some(ref mut fog) = self.rt_froxel_fog {
+                fog.destroy(&guard);
+            }
+            if let Some(ref mut bloom) = self.dual_kawase_bloom {
+                bloom.destroy(&guard);
+            }
+            if let Some(ref mut wind) = self.foliage_wind {
+                wind.destroy(&guard);
+            }
             if let Some(ref sim) = self.xray_sim {
                 for pso in [
                     &sim.write_pso,
@@ -2078,9 +2135,11 @@ impl Drop for VulkanRenderer {
             for pso in [
                 Some(&self.photon_pso),
                 self.cluster_light_pso.as_ref(),
+                self.sky_lut_pso.as_ref(),
                 Some(&self.rt_pso),
                 Some(&self.hist_build_pso),
                 Some(&self.hist_resolve_pso),
+                self.temporal_reproject_pso.as_ref(),
                 self.atrous_pso.as_ref(),
                 Some(&self.post_pso),
                 Some(&self.ui_bin_pso),
@@ -2170,6 +2229,8 @@ impl Drop for VulkanRenderer {
                 (self.radiance_cache_buf, self.radiance_cache_mem),
                 (self.caustic_photon_buf, self.caustic_photon_mem),
                 (self.clustered_light_buf, self.clustered_light_mem),
+                (self.sky_lut_buf, self.sky_lut_mem),
+                (self.dummy_post_f4_buf, self.dummy_post_f4_mem),
                 self.reservoir_bufs[0],
                 self.reservoir_bufs[1],
                 (self.exposure_buf, self.exposure_mem),

@@ -399,6 +399,7 @@ struct GpuFroxelUniforms {
     height_aniso_sky: [f32; 4],
     counts: [u32; 4],
 }
+const _: () = assert!(size_of::<GpuFroxelUniforms>() == 192);
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -1249,7 +1250,15 @@ impl VulkanModernDecalFogVsm {
                         frame_uni.fog_params[0],
                         frame_uni.fog_params[1],
                         frame_uni.fog_params[3],
-                        if frame_idx == 0 { 0.0 } else { 0.85 },
+                        if frame_idx == 0
+                            || (frame_uni.counts_and_flags[3]
+                                & GpuFrameUniforms::FLAG_CAMERA_CUT_RESET)
+                                != 0
+                        {
+                            0.0
+                        } else {
+                            0.85
+                        },
                     ],
                     counts: [
                         self.width,

@@ -45,12 +45,13 @@ use crate::vk_rt::{
     VK_GEOMETRY_TYPE_INSTANCES_KHR, VK_GEOMETRY_TYPE_TRIANGLES_KHR, VK_INDEX_TYPE_UINT32,
 };
 
+use super::aaa_passes::{DualKawaseBloomState, RtFroxelFogState};
 use super::types::{
     emit_batched_blas_refits, resolve_slot_gpu_timings, sbo_write, GpuSkinBatchJob,
     QueuedTileUpdate, RendererFramePrep, RendererInstance, RendererVertex,
     CLUSTERED_LIGHT_GRID_BYTES, FLAG_ATROUS_WAVELET_ACTIVE, MAX_RING_INSTANCES, MAX_RING_LIGHTS,
     MAX_RING_STAMPS, MAX_RING_UI_GLYPHS, MAX_RING_UI_QUADS, MAX_SKIN_JOBS_PER_FRAME,
-    PASS_TIMESTAMP_COUNT, VK_ACCESS_AS_READ_BIT_KHR, VK_ACCESS_AS_WRITE_BIT_KHR,
+    PASS_TIMESTAMP_COUNT, SKY_LUT_BYTES, VK_ACCESS_AS_READ_BIT_KHR, VK_ACCESS_AS_WRITE_BIT_KHR,
     VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR, VK_SUBOPTIMAL_KHR,
 };
 use super::{RendererFrameDesc, VulkanRenderer};
@@ -336,7 +337,47 @@ impl VulkanRenderer {
             } else {
                 0
             };
-        let mut sky_flags = 0u32;
+        let use_sky_lut = self.sky_lut_pso.is_some() && !pure_2d_only;
+        let use_froxel_fog = !pure_2d_only
+            && self
+                .rt_froxel_fog
+                .as_ref()
+                .is_some_and(|f| f.should_run(&eff_uni));
+        let use_bloom_pyramid =
+            !pure_2d_only && self.dual_kawase_bloom.is_some() && eff_uni.post_params0[0] > 0.0005;
+        let use_temporal_split =
+            !pure_2d_only && self.temporal_reproject_pso.is_some() && self.atrous_pso.is_some();
+
+        let incoming_sky_bits =
+            if eff_uni.sky_params0[3].is_finite() && eff_uni.sky_params0[3] >= 0.0 {
+                (eff_uni.sky_params0[3].round() as u32) & 0x000F_FFF0
+            } else {
+                0
+            };
+        let wetness_bits =
+            if self.rain_wetness_override >= 0.0 || self.puddle_coverage_override >= 0.0 {
+                let cur_rain = incoming_sky_bits & 0x0000_0FF0;
+                let cur_puddle = incoming_sky_bits & 0x000F_F000;
+                let new_bits = GpuFrameUniforms::pack_surface_wetness_overrides(
+                    0,
+                    self.rain_wetness_override,
+                    self.puddle_coverage_override,
+                );
+                let r_bits = if self.rain_wetness_override >= 0.0 {
+                    new_bits & 0x0000_0FF0
+                } else {
+                    cur_rain
+                };
+                let p_bits = if self.puddle_coverage_override >= 0.0 {
+                    new_bits & 0x000F_F000
+                } else {
+                    cur_puddle
+                };
+                r_bits | p_bits
+            } else {
+                incoming_sky_bits
+            };
+        let mut sky_flags = wetness_bits;
         if self.sky_cubemaps_ready() {
             sky_flags |= 1;
         }
@@ -348,6 +389,18 @@ impl VulkanRenderer {
         }
         if has_particle_caster {
             sky_flags |= 8;
+        }
+        if use_sky_lut {
+            sky_flags |= GpuFrameUniforms::SKY_FLAG_SKY_LUT_ACTIVE;
+        }
+        if use_froxel_fog {
+            sky_flags |= GpuFrameUniforms::SKY_FLAG_FROXEL_HDR_ACTIVE;
+        }
+        if use_bloom_pyramid {
+            sky_flags |= GpuFrameUniforms::SKY_FLAG_BLOOM_PYRAMID_ACTIVE;
+        }
+        if use_temporal_split {
+            sky_flags |= GpuFrameUniforms::SKY_FLAG_TEMPORAL_SPLIT_ACTIVE;
         }
         eff_uni.sky_params0[3] = sky_flags as f32;
 
@@ -478,6 +531,10 @@ impl VulkanRenderer {
             swapchain_is_bgra,
             fallback_present,
             use_fsr,
+            use_sky_lut,
+            use_froxel_fog,
+            use_bloom_pyramid,
+            use_temporal_split,
             render_w,
             render_h,
             eff_uni,
@@ -805,6 +862,29 @@ impl VulkanRenderer {
             offset: 0,
             range: CLUSTERED_LIGHT_GRID_BYTES,
         };
+        let sky_lut_bi = VkDescriptorBufferInfo {
+            buffer: self.sky_lut_buf,
+            offset: 0,
+            range: SKY_LUT_BYTES,
+        };
+        let (froxel_buf, froxel_range) = self.rt_froxel_fog.as_ref().map_or(
+            (self.dummy_post_f4_buf, 64),
+            RtFroxelFogState::integrated_buffer,
+        );
+        let froxel_post_bi = VkDescriptorBufferInfo {
+            buffer: froxel_buf,
+            offset: 0,
+            range: froxel_range,
+        };
+        let (bloom_buf, bloom_range) = self.dual_kawase_bloom.as_ref().map_or(
+            (self.dummy_post_f4_buf, 64),
+            DualKawaseBloomState::mip0_buffer,
+        );
+        let bloom_post_bi = VkDescriptorBufferInfo {
+            buffer: bloom_buf,
+            offset: 0,
+            range: bloom_range,
+        };
         let res_in_bi = VkDescriptorBufferInfo {
             buffer: res_in_buf,
             offset: 0,
@@ -1039,7 +1119,8 @@ impl VulkanRenderer {
                 p_texel_buffer_view: null(),
             },
             sbo_write(slot.desc_sets[0], 20, addr_of!(cluster_grid_bi)),
-            // Pass 1.5 Histogram & Pass 2A/2B SVGF + Post (`slot.desc_sets[1]` bindings 0..=7)
+            sbo_write(slot.desc_sets[0], 21, addr_of!(sky_lut_bi)),
+            // Pass 1.5 Histogram & Pass 2A/2B SVGF + Post (`slot.desc_sets[1]` bindings 0..=9)
             sbo_write(slot.desc_sets[1], 0, addr_of!(uni_bi)),
             sbo_write(slot.desc_sets[1], 1, addr_of!(gbuf_bi)),
             sbo_write(slot.desc_sets[1], 2, addr_of!(hist_in_bi)),
@@ -1048,7 +1129,9 @@ impl VulkanRenderer {
             sbo_write(slot.desc_sets[1], 5, addr_of!(post_out_bi)),
             sbo_write(slot.desc_sets[1], 6, addr_of!(lum_hist_bi)),
             sbo_write(slot.desc_sets[1], 7, addr_of!(atrous_bi)),
-            // Pass 3 Tiled UI (`slot.desc_sets[2]` bindings 0..=9)
+            sbo_write(slot.desc_sets[1], 8, addr_of!(froxel_post_bi)),
+            sbo_write(slot.desc_sets[1], 9, addr_of!(bloom_post_bi)),
+            // Pass 3 Tiled UI (`slot.desc_sets[2]` bindings 0..=9; starts at index 31)
             sbo_write(slot.desc_sets[2], 0, addr_of!(ui_u_bi)),
             sbo_write(slot.desc_sets[2], 1, addr_of!(ui_q_bi)),
             sbo_write(slot.desc_sets[2], 2, addr_of!(ui_g_bi)),
@@ -1109,7 +1192,7 @@ impl VulkanRenderer {
             sbo_write(slot.desc_sets[4], 2, addr_of!(final_bi)),
         ];
         let active_writes = if prep.pure_2d_only {
-            &writes[28..]
+            &writes[31..]
         } else {
             &writes[..]
         };
@@ -1935,6 +2018,28 @@ impl VulkanRenderer {
         // Step A0-GPU: Zero-Readback Single-Dispatch Inline GPU Skeletal Skinning (`csSkinVerticesBatch`)!
         self.record_gpu_skinning_and_refit(guard, rt, prep.slot_idx);
 
+        // Step A0-FOLIAGE: GPU Compute Foliage & Grass Wind Deformation (`csDeformFoliageWind`) + Batched BLAS Refit!
+        if let Some(ref mut fw) = self.foliage_wind {
+            let slot_cmd = self.ring_slots[prep.slot_idx].cmd_buf;
+            // SAFETY: `slot_cmd` is open in recording state and `prep.slot_idx` finished its N-2 fence wait.
+            let refit_cnt = unsafe {
+                fw.record_dispatches_and_refit(
+                    guard,
+                    rt,
+                    slot_cmd,
+                    prep.slot_idx,
+                    &self.blas_entries,
+                    &self.blas_opaque_flags,
+                    &self.blas_deform_offsets,
+                    self.deform_gpu_pos_buf,
+                    self.deform_gpu_pos_cap,
+                    self.deform_scratch_addr,
+                    self.deform_scratch_cap,
+                )
+            };
+            self.blas_refits_executed += refit_cnt;
+        }
+
         // Step A0-PARTICLES: Zero-Readback GPU X-Ray Particle Simulation + Deformable BLAS Quad Expansion!
         if let Some((disp, do_reset)) = prep.pending_xray_opt.take() {
             self.record_xray_particle_sim_and_expand(guard, rt, prep, &disp, do_reset);
@@ -1997,6 +2102,15 @@ impl VulkanRenderer {
                     self.caustic_photon_buf,
                     0,
                     self.caustic_photon_size,
+                    0,
+                );
+            }
+            if (prep.flags_low & GpuFrameUniforms::FLAG_CAMERA_CUT_RESET) != 0 {
+                (guard.dev_fns.cmd_fill_buffer)(
+                    slot.cmd_buf,
+                    self.radiance_cache_buf,
+                    0,
+                    self.radiance_cache_size,
                     0,
                 );
             }
@@ -2078,6 +2192,27 @@ impl VulkanRenderer {
                     ran_pre_rt_compute = true;
                 }
             }
+            if prep.use_sky_lut {
+                if let Some(ref lut_pso) = self.sky_lut_pso {
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        lut_pso.pipeline,
+                    );
+                    (guard.dev_fns.cmd_bind_descriptor_sets)(
+                        slot.cmd_buf,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        lut_pso.pipe_layout,
+                        0,
+                        1,
+                        addr_of!(slot.desc_sets[0]),
+                        0,
+                        null(),
+                    );
+                    (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, 8, 4, 1);
+                    ran_pre_rt_compute = true;
+                }
+            }
             if ran_pre_rt_compute {
                 (guard.dev_fns.cmd_pipeline_barrier)(
                     slot.cmd_buf,
@@ -2138,41 +2273,45 @@ impl VulkanRenderer {
 
     #[allow(clippy::too_many_lines)]
     pub(super) fn record_histogram_and_denoise_post(
-        &self,
+        &mut self,
         guard: &VulkanHardwareRuntime,
         prep: &RendererFramePrep,
         compute_barrier: &VkMemoryBarrier,
     ) {
-        let slot = &self.ring_slots[prep.slot_idx];
+        let slot_cmd = self.ring_slots[prep.slot_idx].cmd_buf;
+        let slot_desc1 = self.ring_slots[prep.slot_idx].desc_sets[1];
+        let slot_desc4 = self.ring_slots[prep.slot_idx].desc_sets[4];
+        let slot_query = self.ring_slots[prep.slot_idx].query_pool;
         let tiles8_x = prep.render_w.div_ceil(8);
         let tiles8_y = prep.render_h.div_ceil(8);
 
-        // SAFETY: Records auto-exposure luminance histogram, À-Trous wavelet denoiser, post
-        // compositing, optional FSR upscaler, and timestamps 2 & 3 on `slot.cmd_buf`.
+        // SAFETY: Records auto-exposure luminance histogram, split temporal reprojection,
+        // À-Trous wavelet denoiser, RT froxel volumetric fog, 5-mip Dual-Kawase bloom,
+        // post compositing, optional FSR upscaler, and timestamps 2 & 3 on `slot_cmd`.
         unsafe {
             // Step D (`Pass 1.5`): 256-Bin Luminance Histogram + Outlier-Trimmed Auto-Exposure!
             if (prep.flags_low & GpuFrameUniforms::FLAG_ENABLE_AUTO_EXPOSURE) != 0 {
                 let hist_gx = prep.render_w.div_ceil(32);
                 let hist_gy = prep.render_h.div_ceil(32);
                 (guard.dev_fns.cmd_bind_pipeline)(
-                    slot.cmd_buf,
+                    slot_cmd,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     self.hist_build_pso.pipeline,
                 );
                 (guard.dev_fns.cmd_bind_descriptor_sets)(
-                    slot.cmd_buf,
+                    slot_cmd,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     self.hist_build_pso.pipe_layout,
                     0,
                     1,
-                    addr_of!(slot.desc_sets[1]),
+                    addr_of!(slot_desc1),
                     0,
                     null(),
                 );
-                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, hist_gx, hist_gy, 1);
+                (guard.dev_fns.cmd_dispatch)(slot_cmd, hist_gx, hist_gy, 1);
 
                 (guard.dev_fns.cmd_pipeline_barrier)(
-                    slot.cmd_buf,
+                    slot_cmd,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0,
@@ -2185,24 +2324,24 @@ impl VulkanRenderer {
                 );
 
                 (guard.dev_fns.cmd_bind_pipeline)(
-                    slot.cmd_buf,
+                    slot_cmd,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     self.hist_resolve_pso.pipeline,
                 );
                 (guard.dev_fns.cmd_bind_descriptor_sets)(
-                    slot.cmd_buf,
+                    slot_cmd,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     self.hist_resolve_pso.pipe_layout,
                     0,
                     1,
-                    addr_of!(slot.desc_sets[1]),
+                    addr_of!(slot_desc1),
                     0,
                     null(),
                 );
-                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, 1, 1, 1);
+                (guard.dev_fns.cmd_dispatch)(slot_cmd, 1, 1, 1);
 
                 (guard.dev_fns.cmd_pipeline_barrier)(
-                    slot.cmd_buf,
+                    slot_cmd,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0,
@@ -2215,28 +2354,63 @@ impl VulkanRenderer {
                 );
             }
 
-            // Step E (`Pass 2A` + `Pass 2B`): Temporal-First `16×16` LDS Stride-2 À-Trous Wavelet ->
-            // `12×12` LDS Stride-1 À-Trous (`13×13` total) + Multi-Ring Bloom + Motion Blur + Art Modes!
+            // Step E0 (`Pass 2A-Temporal`): Split 1-sample/thread temporal reprojection pass!
+            if prep.use_temporal_split {
+                if let Some(ref temp_pso) = self.temporal_reproject_pso {
+                    (guard.dev_fns.cmd_bind_pipeline)(
+                        slot_cmd,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        temp_pso.pipeline,
+                    );
+                    (guard.dev_fns.cmd_bind_descriptor_sets)(
+                        slot_cmd,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        temp_pso.pipe_layout,
+                        0,
+                        1,
+                        addr_of!(slot_desc1),
+                        0,
+                        null(),
+                    );
+                    (guard.dev_fns.cmd_dispatch)(slot_cmd, tiles8_x, tiles8_y, 1);
+
+                    (guard.dev_fns.cmd_pipeline_barrier)(
+                        slot_cmd,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        addr_of!(*compute_barrier).cast::<c_void>(),
+                        0,
+                        null(),
+                        0,
+                        null(),
+                    );
+                }
+            }
+
+            // Step E (`Pass 2A` + `Pass 2B`): Stride-2 À-Trous Wavelet -> Stride-1 À-Trous +
+            // Shadowed RT Froxel Volumetric Fog + 5-Mip Dual-Kawase Bloom + AgX Tonemap + Post!
             if let Some(ref atrous_pso) = self.atrous_pso {
                 (guard.dev_fns.cmd_bind_pipeline)(
-                    slot.cmd_buf,
+                    slot_cmd,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     atrous_pso.pipeline,
                 );
                 (guard.dev_fns.cmd_bind_descriptor_sets)(
-                    slot.cmd_buf,
+                    slot_cmd,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     atrous_pso.pipe_layout,
                     0,
                     1,
-                    addr_of!(slot.desc_sets[1]),
+                    addr_of!(slot_desc1),
                     0,
                     null(),
                 );
-                (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
+                (guard.dev_fns.cmd_dispatch)(slot_cmd, tiles8_x, tiles8_y, 1);
 
                 (guard.dev_fns.cmd_pipeline_barrier)(
-                    slot.cmd_buf,
+                    slot_cmd,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0,
@@ -2248,35 +2422,67 @@ impl VulkanRenderer {
                     null(),
                 );
             }
-            if slot.query_pool != 0 {
+
+            // Step E1 (`Pass 2-Froxel`): Shadowed 3D Froxel Volumetric Fog (linear HDR pre-tonemap)!
+            if prep.use_froxel_fog {
+                if let Some(ref mut fog) = self.rt_froxel_fog {
+                    fog.record_dispatches(
+                        guard,
+                        slot_cmd,
+                        prep.slot_idx,
+                        &prep.eff_uni,
+                        prep.render_w,
+                        prep.render_h,
+                        prep.light_count,
+                        self.frames_rendered as u32,
+                        (prep.flags_low & GpuFrameUniforms::FLAG_CAMERA_CUT_RESET) != 0,
+                    );
+                }
+            }
+
+            // Step E2 (`Pass 2-Bloom`): 5-Mip Karis Downsample + Dual-Kawase Tent Upsample HDR Bloom!
+            if prep.use_bloom_pyramid {
+                if let Some(ref bloom) = self.dual_kawase_bloom {
+                    bloom.record_dispatches(
+                        guard,
+                        slot_cmd,
+                        prep.slot_idx,
+                        prep.render_w,
+                        prep.render_h,
+                        self.atrous_pso.is_some(),
+                    );
+                }
+            }
+
+            if slot_query != 0 {
                 (guard.dev_fns.cmd_write_timestamp)(
-                    slot.cmd_buf,
+                    slot_cmd,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    slot.query_pool,
+                    slot_query,
                     2,
                 );
             }
 
             (guard.dev_fns.cmd_bind_pipeline)(
-                slot.cmd_buf,
+                slot_cmd,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
                 self.post_pso.pipeline,
             );
             (guard.dev_fns.cmd_bind_descriptor_sets)(
-                slot.cmd_buf,
+                slot_cmd,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
                 self.post_pso.pipe_layout,
                 0,
                 1,
-                addr_of!(slot.desc_sets[1]),
+                addr_of!(slot_desc1),
                 0,
                 null(),
             );
-            (guard.dev_fns.cmd_dispatch)(slot.cmd_buf, tiles8_x, tiles8_y, 1);
+            (guard.dev_fns.cmd_dispatch)(slot_cmd, tiles8_x, tiles8_y, 1);
             if prep.use_fsr {
                 if let Some(ref fsr_pso) = self.fsr_pso {
                     (guard.dev_fns.cmd_pipeline_barrier)(
-                        slot.cmd_buf,
+                        slot_cmd,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                         0,
@@ -2288,33 +2494,33 @@ impl VulkanRenderer {
                         null(),
                     );
                     (guard.dev_fns.cmd_bind_pipeline)(
-                        slot.cmd_buf,
+                        slot_cmd,
                         VK_PIPELINE_BIND_POINT_COMPUTE,
                         fsr_pso.pipeline,
                     );
                     (guard.dev_fns.cmd_bind_descriptor_sets)(
-                        slot.cmd_buf,
+                        slot_cmd,
                         VK_PIPELINE_BIND_POINT_COMPUTE,
                         fsr_pso.pipe_layout,
                         0,
                         1,
-                        addr_of!(slot.desc_sets[4]),
+                        addr_of!(slot_desc4),
                         0,
                         null(),
                     );
                     (guard.dev_fns.cmd_dispatch)(
-                        slot.cmd_buf,
+                        slot_cmd,
                         self.width.div_ceil(8),
                         self.height.div_ceil(8),
                         1,
                     );
                 }
             }
-            if slot.query_pool != 0 {
+            if slot_query != 0 {
                 (guard.dev_fns.cmd_write_timestamp)(
-                    slot.cmd_buf,
+                    slot_cmd,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    slot.query_pool,
+                    slot_query,
                     3,
                 );
             }

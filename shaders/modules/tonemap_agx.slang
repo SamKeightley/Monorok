@@ -19,10 +19,11 @@ float3 agxFilmicCanonical(float3 linearHdr)
     );
 }
 
-// Punchy AgX display look (contrast power + chroma saturation boost).
+// Punchy AgX display look (contrast power + chroma saturation boost, NaN-safe for SPIR-V `pow(0, p)`).
 float3 agxFilmicPunchy(float3 linearHdr)
 {
-    float3 agx = pow(agxFilmicCanonical(linearHdr), float3(1.22, 1.22, 1.22));
+    float3 base = agxFilmicCanonical(linearHdr);
+    float3 agx = pow(max(base, float3(1e-6, 1e-6, 1e-6)), float3(1.22, 1.22, 1.22));
     float luma = dot(agx, float3(0.2126, 0.7152, 0.0722));
     return clamp(float3(luma, luma, luma) + (agx - float3(luma, luma, luma)) * 1.25, 0.0, 1.0);
 }
@@ -36,10 +37,11 @@ float3 agxAcesFitted(float3 linearHdr)
     return clamp(num / max(den, float3(1e-6, 1e-6, 1e-6)), 0.0, 1.0);
 }
 
-// Display gamma 2.2 OETF helper for [0, 1] linear SDR output.
+// Display gamma 2.2 OETF helper for [0, 1] linear SDR output (SPIR-V `pow(0, p)` safe).
 float3 agxLinearToSrgb(float3 linearSdr)
 {
-    return pow(clamp(linearSdr, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    float3 clamped = clamp(linearSdr, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    return pow(max(clamped, float3(1e-6, 1e-6, 1e-6)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
 }
 
 #endif

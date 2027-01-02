@@ -19,9 +19,9 @@ pub use gpu_commands::{
 };
 pub use heap::{GpuHeapSubAllocator, GpuSubAllocation};
 pub use renderer_types::{
-    pack_material_optical_flags, ArtStyleMode, DisplayTonemap, GpuBindSkinVertex, GpuFrameUniforms,
-    GpuMaterial, GpuPhysicsSurfaceStamp, GpuPunctualLight, GpuRtMeshAsset, GpuRtMeshInstance,
-    Visibility64Sample, WeatherMode,
+    pack_material_optical_flags, ArtStyleMode, DisplayTonemap, GpuAnomalyGust, GpuBindSkinVertex,
+    GpuFoliageBindVertex, GpuFoliageWindJob, GpuFrameUniforms, GpuMaterial, GpuPhysicsSurfaceStamp,
+    GpuPunctualLight, GpuRtMeshAsset, GpuRtMeshInstance, Visibility64Sample, WeatherMode,
 };
 pub use wave_probes::{
     evaluate_wave_probe_cpu, GpuWaveProbeQuery, GpuWaveProbeResult, WAVE_PROBE_MODE_ACOUSTIC_IR,

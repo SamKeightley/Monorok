@@ -85,6 +85,55 @@ impl GpuFrameUniforms {
     pub const FLAG_ENABLE_VOLUMETRIC_GOD_RAYS: u32 = 1 << 3;
     pub const FLAG_ENABLE_AUTO_EXPOSURE: u32 = 1 << 4;
     pub const FLAG_ENABLE_TAA_JITTER: u32 = 1 << 5;
+
+    pub const SKY_FLAG_CUBEMAPS: u32 = 1 << 0;
+    pub const SKY_FLAG_CLOUDS: u32 = 1 << 1;
+    pub const SKY_FLAG_CAUSTICS: u32 = 1 << 2;
+    pub const SKY_FLAG_PARTICLES: u32 = 1 << 3;
+    pub const SKY_FLAG_HAS_RAIN_OVERRIDE: u32 = 1 << 4;
+    pub const SKY_FLAG_HAS_PUDDLE_OVERRIDE: u32 = 1 << 12;
+    pub const SKY_FLAG_SKY_LUT_ACTIVE: u32 = 1 << 20;
+    pub const SKY_FLAG_FROXEL_HDR_ACTIVE: u32 = 1 << 21;
+    pub const SKY_FLAG_BLOOM_PYRAMID_ACTIVE: u32 = 1 << 22;
+    pub const SKY_FLAG_TEMPORAL_SPLIT_ACTIVE: u32 = 1 << 23;
+
+    /// Packs optional `rain_wetness_override` (`[0, 1]`, `< 0` = auto) and `puddle_coverage_override`
+    /// (`[0, 1]`, `< 0` = auto) into bits `4..=19` of the 24-bit integer-exact `sky_params0[3]` flag word.
+    #[must_use]
+    pub fn pack_surface_wetness_overrides(
+        sky_flags: u32,
+        rain_wetness_override: f32,
+        puddle_coverage_override: f32,
+    ) -> u32 {
+        let mut bits = sky_flags & !(0xFFFF << 4);
+        if rain_wetness_override >= 0.0 {
+            let q = (rain_wetness_override.clamp(0.0, 1.0) * 127.0).round() as u32;
+            bits |= Self::SKY_FLAG_HAS_RAIN_OVERRIDE | ((q & 0x7F) << 5);
+        }
+        if puddle_coverage_override >= 0.0 {
+            let q = (puddle_coverage_override.clamp(0.0, 1.0) * 127.0).round() as u32;
+            bits |= Self::SKY_FLAG_HAS_PUDDLE_OVERRIDE | ((q & 0x7F) << 13);
+        }
+        bits
+    }
+
+    /// Returns a copy of `self` with optional rain wetness and puddle coverage overrides encoded
+    /// into `sky_params0[3]` while keeping the canonical 496-byte `GpuFrameUniforms` layout intact.
+    #[must_use]
+    pub fn with_wetness_overrides(
+        mut self,
+        rain_wetness_override: f32,
+        puddle_coverage_override: f32,
+    ) -> Self {
+        let cur = self.sky_params0[3].max(0.0).round() as u32;
+        let next = Self::pack_surface_wetness_overrides(
+            cur,
+            rain_wetness_override,
+            puddle_coverage_override,
+        );
+        self.sky_params0[3] = next as f32;
+        self
+    }
 }
 
 /// Packs per-material highlight (`bit 0`), Belcour-Barla thin-film iridescence intensity (`bits 8..=15`),
@@ -261,6 +310,53 @@ pub struct GpuBindSkinVertex {
 }
 
 const _: () = assert!(size_of::<GpuBindSkinVertex>() == 64);
+
+/// 48-byte `#[repr(C, align(16))]` bind-pose foliage/grass vertex for GPU compute wind deformation
+/// (`shaders/gpu_skinning.slang::csDeformFoliageWind`, `SHD-004`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuFoliageBindVertex {
+    pub position: [f32; 3],
+    pub u: f32,
+    pub normal: [f32; 3],
+    pub v: f32,
+    pub bend_weight: f32,
+    pub branch_phase: f32,
+    pub leaf_flutter: f32,
+    pub packed_color: u32,
+}
+
+const _: () = assert!(size_of::<GpuFoliageBindVertex>() == 48);
+
+/// 64-byte `#[repr(C, align(16))]` per-mesh GPU foliage wind job descriptor matching
+/// `GpuFoliageWindJob` in `shaders/gpu_skinning.slang` (`SHD-004`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuFoliageWindJob {
+    pub first_bind_vert: u32,
+    pub vertex_count: u32,
+    pub first_packed_vert: u32,
+    pub first_deform_vert: u32,
+    pub job_count: u32,
+    pub gust_count: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub wind_dir_time: [f32; 4],
+    pub gust_stiffness: [f32; 4],
+}
+
+const _: () = assert!(size_of::<GpuFoliageWindJob>() == 64);
+
+/// 32-byte `#[repr(C, align(16))]` localized anomaly / vortex gust center affecting GPU foliage wind
+/// (`shaders/gpu_skinning.slang::GpuAnomalyGust`, `SHD-004`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuAnomalyGust {
+    pub pos_radius: [f32; 4],
+    pub strength_phase_pad: [f32; 4],
+}
+
+const _: () = assert!(size_of::<GpuAnomalyGust>() == 32);
 
 /// 64-bit Visibility Buffer sample packing `12`-bit `instance_id`, `20`-bit `primitive_id`,
 /// and `2 × 16`-bit quantized barycentric `(u, v)` coordinates (`REN-002`, `REN-005`).

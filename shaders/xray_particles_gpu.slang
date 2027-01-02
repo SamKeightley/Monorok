@@ -237,11 +237,19 @@ groupshared uint g_kill[512];
 
 float3 div_v(float3 a, float s)
 {
+    if (abs(s) <= 1e-7)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
     return float3(a.x / s, a.y / s, a.z / s);
 }
 
 float3 div_r(float3 a, float s)
 {
+    if (abs(s) <= 1e-7)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
     float invs = 1.0 / s;
     return float3(a.x * invs, a.y * invs, a.z * invs);
 }
@@ -1423,9 +1431,12 @@ void collide_particles(uint t, float dt)
     float cutoff = def_f(g_def, D_CUTOFF);
     bool delete_on_hit = (df & DF_COLLISION_DEL) != 0u;
     uint count = g_count;
-    for (uint w = t; w < KILL_WORDS; w += THREADS)
+    if (does_collide && delete_on_hit)
     {
-        g_kill[w] = 0u;
+        for (uint w = t; w < KILL_WORDS; w += THREADS)
+        {
+            g_kill[w] = 0u;
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     if (does_collide)
@@ -1520,9 +1531,14 @@ FParticle avoid_action(uint a, float dt, FParticle m)
             return outP;
         }
         float vm = len_v(m.vel);
+        if (vm <= 1e-7)
+        {
+            return outP;
+        }
         float3 vn = div_r(m.vel, vm);
-        float3 tmp = position.p2 * (mag_dt / (dist * dist + epsilon)) + vn;
-        outP.vel = tmp * (vm / len_v(tmp));
+        float3 tmp = position.p2 * (mag_dt / max(dist * dist + epsilon, 1e-6)) + vn;
+        float tmpLen = len_v(tmp);
+        outP.vel = (tmpLen > 1e-7) ? (tmp * (vm / tmpLen)) : m.vel;
     }
     else if (position.kind == PD_RECTANGLE || position.kind == PD_TRIANGLE)
     {
@@ -1534,7 +1550,12 @@ FParticle avoid_action(uint a, float dt, FParticle m)
         float wx = u.y * v.z - u.z * v.y;
         float wy = u.z * v.x - u.x * v.z;
         float wz = u.x * v.y - u.y * v.x;
-        float det = 1.0 / (wz * u.x * v.y - wz * u.y * v.x - u.z * wx * v.y - u.x * v.z * wy + v.z * wx * u.y + u.z * v.x * wy);
+        float rawDet = wz * u.x * v.y - wz * u.y * v.x - u.z * wx * v.y - u.x * v.z * wy + v.z * wx * u.y + u.z * v.x * wy;
+        if (abs(rawDet) <= 1e-7)
+        {
+            return outP;
+        }
+        float det = 1.0 / rawDet;
         float3 s1 = float3(v.y * wz - v.z * wy, v.z * wx - v.x * wz, v.x * wy - v.y * wx) * det;
         float3 s2 = float3(u.y * wz - u.z * wy, u.z * wx - u.x * wz, u.x * wy - u.y * wx) * -det;
         float3 pnext = m.pos + m.vel * dt * look_ahead;
@@ -1545,6 +1566,10 @@ FParticle avoid_action(uint a, float dt, FParticle m)
             return outP;
         }
         float nv = dot3(position.p2, m.vel);
+        if (abs(nv) <= 1e-7)
+        {
+            return outP;
+        }
         float hit_t = -distold / nv;
         float3 phit = m.pos + m.vel * hit_t;
         float3 offset = phit - position.p1;
@@ -1587,9 +1612,14 @@ FParticle avoid_action(uint a, float dt, FParticle m)
         }
         s = normalize_safe(s);
         float vm = len_v(m.vel);
+        if (vm <= 1e-7)
+        {
+            return outP;
+        }
         float3 vn_vel = div_r(m.vel, vm);
-        float3 tmp = s * (mag_dt / (hit_t * hit_t + epsilon)) + vn_vel;
-        outP.vel = tmp * (vm / len_v(tmp));
+        float3 tmp = s * (mag_dt / max(hit_t * hit_t + epsilon, 1e-6)) + vn_vel;
+        float tmpLen = len_v(tmp);
+        outP.vel = (tmpLen > 1e-7) ? (tmp * (vm / tmpLen)) : m.vel;
     }
     else if (position.kind == PD_DISC)
     {
@@ -1603,6 +1633,10 @@ FParticle avoid_action(uint a, float dt, FParticle m)
             return outP;
         }
         float nv = dot3(position.p2, m.vel);
+        if (abs(nv) <= 1e-7)
+        {
+            return outP;
+        }
         float hit_t = -distold / nv;
         float3 phit = m.pos + m.vel * hit_t;
         float3 offset = phit - position.p1;
@@ -1613,14 +1647,23 @@ FParticle avoid_action(uint a, float dt, FParticle m)
         }
         float3 s = normalize_safe(offset);
         float vm = len_v(m.vel);
+        if (vm <= 1e-7)
+        {
+            return outP;
+        }
         float3 vn = div_r(m.vel, vm);
-        float3 tmp = s * (mag_dt / (hit_t * hit_t + epsilon)) + vn;
-        outP.vel = tmp * (vm / len_v(tmp));
+        float3 tmp = s * (mag_dt / max(hit_t * hit_t + epsilon, 1e-6)) + vn;
+        float tmpLen = len_v(tmp);
+        outP.vel = (tmpLen > 1e-7) ? (tmp * (vm / tmpLen)) : m.vel;
     }
     else if (position.kind == PD_SPHERE)
     {
         float r_sqr = position.r1 * position.r1;
         float vm = len_v(m.vel);
+        if (vm <= 1e-7)
+        {
+            return outP;
+        }
         float3 vn = div_r(m.vel, vm);
         float3 l = position.p1 - m.pos;
         float v = dot3(l, vn);
@@ -1636,8 +1679,9 @@ FParticle avoid_action(uint a, float dt, FParticle m)
         }
         float3 c = normalize_safe(cross3(vn, l));
         float3 s = cross3(vn, c);
-        float3 tmp = s * (mag_dt / (hit_t * hit_t + epsilon)) + vn;
-        outP.vel = tmp * (vm / len_v(tmp));
+        float3 tmp = s * (mag_dt / max(hit_t * hit_t + epsilon, 1e-6)) + vn;
+        float tmpLen = len_v(tmp);
+        outP.vel = (tmpLen > 1e-7) ? (tmp * (vm / tmpLen)) : m.vel;
     }
     return outP;
 }
@@ -1666,7 +1710,12 @@ FParticle bounce_action(uint a, float dt, FParticle m_in, uint idx)
         float wx = u.y * v.z - u.z * v.y;
         float wy = u.z * v.x - u.x * v.z;
         float wz = u.x * v.y - u.y * v.x;
-        float det = 1.0 / (wz * u.x * v.y - wz * u.y * v.x - u.z * wx * v.y - u.x * v.z * wy + v.z * wx * u.y + u.z * v.x * wy);
+        float rawDet = wz * u.x * v.y - wz * u.y * v.x - u.z * wx * v.y - u.x * v.z * wy + v.z * wx * u.y + u.z * v.x * wy;
+        if (abs(rawDet) <= 1e-7)
+        {
+            return m;
+        }
+        float det = 1.0 / rawDet;
         float3 s1 = float3(v.y * wz - v.z * wy, v.z * wx - v.x * wz, v.x * wy - v.y * wx) * det;
         float3 s2 = float3(u.y * wz - u.z * wy, u.z * wx - u.x * wz, u.x * wy - u.y * wx) * -det;
         float3 pnext = m.pos + m.vel * dt;
@@ -1677,6 +1726,10 @@ FParticle bounce_action(uint a, float dt, FParticle m_in, uint idx)
             return m;
         }
         float nv = dot3(position.p2, m.vel);
+        if (abs(nv) <= 1e-7)
+        {
+            return m;
+        }
         float hit_t = -distold / nv;
         float3 phit = m.pos + m.vel * hit_t;
         float3 offset = phit - position.p1;
@@ -1704,6 +1757,10 @@ FParticle bounce_action(uint a, float dt, FParticle m_in, uint idx)
             return m;
         }
         float nv = dot3(position.p2, m.vel);
+        if (abs(nv) <= 1e-7)
+        {
+            return m;
+        }
         float hit_t = -distold / nv;
         float3 phit = m.pos + m.vel * hit_t;
         float3 offset = phit - position.p1;
@@ -1803,7 +1860,8 @@ StepResult execute_particle(uint a, uint kind, float dt, uint idx, FParticle m_i
     {
         float radius = action_f(a, 0u) * g_state[a];
         float magnitude_dt = action_f(a, 1u) * dt;
-        float one_over_sigma = 1.0 / action_f(a, 2u);
+        float sigma = max(abs(action_f(a, 2u)), 1e-5);
+        float one_over_sigma = 1.0 / sigma;
         float in_exp = -0.5 * (one_over_sigma * one_over_sigma);
         float out_exp = ONE_OVER_SQRT_2PI * one_over_sigma;
         float3 dir = m.pos - action_vec(a, 0u);
@@ -1811,7 +1869,8 @@ StepResult execute_particle(uint a, uint kind, float dt, uint idx, FParticle m_i
         float dist = sqrt(dist_sqr);
         float dist_wave_sqr = (radius - dist) * (radius - dist);
         float gd = exp(dist_wave_sqr * in_exp) * out_exp;
-        m.vel += dir * (gd * magnitude_dt / ((dist + P_EPS) * (dist_sqr + action_f(a, 4u))));
+        float denom = (dist + P_EPS) * max(dist_sqr + action_f(a, 4u), 1e-6);
+        m.vel += dir * (gd * magnitude_dt / denom);
     }
     else if (kind == PA_FOLLOW)
     {
@@ -1820,9 +1879,10 @@ StepResult execute_particle(uint a, uint kind, float dt, uint idx, FParticle m_i
             FParticle next_p = load_particle(g_slot + idx + 1u);
             float3 to_him = next_p.pos - m.pos;
             float l = length2(to_him);
-            if (!(max_radius_sqr < P_MAXFLOAT && !(l < max_radius_sqr)))
+            if (l > 1e-10 && !(max_radius_sqr < P_MAXFLOAT && !(l < max_radius_sqr)))
             {
-                m.vel += to_him * (mag_dt / (sqrt(l) * (l + epsilon)));
+                float denom = max(sqrt(l) * (l + epsilon), 1e-6);
+                m.vel += to_him * (mag_dt / denom);
             }
         }
     }
@@ -1838,7 +1898,7 @@ StepResult execute_particle(uint a, uint kind, float dt, uint idx, FParticle m_i
         {
             FRandom r = make_random(g_seed, g_step, a, idx);
             float3 accel = generate_domain(load_domain(a, 0u), r);
-            m.vel += accel * (mag_dt / (r_sqr + epsilon));
+            m.vel += accel * (mag_dt / max(r_sqr + epsilon, 1e-6));
         }
     }
     else if (kind == PA_KILL_OLD)
@@ -1860,7 +1920,7 @@ StepResult execute_particle(uint a, uint kind, float dt, uint idx, FParticle m_i
         float r_sqr = length2(into);
         if (!(max_radius_sqr < P_MAXFLOAT && !(r_sqr < max_radius_sqr)))
         {
-            m.vel += into * (mag_dt / (sqrt(r_sqr) + (r_sqr + epsilon)));
+            m.vel += into * (mag_dt / max(sqrt(r_sqr) + (r_sqr + epsilon), 1e-6));
         }
     }
     else if (kind == PA_ORBIT_POINT)
@@ -1869,17 +1929,17 @@ StepResult execute_particle(uint a, uint kind, float dt, uint idx, FParticle m_i
         float r_sqr = length2(dir);
         if (!(max_radius_sqr < P_MAXFLOAT && !(r_sqr < max_radius_sqr)))
         {
-            m.vel += dir * (mag_dt / (sqrt(r_sqr) + (r_sqr + epsilon)));
+            m.vel += dir * (mag_dt / max(sqrt(r_sqr) + (r_sqr + epsilon), 1e-6));
         }
     }
     else if (kind == PA_SCATTER)
     {
         float3 dir = m.pos - action_vec(a, 0u);
         float r_sqr = length2(dir);
-        if (!(max_radius_sqr < P_MAXFLOAT && !(r_sqr < max_radius_sqr)))
+        if (r_sqr > 1e-10 && !(max_radius_sqr < P_MAXFLOAT && !(r_sqr < max_radius_sqr)))
         {
             float3 accel = div_r(dir, sqrt(r_sqr));
-            m.vel += accel * (mag_dt / (r_sqr + epsilon));
+            m.vel += accel * (mag_dt / max(r_sqr + epsilon, 1e-6));
         }
     }
     else if (kind == PA_RANDOM_ACCEL)
@@ -1900,7 +1960,7 @@ StepResult execute_particle(uint a, uint kind, float dt, uint idx, FParticle m_i
     else if (kind == PA_RESTORE)
     {
         float time_left = g_state[a];
-        if (time_left <= 0.0)
+        if (time_left <= 1e-4)
         {
             m.pos = m.pos_b;
             m.vel = float3(0.0, 0.0, 0.0);
@@ -1933,11 +1993,11 @@ StepResult execute_particle(uint a, uint kind, float dt, uint idx, FParticle m_i
         float min_sqr = action_f(a, 0u) * action_f(a, 0u);
         float max_sqr = action_f(a, 1u) * action_f(a, 1u);
         float s_sqr = length2(m.vel);
-        if (s_sqr < min_sqr && s_sqr != 0.0)
+        if (s_sqr < min_sqr && s_sqr > 1e-10)
         {
             m.vel *= action_f(a, 0u) / sqrt(s_sqr);
         }
-        else if (s_sqr > max_sqr)
+        else if (s_sqr > max_sqr && s_sqr > 1e-10)
         {
             m.vel *= action_f(a, 1u) / sqrt(s_sqr);
         }
@@ -1984,7 +2044,7 @@ StepResult execute_particle(uint a, uint kind, float dt, uint idx, FParticle m_i
         float3 axis = action_vec(a, 1u);
         float3 offset = m.pos - center;
         float r_sqr = length2(offset);
-        if (!(max_radius_sqr < P_MAXFLOAT && r_sqr > max_radius_sqr))
+        if (r_sqr > 1e-10 && !(max_radius_sqr < P_MAXFLOAT && r_sqr > max_radius_sqr))
         {
             float rad = sqrt(r_sqr);
             float3 off_norm = div_r(offset, rad);
@@ -1992,7 +2052,7 @@ StepResult execute_particle(uint a, uint kind, float dt, uint idx, FParticle m_i
             float3 w = axis * axis_proj;
             float3 u = off_norm - w;
             float3 v = cross3(axis, u);
-            float theta = mag_dt / (r_sqr + epsilon);
+            float theta = mag_dt / max(r_sqr + epsilon, 1e-6);
             offset = (u * cos(theta) + v * sin(theta) + w) * rad;
             m.pos = offset + center;
         }
@@ -2130,9 +2190,12 @@ void execute_action(uint a, float dt, uint t)
         }
         g_rate = (kind == PA_SOURCE) ? source_rate(a, dt) : 0u;
     }
-    for (uint w = t; w < KILL_WORDS; w += THREADS)
+    if (kills)
     {
-        g_kill[w] = 0u;
+        for (uint w = t; w < KILL_WORDS; w += THREADS)
+        {
+            g_kill[w] = 0u;
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     uint count = g_count;

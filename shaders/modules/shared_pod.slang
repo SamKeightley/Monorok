@@ -129,7 +129,13 @@ float haltonSeq(uint index, uint baseVal)
     return r;
 }
 
-uint hashCascadedSharcCell(float3 worldPos, float3 normal, float3 camEye, float cascadeDither)
+uint hashCascadedSharcCellWithTag(
+    float3 worldPos,
+    float3 normal,
+    float3 camEye,
+    float cascadeDither,
+    out uint outTagKey
+)
 {
     float camDist = length(worldPos - camEye);
     uint cascade = uint(clamp(floor(log2(max(1.0, camDist * 0.35)) + cascadeDither * 0.65), 0.0, 4.0));
@@ -138,7 +144,17 @@ uint hashCascadedSharcCell(float3 worldPos, float3 normal, float3 camEye, float 
     uint nOct = (normal.x >= 0.0 ? 1u : 0u) | (normal.y >= 0.0 ? 2u : 0u) | (normal.z >= 0.0 ? 4u : 0u);
     uint h = uint(qPos.x * 73856093) ^ uint(qPos.y * 19349663) ^ uint(qPos.z * 83492791)
         ^ (nOct * 2654435761u) ^ (cascade * 374761393u);
+    // Tag key matches the exact quantized cascade cell + normal octant + cascade index so
+    // opposite walls and different cascade levels never collide or bleed radiance!
+    uint tagHash = pcgHash(h ^ 0x9E3779B9u ^ (nOct * 0x85EBCA6Bu) ^ (cascade * 0xC2B2AE35u));
+    outTagKey = (tagHash & 0x3FFFu) + 2u;
     return pcgHash(h) & (SHARC_CACHE_SIZE - 1u);
+}
+
+uint hashCascadedSharcCell(float3 worldPos, float3 normal, float3 camEye, float cascadeDither)
+{
+    uint unusedTag;
+    return hashCascadedSharcCellWithTag(worldPos, normal, camEye, cascadeDither, unusedTag);
 }
 
 #endif

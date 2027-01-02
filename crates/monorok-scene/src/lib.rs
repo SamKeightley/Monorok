@@ -42,10 +42,10 @@ pub use weather_front::{
 #[cfg(feature = "animation")]
 pub use asset_store::RuntimeSkinnedRig;
 pub use asset_store::{
-    CustomGpuComputePassDesc, DirectGpuInstanceDesc, EngineAssetStore, GpuSkinStreamData,
-    MeshLodStep, OverlayLayerDesc, RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset,
-    RuntimeTerrainDesc, RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment,
-    SurfaceInteractionStamp,
+    AnomalyGustCenter, CustomGpuComputePassDesc, DirectGpuInstanceDesc, EngineAssetStore,
+    FoliageWindMeshStream, GpuSkinStreamData, MeshLodStep, OverlayLayerDesc,
+    RuntimeFoliageLayerDesc, RuntimeMaterialDesc, RuntimeMeshAsset, RuntimeTerrainDesc,
+    RuntimeTextureAsset, RuntimeVfxEmitterDesc, SceneEnvironment, SurfaceInteractionStamp,
 };
 pub use monorok_core::{CompressedTextureAsset, CompressedTextureFormat, CompressedTextureMip};
 pub use monorok_rhi::{

@@ -1088,12 +1088,14 @@ float modernValueNoise2D(float2 p)
 
 float3 evalProceduralSky(GpuFrameUniforms u, float3 rayDir)
 {
-    float3 toSun = normalize(u.sunDirLux.xyz);
+    float sunLen2 = dot(u.sunDirLux.xyz, u.sunDirLux.xyz);
+    float3 toSun = (sunLen2 > 1e-8) ? (u.sunDirLux.xyz * rsqrt(sunLen2)) : float3(0.0, 1.0, 0.0);
     float sunAmt = max(dot(rayDir, toSun), 0.0);
     float upAmt = clamp(rayDir.y * 0.5 + 0.5, 0.0, 1.0);
     float3 zenith = float3(0.11, 0.24, 0.55) * u.fogParams.w;
-    float3 horizon = lerp(float3(0.42, 0.52, 0.68), u.sunColorFogDensity.xyz * 0.55, pow(max(toSun.y * 0.5 + 0.5, 0.0), 1.5)) * u.fogParams.w;
-    float3 sky = lerp(horizon, zenith, pow(upAmt, 0.65));
+    float sunHorizTerm = max(toSun.y * 0.5 + 0.5, 0.0);
+    float3 horizon = lerp(float3(0.42, 0.52, 0.68), u.sunColorFogDensity.xyz * 0.55, sunHorizTerm * sqrt(sunHorizTerm)) * u.fogParams.w;
+    float3 sky = lerp(horizon, zenith, pow(max(upAmt, 1e-6), 0.65));
     sky *= max(u.skyTintCloudsRot.xyz, float3(0.0, 0.0, 0.0));
     if (u.cloudsColorAlpha.w > 1e-3 && rayDir.y > 0.02)
     {
@@ -1106,12 +1108,22 @@ float3 evalProceduralSky(GpuFrameUniforms u, float3 rayDir)
         float cloudCov = smoothstep(0.42, 0.82, fbm) * clamp(u.cloudsColorAlpha.w, 0.0, 1.0) * smoothstep(0.02, 0.20, rayDir.y);
         sky = lerp(sky, u.cloudsColorAlpha.xyz * max(u.fogParams.w, 0.25), cloudCov);
     }
-    sky += u.sunColorFogDensity.xyz * (pow(sunAmt, 384.0) * 6.5 + pow(sunAmt, 16.0) * 0.25) * u.sunDirLux.w;
+    float sunGlow16 = (sunAmt > 1e-4) ? pow(sunAmt, 16.0) : 0.0;
+    float sunDisc = (sunAmt > 0.95) ? pow(sunAmt, 384.0) : 0.0;
+    sky += u.sunColorFogDensity.xyz * (sunDisc * 6.5 + sunGlow16 * 0.25) * u.sunDirLux.w;
     return max(sky, float3(0.0, 0.0, 0.0));
 }
 
-float3 agxFilmTonemap(float3 hdr)
+float3 agxFilmTonemap(float3 hdr, uint tonemapMode)
 {
+    if (tonemapMode == 2u)
+    {
+        return agxAcesFitted(hdr);
+    }
+    if (tonemapMode == 1u)
+    {
+        return agxFilmicPunchy(hdr);
+    }
     return agxFilmicCanonical(hdr);
 }
 
@@ -1166,7 +1178,9 @@ float3 shadeCookTorranceBrdf(
         return float3(0.0, 0.0, 0.0);
     }
     float NdotV = max(dot(N, V), 1e-4);
-    float3 H = normalize(V + L);
+    float3 hSum = V + L;
+    float hLen2 = dot(hSum, hSum);
+    float3 H = (hLen2 > 1e-8) ? (hSum * rsqrt(hLen2)) : N;
     float NdotH = max(dot(N, H), 0.0);
     float VdotH = max(dot(V, H), 0.0);
 
@@ -1182,7 +1196,9 @@ float3 shadeCookTorranceBrdf(
     float G = Gv * Gl;
 
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
-    float3 F = F0 + (float3(1.0, 1.0, 1.0) - F0) * pow(clamp(1.0 - VdotH, 0.0, 1.0), 5.0);
+    float omv = clamp(1.0 - VdotH, 0.0, 1.0);
+    float omv2 = omv * omv;
+    float3 F = F0 + (float3(1.0, 1.0, 1.0) - F0) * (omv2 * omv2 * omv);
 
     float3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
     float3 kD = (float3(1.0, 1.0, 1.0) - F) * (1.0 - metallic);
@@ -1254,7 +1270,7 @@ void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
         float mipLod = clamp(log2(max(1.0, camDist * 0.14)), 0.0, 4.0);
 
         float4 albedoTex = sampleAtlasTileLod(mat.tiles.x, uv, mipLod);
-        float3 albedo = pow(max(albedoTex.rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2)) * mat.baseColor.rgb;
+        float3 albedo = pow(max(albedoTex.rgb, float3(1e-6, 1e-6, 1e-6)), float3(2.2, 2.2, 2.2)) * mat.baseColor.rgb;
 
         if (mat.splatParams.x > 0.5)
         {
@@ -1263,16 +1279,17 @@ void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
             float wSum = max(weights.r + weights.g + weights.b + weights.a, 1e-4);
             weights /= wSum;
             float2 detUv = baseUv * max(mat.splatParams.y, 1.0);
-            float3 d0 = pow(sampleAtlasTileLod(mat.splatDetailTiles.x, detUv, mipLod).rgb, float3(2.2, 2.2, 2.2));
-            float3 d1 = pow(sampleAtlasTileLod(mat.splatDetailTiles.y, detUv, mipLod).rgb, float3(2.2, 2.2, 2.2));
-            float3 d2 = pow(sampleAtlasTileLod(mat.splatDetailTiles.z, detUv, mipLod).rgb, float3(2.2, 2.2, 2.2));
-            float3 d3 = pow(sampleAtlasTileLod(mat.splatDetailTiles.w, detUv, mipLod).rgb, float3(2.2, 2.2, 2.2));
+            float3 d0 = pow(max(sampleAtlasTileLod(mat.splatDetailTiles.x, detUv, mipLod).rgb, float3(1e-6, 1e-6, 1e-6)), float3(2.2, 2.2, 2.2));
+            float3 d1 = pow(max(sampleAtlasTileLod(mat.splatDetailTiles.y, detUv, mipLod).rgb, float3(1e-6, 1e-6, 1e-6)), float3(2.2, 2.2, 2.2));
+            float3 d2 = pow(max(sampleAtlasTileLod(mat.splatDetailTiles.z, detUv, mipLod).rgb, float3(1e-6, 1e-6, 1e-6)), float3(2.2, 2.2, 2.2));
+            float3 d3 = pow(max(sampleAtlasTileLod(mat.splatDetailTiles.w, detUv, mipLod).rgb, float3(1e-6, 1e-6, 1e-6)), float3(2.2, 2.2, 2.2));
             albedo = (d0 * weights.r + d1 * weights.g + d2 * weights.b + d3 * weights.a) * mat.baseColor.rgb;
         }
 
+        // Standardized MR modulation matching `pbr_gi_post.slang` (`TILE_NEUTRAL_MR = [255, 128, 128, 255]` => 1.0x).
         float4 mrSample = sampleAtlasTileLod(mat.tiles.z, uv, mipLod);
-        float roughness = clamp(mat.roughUvCutoffCoat.x * lerp(0.65, 1.35, mrSample.g), 0.045, 1.0);
-        float metallic = clamp(mat.emissiveMetallic.w * lerp(0.5, 1.5, mrSample.b), 0.0, 1.0);
+        float roughness = clamp(mat.roughUvCutoffCoat.x * (0.4980392 + mrSample.g), 0.03, 1.0);
+        float metallic = clamp(mat.emissiveMetallic.w * (0.4980392 + mrSample.b), 0.0, 1.0);
 
         float4 nSample = sampleAtlasTileLod(mat.tiles.y, uv, mipLod);
         float2 nXY = nSample.xy * 2.0 - 1.0;
@@ -1312,14 +1329,24 @@ void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
             {
                 float dist = sqrt(max(distSq, 1e-4));
                 float3 L = toL / dist;
-                float atten = pow(clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0), 2.0) / (distSq + 0.35);
+                float r2 = (dist * dist) / (range * range);
+                float win = max(0.0, 1.0 - r2 * r2);
+                float atten = (win * win) / (distSq + 0.25);
                 float spotMask = 1.0;
-                if (pl.dirInnerCos.w > -1.5)
+                if (pl.dirInnerCos.w >= -1.0)
                 {
-                    float cosTheta = dot(-L, normalize(pl.dirInnerCos.xyz));
-                    spotMask = smoothstep(pl.outerRadiusShadowVol.x, pl.dirInnerCos.w, cosTheta);
+                    float sdLen2 = dot(pl.dirInnerCos.xyz, pl.dirInnerCos.xyz);
+                    if (sdLen2 > 1e-8)
+                    {
+                        float cosTheta = dot(-L, pl.dirInnerCos.xyz * rsqrt(sdLen2));
+                        float outerCos = pl.outerRadiusShadowVol.x;
+                        float innerCos = max(outerCos + 1e-4, pl.dirInnerCos.w);
+                        float cone = clamp((cosTheta - outerCos) / (innerCos - outerCos), 0.0, 1.0);
+                        spotMask = cone * cone;
+                    }
                 }
-                float3 lRad = pl.colorIntensity.xyz * (pl.colorIntensity.w * 0.025 * atten * spotMask);
+                // Match RT `evaluateLightAttenuation` physical scale (`1.0x`, fixing 40x attenuation mismatch).
+                float3 lRad = pl.colorIntensity.xyz * (pl.colorIntensity.w * atten * spotMask);
                 lit += shadeCookTorranceBrdf(N, V, L, albedo, metallic, roughness, lRad);
             }
         }
@@ -1332,7 +1359,8 @@ void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
 
         if ((mat.tiles.w & 1u) != 0u)
         {
-            float rim = pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 3.0);
+            float omr = clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0);
+            float rim = omr * omr * omr;
             lit += float3(1.0, 0.72, 0.18) * (rim * 1.35);
         }
 
@@ -1351,11 +1379,13 @@ void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
         hdrColor = lerp(lit, fogCol, fogAmt);
     }
 
-    float exposureScale = exp2(clamp(-u.cameraRightExposure.w + 10.5, -6.0, 6.0));
-    float3 ldr = agxFilmTonemap(hdrColor * exposureScale);
-
     uint styleCombo = uint(max(0.0, u.postParams1.w + 0.5));
+    uint tonemapMode = styleCombo & 3u;
     uint artStyle = styleCombo / 4u;
+
+    // Match RT exposure convention `exp2(-exposureEv100)` (fixing +10.5 EV overexposure bug).
+    float exposureScale = exp2(clamp(-u.cameraRightExposure.w, -6.0, 6.0));
+    float3 ldr = agxFilmTonemap(hdrColor * exposureScale, tonemapMode);
     if (artStyle == 2u)
     {
         ldr = floor(ldr * 5.0 + 0.5) / 5.0;
@@ -1377,7 +1407,7 @@ void csShadeModernVis64PbrAndPost(uint3 dtid : SV_DispatchThreadID)
     float vig = clamp(1.0 - dot(vigD, vigD) * u.postParams0.z * 1.4, 0.15, 1.0);
     ldr *= vig;
 
-    float3 srgb = pow(clamp(ldr, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    float3 srgb = pow(max(clamp(ldr, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)), float3(1e-6, 1e-6, 1e-6)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
     float ppeGrayAmt = clamp(u.ppeColorBaseGray.w, 0.0, 1.0);
     if (ppeGrayAmt > 1e-4)
     {

@@ -95,10 +95,36 @@ float sampleMedian3(float3 m)
     return max(min(m.r, m.g), min(max(m.r, m.g), m.b));
 }
 
-float3 blendOver(float3 dstRgb, float4 srcRgba)
+float3 uiSrgbToLinear(float3 srgb)
+{
+    float3 c = clamp(srgb, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    float3 lo = c * (1.0 / 12.92);
+    float3 hi = pow(max((c + 0.055) * (1.0 / 1.055), float3(1e-6, 1e-6, 1e-6)), float3(2.4, 2.4, 2.4));
+    return lerp(lo, hi, step(float3(0.04045, 0.04045, 0.04045), c));
+}
+
+float3 uiLinearToSrgb(float3 lin)
+{
+    float3 c = clamp(lin, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, float3(1e-6, 1e-6, 1e-6)), float3(1.0 / 2.4, 1.0 / 2.4, 1.0 / 2.4)) - 0.055;
+    return clamp(lerp(lo, hi, step(float3(0.0031308, 0.0031308, 0.0031308), c)), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+}
+
+float3 blendOver(float3 dstSrgb, float4 srcRgba)
 {
     float a = clamp(srcRgba.a, 0.0, 1.0);
-    return dstRgb * (1.0 - a) + srcRgba.rgb * a;
+    if (a <= 0.0)
+    {
+        return dstSrgb;
+    }
+    if (a >= 1.0)
+    {
+        return clamp(srcRgba.rgb, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    }
+    float3 dstLin = uiSrgbToLinear(dstSrgb);
+    float3 srcLin = uiSrgbToLinear(srcRgba.rgb);
+    return uiLinearToSrgb(dstLin * (1.0 - a) + srcLin * a);
 }
 
 float2 resolveSpriteAtlasUv(uint tileIndex, float2 subUv, uint texW, uint tilePx)
@@ -126,16 +152,17 @@ void csCompositeUiAndMsdf(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
+    bool bgraSwizzle = (u.quadCount & 0x80000000u) != 0u;
     uint quadCount = u.quadCount & 0x00FFFFFFu;
     uint px = pxIdx % u.width;
     uint py = pxIdx / u.width;
     float2 p = float2(float(px) + 0.5, float(py) + 0.5);
 
     uint packedIn = gRgba8Target[pxIdx];
-    float3 rgb = float3(
-        float(packedIn & 0xFFu) / 255.0,
-        float((packedIn >> 8u) & 0xFFu) / 255.0,
-        float((packedIn >> 16u) & 0xFFu) / 255.0);
+    float c0 = float(packedIn & 0xFFu) / 255.0;
+    float c1 = float((packedIn >> 8u) & 0xFFu) / 255.0;
+    float c2 = float((packedIn >> 16u) & 0xFFu) / 255.0;
+    float3 rgb = bgraSwizzle ? float3(c2, c1, c0) : float3(c0, c1, c2);
 
     for (uint qi = 0u; qi < quadCount; ++qi)
     {
@@ -195,7 +222,9 @@ void csCompositeUiAndMsdf(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint r8 = uint(round(clamp(rgb.r, 0.0, 1.0) * 255.0));
     uint g8 = uint(round(clamp(rgb.g, 0.0, 1.0) * 255.0));
     uint b8 = uint(round(clamp(rgb.b, 0.0, 1.0) * 255.0));
-    gRgba8Target[pxIdx] = r8 | (g8 << 8u) | (b8 << 16u) | 0xFF000000u;
+    gRgba8Target[pxIdx] = bgraSwizzle
+        ? (b8 | (g8 << 8u) | (r8 << 16u) | 0xFF000000u)
+        : (r8 | (g8 << 8u) | (b8 << 16u) | 0xFF000000u);
 }
 
 // `16×16` screen-tile binning pre-pass: records overlapping quads & glyphs per tile.

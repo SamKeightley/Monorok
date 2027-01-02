@@ -24,6 +24,7 @@ use monorok_input::InputEvent;
 use monorok_physics::{
     Aabb, BodyHandle, ColliderShape, HeightFieldCollider, PhysicsWorld, RigidBodyDesc,
 };
+use monorok_rhi::GpuFogVolume;
 use monorok_ui::{AccessRole, FlexDirection, Sprite, UiNodeId, UiStyle};
 
 /// Six curated showcase scenes: 5 ray-tracing optical/weather benches + 1 subterranean acoustic tunnel lab.
@@ -161,6 +162,7 @@ struct ShowcaseMaterials {
     stone_wall: u32,
     emissive_cyan: u32,
     emissive_magenta: u32,
+    courtyard_foliage: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -179,6 +181,7 @@ struct ShowcaseMeshes {
     lens: u32,
     goblet: u32,
     cylinder: u32,
+    grass_tuft: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -486,42 +489,216 @@ pub fn build_smooth_cylinder_mesh(sectors: u32, radius: f32, height: f32) -> Run
     RuntimeMeshAsset::cylinder(radius, height, sectors)
 }
 
-fn build_checkerboard_rgba8(size: u32, checks: u32, c0: [u8; 4], c1: [u8; 4]) -> Vec<u8> {
-    let n = checks.max(2);
-    ProceduralImage::checkerboard(
-        size,
-        size,
-        n,
-        n,
-        Color::rgba8(c0[0], c0[1], c0[2], c0[3]),
-        Color::rgba8(c1[0], c1[1], c1[2], c1[3]),
-    )
-    .rgba8
+/// Generates a 6-blade crossed grass tuft mesh (`y in [0.0, height]`) with curved blades for
+/// courtyard foliage & backlit SSS showcase.
+#[must_use]
+pub fn build_grass_tuft_mesh(radius: f32, height: f32) -> RuntimeMeshAsset {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+    let blades = 6u32;
+    for b in 0..blades {
+        let ang = ((b as f32) / (blades as f32)) * TAU + (b as f32) * 0.37;
+        let (sa, ca) = ang.sin_cos();
+        let half_w = radius * 0.24;
+        let lean = radius * 0.42;
+        let h_blade = height * (0.78 + 0.26 * ((b as f32) * 1.9).sin().abs());
+        let base_idx = positions.len() as u32;
+        let n = Vec3::new(-sa * 0.35, 0.92, ca * 0.35).normalize_or_zero();
+        // 3 vertical tiers tapering to a blade tip.
+        let p0 = [
+            -sa * half_w + ca * radius * 0.14,
+            0.0,
+            ca * half_w + sa * radius * 0.14,
+        ];
+        let p1 = [
+            sa * half_w + ca * radius * 0.14,
+            0.0,
+            -ca * half_w + sa * radius * 0.14,
+        ];
+        let p2 = [
+            -sa * (half_w * 0.62) + ca * (radius * 0.14 + lean * 0.45),
+            h_blade * 0.52,
+            ca * (half_w * 0.62) + sa * (radius * 0.14 + lean * 0.45),
+        ];
+        let p3 = [
+            sa * (half_w * 0.62) + ca * (radius * 0.14 + lean * 0.45),
+            h_blade * 0.52,
+            -ca * (half_w * 0.62) + sa * (radius * 0.14 + lean * 0.45),
+        ];
+        let tip = [
+            ca * (radius * 0.14 + lean),
+            h_blade,
+            sa * (radius * 0.14 + lean),
+        ];
+        positions.extend_from_slice(&[p0, p1, p2, p3, tip]);
+        normals.extend_from_slice(&[[n.x, n.y, n.z]; 5]);
+        uvs.extend_from_slice(&[
+            [0.0, 1.0],
+            [1.0, 1.0],
+            [0.18, 0.48],
+            [0.82, 0.48],
+            [0.5, 0.0],
+        ]);
+        indices.extend_from_slice(&[
+            base_idx,
+            base_idx + 1,
+            base_idx + 2,
+            base_idx + 1,
+            base_idx + 3,
+            base_idx + 2,
+            base_idx + 2,
+            base_idx + 3,
+            base_idx + 4,
+        ]);
+    }
+    RuntimeMeshAsset {
+        positions,
+        normals,
+        uvs,
+        indices,
+        deformable: false,
+    }
 }
 
-fn build_wood_grain_rgba8(size: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        let vf = (y as f32) / (size as f32);
-        for x in 0..size {
-            let uf = (x as f32) / (size as f32);
-            let wobble = (vf * 12.0).sin() * 0.08 + (uf * 31.0 + vf * 7.0).sin() * 0.03;
-            let ring = ((uf * 18.0 + wobble * 14.0).sin() * 0.5 + 0.5).powf(1.6);
-            let r = (158.0 + ring * 64.0).clamp(0.0, 255.0) as u8;
-            let g = (106.0 + ring * 52.0).clamp(0.0, 255.0) as u8;
-            let b = (62.0 + ring * 34.0).clamp(0.0, 255.0) as u8;
-            out.extend_from_slice(&[r, g, b, 255]);
+fn build_height_to_normal_rgba8(size: u32, heights: &[f32], strength: f32) -> Vec<u8> {
+    let s = size as usize;
+    let mut out = Vec::with_capacity(s * s * 4);
+    for y in 0..s {
+        let ym = (y + s - 1) % s;
+        let yp = (y + 1) % s;
+        for x in 0..s {
+            let xm = (x + s - 1) % s;
+            let xp = (x + 1) % s;
+            let tl = heights[ym * s + xm];
+            let tc = heights[ym * s + x];
+            let tr = heights[ym * s + xp];
+            let ml = heights[y * s + xm];
+            let mr = heights[y * s + xp];
+            let bl = heights[yp * s + xm];
+            let bc = heights[yp * s + x];
+            let br = heights[yp * s + xp];
+            let dx = ((tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)) * strength;
+            let dy = ((bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)) * strength;
+            let n = Vec3::new(-dx, -dy, 1.0).normalize_or_zero();
+            let rx = ((n.x * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            let ry = ((n.y * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            let rz = ((n.z * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            out.extend_from_slice(&[rx, ry, rz, 255]);
         }
     }
     out
 }
 
-fn build_stone_masonry_rgba8(size: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity((size * size * 4) as usize);
+/// Generates synchronized `size × size` (albedo, tangent-space normal, metallic-roughness) PBR
+/// textures for beveled marble checkerboard flooring (`TILE_NEUTRAL_MR` green=128 baseline).
+fn build_checkerboard_pbr_maps(
+    size: u32,
+    checks: u32,
+    c0: [u8; 4],
+    c1: [u8; 4],
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let n = checks.max(2);
+    let tile_px = (size / n).max(4);
+    let mut albedo = Vec::with_capacity((size * size * 4) as usize);
+    let mut heights = vec![1.0_f32; (size * size) as usize];
+    let mut mr = Vec::with_capacity((size * size * 4) as usize);
+
+    for y in 0..size {
+        let ty = y / tile_px;
+        let ly = y % tile_px;
+        let edge_y = ly.min(tile_px - 1 - ly);
+        for x in 0..size {
+            let tx = x / tile_px;
+            let lx = x % tile_px;
+            let edge_x = lx.min(tile_px - 1 - lx);
+            let edge = edge_x.min(edge_y);
+            let is_light = ((tx + ty) & 1) == 0;
+            let base = if is_light { c0 } else { c1 };
+            let uf = (x as f32) / (size as f32);
+            let vf = (y as f32) / (size as f32);
+            let vein = ((uf * 24.0 + (vf * 16.0).sin() * 1.4).sin() * 0.5 + 0.5).powf(2.0);
+            let (col, h, rough_byte) = if edge <= 1 {
+                // Recessed matte grout seam.
+                ([76u8, 78u8, 82u8, 255u8], 0.25, 226u8)
+            } else if edge <= 3 {
+                // Chamfered tile bevel.
+                let t = (edge as f32 - 1.0) / 3.0;
+                let r = (f32::from(base[0]) * (0.86 + 0.14 * t)).clamp(0.0, 255.0) as u8;
+                let g = (f32::from(base[1]) * (0.86 + 0.14 * t)).clamp(0.0, 255.0) as u8;
+                let b = (f32::from(base[2]) * (0.86 + 0.14 * t)).clamp(0.0, 255.0) as u8;
+                ([r, g, b, 255], 0.55 + 0.40 * t, 152u8)
+            } else {
+                let delta = (vein - 0.5) * 14.0;
+                let r = (f32::from(base[0]) + delta).clamp(0.0, 255.0) as u8;
+                let g = (f32::from(base[1]) + delta).clamp(0.0, 255.0) as u8;
+                let b = (f32::from(base[2]) + delta * 0.9).clamp(0.0, 255.0) as u8;
+                let rb = if is_light {
+                    (104.0 + vein * 28.0) as u8
+                } else {
+                    (116.0 + vein * 34.0) as u8
+                };
+                ([r, g, b, 255], 0.94 + vein * 0.06, rb)
+            };
+            albedo.extend_from_slice(&col);
+            heights[(y * size + x) as usize] = h;
+            // R = AO (255), G = Roughness multiplier (128 = 1.0x), B = Metallic (128 = 1.0x).
+            mr.extend_from_slice(&[if edge <= 1 { 170 } else { 255 }, rough_byte, 128, 255]);
+        }
+    }
+    let normal = build_height_to_normal_rgba8(size, &heights, 1.35);
+    (albedo, normal, mr)
+}
+
+/// Generates synchronized `size × size` (albedo, tangent-space normal, metallic-roughness) PBR
+/// textures for planked hardwood grain.
+fn build_wood_grain_pbr_maps(size: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut albedo = Vec::with_capacity((size * size * 4) as usize);
+    let mut heights = vec![0.5_f32; (size * size) as usize];
+    let mut mr = Vec::with_capacity((size * size * 4) as usize);
+    let plank_w = (size / 4).max(8);
+
+    for y in 0..size {
+        let vf = (y as f32) / (size as f32);
+        for x in 0..size {
+            let uf = (x as f32) / (size as f32);
+            let plank = x / plank_w;
+            let px = x % plank_w;
+            let seam = px <= 1 || px >= plank_w - 1;
+            let shift = (plank as f32) * 0.37;
+            let wobble = ((vf + shift) * 14.0).sin() * 0.08 + (uf * 34.0 + vf * 9.0).sin() * 0.035;
+            let ring = ((uf * 22.0 + wobble * 16.0).sin() * 0.5 + 0.5).powf(1.5);
+            let pores = ((vf * 160.0 + uf * 42.0).sin() * 0.5 + 0.5) * 0.14;
+            let (col, h, rough_byte, ao) = if seam {
+                ([56u8, 38u8, 22u8, 255u8], 0.12, 222u8, 160u8)
+            } else {
+                let r = (154.0 + ring * 66.0 - pores * 22.0).clamp(0.0, 255.0) as u8;
+                let g = (102.0 + ring * 52.0 - pores * 18.0).clamp(0.0, 255.0) as u8;
+                let b = (58.0 + ring * 34.0 - pores * 12.0).clamp(0.0, 255.0) as u8;
+                let rb = (106.0 + (1.0 - ring) * 48.0 + pores * 42.0).clamp(80.0, 220.0) as u8;
+                ([r, g, b, 255], 0.70 + ring * 0.24 - pores * 0.35, rb, 248u8)
+            };
+            albedo.extend_from_slice(&col);
+            heights[(y * size + x) as usize] = h;
+            mr.extend_from_slice(&[ao, rough_byte, 128, 255]);
+        }
+    }
+    let normal = build_height_to_normal_rgba8(size, &heights, 1.55);
+    (albedo, normal, mr)
+}
+
+/// Generates synchronized `size × size` (albedo, tangent-space normal, metallic-roughness) PBR
+/// textures for chiseled ashlar stone masonry with recessed mortar joints.
+fn build_stone_masonry_pbr_maps(size: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut albedo = Vec::with_capacity((size * size * 4) as usize);
+    let mut heights = vec![0.5_f32; (size * size) as usize];
+    let mut mr = Vec::with_capacity((size * size * 4) as usize);
     let rows = 8u32;
     let cols = 4u32;
-    let row_px = (size / rows).max(1);
-    let col_px = (size / cols).max(1);
+    let row_px = (size / rows).max(4);
+    let col_px = (size / cols).max(4);
+
     for y in 0..size {
         let row = y / row_px;
         let ry = y % row_px;
@@ -529,21 +706,41 @@ fn build_stone_masonry_rgba8(size: u32) -> Vec<u8> {
         for x in 0..size {
             let sx = (x + x_shift) % size;
             let cx = sx % col_px;
-            let mortar = ry <= 1 || cx <= 1;
+            let edge_y = ry.min(row_px - 1 - ry);
+            let edge_x = cx.min(col_px - 1 - cx);
+            let edge = edge_x.min(edge_y);
+            let mortar = edge <= 1;
+            let bevel = edge <= 4 && !mortar;
             let hash = ((x.wrapping_mul(73_856_093)) ^ (y.wrapping_mul(19_349_663))) & 31;
             let grit = (hash as i32) - 15;
+            let uf = (x as f32) / (size as f32);
+            let vf = (y as f32) / (size as f32);
+            let chisel = ((uf * 48.0).sin() * (vf * 36.0).cos()) * 0.14;
             let base = if mortar {
-                58
+                56
             } else {
-                112 + ((row * 13 + (sx / col_px) * 7) % 24) as i32
+                114 + ((row * 13 + (sx / col_px) * 7) % 24) as i32
             };
-            let r = (base + grit).clamp(30, 185) as u8;
-            let g = (base + grit - 2).clamp(30, 182) as u8;
-            let b = (base + grit + 4).clamp(34, 192) as u8;
-            out.extend_from_slice(&[r, g, b, 255]);
+            let r = (base + grit).clamp(28, 188) as u8;
+            let g = (base + grit - 2).clamp(28, 184) as u8;
+            let b = (base + grit + 4).clamp(32, 194) as u8;
+            albedo.extend_from_slice(&[r, g, b, 255]);
+            let (h, rough_byte, ao) = if mortar {
+                (0.14, 232u8, 145u8)
+            } else if bevel {
+                let t = (edge as f32 - 1.0) / 3.0;
+                (0.35 + 0.45 * t, 178u8, 210u8)
+            } else {
+                let h_val = (0.82 + chisel + (grit as f32) * 0.008).clamp(0.4, 1.0);
+                let rb = (122.0 + (1.0 - h_val) * 75.0).clamp(96.0, 210.0) as u8;
+                (h_val, rb, 248u8)
+            };
+            heights[(y * size + x) as usize] = h;
+            mr.extend_from_slice(&[ao, rough_byte, 128, 255]);
         }
     }
-    out
+    let normal = build_height_to_normal_rgba8(size, &heights, 1.85);
+    (albedo, normal, mr)
 }
 
 fn synthesize_showcase_acoustic_clips(ctx: &mut EngineContext) -> ShowcaseAudioClips {
@@ -1032,6 +1229,7 @@ impl InteractiveShowcase {
         self.local_portal_graph.clear();
         self.last_acoustic_hud.clear();
         ctx.assets.clear_surface_stamps();
+        ctx.assets.set_fog_volumes(Vec::new());
         ctx.clear_reverb_zones();
         ctx.set_acoustic_portals(Vec::new());
 
@@ -1515,6 +1713,40 @@ impl InteractiveShowcase {
             0.0,
             0.0,
         );
+
+        // Localized 3D froxel volumetric fog pockets for the damp subterranean corridors & vents!
+        ctx.assets.set_fog_volumes(vec![
+            GpuFogVolume {
+                center_radius: [0.0, 1.7, -4.5, 1.6],
+                half_extents_shape: [9.2, 2.4, 12.5, 1.0],
+                albedo_density: [0.76, 0.84, 0.90, 0.018],
+                emissive_anisotropy: [0.0, 0.0, 0.0, 0.62],
+            },
+            GpuFogVolume::sphere(
+                Vec3::new(-6.8, 1.4, -2.7),
+                2.8,
+                [0.65, 0.92, 1.0],
+                0.065,
+                [0.018, 0.075, 0.11],
+                0.55,
+            ),
+            GpuFogVolume::sphere(
+                Vec3::new(6.8, 1.3, -6.2),
+                2.5,
+                [0.95, 0.62, 0.88],
+                0.055,
+                [0.075, 0.020, 0.065],
+                0.50,
+            ),
+            GpuFogVolume::sphere(
+                Vec3::new(0.0, 2.2, -13.0),
+                4.2,
+                [0.75, 0.88, 1.0],
+                0.042,
+                [0.024, 0.040, 0.065],
+                0.68,
+            ),
+        ]);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1523,6 +1755,10 @@ impl InteractiveShowcase {
         self.preset = preset;
         ctx.environment.sky_intensity = 0.85;
         ctx.environment.fov_y_degrees = 60.0;
+        ctx.environment.rain_wetness_override = -1.0;
+        ctx.environment.puddle_coverage_override = -1.0;
+        ctx.environment.wind_velocity = [0.0, 0.0];
+        ctx.environment.wind_gust_strength = 0.0;
 
         if preset == ShowcasePreset::AcousticTunnels {
             if !self.music_muted_for_acoustics {
@@ -1825,6 +2061,24 @@ impl InteractiveShowcase {
                     1.2,
                     0.5,
                 );
+
+                // Dusty optical-chamber 3D froxel haze volumes for crisp volumetric beam scattering!
+                ctx.assets.set_fog_volumes(vec![
+                    GpuFogVolume {
+                        center_radius: [0.0, 1.85, -1.8, 1.2],
+                        half_extents_shape: [5.4, 2.6, 3.2, 1.0],
+                        albedo_density: [0.92, 0.90, 0.86, 0.032],
+                        emissive_anisotropy: [0.0, 0.0, 0.0, 0.72],
+                    },
+                    GpuFogVolume::sphere(
+                        Vec3::new(2.3, 1.15, -1.6),
+                        2.1,
+                        [1.0, 0.86, 0.68],
+                        0.048,
+                        [0.032, 0.018, 0.006],
+                        0.64,
+                    ),
+                ]);
             }
             ShowcasePreset::InfiniteMirrorHall => {
                 ctx.environment.weather_mode = WeatherMode::Clear;
@@ -2102,6 +2356,10 @@ impl InteractiveShowcase {
             ShowcasePreset::WeatherCourtyard => {
                 ctx.environment.weather_mode = WeatherMode::HeavyRain;
                 ctx.environment.weather_intensity = 0.84;
+                ctx.environment.rain_wetness_override = 0.92;
+                ctx.environment.puddle_coverage_override = 0.72;
+                ctx.environment.wind_velocity = [2.4, 1.1];
+                ctx.environment.wind_gust_strength = 0.65;
                 ctx.environment.sun_illuminance_lux = 58_000.0;
                 ctx.environment.volumetric_fog_density = 0.012;
                 ctx.environment.god_ray_intensity = 1.15;
@@ -2182,6 +2440,60 @@ impl InteractiveShowcase {
                     self.meshes.cube,
                     self.mats.standing_mirror,
                 );
+
+                // Courtyard perimeter grass tufts showcasing backlit foliage SSS & wet courtyard edge!
+                for side in [-1.0_f32, 1.0_f32] {
+                    for idx in 0..8 {
+                        let z = 3.2 - (idx as f32) * 1.55;
+                        let x_off = ((idx as f32) * 1.7 + side).sin() * 0.42;
+                        let yaw = (idx as f32) * 0.95 + side * 0.4;
+                        let s = 0.85 + 0.35 * ((idx as f32) * 2.1).cos().abs();
+                        self.spawn_prop(
+                            ctx,
+                            Vec3::new(side * 4.45 + x_off, 0.0, z),
+                            Quat::from_rotation_y(yaw),
+                            Vec3::new(s, s * 1.05, s),
+                            self.meshes.grass_tuft,
+                            self.mats.courtyard_foliage,
+                        );
+                    }
+                }
+                for gx in [-3.4_f32, -2.2, 2.2, 3.4] {
+                    self.spawn_prop(
+                        ctx,
+                        Vec3::new(gx, 0.0, -8.35),
+                        Quat::from_rotation_y(gx * 0.8),
+                        Vec3::splat(1.15),
+                        self.meshes.grass_tuft,
+                        self.mats.courtyard_foliage,
+                    );
+                }
+
+                // Courtyard low rain-mist sheet + warm lantern vapor halos for 3D froxel fog!
+                ctx.assets.set_fog_volumes(vec![
+                    GpuFogVolume {
+                        center_radius: [0.0, 0.65, -2.5, 1.5],
+                        half_extents_shape: [10.0, 1.15, 10.0, 1.0],
+                        albedo_density: [0.76, 0.82, 0.90, 0.024],
+                        emissive_anisotropy: [0.0, 0.0, 0.0, 0.56],
+                    },
+                    GpuFogVolume::sphere(
+                        Vec3::new(-3.6, 2.0, -1.5),
+                        2.6,
+                        [1.0, 0.78, 0.52],
+                        0.042,
+                        [0.036, 0.018, 0.005],
+                        0.62,
+                    ),
+                    GpuFogVolume::sphere(
+                        Vec3::new(3.6, 2.0, -1.5),
+                        2.6,
+                        [1.0, 0.78, 0.52],
+                        0.042,
+                        [0.036, 0.018, 0.005],
+                        0.62,
+                    ),
+                ]);
 
                 // Live `monorok-physics` bouncing & rolling spheres generating real 3D water wave
                 // packets in HeavyRain and carving compressed glazed tracks in SnowBlizzard!
@@ -2973,13 +3285,19 @@ impl InteractiveShowcase {
 impl Game for InteractiveShowcase {
     #[allow(clippy::too_many_lines)]
     fn setup(ctx: &mut EngineContext) -> Self {
-        let checker_rgba =
-            build_checkerboard_rgba8(128, 8, [232, 228, 218, 255], [52, 58, 68, 255]);
-        let wood_rgba = build_wood_grain_rgba8(128);
-        let stone_rgba = build_stone_masonry_rgba8(128);
-        let checker_tex = ctx.assets.register_rgba8_texture(128, 128, checker_rgba);
-        let wood_tex = ctx.assets.register_rgba8_texture(128, 128, wood_rgba);
-        let stone_tex = ctx.assets.register_rgba8_texture(128, 128, stone_rgba);
+        let (checker_rgba, checker_nrm, checker_mr) =
+            build_checkerboard_pbr_maps(256, 8, [232, 228, 218, 255], [52, 58, 68, 255]);
+        let (wood_rgba, wood_nrm, wood_mr) = build_wood_grain_pbr_maps(256);
+        let (stone_rgba, stone_nrm, stone_mr) = build_stone_masonry_pbr_maps(256);
+        let checker_tex = ctx.assets.register_rgba8_texture(256, 256, checker_rgba);
+        let checker_nrm_tex = ctx.assets.register_rgba8_texture(256, 256, checker_nrm);
+        let checker_mr_tex = ctx.assets.register_rgba8_texture(256, 256, checker_mr);
+        let wood_tex = ctx.assets.register_rgba8_texture(256, 256, wood_rgba);
+        let wood_nrm_tex = ctx.assets.register_rgba8_texture(256, 256, wood_nrm);
+        let wood_mr_tex = ctx.assets.register_rgba8_texture(256, 256, wood_mr);
+        let stone_tex = ctx.assets.register_rgba8_texture(256, 256, stone_rgba);
+        let stone_nrm_tex = ctx.assets.register_rgba8_texture(256, 256, stone_nrm);
+        let stone_mr_tex = ctx.assets.register_rgba8_texture(256, 256, stone_mr);
         let audio_clips = synthesize_showcase_acoustic_clips(ctx);
 
         let sphere_id = ctx.assets.register_mesh(build_uv_sphere_mesh(20, 36, 0.5));
@@ -2992,6 +3310,7 @@ impl Game for InteractiveShowcase {
         let cylinder_id = ctx
             .assets
             .register_mesh(build_smooth_cylinder_mesh(28, 0.5, 1.0));
+        let grass_tuft_id = ctx.assets.register_mesh(build_grass_tuft_mesh(0.45, 0.72));
 
         let mats =
             ShowcaseMaterials {
@@ -3003,6 +3322,8 @@ impl Game for InteractiveShowcase {
                     clearcoat: 0.14,
                     clearcoat_roughness: 0.12,
                     albedo_texture: Some(checker_tex),
+                    normal_texture: Some(checker_nrm_tex),
+                    metallic_roughness_texture: Some(checker_mr_tex),
                     ..RuntimeMaterialDesc::default()
                 }),
                 wood_table: ctx.assets.register_material(RuntimeMaterialDesc {
@@ -3013,6 +3334,8 @@ impl Game for InteractiveShowcase {
                     clearcoat: 0.28,
                     clearcoat_roughness: 0.10,
                     albedo_texture: Some(wood_tex),
+                    normal_texture: Some(wood_nrm_tex),
+                    metallic_roughness_texture: Some(wood_mr_tex),
                     ..RuntimeMaterialDesc::default()
                 }),
                 matte_white: ctx.assets.register_material(RuntimeMaterialDesc {
@@ -3112,6 +3435,8 @@ impl Game for InteractiveShowcase {
                     clearcoat: 0.10,
                     clearcoat_roughness: 0.25,
                     albedo_texture: Some(stone_tex),
+                    normal_texture: Some(stone_nrm_tex),
+                    metallic_roughness_texture: Some(stone_mr_tex),
                     ..RuntimeMaterialDesc::default()
                 }),
                 emissive_cyan: ctx.assets.register_material(RuntimeMaterialDesc {
@@ -3126,6 +3451,13 @@ impl Game for InteractiveShowcase {
                     roughness: 0.18,
                     ..RuntimeMaterialDesc::default()
                 }),
+                courtyard_foliage: ctx.assets.register_material(RuntimeMaterialDesc {
+                    base_color: [0.18, 0.44, 0.15, 1.0],
+                    roughness: 0.56,
+                    metallic: 0.0,
+                    subsurface: 0.74,
+                    ..RuntimeMaterialDesc::default()
+                }),
             };
 
         ctx.play_music_loop(AudioClipId::WARM_PAD_LOOP, -10.0, 0.8);
@@ -3138,6 +3470,7 @@ impl Game for InteractiveShowcase {
                 lens: lens_id,
                 goblet: goblet_id,
                 cylinder: cylinder_id,
+                grass_tuft: grass_tuft_id,
             },
             mats,
             audio_clips,
@@ -3909,4 +4242,70 @@ pub fn render_acoustic_tunnels_preview(out_path: &std::path::Path) -> Result<(),
     };
     let _ = engine.run_windowed::<GalleryCaptureRunner>(false, Some(29))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn procedural_256_pbr_maps_produce_valid_normals_and_roughness() {
+        let (c_alb, c_nrm, c_mr) =
+            build_checkerboard_pbr_maps(256, 8, [232, 228, 218, 255], [52, 58, 68, 255]);
+        let (w_alb, w_nrm, w_mr) = build_wood_grain_pbr_maps(256);
+        let (s_alb, s_nrm, s_mr) = build_stone_masonry_pbr_maps(256);
+
+        let expected = 256 * 256 * 4;
+        for (alb, nrm, mr) in [
+            (&c_alb, &c_nrm, &c_mr),
+            (&w_alb, &w_nrm, &w_mr),
+            (&s_alb, &s_nrm, &s_mr),
+        ] {
+            assert_eq!(alb.len(), expected);
+            assert_eq!(nrm.len(), expected);
+            assert_eq!(mr.len(), expected);
+            // Tangent-space normal Z channel must point outward (> 127) and carry real slope detail.
+            let min_z = nrm.chunks_exact(4).map(|p| p[2]).min().unwrap();
+            let min_x = nrm.chunks_exact(4).map(|p| p[0]).min().unwrap();
+            let max_x = nrm.chunks_exact(4).map(|p| p[0]).max().unwrap();
+            assert!(min_z > 128, "normal Z channel should remain +Z hemisphere");
+            assert!(
+                max_x - min_x >= 16,
+                "normal map should contain surface relief"
+            );
+            // Roughness channel should vary across surface vs seams/grain.
+            let min_r = mr.chunks_exact(4).map(|p| p[1]).min().unwrap();
+            let max_r = mr.chunks_exact(4).map(|p| p[1]).max().unwrap();
+            assert!(
+                max_r - min_r >= 32,
+                "MR green channel should encode roughness variation"
+            );
+        }
+    }
+
+    #[test]
+    fn showcase_scenes_populate_fog_volumes_puddles_and_foliage() {
+        let mut ctx = EngineContext::default();
+        let mut sc = InteractiveShowcase::setup(&mut ctx);
+
+        // Scene 1: no fog volumes, auto rain/puddles.
+        sc.load_preset(&mut ctx, ShowcasePreset::OpticsAndCornellLab);
+        assert_eq!(ctx.assets.fog_volumes(), []);
+        assert!(ctx.environment.rain_wetness_override < 0.0);
+
+        // Scene 2: optical chamber volumetric haze volumes.
+        sc.load_preset(&mut ctx, ShowcasePreset::VolumetricLensBeams);
+        assert_eq!(ctx.assets.fog_volumes().len(), 2);
+
+        // Scene 5: rain wetness + puddle overrides, courtyard foliage, and mist fog volumes.
+        sc.load_preset(&mut ctx, ShowcasePreset::WeatherCourtyard);
+        assert!(ctx.environment.rain_wetness_override > 0.8);
+        assert!(ctx.environment.puddle_coverage_override > 0.6);
+        assert_eq!(ctx.assets.fog_volumes().len(), 3);
+
+        // Scene 6: subterranean damp tunnel fog + anomaly vapor volumes.
+        sc.load_preset(&mut ctx, ShowcasePreset::AcousticTunnels);
+        assert_eq!(ctx.assets.fog_volumes().len(), 4);
+        assert!(ctx.environment.rain_wetness_override < 0.0);
+    }
 }

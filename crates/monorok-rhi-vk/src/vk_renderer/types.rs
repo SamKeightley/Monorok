@@ -35,6 +35,7 @@ pub(super) const VK_SUBOPTIMAL_KHR: i32 = 1_000_001_003;
 pub(super) const FLAG_ATROUS_WAVELET_ACTIVE: u32 = 1 << 31;
 pub(super) const CLUSTERED_LIGHT_GRID_UINTS: usize = 16 * 9 * 24 * 32;
 pub(super) const CLUSTERED_LIGHT_GRID_BYTES: u64 = (CLUSTERED_LIGHT_GRID_UINTS * 4) as u64;
+pub(super) const SKY_LUT_BYTES: u64 = 64 * 32 * 16;
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) unsafe fn emit_batched_blas_refits(
@@ -480,6 +481,10 @@ pub(super) struct RendererFramePrep {
     pub(super) has_ui: bool,
     pub(super) has_overlay: bool,
     pub(super) need_cpu_copy: bool,
+    pub(super) use_sky_lut: bool,
+    pub(super) use_froxel_fog: bool,
+    pub(super) use_bloom_pyramid: bool,
+    pub(super) use_temporal_split: bool,
     pub(super) pending_xray_opt: Option<(GpuXrayParticleDispatch, bool)>,
     pub(super) inline_tile_regions: Vec<VkBufferImageCopy>,
     pub(super) inline_ui_tile_regions: Vec<VkBufferImageCopy>,

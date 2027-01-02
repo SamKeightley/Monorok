@@ -77,6 +77,10 @@ pub struct SceneEnvironment {
     pub emission_mode: u32,
     pub emission_intensity: f32,
     pub emission_wave_phase: f32,
+    /// Optional explicit rain surface wetness override (`[0.0, 1.0]`, `-1.0` = automatic from `weather_mode`).
+    pub rain_wetness_override: f32,
+    /// Optional explicit ground puddle coverage override (`[0.0, 1.0]`, `-1.0` = automatic from `weather_mode`).
+    pub puddle_coverage_override: f32,
 }
 
 impl Default for SceneEnvironment {
@@ -139,6 +143,48 @@ impl Default for SceneEnvironment {
             emission_mode: 0,
             emission_intensity: 0.0,
             emission_wave_phase: 0.0,
+            rain_wetness_override: -1.0,
+            puddle_coverage_override: -1.0,
+        }
+    }
+}
+
+/// GPU compute foliage/grass wind stream metadata registered per deformable foliage mesh.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoliageWindMeshStream {
+    pub mesh_id: u32,
+    pub bind_vertices: Vec<monorok_rhi::GpuFoliageBindVertex>,
+    pub stiffness: f32,
+    pub mesh_phase: f32,
+    pub bend_scale: f32,
+}
+
+/// Localized anomaly/vortex wind gust center driving GPU foliage & grass deformation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnomalyGustCenter {
+    pub position: Vec3,
+    pub radius_m: f32,
+    pub strength: f32,
+    pub phase_rad: f32,
+    pub swirl_weight: f32,
+}
+
+impl AnomalyGustCenter {
+    #[must_use]
+    pub fn to_gpu(self) -> monorok_rhi::GpuAnomalyGust {
+        monorok_rhi::GpuAnomalyGust {
+            pos_radius: [
+                self.position.x,
+                self.position.y,
+                self.position.z,
+                self.radius_m.max(0.1),
+            ],
+            strength_phase_pad: [
+                self.strength,
+                self.phase_rad,
+                self.swirl_weight.clamp(0.0, 1.0),
+                0.0,
+            ],
         }
     }
 }
@@ -1399,6 +1445,8 @@ pub struct EngineAssetStore {
     surface_stamps: Vec<SurfaceInteractionStamp>,
     overlay_layer: Option<OverlayLayerDesc>,
     gpu_skin_streams: BTreeMap<u32, GpuSkinStreamData>,
+    foliage_wind_streams: BTreeMap<u32, FoliageWindMeshStream>,
+    anomaly_gust_centers: Vec<AnomalyGustCenter>,
     xray_particle_dispatches: Vec<GpuXrayParticleDispatch>,
     xray_particle_status: Vec<u32>,
     xray_particle_status_epoch: u64,
@@ -1481,6 +1529,8 @@ impl Default for EngineAssetStore {
             surface_stamps: Vec::new(),
             overlay_layer: None,
             gpu_skin_streams: BTreeMap::new(),
+            foliage_wind_streams: BTreeMap::new(),
+            anomaly_gust_centers: Vec::new(),
             xray_particle_dispatches: Vec::new(),
             xray_particle_status: Vec::new(),
             xray_particle_status_epoch: 0,
@@ -1570,6 +1620,39 @@ impl EngineAssetStore {
     #[must_use]
     pub fn fog_volumes(&self) -> &[monorok_rhi::GpuFogVolume] {
         &self.fog_volumes
+    }
+
+    /// Registers GPU compute foliage/grass wind bind-pose vertex metadata for a deformable foliage mesh.
+    pub fn register_foliage_wind_stream(&mut self, stream: FoliageWindMeshStream) {
+        self.foliage_wind_streams.insert(stream.mesh_id, stream);
+    }
+
+    /// Removes registered GPU foliage wind metadata for `mesh_id`.
+    pub fn remove_foliage_wind_stream(&mut self, mesh_id: u32) {
+        self.foliage_wind_streams.remove(&mesh_id);
+    }
+
+    /// Returns registered GPU foliage wind streams keyed by `mesh_id`.
+    #[must_use]
+    pub const fn foliage_wind_streams(&self) -> &BTreeMap<u32, FoliageWindMeshStream> {
+        &self.foliage_wind_streams
+    }
+
+    /// Replaces the active anomaly/vortex wind gust centers (`<= 16`) affecting GPU foliage deformation.
+    pub fn set_anomaly_gust_centers(&mut self, mut gusts: Vec<AnomalyGustCenter>) {
+        gusts.truncate(16);
+        self.anomaly_gust_centers = gusts;
+    }
+
+    /// Clears all active anomaly/vortex wind gust centers.
+    pub fn clear_anomaly_gust_centers(&mut self) {
+        self.anomaly_gust_centers.clear();
+    }
+
+    /// Returns the active anomaly/vortex wind gust centers.
+    #[must_use]
+    pub fn anomaly_gust_centers(&self) -> &[AnomalyGustCenter] {
+        &self.anomaly_gust_centers
     }
 
     /// Enables or disables 4-cascade paged Virtual Shadow Maps (`VSM`) on the `Modern` raster tier.

@@ -417,7 +417,8 @@ impl SlangCompiler {
     ) -> u64 {
         let mut hasher = Fnv64Hasher::new();
         hasher.write_bytes(src_bytes);
-        if let Some(inc) = include_dir {
+        let search_dir = include_dir.or_else(|| shader_file.parent());
+        if let Some(inc) = search_dir {
             let common_path = inc.join("common.slang");
             if shader_file.file_name() != Some(std::ffi::OsStr::new("common.slang")) {
                 if let Ok(common_bytes) = std::fs::read(&common_path) {
@@ -1393,6 +1394,262 @@ mod tests {
         assert!(c.cache.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash_shader_with_includes_tracks_all_module_headers() {
+        let dir = std::env::temp_dir().join("monorok_shader_module_hash_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mods = dir.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let main_path = dir.join("pbr_gi_post.slang");
+        let mod_a = mods.join("bsdf_disney.slang");
+        let mod_b = mods.join("svgf_post.slang");
+        std::fs::write(&main_path, b"// hub\n").unwrap();
+        std::fs::write(&mod_a, b"float f(float x) { return x; }\n").unwrap();
+        std::fs::write(&mod_b, b"float g(float x) { return x; }\n").unwrap();
+
+        let src = std::fs::read(&main_path).unwrap();
+        let h1 = SlangCompiler::hash_shader_with_includes(&src, &main_path, Some(&dir));
+        let h1_implicit = SlangCompiler::hash_shader_with_includes(&src, &main_path, None);
+        assert_eq!(h1, h1_implicit);
+
+        std::fs::write(&mod_b, b"float g(float x) { return x * 2.0; }\n").unwrap();
+        let h2 = SlangCompiler::hash_shader_with_includes(&src, &main_path, Some(&dir));
+        assert_ne!(
+            h1, h2,
+            "editing any shaders/modules/*.slang must invalidate cache hash"
+        );
+
+        let mod_c = mods.join("sky_atmosphere.slang");
+        std::fs::write(&mod_c, b"float s() { return 1.0; }\n").unwrap();
+        let h3 = SlangCompiler::hash_shader_with_includes(&src, &main_path, Some(&dir));
+        assert_ne!(
+            h2, h3,
+            "adding a new module header must invalidate cache hash"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn slang_compiler_compiles_wave3a_modular_aaa_and_dxil_shaders() {
+        let mut compiler = SlangCompiler::discover();
+        if !compiler.is_available() {
+            return;
+        }
+        let shaders_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("shaders");
+
+        let pbr_gi = shaders_dir.join("pbr_gi_post.slang");
+        let froxel = shaders_dir.join("froxel_fog.slang");
+        let froxel_rt = shaders_dir.join("froxel_fog_rt.slang");
+        let skin = shaders_dir.join("gpu_skinning.slang");
+        let vis64 = shaders_dir.join("modern_vis64_pbr_raster.slang");
+        let ui = shaders_dir.join("ui_msdf_composite.slang");
+        let xray = shaders_dir.join("xray_particles_gpu.slang");
+        let dx12_rt = shaders_dir.join("dx12_rt.slang");
+        let dx12_ui = shaders_dir.join("dx12_ui_composite.slang");
+
+        let reqs = [
+            // Modularized pbr_gi_post.slang + AAA passes (SPIR-V 1.5)
+            ShaderCompileRequest {
+                shader_file: &pbr_gi,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csGenerateSkyLut",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &pbr_gi,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csBuildClusteredLightGrid",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &pbr_gi,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csSvgfTemporalReproject",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &pbr_gi,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csBloomDownsampleKaris",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &pbr_gi,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csBloomUpsampleDualKawase",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            // Shadowed RT + non-RT Froxel Fog (SPIR-V 1.5)
+            ShaderCompileRequest {
+                shader_file: &froxel,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csInjectAndTemporalFroxelFog",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &froxel_rt,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csInjectAndTemporalFroxelFogRt",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &froxel,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csMarchFroxelRayTransmittance",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &froxel,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csCompositeFroxelAerialPerspective",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            // GPU Skinning + Foliage Wind (SPIR-V 1.5)
+            ShaderCompileRequest {
+                shader_file: &skin,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csSkinVertices",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &skin,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csSkinVerticesBatch",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &skin,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csDeformFoliageWind",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            // Modern Vis64 Raster + UI MSDF (SPIR-V 1.5)
+            ShaderCompileRequest {
+                shader_file: &vis64,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csClearModernVisBuffers",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &vis64,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csRasterVis64Write",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &vis64,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csShadeModernVis64PbrAndPost",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &ui,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csBinUiTiles",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &ui,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csCompositeUiAndMsdf",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            // X-Ray GPU Particles (SPIR-V 1.5)
+            ShaderCompileRequest {
+                shader_file: &xray,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csParticleEffectMain",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &xray,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csParticleEffectChild",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            ShaderCompileRequest {
+                shader_file: &xray,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csParticleExpandQuads",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Spirv1_5,
+            },
+            // DXIL SM 6.5/6.6 cross-compilation verification
+            ShaderCompileRequest {
+                shader_file: &skin,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csSkinVerticesBatch",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::DxilSm6_6,
+            },
+            ShaderCompileRequest {
+                shader_file: &skin,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csDeformFoliageWind",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::DxilSm6_6,
+            },
+            ShaderCompileRequest {
+                shader_file: &dx12_rt,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csDx12PrimaryPbrGiPost",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::DxilSm6_6,
+            },
+            ShaderCompileRequest {
+                shader_file: &dx12_ui,
+                include_dir: Some(&shaders_dir),
+                entry_point: "csDx12CompositeUiAndMsdf",
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::DxilSm6_6,
+            },
+        ];
+
+        let compiled = compiler.compile_files_parallel(&reqs);
+        for (req, res) in reqs.iter().zip(compiled) {
+            let blob = res.unwrap_or_else(|e| {
+                panic!(
+                    "failed compiling {}::{} ({:?}): {e}",
+                    req.shader_file.display(),
+                    req.entry_point,
+                    req.target
+                )
+            });
+            assert!(
+                blob.bytecode.len() >= 64,
+                "{}::{} bytecode unexpectedly small",
+                req.shader_file.display(),
+                req.entry_point
+            );
+        }
     }
 
     #[test]
