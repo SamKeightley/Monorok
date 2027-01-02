@@ -1,28 +1,168 @@
 {
-  "schemaVersion": "1.0.0",
-  "maxAgentLines": 100,
-  "importRules": [],
   "bannedPatterns": [
     {
-      "name": "no-hashmap-or-hashset-in-deterministic-sim",
       "glob": "crates/monorok-{ecs,physics,sim,replay,net}/src/**/*.rs",
+      "name": "no-hashmap-or-hashset-in-deterministic-sim",
       "pattern": "std::collections::Hash(Map|Set)"
     },
     {
-      "name": "no-wall-clock-in-deterministic-sim",
       "glob": "crates/monorok-{ecs,physics,sim,replay}/src/**/*.rs",
+      "name": "no-wall-clock-in-deterministic-sim",
       "pattern": "std::time::(SystemTime|Instant)"
     },
     {
-      "name": "no-unsafe-blocks-in-safe-crates",
       "glob": "crates/monorok-{math,core,sim,2d,ecs,scene,input,physics,ai,audio,assets,codecs,shader,anim,ui,script,rhi,render,replay,net,studio,cli}/src/**/*.rs",
+      "name": "no-unsafe-blocks-in-safe-crates",
       "pattern": "^\\s*unsafe\\s*\\{"
     },
     {
-      "name": "no-unsafe-blocks-in-facade-game-examples",
       "glob": "{crates/monorok/src,games/game-bastion/src,examples}/**/*.rs",
+      "name": "no-unsafe-blocks-in-facade-game-examples",
       "pattern": "^\\s*unsafe\\s*\\{"
+    },
+    {
+      "excludeGlobs": [
+        "**/tests/**"
+      ],
+      "glob": "**/*.{wgsl,slang,hlsl,glsl,metal}",
+      "name": "shader-no-unbounded-while-true",
+      "pattern": "while\\s*\\(\\s*true\\s*\\)"
+    },
+    {
+      "excludeGlobs": [
+        "**/tests/**",
+        "**/fixtures/**"
+      ],
+      "glob": ".github/workflows/*.{yml,yaml}",
+      "name": "ci-no-write-all-permissions",
+      "pattern": "permissions:\\s*write-all"
+    },
+    {
+      "excludeGlobs": [
+        "**/test/**",
+        "**/tests/**",
+        "**/tests.rs",
+        "**/*_test.rs",
+        "**/*_tests.rs",
+        "**/*_test_*.rs",
+        "**/test_*.rs",
+        "**/test_support.rs",
+        "**/benches/**",
+        "**/examples/**",
+        "**/build.rs"
+      ],
+      "glob": "{src,crates}/**/*.rs",
+      "name": "no-unwrap-in-prod-rust",
+      "pattern": "\\.unwrap\\("
+    },
+    {
+      "excludeGlobs": [
+        "**/*.test.*",
+        "**/*.spec.*",
+        "**/tests/**"
+      ],
+      "glob": "src/**/*.{ts,tsx}",
+      "name": "ts-no-as-any",
+      "pattern": "\\bas\\s+any\\b"
+    },
+    {
+      "excludeGlobs": [
+        "**/tests/**",
+        "**/*.test.*",
+        "**/*.spec.*"
+      ],
+      "glob": "src/**/*.{ts,js,py,java,cs}",
+      "name": "crypto-no-math-random",
+      "pattern": "\\bMath\\.random\\s*\\("
+    },
+    {
+      "excludeGlobs": [
+        "**/tests/**",
+        "**/*.test.*",
+        "**/*.spec.*"
+      ],
+      "glob": "src/**/*.{ts,tsx,js,jsx}",
+      "name": "web-no-raw-eval",
+      "pattern": "\\beval\\s*\\("
     }
   ],
-  "maxFileLines": []
+  "importRules": [],
+  "maxAgentLines": 100,
+  "maxFileLines": [
+    {
+      "excludeGlobs": [
+        "**/test/**",
+        "**/tests/**",
+        "**/tests.rs",
+        "**/*_test.rs",
+        "**/*_tests.rs",
+        "**/*_test_*.rs",
+        "**/test_*.rs",
+        "**/test_support.rs",
+        "**/benches/**",
+        "**/examples/**",
+        "**/build.rs",
+        "**/generated/**",
+        "crates/monorok-cli/src/lib.rs",
+        "crates/monorok-ecs/src/lib.rs",
+        "crates/monorok-physics/src/bvh.rs",
+        "crates/monorok-physics/src/dynamics6dof.rs",
+        "crates/monorok-physics/src/narrowphase.rs",
+        "crates/monorok-platform/src/win32_window.rs",
+        "crates/monorok-render/src/vk_runtime_cache.rs",
+        "crates/monorok-rhi-vk/src/lib.rs",
+        "crates/monorok-rhi-vk/src/vk_atlas.rs",
+        "crates/monorok-rhi-vk/src/vk_hal.rs",
+        "crates/monorok-rhi-vk/src/vk_modern_raster.rs",
+        "crates/monorok-rhi-vk/src/vk_renderer/frame_passes.rs",
+        "crates/monorok-rhi-vk/src/vk_renderer/mod.rs",
+        "crates/monorok-rhi-vk/src/vk_renderer/resources.rs",
+        "crates/monorok-rhi-vk/src/vk_rt.rs",
+        "crates/monorok-scene/src/asset_store.rs",
+        "crates/monorok-script/src/vm.rs",
+        "crates/monorok/src/creator_editor/mod.rs",
+        "crates/monorok/src/lib.rs"
+      ],
+      "glob": "{src,crates}/**/*.rs",
+      "maxLines": 1500,
+      "name": "rust-module-line-cap"
+    },
+    {
+      "excludeGlobs": [
+        "**/*.test.ts",
+        "**/*.spec.ts",
+        "**/*.d.ts",
+        "**/generated/**",
+        "src/engine/primitivesCatalog.ts"
+      ],
+      "glob": "src/**/*.ts",
+      "maxLines": 1200,
+      "name": "ts-module-line-cap"
+    },
+    {
+      "excludeGlobs": [
+        "**/test/**",
+        "**/tests/**",
+        "**/benches/**",
+        "**/examples/**",
+        "**/generated/**",
+        "**/*.lock",
+        "**/*.json",
+        "**/*.snap",
+        "**/*.svg",
+        "**/*.sql",
+        "**/*.wgsl",
+        "**/*.glsl",
+        "**/*.hlsl",
+        "**/*.html",
+        "**/*.css",
+        "**/*.md",
+        "**/*.csv"
+      ],
+      "glob": "src/**/*",
+      "maxLines": 2000,
+      "name": "source-god-file-ceiling"
+    }
+  ],
+  "schemaVersion": "1.0.0"
 }

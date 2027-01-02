@@ -3,94 +3,106 @@
     "architecture-health",
     "concurrency-and-resilience",
     "crypto-and-protocols",
+    "devops-release",
+    "game-engineering",
+    "graphics-rendering",
+    "numerical-and-dsp",
     "parsers-compilers-and-provers",
     "systems-and-hardware",
     "testing-architecture",
     "ui-engineering",
+    "units-and-spatial",
     "web-engineering"
   ],
   "engine": "native",
-  "interlinkedCommit": "34b362a9d12e27473a78c195017022db93d55227",
-  "interlinkedVersion": "21.2.0",
+  "interlinkedVersion": "21.3.0",
   "managedFiles": {
-    ".agents/INDEX.md": {
-      "sha256": "9a6ff93a97e1e1e99192afd85f8491606f0e82cd7b8fc48632ffd5537ee64e1b",
-      "source": "templates/core/.agents/INDEX.md"
-    },
-    ".agents/fitness.json": {
-      "sha256": "",
-      "source": "templates/core/.agents/fitness.json"
-    },
-    ".agents/hooks.json": {
-      "sha256": "",
-      "source": "templates/core/.agents/hooks.json"
-    },
     ".agents/rules/agent-legibility.md": {
       "sha256": "021ced28b2fd14391b4af353b27f5b67a72f85d39ea49494002f2033be51cb2b",
       "source": "templates/core/.agents/rules/agent-legibility.md"
     },
     ".agents/rules/architecture-health.md": {
-      "sha256": "b1e425af215da7a7704167b44143ec2f9d5f31df7c8452bf8357b2b2d9e758d2",
+      "sha256": "a2f6a5ed477769314e0675a770fa7e3fa78d39f6f9ae8e861cf781f565bb6d74",
       "source": "templates/domains/architecture-health/rules/architecture-health.md"
     },
     ".agents/rules/concurrency-and-resilience.md": {
-      "sha256": "48b2444a93da9b1cd3de65bacb6ee3aeca6db8ccd879b09d69958f1afc0dacc1",
+      "sha256": "ef34e7422eed253229d4f07affb6345ad7cf2a22a7cc61e3289d062482ec0d58",
       "source": "templates/domains/concurrency-and-resilience/rules/concurrency-and-resilience.md"
     },
     ".agents/rules/crypto-and-protocols.md": {
       "sha256": "435bc1adcf3ba948ae9cce829eb6795eac52d328c60c711a03b101f657789993",
       "source": "templates/domains/crypto-and-protocols/rules/crypto-and-protocols.md"
     },
+    ".agents/rules/devops-release.md": {
+      "sha256": "5f15e07df6346f3fe82cba40a935e9a591a6e94d5596b7b457f69e2dfcb4ed61",
+      "source": "templates/domains/devops-release/rules/devops-release.md"
+    },
     ".agents/rules/documentation.md": {
-      "sha256": "6d8a27991a868a138e99c22e1faf0c272b6cbb7ba81f9b43dc79cce11a805b25",
+      "sha256": "66c13fdf3f36bf46cffab7888430c760fadae26e7b7a3fefaf8cbd8de45b29fa",
       "source": "templates/core/.agents/rules/documentation.md"
     },
     ".agents/rules/engineering.md": {
-      "sha256": "78897eebc983387265d2d2a6082b033d352830243b7cf4c3cc908f932bc256b9",
+      "sha256": "537ea61238b7b2a5e1cff1dc5909fe4c60694def8b129a3e4654aaa721d1c565",
       "source": "templates/core/.agents/rules/engineering.md"
     },
+    ".agents/rules/game-engineering.md": {
+      "sha256": "785912ed68b9df14acf3d4836998ae025f26dfeaeaec155fac5b1d4478f25b2e",
+      "source": "templates/domains/game-engineering/rules/game-engineering.md"
+    },
     ".agents/rules/git-workflow.md": {
-      "sha256": "24cb5040cf62874cd83b9b1db285fa406b5850c591623b7f0bd05ca2ba5ee4bc",
+      "sha256": "de5187fe922eeba60db6c2800020440da424d729d60ce166e1f24dc17bd12c9e",
       "source": "templates/core/.agents/rules/git-workflow.md"
     },
+    ".agents/rules/gpu-shaders.md": {
+      "sha256": "26a913932b2fe85ba14692732d277fb60eec1ec47b9790d8346d5c13a0ac4635",
+      "source": "templates/stacks/gpu-shaders/rules/gpu-shaders.md"
+    },
+    ".agents/rules/graphics-rendering.md": {
+      "sha256": "01e887c9b62a4d46f8b4793e9675b64c9ee8e898b64535b069836ae425debc77",
+      "source": "templates/domains/graphics-rendering/rules/graphics-rendering.md"
+    },
+    ".agents/rules/numerical-and-dsp.md": {
+      "sha256": "e47709980df6966a23b63e9bc00c6f579dc3dc433b0a6db78590e12e01f53ca8",
+      "source": "templates/domains/numerical-and-dsp/rules/numerical-and-dsp.md"
+    },
     ".agents/rules/parsers-compilers-and-provers.md": {
-      "sha256": "d7c664d7e797764927aaf14a68e8148361a905d74a8793ff886e5c7a51c95585",
+      "sha256": "0e45c047ca88372a1d0565f365fec1acef7965fd7c72665521f124966e3141e4",
       "source": "templates/domains/parsers-compilers-and-provers/rules/parsers-compilers-and-provers.md"
     },
     ".agents/rules/rust.md": {
-      "sha256": "4297a883fc97ef200efc700963431ce3a5fb7f0c54de59f8fc88421df9b92b77",
+      "sha256": "f17dedab32bf9024e5fc5b99c87e3aada549860b5069a6b27239c43c0811a4f5",
       "source": "templates/stacks/rust/rules/rust.md"
     },
     ".agents/rules/security.md": {
-      "sha256": "0e9ae5dda8f7a11f56f96c8b6080e6a2c80592cf42e0f7c92f305d7bb781a657",
+      "sha256": "29439c667c80babdd1b2a3ab6ca3f7ea4a56d0ee225ce1cddda580e78b9ba24e",
       "source": "templates/core/.agents/rules/security.md"
     },
+    ".agents/rules/shell-and-automation.md": {
+      "sha256": "d55c81bd3db8caebaaa34b148fcf5bbd20e998fbd69965eed2f7c674c75f254a",
+      "source": "templates/stacks/shell-and-automation/rules/shell-and-automation.md"
+    },
     ".agents/rules/systems-and-hardware.md": {
-      "sha256": "acb64bedec3b1ba556354d7835c95c93de79fd1a3a1e22376d20e8ddcbb791c4",
+      "sha256": "d16b7fa05ae4336ccf67b0c197af52fcd8f9694112953f88dab5c2321492999c",
       "source": "templates/domains/systems-and-hardware/rules/systems-and-hardware.md"
     },
     ".agents/rules/testing-architecture.md": {
-      "sha256": "3c9172fd47ffde5589abcc032888bedfbaf29ae3eca597331b8539533edefe83",
+      "sha256": "f8b4bcc4157f551b6784a1144f8ed3c9dec15d2dc9522d1d8d665c9c204cc252",
       "source": "templates/domains/testing-architecture/rules/testing-architecture.md"
     },
     ".agents/rules/typescript-node.md": {
       "sha256": "d783bb384ac2bf71e629dc2d2b5aadd9eeedaee586a0e3b4487fc2831c9700ea",
       "source": "templates/stacks/typescript-node/rules/typescript-node.md"
     },
-    ".agents/rules/ui-engineering.md": {
-      "sha256": "",
-      "source": "templates/domains/ui-engineering/rules/ui-engineering.md"
+    ".agents/rules/units-and-spatial.md": {
+      "sha256": "5d988ded7abffe9a53643dfee4baad108390d33f9cc1995d7354bffcda7c73b7",
+      "source": "templates/domains/units-and-spatial/rules/units-and-spatial.md"
     },
     ".agents/rules/verification.md": {
-      "sha256": "aa1202a7869183fc270cb53ff9151419783db0bb403d3d9e4f87b68223e32308",
+      "sha256": "529bc3b8f37a628a5857d890f78ed78e6468608533318cbc0d290eff8a7107a8",
       "source": "templates/core/.agents/rules/verification.md"
     },
-    ".agents/rules/web-engineering.md": {
-      "sha256": "",
-      "source": "templates/domains/web-engineering/rules/web-engineering.md"
-    },
     ".agents/skills/agent-orchestration/SKILL.md": {
-      "sha256": "e29095b5c0bed916f70dca4036e618d2491d89b41779014e4dd6ab33d6c6591c",
+      "sha256": "509b897148e8f1f21cd2c9393d17ee083129cf3139ac47c4cd7b2e63a8209ab3",
       "source": "templates/core/.agents/skills/agent-orchestration/SKILL.md"
     },
     ".agents/skills/agent-orchestration/references/frontier-patterns.md": {
@@ -98,11 +110,11 @@
       "source": "templates/core/.agents/skills/agent-orchestration/references/frontier-patterns.md"
     },
     ".agents/skills/architecture-review/SKILL.md": {
-      "sha256": "162335c0086e543a5dbef62f82b8bec50ab139ad77ff73d301405948e4e2e05b",
+      "sha256": "ddb71a0c9d559118eec5f62365f1edc9811fdcc6a125f3ee53689bdf8e17067c",
       "source": "templates/domains/architecture-health/skills/architecture-review/SKILL.md"
     },
     ".agents/skills/audit-context/SKILL.md": {
-      "sha256": "833e32b372c1e9f0c76b650be271e81b0e3cd619fd75ad1a193c9eb0a4433a8f",
+      "sha256": "3219d6d08d08d6cf17d9c5f4ccb9e584137e76fdb7206d6c755a60127dbaaa11",
       "source": "templates/core/.agents/skills/audit-context/SKILL.md"
     },
     ".agents/skills/bundle-budget/SKILL.md": {
@@ -113,8 +125,16 @@
       "sha256": "45f017f34208d75254712734053c4b2d41111155c11ca978d626e4eef5edfdcd",
       "source": "templates/stacks/typescript-node/skills/bundle-budget/references/budget-checklist.md"
     },
+    ".agents/skills/challenge-and-frame/SKILL.md": {
+      "sha256": "fea5210db94818e9d46a41842a77bde5ae4862e59922888f0f9642e493e0571f",
+      "source": "templates/core/.agents/skills/challenge-and-frame/SKILL.md"
+    },
+    ".agents/skills/cicd-and-build-hardening/SKILL.md": {
+      "sha256": "6b918eecd2cafc1d173d915aa2d9796373b0e6ea966ec0e8c3e6b2b30b93d296",
+      "source": "templates/domains/devops-release/skills/cicd-and-build-hardening/SKILL.md"
+    },
     ".agents/skills/compound-and-prune/SKILL.md": {
-      "sha256": "4678faa805afca13f362dc646bd33a2b7023db5168c93d468b7e6306d167c92a",
+      "sha256": "1df030f15e53ff7f0d371c2954d9001ca4cf484de6cd585f70e7005b361d91b6",
       "source": "templates/core/.agents/skills/compound-and-prune/SKILL.md"
     },
     ".agents/skills/concurrency-audit/SKILL.md": {
@@ -122,12 +142,36 @@
       "source": "templates/domains/concurrency-and-resilience/skills/concurrency-audit/SKILL.md"
     },
     ".agents/skills/convergent-audit/SKILL.md": {
-      "sha256": "e39ab3d10e00fd0766686866562284256e3e9a4b352fdfa85095aa3e5e68deee",
+      "sha256": "c790bfd431b8eca2a9f956df39901ecafbd1f577942a800bd0a4efa53e0da347",
       "source": "templates/core/.agents/skills/convergent-audit/SKILL.md"
     },
+    ".agents/skills/dependency-upgrade/SKILL.md": {
+      "sha256": "dced4d1aa80381f943788f2deb96d6140f52d75e3b10ce245a948d16d48fc26e",
+      "source": "templates/domains/devops-release/skills/dependency-upgrade/SKILL.md"
+    },
     ".agents/skills/design-and-modularize/SKILL.md": {
-      "sha256": "e5b1d4c608243609b83073e61a2a9f7a2e5ae692d0c7cffba296308aea17e4ab",
+      "sha256": "29639e64a3de4e411766cf5a662c45f781c61ac835263900a57c2a3be2e1c69a",
       "source": "templates/domains/architecture-health/skills/design-and-modularize/SKILL.md"
+    },
+    ".agents/skills/doom-loop-breaker/SKILL.md": {
+      "sha256": "62a86167b867804bdcb284b5c292d62063d23b014054da2f8e31028e83b649bf",
+      "source": "templates/core/.agents/skills/doom-loop-breaker/SKILL.md"
+    },
+    ".agents/skills/frame-audit/SKILL.md": {
+      "sha256": "c8261a9d54d919c2c3852e09a273630542a378e1af70fc12111c7388b6ca5477",
+      "source": "templates/domains/graphics-rendering/skills/frame-audit/SKILL.md"
+    },
+    ".agents/skills/frame-audit/references/frame-checklist.md": {
+      "sha256": "d88ebb827c9ddc485669b5bf7d1bbed42d09783ec7f4afa87d5af12f17521f38",
+      "source": "templates/domains/graphics-rendering/skills/frame-audit/references/frame-checklist.md"
+    },
+    ".agents/skills/game-loop/SKILL.md": {
+      "sha256": "25f01be3c26a1bff9e54c14b4137df12e89167418a4b6d874dee96bb7c5fd7b2",
+      "source": "templates/domains/game-engineering/skills/game-loop/SKILL.md"
+    },
+    ".agents/skills/game-loop/references/loop-checklist.md": {
+      "sha256": "0da0e57747f2b93658107ef83e8e262bb5733da48e69416ed51584b6c86ebcf7",
+      "source": "templates/domains/game-engineering/skills/game-loop/references/loop-checklist.md"
     },
     ".agents/skills/garbage-collect/SKILL.md": {
       "sha256": "e91f548d2eb0d7d54bb3ec69c221a9936ea56be066e2da6513b3c7b40d9bd909",
@@ -138,8 +182,16 @@
       "source": "templates/core/.agents/skills/git-pr-workflow/SKILL.md"
     },
     ".agents/skills/mutation-tdd/SKILL.md": {
-      "sha256": "b16c6fd0052df2187e6f45d374463664224ec96e021160117a8d4cff1c72d730",
+      "sha256": "7368c3c1cbe1f31881ea5918a50f01d118cf28da9844fb73802927caa7ee55ba",
       "source": "templates/domains/testing-architecture/skills/mutation-tdd/SKILL.md"
+    },
+    ".agents/skills/node-runtime-and-type-audit/SKILL.md": {
+      "sha256": "bcb793e2ec9388a01cb8913855a53f3b086b6ad10030a52b44427c83e6f66ac7",
+      "source": "templates/stacks/typescript-node/skills/node-runtime-and-type-audit/SKILL.md"
+    },
+    ".agents/skills/numerical-audit/SKILL.md": {
+      "sha256": "9969282e8a3ea99ffd87e8719cfe94a7dc3682c45e368b890b523e33e69270be",
+      "source": "templates/domains/numerical-and-dsp/skills/numerical-audit/SKILL.md"
     },
     ".agents/skills/orient-codebase/SKILL.md": {
       "sha256": "41bbf3836ef01bdc1626a7bc8dbcae23742b214287bc3b126bd8df16fbae711a",
@@ -150,8 +202,12 @@
       "source": "templates/core/.agents/skills/performance-audit/SKILL.md"
     },
     ".agents/skills/plan-and-verify/SKILL.md": {
-      "sha256": "3c057572e92d64091af485212be3a880c3dabea5dd3684a818c5b0e48931148a",
+      "sha256": "6cc6917ab2bc43bbf0c408e16675f3f0a625b65112774d96e571a730179c2058",
       "source": "templates/core/.agents/skills/plan-and-verify/SKILL.md"
+    },
+    ".agents/skills/pr-feedback-and-ci-resolve/SKILL.md": {
+      "sha256": "4574f10c7727ffed22cb928b4fcfb6f13a6c50296be27a6784dfac31deeff635",
+      "source": "templates/core/.agents/skills/pr-feedback-and-ci-resolve/SKILL.md"
     },
     ".agents/skills/protocol-audit/SKILL.md": {
       "sha256": "f6bbab09a12d3ec296c3880c3c3d17c984572c92ce634672f23cbf3517b8e3ee",
@@ -165,48 +221,84 @@
       "sha256": "36767535b2bdd7152c460c81849cfdc90248a2e7662e7d931b866eb2856e113a",
       "source": "templates/core/.agents/skills/record-decision/SKILL.md"
     },
+    ".agents/skills/refactor-and-seam/SKILL.md": {
+      "sha256": "c9687b62f9b0ef5f6ff77289da317e8f1726a5e83b8b1e37bd361245e0b25410",
+      "source": "templates/core/.agents/skills/refactor-and-seam/SKILL.md"
+    },
+    ".agents/skills/release-and-supply-chain/SKILL.md": {
+      "sha256": "55862dd4f6ad551ec160cb6fb326dd140f971fa2e500148dfc30e2a1419e2db3",
+      "source": "templates/domains/devops-release/skills/release-and-supply-chain/SKILL.md"
+    },
     ".agents/skills/review-change/SKILL.md": {
-      "sha256": "1d3c44fc10ac7ca10584e84180d0cf9d18ed4aa013a237aea4cd269ac3ca20c4",
+      "sha256": "37c41eacf692a0275f23f623672f499e0b9c70b990a1d97e3bcffe3591a73212",
       "source": "templates/core/.agents/skills/review-change/SKILL.md"
+    },
+    ".agents/skills/rollout-and-blast-radius/SKILL.md": {
+      "sha256": "ea6ca323a33e2483e5d670adcf46a051b5eb29172509177f9d5abb0d33548f24",
+      "source": "templates/core/.agents/skills/rollout-and-blast-radius/SKILL.md"
     },
     ".agents/skills/safe-refactor/SKILL.md": {
       "sha256": "2a408dbfce3f422206ad441bb73b5570aaf5f62982816ab55ec736514192a507",
       "source": "templates/core/.agents/skills/safe-refactor/SKILL.md"
     },
     ".agents/skills/session-handoff/SKILL.md": {
-      "sha256": "8bae6bbea99f9dafe7030298dfd4c0308c29b360c172b7266ea06e7bb3b4f3ae",
+      "sha256": "f51754da3c3b63a46f93ba30cfa8f03e7de892e78fa01a16301bdb666fb03c07",
       "source": "templates/core/.agents/skills/session-handoff/SKILL.md"
     },
+    ".agents/skills/shader-validate/SKILL.md": {
+      "sha256": "00d4c9a381d3236dddd528cd6efa1fbd7127adc32964ae74f4e572fc2e94f7e3",
+      "source": "templates/stacks/gpu-shaders/skills/shader-validate/SKILL.md"
+    },
+    ".agents/skills/shader-validate/references/shader-gates.md": {
+      "sha256": "ad6e38655da415058815e3334b43c6459c8881939633ba6801c4c199a9fc56b1",
+      "source": "templates/stacks/gpu-shaders/skills/shader-validate/references/shader-gates.md"
+    },
+    ".agents/skills/shell-and-ci-audit/SKILL.md": {
+      "sha256": "2b50bffc94f8b52e8c621145a0111155e5c4d15e7cfbd6f3b881b0ca3c309a2f",
+      "source": "templates/stacks/shell-and-automation/skills/shell-and-ci-audit/SKILL.md"
+    },
+    ".agents/skills/spatial-audit/SKILL.md": {
+      "sha256": "ab61e1c5cbc6c0a565aaf7ed4b9beace3ffd030e58e0c13e4a21528a39ce6946",
+      "source": "templates/domains/units-and-spatial/skills/spatial-audit/SKILL.md"
+    },
     ".agents/skills/spec-feature/SKILL.md": {
-      "sha256": "fb8d311f9e341470c42aeb2443598921a4ebe4a810f2767540371e9435058fa9",
+      "sha256": "a1073493a11ae427cc7d30eae5cf31e3c690b31877ab070a00f8a5b9715b01dc",
       "source": "templates/core/.agents/skills/spec-feature/SKILL.md"
+    },
+    ".agents/skills/spike-uncertainty/SKILL.md": {
+      "sha256": "3cf7983fca759450e7094f7d320005faa0884a6fbff7326a7287834037b0254c",
+      "source": "templates/core/.agents/skills/spike-uncertainty/SKILL.md"
+    },
+    ".agents/skills/stacked-change-and-monorepo/SKILL.md": {
+      "sha256": "458402475c1bfc2ceb1028311555bd66d42b4fcb2c17be06ab310bf04e56e90b",
+      "source": "templates/core/.agents/skills/stacked-change-and-monorepo/SKILL.md"
     },
     ".agents/skills/sync-docs/SKILL.md": {
       "sha256": "01858a86e15626fc817364df2f24ffb3926ae6bbfa7e3bfb43494452cddf562e",
       "source": "templates/core/.agents/skills/sync-docs/SKILL.md"
     },
     ".agents/skills/systematic-debug/SKILL.md": {
-      "sha256": "826954ae3ef8b5d89b822f7cf881abd07051565bc396bbf4ddae540c1d7c697a",
+      "sha256": "8a41dbcd74df7848ab372b31e5c56bf9e5e6c88503dad2372633eed127048541",
       "source": "templates/core/.agents/skills/systematic-debug/SKILL.md"
     },
     ".agents/skills/threat-model/SKILL.md": {
-      "sha256": "48aa1c90dfb76096d036facd9abfc591423141365b79a0f7188177971d7d4a4d",
+      "sha256": "5725fe0404b8e2279c8c2a72fd7d232556f5f3b8b847497d7edde3709639e1cb",
       "source": "templates/core/.agents/skills/threat-model/SKILL.md"
     },
     ".agents/skills/translator-verify/SKILL.md": {
-      "sha256": "ef552d376ba914f51891c9b22c9accd3c142e6f6b90f48ebf511ea01925d6811",
+      "sha256": "186de2f641bd6ab1c801da8c0783b74d57157678139e094fdb62641f7dfab582",
       "source": "templates/domains/parsers-compilers-and-provers/skills/translator-verify/SKILL.md"
     },
     ".agents/skills/ui-audit/SKILL.md": {
-      "sha256": "0a8cc6f53070235b889f0b546fa3a3b8b57d91673c0b09ee5e177f4a680d1d4a",
+      "sha256": "7957228b37ae89378a284ff6174719c5ca277a5d1ea921d008ef4f44c1628ad1",
       "source": "templates/domains/ui-engineering/skills/ui-audit/SKILL.md"
     },
     ".agents/skills/ui-implement/SKILL.md": {
-      "sha256": "43d5bd720725ea55f9da23ad6bfe214d71b0a9273f8bfdc5c8536f7b8f4cc35f",
+      "sha256": "3d9b3ef8e149be91cf2e234d20ad0d0888ab9d60ae394c28058aa6dbae2baf23",
       "source": "templates/domains/ui-engineering/skills/ui-implement/SKILL.md"
     },
     ".agents/skills/ui-implement/references/ui-checks.md": {
-      "sha256": "0d6dd175e6409ee896da2a844a0d7f715ef151d7b8081d35d39d99da7ae96982",
+      "sha256": "a85f1e580b702fab23adb336d83569046f1b7aceb008b003206d0f9302c74ae2",
       "source": "templates/domains/ui-engineering/skills/ui-implement/references/ui-checks.md"
     },
     ".agents/skills/unsafe-review/SKILL.md": {
@@ -214,7 +306,7 @@
       "source": "templates/stacks/rust/skills/unsafe-review/SKILL.md"
     },
     ".agents/skills/unsafe-review/references/unsafe-checklist.md": {
-      "sha256": "ab33123bec7d87dcad08a891491c7af6dd9fcbaadb7f75df3317c6a374f3c951",
+      "sha256": "8b864e772cae283fce232f188e5abd054c0114f03914fbec19d5ed85974e6aeb",
       "source": "templates/stacks/rust/skills/unsafe-review/references/unsafe-checklist.md"
     },
     ".agents/skills/web-audit/SKILL.md": {
@@ -233,29 +325,19 @@
       "sha256": "3cff207dc7aaffdaf39a8c35be225f6bf3eaf863f4901998659250e61fd6edd8",
       "source": "templates/core/.github/pull_request_template.md"
     },
-    "docs/architecture.md": {
-      "sha256": "",
-      "source": "templates/core/docs/architecture.md"
-    },
-    "docs/assurance-ledger.md": {
-      "sha256": "",
-      "source": "templates/core/docs/assurance-ledger.md"
-    },
     "docs/decisions/0000-template.md": {
       "sha256": "d3d0515a77fc593225e6bbc0ba167c298c64d45cf1db794e99a34b6e14189875",
       "source": "templates/core/docs/decisions/0000-template.md"
-    },
-    "docs/decisions/TOMBSTONES.md": {
-      "sha256": "",
-      "source": "templates/core/docs/decisions/TOMBSTONES.md"
     }
   },
-  "multiAgentDefault": true,
+  "multiAgentDefault": false,
   "packs": [
+    "gpu-shaders",
     "rust",
+    "shell-and-automation",
     "typescript-node"
   ],
   "posture": "standard",
-  "preset": "systems-cleanroom",
+  "preset": null,
   "schemaVersion": "1.0.0"
 }

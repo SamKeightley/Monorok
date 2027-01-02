@@ -1,7 +1,7 @@
 # Thin interlinked repository manifest (< 5 KB; zero vendored scripts)
-version = "21.2.0"
-packs = ["rust","typescript-node"]
-domains = ["architecture-health","concurrency-and-resilience","crypto-and-protocols","parsers-compilers-and-provers","systems-and-hardware","testing-architecture","ui-engineering","web-engineering"]
+version = "21.3.0"
+packs = ["gpu-shaders","rust","shell-and-automation","typescript-node"]
+domains = ["architecture-health","concurrency-and-resilience","crypto-and-protocols","devops-release","game-engineering","graphics-rendering","numerical-and-dsp","parsers-compilers-and-provers","systems-and-hardware","testing-architecture","ui-engineering","units-and-spatial","web-engineering"]
 
 [autonomy]
 level = 2
