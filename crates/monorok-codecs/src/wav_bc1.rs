@@ -338,26 +338,29 @@ pub fn compress_rgba8_to_bc1(width: u32, height: u32, rgba: &[u8]) -> Result<Vec
                 std::mem::swap(&mut max_rgb, &mut min_rgb);
             }
 
-            let mut lut = [0u32; 4];
             let mut indices_bits = 0u32;
-            let _ = &mut lut;
-            for (ti, px_rgb) in texels.iter().enumerate() {
-                let d_max = i32::from(px_rgb[0]).abs_diff(i32::from(max_rgb[0]))
-                    + i32::from(px_rgb[1]).abs_diff(i32::from(max_rgb[1]))
-                    + i32::from(px_rgb[2]).abs_diff(i32::from(max_rgb[2]));
-                let d_min = i32::from(px_rgb[0]).abs_diff(i32::from(min_rgb[0]))
-                    + i32::from(px_rgb[1]).abs_diff(i32::from(min_rgb[1]))
-                    + i32::from(px_rgb[2]).abs_diff(i32::from(min_rgb[2]));
-                let total = (d_max + d_min).max(1);
-                let ratio = (d_max * 3) / total;
-                // BC1 2-bit palette codes: 0 -> c0, 2 -> 2/3 c0 + 1/3 c1, 3 -> 1/3 c0 + 2/3 c1, 1 -> c1.
-                let code: u32 = match ratio {
-                    0 => 0,
-                    1 => 2,
-                    2 => 3,
-                    _ => 1,
-                };
-                indices_bits |= code << (ti * 2);
+            // When `c0 == c1`, BC1 hardware enters 3-color + 1-bit transparent-black mode where
+            // index `3` decodes to transparent black. Emit all-zero indices so every texel stays
+            // opaque `c0`.
+            if c0 != c1 {
+                for (ti, px_rgb) in texels.iter().enumerate() {
+                    let d_max = i32::from(px_rgb[0]).abs_diff(i32::from(max_rgb[0]))
+                        + i32::from(px_rgb[1]).abs_diff(i32::from(max_rgb[1]))
+                        + i32::from(px_rgb[2]).abs_diff(i32::from(max_rgb[2]));
+                    let d_min = i32::from(px_rgb[0]).abs_diff(i32::from(min_rgb[0]))
+                        + i32::from(px_rgb[1]).abs_diff(i32::from(min_rgb[1]))
+                        + i32::from(px_rgb[2]).abs_diff(i32::from(min_rgb[2]));
+                    let total = (d_max + d_min).max(1);
+                    let ratio = (d_max * 3 + total / 2) / total;
+                    // BC1 2-bit palette codes: 0 -> c0, 2 -> 2/3 c0 + 1/3 c1, 3 -> 1/3 c0 + 2/3 c1, 1 -> c1.
+                    let code: u32 = match ratio {
+                        0 => 0,
+                        1 => 2,
+                        2 => 3,
+                        _ => 1,
+                    };
+                    indices_bits |= code << (ti * 2);
+                }
             }
 
             out.extend_from_slice(&c0.to_le_bytes());
@@ -366,4 +369,57 @@ pub fn compress_rgba8_to_bc1(width: u32, height: u32, rgba: &[u8]) -> Result<Vec
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bc1_c0_eq_c1_emits_opaque_zero_indices_never_transparent_black() {
+        // Two shades that differ in RGB8 (`100` vs `103`) yet quantize to identical RGB565 endpoints
+        // (`c0 == c1`), which previously caused non-zero ratio -> index 3 (transparent black!).
+        let mut rgba = [0u8; 4 * 4 * 4];
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            let v = if i % 2 == 0 { 100 } else { 103 };
+            px.copy_from_slice(&[v, v, v, 255]);
+        }
+        let bc1 = compress_rgba8_to_bc1(4, 4, &rgba).unwrap();
+        assert_eq!(bc1.len(), 8);
+        let c0 = u16::from_le_bytes([bc1[0], bc1[1]]);
+        let c1 = u16::from_le_bytes([bc1[2], bc1[3]]);
+        let indices = u32::from_le_bytes([bc1[4], bc1[5], bc1[6], bc1[7]]);
+        assert_eq!(c0, c1);
+        assert_eq!(
+            indices, 0,
+            "c0 == c1 BC1 block must emit all-zero indices to avoid transparent-black index 3"
+        );
+    }
+
+    #[test]
+    fn bc1_rounds_interpolant_ratio_to_nearest() {
+        // Halfway between black (0,0,0) and white (248,252,248): d_max/total ~ 0.5 -> (0.5*3 + 0.5) = 2 (code 3) or 1 (code 2).
+        // Specifically test 0.20 (closer to 1/3 -> code 2) vs 0.80 (closer to 1 -> code 1).
+        let mut rgba = [0u8; 4 * 4 * 4];
+        // Texel 0: max (248, 252, 248)
+        rgba[0..4].copy_from_slice(&[248, 252, 248, 255]);
+        // Texel 1: min (0, 0, 0)
+        rgba[4..8].copy_from_slice(&[0, 0, 0, 255]);
+        // Texel 2: ~1/5 of the way from max toward min -> d_max/(d_max+d_min) = 0.2 -> 0.2*3 = 0.6 -> rounds to 1 (code 2)
+        rgba[8..12].copy_from_slice(&[198, 202, 198, 255]);
+        // Texel 3: ~4/5 of the way from max toward min -> d_max/(d_max+d_min) = 0.8 -> 0.8*3 = 2.4 -> rounds to 2 (code 3)
+        rgba[12..16].copy_from_slice(&[50, 50, 50, 255]);
+        // Texel 4: ~9/10 of the way from max toward min -> d_max/(d_max+d_min) = 0.9 -> 0.9*3 = 2.7 -> rounds to 3 (code 1)
+        rgba[16..20].copy_from_slice(&[25, 25, 25, 255]);
+        for i in 5..16 {
+            rgba[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+        let bc1 = compress_rgba8_to_bc1(4, 4, &rgba).unwrap();
+        let indices = u32::from_le_bytes([bc1[4], bc1[5], bc1[6], bc1[7]]);
+        assert_eq!(indices & 0b11, 0); // max -> code 0
+        assert_eq!((indices >> 2) & 0b11, 1); // min -> code 1
+        assert_eq!((indices >> 4) & 0b11, 2); // 0.2 -> rounds to ratio 1 -> code 2
+        assert_eq!((indices >> 6) & 0b11, 3); // 0.8 -> rounds to ratio 2 -> code 3
+        assert_eq!((indices >> 8) & 0b11, 1); // 0.9 -> rounds to ratio 3 -> code 1
+    }
 }

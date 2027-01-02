@@ -501,26 +501,31 @@ impl ChunkCompiler {
                     line,
                 } => {
                     let var_reg = self.get_or_declare_local(var, true);
+                    let loop_saved = self.next_reg;
                     let cur_reg = self.alloc_reg();
                     let end_reg = self.alloc_reg();
                     let step_reg = self.alloc_reg();
+                    let after_ctrl = self.next_reg;
 
                     let s_val = self.compile_expr(start);
                     self.ops.push(BytecodeOp::Move {
                         dst: cur_reg,
                         src: s_val,
                     });
+                    self.rewind_temps(after_ctrl);
                     let e_val = self.compile_expr(limit);
                     self.ops.push(BytecodeOp::Move {
                         dst: end_reg,
                         src: e_val,
                     });
+                    self.rewind_temps(after_ctrl);
                     if let Some(st_expr) = step {
                         let st_val = self.compile_expr(st_expr);
                         self.ops.push(BytecodeOp::Move {
                             dst: step_reg,
                             src: st_val,
                         });
+                        self.rewind_temps(after_ctrl);
                     } else {
                         let one_k = self.add_const(LuauValue::Number(1.0));
                         self.ops.push(BytecodeOp::LoadConst {
@@ -564,6 +569,7 @@ impl ChunkCompiler {
                             self.ops[b_idx] = BytecodeOp::Jump { target: exit_pc };
                         }
                     }
+                    self.rewind_temps(loop_saved);
                 }
                 Stmt::ForIn {
                     key_var,
@@ -574,8 +580,10 @@ impl ChunkCompiler {
                 } => {
                     let key_dst = self.get_or_declare_local(key_var, true);
                     let val_dst = self.get_or_declare_local(val_var, true);
+                    let loop_saved = self.next_reg;
                     let pairs_reg = self.alloc_reg();
                     let idx_reg = self.alloc_reg();
+                    let after_ctrl = self.next_reg;
                     let src_tbl = self.compile_expr(iter_expr);
                     self.ops.push(BytecodeOp::IterFlattenTable {
                         pairs_reg,
@@ -583,6 +591,7 @@ impl ChunkCompiler {
                         src_tbl,
                         line: *line,
                     });
+                    self.rewind_temps(after_ctrl);
                     let iter_pc = self.ops.len() as u32;
                     let next_op_idx = self.ops.len();
                     self.ops.push(BytecodeOp::IterNext {
@@ -609,6 +618,7 @@ impl ChunkCompiler {
                             self.ops[b_idx] = BytecodeOp::Jump { target: exit_pc };
                         }
                     }
+                    self.rewind_temps(loop_saved);
                 }
                 Stmt::Break { line } => {
                     self.ops.push(BytecodeOp::ChargeOp { line: *line });
@@ -1191,19 +1201,25 @@ pub(crate) fn execute_bytecode_chunk(
                 exit_target,
                 line,
             } => {
-                let cur =
-                    f64::from(reg_stack[frame_base + usize::from(cur_reg)].as_f32(file, line)?);
-                let end =
-                    f64::from(reg_stack[frame_base + usize::from(end_reg)].as_f32(file, line)?);
-                let delta =
-                    f64::from(reg_stack[frame_base + usize::from(step_reg)].as_f32(file, line)?);
-                if delta.abs() < 1e-9 {
-                    return Err(make_err(file, line, "numeric for loop step cannot be 0"));
+                let cur = reg_stack[frame_base + usize::from(cur_reg)].as_f64(file, line)?;
+                let end = reg_stack[frame_base + usize::from(end_reg)].as_f64(file, line)?;
+                let delta = reg_stack[frame_base + usize::from(step_reg)].as_f64(file, line)?;
+                if !cur.is_finite() || !end.is_finite() || !delta.is_finite() || delta == 0.0 {
+                    return Err(make_err(
+                        file,
+                        line,
+                        "numeric for loop bounds must be finite and step cannot be 0",
+                    ));
                 }
                 reg_stack[frame_base + usize::from(cur_reg)] = LuauValue::Number(cur);
                 reg_stack[frame_base + usize::from(end_reg)] = LuauValue::Number(end);
                 reg_stack[frame_base + usize::from(step_reg)] = LuauValue::Number(delta);
-                let keep = (delta > 0.0 && cur <= end + 1e-9) || (delta < 0.0 && cur >= end - 1e-9);
+                let tol = if cur.fract() == 0.0 && end.fract() == 0.0 && delta.fract() == 0.0 {
+                    0.0
+                } else {
+                    1e-9 * delta.abs().min(1.0)
+                };
+                let keep = (delta > 0.0 && cur <= end + tol) || (delta < 0.0 && cur >= end - tol);
                 if !keep {
                     pc = exit_target as usize;
                 }
@@ -1222,8 +1238,13 @@ pub(crate) fn execute_bytecode_chunk(
                     continue;
                 };
                 let next = *cur + *delta;
+                let tol = if next.fract() == 0.0 && end.fract() == 0.0 && delta.fract() == 0.0 {
+                    0.0
+                } else {
+                    1e-9 * delta.abs().min(1.0)
+                };
                 let keep =
-                    (*delta > 0.0 && next <= *end + 1e-9) || (*delta < 0.0 && next >= *end - 1e-9);
+                    (*delta > 0.0 && next <= *end + tol) || (*delta < 0.0 && next >= *end - tol);
                 if keep {
                     reg_stack[frame_base + usize::from(cur_reg)] = LuauValue::Number(next);
                     pc = body_target as usize;
@@ -1332,8 +1353,16 @@ pub(crate) fn execute_bytecode_chunk(
                     LuauValue::Nil,
                     LuauValue::Nil,
                     LuauValue::Nil,
+                    LuauValue::Nil,
+                    LuauValue::Nil,
+                    LuauValue::Nil,
+                    LuauValue::Nil,
+                    LuauValue::Nil,
+                    LuauValue::Nil,
+                    LuauValue::Nil,
+                    LuauValue::Nil,
                 ];
-                let n = usize::from(argc).min(8);
+                let n = usize::from(argc).min(16);
                 call_args[..n].clone_from_slice(&reg_stack[a0..a0 + n]);
                 let ret = execute_bytecode_chunk(
                     file,

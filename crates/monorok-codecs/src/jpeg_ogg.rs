@@ -1099,13 +1099,17 @@ pub fn decode_ogg_audio(bytes: &[u8]) -> Result<DecodedWav, AssetError> {
 
         let pkt = &bytes[data_start..page_end];
         if page_idx == 0 {
-            if pkt.len() >= 20 && (&pkt[0..8] == b"MRKADPCM" || &pkt[0..8] == b"OpusHead") {
+            if pkt.len() >= 8 && &pkt[0..8] == b"OpusHead" {
+                return Err(AssetError::UnsupportedCodec {
+                    codec: "Ogg/Opus",
+                    detail: "OpusHead packets are not supported by the IMA-ADPCM decoder; transcode to WAV PCM16 or Monorok MRKADPCM Ogg",
+                });
+            }
+            if pkt.len() >= 20 && &pkt[0..8] == b"MRKADPCM" {
                 channels = u16::from(pkt[9].clamp(1, 2));
                 sample_rate_hz = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
-                if &pkt[0..8] == b"MRKADPCM" {
-                    expected_frames =
-                        Some(u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]) as usize);
-                }
+                expected_frames =
+                    Some(u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]) as usize);
             } else {
                 return Err(AssetError::UnknownAssetKind { raw: 0x4F67_6753 });
             }
@@ -1196,5 +1200,39 @@ mod jpeg_cap_tests {
             decode_jpeg_to_rgba8(&jpg),
             Err(AssetError::UnknownAssetKind { raw: 0xDEC0 })
         ));
+    }
+
+    #[test]
+    fn ogg_decoder_rejects_opus_head_cleanly_instead_of_decoding_static() {
+        let mut opus_head = Vec::new();
+        opus_head.extend_from_slice(b"OpusHead");
+        opus_head.push(1); // version
+        opus_head.push(2); // channels
+        opus_head.extend_from_slice(&3840u16.to_le_bytes()); // pre-skip
+        opus_head.extend_from_slice(&48_000u32.to_le_bytes()); // input sample rate
+        opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+        opus_head.push(0); // channel mapping family
+        opus_head.push(0); // pad to 20 bytes
+
+        let mut ogg = Vec::new();
+        append_ogg_page(&mut ogg, 0x02, 0, 0x1234_5678, 0, &opus_head);
+        append_ogg_page(
+            &mut ogg,
+            0x04,
+            960,
+            0x1234_5678,
+            1,
+            &[0xFC, 0x11, 0x22, 0x33],
+        );
+
+        let err = decode_ogg_audio(&ogg).unwrap_err();
+        assert!(matches!(
+            err,
+            AssetError::UnsupportedCodec {
+                codec: "Ogg/Opus",
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("OpusHead"));
     }
 }

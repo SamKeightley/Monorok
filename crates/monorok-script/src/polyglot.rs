@@ -15,6 +15,8 @@ fn map_csharp_type(schema_ty: &str) -> &'static str {
     match schema_ty {
         "Entity" => "Entity",
         "Vec3" => "Vec3",
+        "Quat" => "Quat",
+        "Transform" => "Transform",
         "number" | "number?" => "float",
         "boolean" => "bool",
         _ => "IntPtr",
@@ -25,6 +27,8 @@ fn map_wit_type(schema_ty: &str) -> &'static str {
     match schema_ty {
         "Entity" => "entity",
         "Vec3" => "vec3",
+        "Quat" => "quat",
+        "Transform" => "transform",
         "number" => "f32",
         "number?" => "option<f32>",
         "boolean" => "bool",
@@ -132,6 +136,17 @@ impl EngineApiSchema {
              \x20\x20\x20\x20x: f32,\n\
              \x20\x20\x20\x20y: f32,\n\
              \x20\x20\x20\x20z: f32,\n\
+             \x20\x20}}\n\
+             \x20\x20record quat {{\n\
+             \x20\x20\x20\x20x: f32,\n\
+             \x20\x20\x20\x20y: f32,\n\
+             \x20\x20\x20\x20z: f32,\n\
+             \x20\x20\x20\x20w: f32,\n\
+             \x20\x20}}\n\
+             \x20\x20record transform {{\n\
+             \x20\x20\x20\x20position: vec3,\n\
+             \x20\x20\x20\x20rotation: quat,\n\
+             \x20\x20\x20\x20scale: vec3,\n\
              \x20\x20}}\n\
              }}\n\n",
             self.version, self.version

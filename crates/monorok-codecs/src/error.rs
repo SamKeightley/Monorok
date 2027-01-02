@@ -40,6 +40,10 @@ pub enum AssetError {
         index: u32,
         vertex_count: usize,
     },
+    UnsupportedCodec {
+        codec: &'static str,
+        detail: &'static str,
+    },
 }
 
 impl fmt::Display for AssetError {
@@ -47,7 +51,7 @@ impl fmt::Display for AssetError {
         match self {
             Self::TruncatedHeader { actual_bytes } => write!(
                 f,
-                "corrupt .mrk asset: expected at least 48 header bytes, got {actual_bytes}; re-run cooker"
+                "corrupt .mrk asset: expected at least 64 header bytes, got {actual_bytes}; re-run cooker"
             ),
             Self::InvalidMagic { found } => write!(
                 f,
@@ -84,6 +88,9 @@ impl fmt::Display for AssetError {
                 f,
                 "triangle index {index} exceeds vertex count {vertex_count}"
             ),
+            Self::UnsupportedCodec { codec, detail } => {
+                write!(f, "unsupported {codec} codec feature: {detail}")
+            }
         }
     }
 }

@@ -20,7 +20,7 @@ use monorok::prelude::*;
 use monorok_assets::texture_cook::{cook_jpeg_to_mipmapped_bc7_mrk, cook_png_to_mipmapped_bc7_mrk};
 use monorok_assets::{build_meshlets, pack_mrk_container, AssetKind, CookManifest, MrkPackBuilder};
 use monorok_codecs::{
-    decode_ogg_audio, decode_wav_pcm16, extract_glb_mesh, pack_meshlet_set_binary,
+    decode_ogg_audio, decode_wav_any, extract_glb_mesh, pack_meshlet_set_binary, DecodedWav,
 };
 use monorok_input::{
     ActionId, ActionKind, ActionMap, InputSource, KeyCode, MouseButton, RawInputState,
@@ -159,6 +159,72 @@ pub struct CookSummary {
     pub skipped_up_to_date: usize,
 }
 
+/// Filename used inside `<output-dir>` to persist incremental [`CookManifest`] state (`AST-005`).
+pub const COOK_MANIFEST_FILENAME: &str = ".mrk_cook_manifest";
+
+/// Loads a previously persisted [`CookManifest`] from `out_dir`, returning an empty manifest if
+/// none exists yet.
+#[must_use]
+pub fn load_cook_manifest(out_dir: &Path) -> CookManifest {
+    let manifest_path = out_dir.join(COOK_MANIFEST_FILENAME);
+    fs::read_to_string(manifest_path)
+        .map(|text| CookManifest::from_manifest_text(&text))
+        .unwrap_or_default()
+}
+
+/// Persists `manifest` into `out_dir` for incremental cooking across CLI runs (`AST-005`).
+///
+/// # Errors
+/// Returns [`CliError::Io`] if writing the manifest file fails.
+pub fn save_cook_manifest(out_dir: &Path, manifest: &CookManifest) -> Result<(), CliError> {
+    let manifest_path = out_dir.join(COOK_MANIFEST_FILENAME);
+    write_checked(&manifest_path, manifest.to_manifest_text().as_bytes())
+}
+
+fn asset_kind_suffix(ext: &str) -> Option<&'static str> {
+    match ext {
+        "wav" | "ogg" => Some("audio"),
+        "mrks" => Some("scene"),
+        "glb" => Some("mesh"),
+        "png" | "jpg" | "jpeg" => Some("tex"),
+        "slang" => Some("shader"),
+        _ => None,
+    }
+}
+
+/// Packs decoded audio with a 16-byte aligned metadata header (`sample_rate_hz`, `channels`,
+/// `sample_count`) followed by interleaved `f32` PCM samples (`AST-002`, `AUD-001`).
+#[must_use]
+pub fn encode_audio_stream_bank_payload(audio: &DecodedWav) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + audio.samples.len() * 4);
+    out.extend_from_slice(&audio.sample_rate_hz.to_le_bytes());
+    out.extend_from_slice(&audio.channels.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(audio.samples.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for &s in &audio.samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliError> {
+    let entries = fs::read_dir(dir).map_err(|e| CliError::Io {
+        path: dir.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        if path.is_dir() {
+            collect_files_recursive(&path, out)?;
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn cook_single_asset(
     path: &Path,
@@ -173,13 +239,11 @@ fn cook_single_asset(
         path: path.display().to_string(),
         detail,
     };
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     match ext {
         "wav" => {
-            let wav = decode_wav_pcm16(raw_bytes).map_err(|e| map_err(e.to_string()))?;
-            let mut pcm_bytes = Vec::with_capacity(wav.samples.len() * 4);
-            for s in wav.samples {
-                pcm_bytes.extend_from_slice(&s.to_le_bytes());
-            }
+            let wav = decode_wav_any(raw_bytes).map_err(|e| map_err(e.to_string()))?;
+            let pcm_bytes = encode_audio_stream_bank_payload(&wav);
             Ok(Some(pack_mrk_container(
                 AssetKind::AudioStreamBank,
                 stable_id,
@@ -188,10 +252,7 @@ fn cook_single_asset(
         }
         "ogg" => {
             let ogg = decode_ogg_audio(raw_bytes).map_err(|e| map_err(e.to_string()))?;
-            let mut pcm_bytes = Vec::with_capacity(ogg.samples.len() * 4);
-            for s in ogg.samples {
-                pcm_bytes.extend_from_slice(&s.to_le_bytes());
-            }
+            let pcm_bytes = encode_audio_stream_bank_payload(&ogg);
             Ok(Some(pack_mrk_container(
                 AssetKind::AudioStreamBank,
                 stable_id,
@@ -229,7 +290,7 @@ fn cook_single_asset(
                 .map_err(|e| map_err(e.to_string()))?;
             Ok(Some(mrk_blob))
         }
-        "slang" if key_path != "common.slang" && compiler.is_available() => {
+        "slang" if file_name != "common.slang" && compiler.is_available() => {
             let entry = if key_path.contains("cull") {
                 "csCullMeshlets"
             } else if key_path.contains("hiz") {
@@ -263,10 +324,11 @@ fn cook_single_asset(
             } else {
                 "csShadePbr"
             };
+            let include_dir = path.parent().unwrap_or(src_dir);
             let spv = compiler
                 .compile_file(
                     path,
-                    Some(src_dir),
+                    Some(include_dir),
                     entry,
                     ShaderStage::Compute,
                     ShaderTarget::Spirv1_5,
@@ -282,8 +344,9 @@ fn cook_single_asset(
     }
 }
 
-/// Incrementally cooks `.wav`, `.mrks`, `.glb`, `.png`, and `.slang` assets in `src_dir` into
-/// `.mrk` binary containers inside `out_dir` (`TOOL-001`, `AST-002`, `AST-005`).
+/// Recursively and incrementally cooks `.wav`, `.ogg`, `.mrks`, `.glb`, `.png`, `.jpg`/`.jpeg`,
+/// and `.slang` assets in `src_dir` into disambiguated `{stem}_{kind}.mrk` binary containers
+/// inside `out_dir` (`TOOL-001`, `AST-002`, `AST-005`).
 ///
 /// # Errors
 /// Returns [`CliError`] on IO or source-asset format errors.
@@ -292,36 +355,36 @@ pub fn cook_directory(
     out_dir: &Path,
     manifest: &mut CookManifest,
 ) -> Result<CookSummary, CliError> {
-    let entries = fs::read_dir(src_dir).map_err(|e| CliError::Io {
-        path: src_dir.display().to_string(),
-        detail: e.to_string(),
-    })?;
-
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
-    files.sort();
+    let mut files = Vec::new();
+    collect_files_recursive(src_dir, &mut files)?;
 
     let mut compiler = SlangCompiler::discover();
     let mut summary = CookSummary::default();
 
     for path in files {
-        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        let Some(ext_raw) = path.extension().and_then(|s| s.to_str()) else {
             continue;
         };
-        let key_path = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        let ext = ext_raw.to_ascii_lowercase();
+        let Some(kind_tag) = asset_kind_suffix(&ext) else {
+            continue;
+        };
+        let rel = path.strip_prefix(src_dir).unwrap_or(&path);
+        let key_path = rel.to_string_lossy().replace('\\', "/");
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let dst = match rel.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                out_dir.join(parent).join(format!("{stem}_{kind_tag}.mrk"))
+            }
+            _ => out_dir.join(format!("{stem}_{kind_tag}.mrk")),
+        };
+
         let raw_bytes = fs::read(&path).map_err(|e| CliError::Io {
             path: path.display().to_string(),
             detail: e.to_string(),
         })?;
 
-        if !manifest.needs_recook(&key_path, &raw_bytes, 1) {
+        if dst.is_file() && !manifest.needs_recook(&key_path, &raw_bytes, 1) {
             summary.skipped_up_to_date += 1;
             continue;
         }
@@ -330,7 +393,7 @@ pub fn cook_directory(
         let maybe_mrk = cook_single_asset(
             &path,
             src_dir,
-            ext,
+            &ext,
             &key_path,
             &raw_bytes,
             stable_id,
@@ -338,8 +401,6 @@ pub fn cook_directory(
         )?;
 
         if let Some(mrk_blob) = maybe_mrk {
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            let dst = out_dir.join(format!("{stem}.mrk"));
             write_checked(&dst, &mrk_blob)?;
             manifest.record_cooked(key_path, &raw_bytes, 1);
             summary.cooked_files += 1;
@@ -352,26 +413,67 @@ pub fn cook_directory(
 // Schema Binding & Reference Docs Sync (`SCR-002`, `SCR-009`)
 // ============================================================================
 
+fn canonical_schema_outputs(repo_root: &Path) -> [(PathBuf, String); 4] {
+    let schema = EngineApiSchema::canonical();
+    [
+        (
+            repo_root.join("api/monorok.d.luau"),
+            schema.generate_luau_typedefs(),
+        ),
+        (
+            repo_root.join("api/monorok_bindings.cs"),
+            schema.generate_csharp_bindings(),
+        ),
+        (
+            repo_root.join("api/monorok.wit"),
+            schema.generate_wit_interface(),
+        ),
+        (
+            repo_root.join("docs/SCRIPT_API.md"),
+            schema.generate_markdown_docs(),
+        ),
+    ]
+}
+
 /// Generates `api/monorok.d.luau`, `api/monorok_bindings.cs`, `api/monorok.wit`, and
 /// `docs/SCRIPT_API.md` from [`EngineApiSchema::canonical`] (`SCR-002`, `SCR-009`, `SCR-012`, `SCR-013`).
 ///
 /// # Errors
 /// Returns [`CliError::Io`] if writing any generated file fails.
 pub fn generate_schema_bindings(repo_root: &Path) -> Result<(PathBuf, PathBuf), CliError> {
-    let schema = EngineApiSchema::canonical();
-    let luau_path = repo_root.join("api/monorok.d.luau");
-    let csharp_path = repo_root.join("api/monorok_bindings.cs");
-    let wit_path = repo_root.join("api/monorok.wit");
-    let docs_path = repo_root.join("docs/SCRIPT_API.md");
-
-    write_checked(&luau_path, schema.generate_luau_typedefs().as_bytes())?;
-    write_checked(&csharp_path, schema.generate_csharp_bindings().as_bytes())?;
-    write_checked(&wit_path, schema.generate_wit_interface().as_bytes())?;
-    write_checked(&docs_path, schema.generate_markdown_docs().as_bytes())?;
-    Ok((luau_path, docs_path))
+    let outputs = canonical_schema_outputs(repo_root);
+    for (path, content) in &outputs {
+        write_checked(path, content.as_bytes())?;
+    }
+    Ok((outputs[0].0.clone(), outputs[3].0.clone()))
 }
 
-/// Bundles all cooked `.mrk` assets in `cooked_dir` into an LZ4-compressed `.mrkpak` archive (`TOOL-002`, `AST-009`).
+/// Checks whether generated schema bindings and reference docs under `repo_root` are byte-identical
+/// to [`EngineApiSchema::canonical`], returning any missing or drifted file paths without writing.
+///
+/// # Errors
+/// Returns [`CliError::Io`] only on unexpected filesystem read failures other than `NotFound`.
+pub fn check_schema_bindings(repo_root: &Path) -> Result<Vec<PathBuf>, CliError> {
+    let outputs = canonical_schema_outputs(repo_root);
+    let mut drifted = Vec::new();
+    for (path, expected) in outputs {
+        match fs::read(&path) {
+            Ok(actual) if actual == expected.as_bytes() => {}
+            Ok(_) => drifted.push(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => drifted.push(path),
+            Err(err) => {
+                return Err(CliError::Io {
+                    path: path.display().to_string(),
+                    detail: err.to_string(),
+                });
+            }
+        }
+    }
+    Ok(drifted)
+}
+
+/// Bundles all cooked `.mrk` assets in `cooked_dir` (recursively) into an LZ4-compressed
+/// `.mrkpak` archive (`TOOL-002`, `AST-009`).
 ///
 /// # Errors
 /// Returns [`CliError`] if directory reading or output writing fails.
@@ -379,20 +481,21 @@ pub fn package_cooked_directory(
     cooked_dir: &Path,
     out_pack_file: &Path,
 ) -> Result<usize, CliError> {
-    let entries = fs::read_dir(cooked_dir).map_err(|e| CliError::Io {
-        path: cooked_dir.display().to_string(),
-        detail: e.to_string(),
-    })?;
+    let mut files = Vec::new();
+    collect_files_recursive(cooked_dir, &mut files)?;
     let mut builder = MrkPackBuilder::new();
     let mut count = 0usize;
-    for entry in entries.flatten() {
-        let p = entry.path();
+    for p in files {
         if p.extension().and_then(|s| s.to_str()) == Some("mrk") {
             let bytes = fs::read(&p).map_err(|e| CliError::Io {
                 path: p.display().to_string(),
                 detail: e.to_string(),
             })?;
-            let rel = p.file_name().unwrap_or_default().to_string_lossy();
+            let rel = p
+                .strip_prefix(cooked_dir)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
             builder.add_asset(StableId::from_path(&rel), bytes, true);
             count += 1;
         }
@@ -1586,8 +1689,8 @@ mod tests {
 
         let c_art = cook_directory(&art_src, &cooked_out, &mut manifest).unwrap();
         assert_eq!(c_art.cooked_files, 2);
-        assert!(cooked_out.join("arch.mrk").is_file());
-        assert!(cooked_out.join("albedo.mrk").is_file());
+        assert!(cooked_out.join("arch_mesh.mrk").is_file());
+        assert!(cooked_out.join("albedo_tex.mrk").is_file());
         let _ = fs::remove_dir_all(&temp);
 
         let bench = run_budget_benchmarks();
@@ -1621,6 +1724,73 @@ mod tests {
         assert!(mig_out.join("MIGRATION_REPORT.md").is_file());
         assert!(mig_out.join("src/migrated_plugin.rs").is_file());
         let _ = fs::remove_dir_all(&bevy_tmp);
+    }
+
+    #[test]
+    fn recursive_cook_disambiguates_stems_preserves_audio_header_persists_manifest_and_checks_schemas(
+    ) {
+        let temp = std::env::temp_dir().join("monorok_cli_recursive_cook_test");
+        let _ = fs::remove_dir_all(&temp);
+        let nested_src = temp.join("nested_art");
+        fs::create_dir_all(nested_src.join("characters")).unwrap();
+
+        let glb_bytes = monorok_codecs::encode_glb_mesh(&monorok_codecs::ExtractedGlbMesh {
+            positions: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            normals: vec![Vec3::Z; 3],
+            uvs: vec![Vec2::ZERO; 3],
+            joint_indices: Vec::new(),
+            joint_weights: Vec::new(),
+            indices: vec![0, 1, 2],
+        });
+        let png_bytes = monorok_codecs::encode_rgba8_to_png(8, 8, &[200u8; 8 * 8 * 4]).unwrap();
+        let wav_bytes = monorok_codecs::encode_wav_pcm16(44_100, 2, &[0.25, -0.25, 0.5, -0.5]);
+        fs::write(nested_src.join("characters/hero.glb"), &glb_bytes).unwrap();
+        fs::write(nested_src.join("characters/hero.png"), &png_bytes).unwrap();
+        fs::write(nested_src.join("characters/hero.wav"), &wav_bytes).unwrap();
+
+        let nested_out = temp.join("nested_cooked");
+        let mut persisted_manifest = load_cook_manifest(&nested_out);
+        let cn1 = cook_directory(&nested_src, &nested_out, &mut persisted_manifest).unwrap();
+        assert_eq!(cn1.cooked_files, 3);
+        assert!(nested_out.join("characters/hero_mesh.mrk").is_file());
+        assert!(nested_out.join("characters/hero_tex.mrk").is_file());
+        assert!(nested_out.join("characters/hero_audio.mrk").is_file());
+
+        let audio_blob = fs::read(nested_out.join("characters/hero_audio.mrk")).unwrap();
+        let audio_view = monorok_assets::map_mrk_slice(&audio_blob, true).unwrap();
+        assert_eq!(audio_view.header.kind, AssetKind::AudioStreamBank);
+        assert_eq!(
+            u32::from_le_bytes(audio_view.payload[0..4].try_into().unwrap()),
+            44_100
+        );
+        assert_eq!(
+            u16::from_le_bytes(audio_view.payload[4..6].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(audio_view.payload[8..12].try_into().unwrap()),
+            4
+        );
+
+        save_cook_manifest(&nested_out, &persisted_manifest).unwrap();
+        let mut reloaded_manifest = load_cook_manifest(&nested_out);
+        let cn2 = cook_directory(&nested_src, &nested_out, &mut reloaded_manifest).unwrap();
+        assert_eq!(cn2.cooked_files, 0);
+        assert_eq!(cn2.skipped_up_to_date, 3);
+
+        let schema_tmp = temp.join("schema_check");
+        assert_eq!(check_schema_bindings(&schema_tmp).unwrap().len(), 4);
+        let _ = generate_schema_bindings(&schema_tmp).unwrap();
+        assert_eq!(
+            check_schema_bindings(&schema_tmp).unwrap(),
+            Vec::<std::path::PathBuf>::new()
+        );
+
+        let _ = fs::remove_dir_all(&temp);
     }
 
     fn collect_quoted_strings(s: &str, out: &mut Vec<String>) {

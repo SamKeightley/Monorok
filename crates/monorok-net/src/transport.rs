@@ -173,9 +173,15 @@ impl UdpNetEndpoint {
     /// # Errors
     /// Returns [`std::io::Error`] if UDP transmission fails.
     pub fn send_payload(&mut self, peer: SocketAddr, payload: NetPayload) -> std::io::Result<u32> {
-        let tracker = self.peer_reliability.entry(peer).or_default();
-        let (sequence, ack, ack_bits) = tracker.next_outbound_header();
-        self.reliability = tracker.clone();
+        let (sequence, ack, ack_bits) = if let Some(tracker) = self.peer_reliability.get_mut(&peer)
+        {
+            tracker.next_outbound_header()
+        } else {
+            self.peer_reliability
+                .entry(peer)
+                .or_default()
+                .next_outbound_header()
+        };
         let pkt = NetPacket {
             sequence,
             ack,
@@ -228,10 +234,10 @@ impl UdpNetEndpoint {
                 }
                 NetPayload::Pong { sent_nanos } if now_nanos >= *sent_nanos => {
                     peer_tracker.record_rtt_sample_nanos(now_nanos - *sent_nanos);
+                    self.reliability.srtt_ms = peer_tracker.srtt_ms;
                 }
                 _ => {}
             }
-            self.reliability = peer_tracker.clone();
             if let Some(sent_nanos) = reply_pong_nanos {
                 let _ = self.send_payload(sender, NetPayload::Pong { sent_nanos });
             }
@@ -281,8 +287,9 @@ pub fn build_spatial_interest_deltas(
 /// Applies received [`EntityDeltaOp`]s onto a client `World`.
 ///
 /// `remote_to_local` remembers the first spawn for each remote id so later deltas update that
-/// entity instead of spawning again. When `state_digest` is `Some`, it is compared to
-/// [`World::state_hash`] first and the whole packet is dropped on mismatch.
+/// entity instead of spawning again. When `state_digest` is `Some`, it is compared to the
+/// post-delta [`World::state_hash`] after applying `ops`; on mismatch, the delta is rolled back
+/// atomically and `0` is returned.
 /// At most [`MAX_SPAWNS_PER_PACKET`] new entities are created.
 pub fn apply_entity_deltas(
     world: &mut World,
@@ -290,11 +297,7 @@ pub fn apply_entity_deltas(
     ops: &[EntityDeltaOp],
     state_digest: Option<u64>,
 ) -> usize {
-    if let Some(expected) = state_digest {
-        if world.state_hash() != expected {
-            return 0;
-        }
-    }
+    let rollback_state = state_digest.map(|_| (world.capture_snapshot(), remote_to_local.clone()));
     let tick = world.tick;
     let mut applied = 0usize;
     let mut spawned = 0usize;
@@ -330,6 +333,13 @@ pub fn apply_entity_deltas(
                     applied += 1;
                 }
             }
+        }
+    }
+    if let (Some(expected), Some((prev_world, prev_map))) = (state_digest, rollback_state) {
+        if world.state_hash() != expected {
+            world.restore_snapshot(prev_world);
+            *remote_to_local = prev_map;
+            return 0;
         }
     }
     applied

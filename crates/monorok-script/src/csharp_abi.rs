@@ -29,12 +29,14 @@ fn split_host(ctx: &mut ActiveHostCtx) -> (&mut dyn ScriptHost, &mut World) {
 
 struct HostRestoreGuard<'a> {
     world_slot: &'a mut World,
+    prev_ctx: Option<ActiveHostCtx>,
 }
 
 impl Drop for HostRestoreGuard<'_> {
     fn drop(&mut self) {
         ACTIVE_HOST_CTX.with(|cell| {
-            if let Some(ctx) = cell.borrow_mut().take() {
+            let prev = self.prev_ctx.take();
+            if let Some(ctx) = std::mem::replace(&mut *cell.borrow_mut(), prev) {
                 *self.world_slot = ctx.world;
             }
         });
@@ -52,6 +54,9 @@ pub fn with_csharp_host_context<R>(
 }
 
 /// Like [`with_csharp_host_context`], but physics and navmesh entrypoints call `host`.
+///
+/// Re-entrant calls save and restore any outer host context cleanly rather than overwriting or
+/// dropping the outer `World`.
 pub fn with_csharp_script_host<R>(
     world: &mut World,
     input: &DeterministicInputFrame,
@@ -59,14 +64,17 @@ pub fn with_csharp_script_host<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     let taken_world = std::mem::take(world);
-    ACTIVE_HOST_CTX.with(|cell| {
-        *cell.borrow_mut() = Some(ActiveHostCtx {
+    let prev_ctx = ACTIVE_HOST_CTX.with(|cell| {
+        cell.borrow_mut().replace(ActiveHostCtx {
             world: taken_world,
             input: input.clone(),
             host,
-        });
+        })
     });
-    let _guard = HostRestoreGuard { world_slot: world };
+    let _guard = HostRestoreGuard {
+        world_slot: world,
+        prev_ctx,
+    };
     f()
 }
 

@@ -157,6 +157,13 @@ impl Default for HolographicFlightRecorder {
     }
 }
 
+fn compute_flight_seal(seed: u32, raw: &[u8]) -> u64 {
+    let mut h = Fnv64Hasher::new();
+    h.write_u32(seed);
+    h.write_bytes(raw);
+    h.finish()
+}
+
 impl HolographicFlightRecorder {
     /// Creates a rolling recorder retaining `max_window_ticks` (`3,600` = `60 s` @ `60 Hz`) and
     /// capturing an anchor keyframe every `keyframe_interval_ticks` (`120` = `2.0 s`).
@@ -285,41 +292,49 @@ impl HolographicFlightRecorder {
     }
 
     /// Serializes and LZ4-compresses the rolling flight ring into a sealed `.mrkflight` (`MRKF` v1)
-    /// binary capsule **strictly guaranteed `<= 524,288` bytes (`512 KiB`, `DET-006`)**.
+    /// binary capsule **strictly guaranteed `<= 524,288` bytes (`512 KiB`, `DET-006`)** so
+    /// [`FlightScrubber::open`] always succeeds.
     #[must_use]
     pub fn export_mrkflight_bytes(&self) -> Vec<u8> {
         let mut anchor_stride = 1usize;
         let mut tick_tail = self.ticks.len();
+        let mut bc_tail = self.breadcrumbs.len();
+        let mut drop_all_anchors = false;
+
         loop {
-            let selected_anchors: Vec<&FlightAnchorKeyframe> = self
-                .anchors
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i == 0 || i + 1 == self.anchors.len() || i % anchor_stride == 0)
-                .map(|(_, a)| a)
-                .collect();
             let skip_ticks = self.ticks.len().saturating_sub(tick_tail);
             let selected_ticks: Vec<&FlightTickRecord> =
                 self.ticks.iter().skip(skip_ticks).collect();
+            let selected_anchors: Vec<&FlightAnchorKeyframe> = if drop_all_anchors {
+                Vec::new()
+            } else if anchor_stride >= self.anchors.len().max(1) {
+                self.anchors.back().into_iter().collect()
+            } else {
+                self.anchors
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| {
+                        i == 0 || i + 1 == self.anchors.len() || i % anchor_stride == 0
+                    })
+                    .map(|(_, a)| a)
+                    .collect()
+            };
+            let skip_bcs = self.breadcrumbs.len().saturating_sub(bc_tail);
+            let selected_bcs: Vec<&FlightBreadcrumb> =
+                self.breadcrumbs.iter().skip(skip_bcs).collect();
 
             let raw = serialize_uncompressed_payload(
                 self.seed,
                 &selected_anchors,
                 &selected_ticks,
-                &self.breadcrumbs,
+                &selected_bcs,
             );
             let compressed = lz4_compress(&raw);
             // 24-byte outer header: `magic[4] + version(u16) + flags(u16) + seed(u32) + seal_fnv64(u64) + comp_len(u32)`
-            if 24 + compressed.len() <= MAX_MRKFLIGHT_BYTES
-                || (selected_anchors.len() <= 1 && tick_tail <= 16)
+            if 24 + compressed.len() < MAX_MRKFLIGHT_BYTES
+                && raw.len() <= MAX_MRKFLIGHT_UNCOMPRESSED_BYTES
             {
-                let mut h = Fnv64Hasher::new();
-                h.write_u32(self.seed);
-                for &b in &raw {
-                    h.write_u32(u32::from(b));
-                }
-                let seal = h.finish();
-
+                let seal = compute_flight_seal(self.seed, &raw);
                 let mut out = Vec::with_capacity(24 + compressed.len());
                 out.extend_from_slice(&MRKFLIGHT_MAGIC);
                 out.extend_from_slice(&MRKFLIGHT_VERSION.to_le_bytes());
@@ -330,10 +345,26 @@ impl HolographicFlightRecorder {
                 out.extend_from_slice(&compressed);
                 return out;
             }
-            if anchor_stride < 8 {
-                anchor_stride *= 2;
+            if anchor_stride < self.anchors.len().max(1) {
+                anchor_stride = anchor_stride.saturating_mul(2);
+            } else if tick_tail > 0 {
+                tick_tail /= 2;
+            } else if bc_tail > 0 {
+                bc_tail /= 2;
+            } else if !drop_all_anchors {
+                drop_all_anchors = true;
             } else {
-                tick_tail = (tick_tail / 2).max(16);
+                // Empty payload (16B raw) always fits well under 512 KiB; break defensively.
+                let seal = compute_flight_seal(self.seed, &raw);
+                let mut out = Vec::with_capacity(24 + compressed.len());
+                out.extend_from_slice(&MRKFLIGHT_MAGIC);
+                out.extend_from_slice(&MRKFLIGHT_VERSION.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&self.seed.to_le_bytes());
+                out.extend_from_slice(&seal.to_le_bytes());
+                out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+                out.extend_from_slice(&compressed);
+                return out;
             }
         }
     }
@@ -343,7 +374,7 @@ fn serialize_uncompressed_payload(
     seed: u32,
     anchors: &[&FlightAnchorKeyframe],
     ticks: &[&FlightTickRecord],
-    breadcrumbs: &VecDeque<FlightBreadcrumb>,
+    breadcrumbs: &[&FlightBreadcrumb],
 ) -> Vec<u8> {
     let mut buf = Vec::with_capacity(4096);
     buf.extend_from_slice(&seed.to_le_bytes());
@@ -413,15 +444,10 @@ pub fn encode_mrkflight_slice(
 ) -> Vec<u8> {
     let anchor_refs: Vec<&FlightAnchorKeyframe> = anchors.iter().collect();
     let tick_refs: Vec<&FlightTickRecord> = ticks.iter().collect();
-    let bc_deque: VecDeque<FlightBreadcrumb> = breadcrumbs.iter().cloned().collect();
-    let raw = serialize_uncompressed_payload(seed, &anchor_refs, &tick_refs, &bc_deque);
+    let bc_refs: Vec<&FlightBreadcrumb> = breadcrumbs.iter().collect();
+    let raw = serialize_uncompressed_payload(seed, &anchor_refs, &tick_refs, &bc_refs);
     let compressed = lz4_compress(&raw);
-    let mut h = Fnv64Hasher::new();
-    h.write_u32(seed);
-    for &b in &raw {
-        h.write_u32(u32::from(b));
-    }
-    let seal = h.finish();
+    let seal = compute_flight_seal(seed, &raw);
     let mut out = Vec::with_capacity(24 + compressed.len());
     out.extend_from_slice(&MRKFLIGHT_MAGIC);
     out.extend_from_slice(&MRKFLIGHT_VERSION.to_le_bytes());
@@ -550,12 +576,7 @@ impl FlightScrubber {
         }
         let raw = lz4_decompress_capped(comp_slice, MAX_MRKFLIGHT_UNCOMPRESSED_BYTES, None)
             .map_err(|_| FlightDecodeError::TruncatedContainer)?;
-        let mut h = Fnv64Hasher::new();
-        h.write_u32(header_seed);
-        for &b in &raw {
-            h.write_u32(u32::from(b));
-        }
-        let actual_seal = h.finish();
+        let actual_seal = compute_flight_seal(header_seed, &raw);
         if actual_seal != expected_seal {
             return Err(FlightDecodeError::SealIntegrityMismatch {
                 expected: expected_seal,
@@ -1018,12 +1039,7 @@ mod tests {
 
     fn seal_raw_mrkflight(header_seed: u32, flags: u16, raw: &[u8]) -> Vec<u8> {
         let compressed = lz4_compress(raw);
-        let mut h = Fnv64Hasher::new();
-        h.write_u32(header_seed);
-        for &b in raw {
-            h.write_u32(u32::from(b));
-        }
-        let seal = h.finish();
+        let seal = compute_flight_seal(header_seed, raw);
         let mut out = Vec::with_capacity(24 + compressed.len());
         out.extend_from_slice(&MRKFLIGHT_MAGIC);
         out.extend_from_slice(&MRKFLIGHT_VERSION.to_le_bytes());
@@ -1124,8 +1140,7 @@ mod tests {
         );
 
         // 4. Trailing byte inside uncompressed payload (with valid FNV-64 seal).
-        let mut raw_trailing =
-            serialize_uncompressed_payload(0x1234_5678, &[], &[], &VecDeque::new());
+        let mut raw_trailing = serialize_uncompressed_payload(0x1234_5678, &[], &[], &[]);
         raw_trailing.push(0xFF);
         let inner_trailing = seal_raw_mrkflight(0x1234_5678, 0, &raw_trailing);
         assert!(matches!(
@@ -1134,8 +1149,7 @@ mod tests {
         ));
 
         // 5. Payload seed != header seed.
-        let raw_seed_mismatch =
-            serialize_uncompressed_payload(0x9999_9999, &[], &[], &VecDeque::new());
+        let raw_seed_mismatch = serialize_uncompressed_payload(0x9999_9999, &[], &[], &[]);
         let seed_mismatch = seal_raw_mrkflight(0x1234_5678, 0, &raw_seed_mismatch);
         assert!(matches!(
             FlightScrubber::open(&seed_mismatch),

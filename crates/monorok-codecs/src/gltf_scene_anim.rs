@@ -6,7 +6,8 @@ use monorok_core::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::gltf_mesh::{
     decode_indices_accessor, decode_joints_accessor, decode_vec2_accessor, decode_vec3_accessor,
-    decode_weights_accessor, read_f32_le, resolve_accessor, ExtractedGlbMesh, JsonParser, JsonVal,
+    decode_weights_accessor, decompose_gltf_node_matrix, read_f32_le, resolve_accessor,
+    ExtractedGlbMesh, JsonParser, JsonVal,
 };
 use crate::{parse_glb_chunks, AssetError};
 
@@ -276,7 +277,25 @@ pub fn extract_glb_scene(glb: &[u8]) -> Result<ExtractedGlbScene, AssetError> {
     let mut nodes = Vec::new();
     if let Some(node_arr) = root.get("nodes").and_then(JsonVal::as_arr) {
         for (idx, n) in node_arr.iter().enumerate() {
-            let rot_v4 = parse_vec4_json(n.get("rotation"), Vec4::new(0.0, 0.0, 0.0, 1.0));
+            let (translation, rotation, scale) =
+                if let Some(mat_arr) = n.get("matrix").and_then(JsonVal::as_arr) {
+                    if mat_arr.len() == 16 {
+                        let mut m = [0.0f32; 16];
+                        for (dst, val) in m.iter_mut().zip(mat_arr.iter()) {
+                            *dst = val.as_f32().unwrap_or(0.0);
+                        }
+                        decompose_gltf_node_matrix(&m)
+                    } else {
+                        (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
+                    }
+                } else {
+                    let rot_v4 = parse_vec4_json(n.get("rotation"), Vec4::new(0.0, 0.0, 0.0, 1.0));
+                    (
+                        parse_vec3_json(n.get("translation"), Vec3::ZERO),
+                        Quat::new(rot_v4.x, rot_v4.y, rot_v4.z, rot_v4.w).normalize(),
+                        parse_vec3_json(n.get("scale"), Vec3::ONE),
+                    )
+                };
             let mesh_index = n.get("mesh").and_then(JsonVal::as_usize);
             let material_index = mesh_index
                 .and_then(|mi| mesh_materials.get(mi).copied())
@@ -292,9 +311,9 @@ pub fn extract_glb_scene(glb: &[u8]) -> Result<ExtractedGlbScene, AssetError> {
                     .get("name")
                     .and_then(JsonVal::as_str)
                     .map_or_else(|| format!("Node_{idx}"), str::to_string),
-                translation: parse_vec3_json(n.get("translation"), Vec3::ZERO),
-                rotation: Quat::new(rot_v4.x, rot_v4.y, rot_v4.z, rot_v4.w).normalize(),
-                scale: parse_vec3_json(n.get("scale"), Vec3::ONE),
+                translation,
+                rotation,
+                scale,
                 children,
                 mesh_index,
                 skin_index: n.get("skin").and_then(JsonVal::as_usize),

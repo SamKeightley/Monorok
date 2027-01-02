@@ -577,4 +577,64 @@ mod tests {
         }
         assert_eq!(pongs, 1);
     }
+
+    #[test]
+    fn reliability_recovers_after_32_packet_burst_loss_without_deadlock() {
+        let mut tracker = ReliabilityTracker::new();
+        assert!(tracker.accept_packet(1, 0, 0).is_some());
+        // Simulate losing 32 consecutive packets (seqs 2..=33 dropped, seq 34 arrives: ahead = 33 >= 32).
+        let recovered = tracker.accept_packet(34, 10, 0b11);
+        assert_eq!(recovered, Some(vec![10, 9]));
+        // Subsequent packets continue advancing cleanly.
+        assert!(tracker.accept_packet(35, 11, 0b1).is_some());
+        // Duplicate of seq 34 is rejected.
+        assert!(tracker.accept_packet(34, 0, 0).is_none());
+        // Stale replay from before the burst (seq 1, 34 behind) is rejected.
+        assert!(tracker.accept_packet(1, 0, 0).is_none());
+        // Wraparound burst across u32::MAX -> 0 also recovers cleanly.
+        let mut wrap = ReliabilityTracker::new();
+        assert!(wrap.accept_packet(u32::MAX - 5, 0, 0).is_some());
+        assert!(wrap.accept_packet(40, 0, 0).is_some());
+        assert!(wrap.accept_packet(41, 0, 0).is_some());
+    }
+
+    #[test]
+    fn apply_entity_deltas_verifies_post_delta_digest_and_rolls_back_on_mismatch() {
+        let mut server = World::new();
+        let e = server.spawn();
+        server
+            .transforms
+            .insert_tracked(e, Transform::from_xyz(7.0, 2.0, -3.0), 0);
+        server
+            .velocities
+            .insert_tracked(e, monorok_ecs::Velocity::from_linear(Vec3::X), 0);
+        let server_post_digest = server.state_hash();
+
+        let op = EntityDeltaOp::UpsertTransformVelocity {
+            entity: e,
+            position: Vec3::new(7.0, 2.0, -3.0),
+            rotation: monorok_core::Quat::IDENTITY,
+            linear_vel: Vec3::X,
+        };
+
+        let mut client = World::new();
+        let mut map = BTreeMap::new();
+        let pre_hash = client.state_hash();
+        // Wrong post-delta digest rolls back atomically.
+        assert_eq!(
+            apply_entity_deltas(&mut client, &mut map, &[op], Some(server_post_digest ^ 1)),
+            0
+        );
+        assert_eq!(client.entity_count(), 0);
+        assert!(map.is_empty());
+        assert_eq!(client.state_hash(), pre_hash);
+
+        // Matching server post-delta digest succeeds even though pre-delta hash differed!
+        assert_eq!(
+            apply_entity_deltas(&mut client, &mut map, &[op], Some(server_post_digest)),
+            1
+        );
+        assert_eq!(client.entity_count(), 1);
+        assert_eq!(client.state_hash(), server_post_digest);
+    }
 }

@@ -11,6 +11,17 @@ interface types {
     y: f32,
     z: f32,
   }
+  record quat {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+  }
+  record transform {
+    position: vec3,
+    rotation: quat,
+    scale: vec3,
+  }
 }
 
 interface ai {

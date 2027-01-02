@@ -213,6 +213,17 @@ impl LuauValue {
         }
     }
 
+    pub(crate) fn as_f64(&self, file: &str, line: u32) -> Result<f64, ScriptError> {
+        match *self {
+            Self::Number(n) => Ok(n),
+            _ => Err(make_err(
+                file,
+                line,
+                format!("expected number, got {self:?}"),
+            )),
+        }
+    }
+
     pub(crate) fn as_vec3(&self, file: &str, line: u32) -> Result<Vec3, ScriptError> {
         match *self {
             Self::Vec3(v) => Ok(v),

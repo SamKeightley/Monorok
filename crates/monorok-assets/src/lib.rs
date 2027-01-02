@@ -54,9 +54,9 @@ impl AssetKind {
 // Zero-Parse Memory-Mappable `.mrk` Container (`AST-002`)
 // ============================================================================
 
-/// Fixed 48-byte header placed at byte 0 of every `.mrk` runtime file (`AST-002`).
+/// Fixed 64-byte cache-line-aligned header placed at byte 0 of every `.mrk` runtime file (`AST-002`).
 ///
-/// Payload bytes begin at 16-byte aligned `payload_offset` so memory-mapped buffers can be
+/// Payload bytes begin at 64-byte aligned `payload_offset` so memory-mapped buffers can be
 /// sliced directly into SIMD/GPU upload views without heap deserialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MrkHeader {
@@ -69,29 +69,17 @@ pub struct MrkHeader {
 }
 
 impl MrkHeader {
-    pub const HEADER_SIZE: usize = 48;
+    pub const HEADER_SIZE: usize = 64;
 }
 
-/// Packs a raw binary payload into a 16-byte-aligned `.mrk` container with FNV-64 integrity checksum.
+/// Packs a raw binary payload into a 64-byte-aligned `.mrk` container with FNV-64 integrity checksum.
 #[must_use]
 pub fn pack_mrk_container(kind: AssetKind, stable_id: StableId, payload: &[u8]) -> Vec<u8> {
     let mut hasher = Fnv64Hasher::new();
     hasher.write_bytes(payload);
     let checksum = hasher.finish();
 
-    let payload_offset = MrkHeader::HEADER_SIZE as u64; // 48 is 16-byte aligned!
-    let payload_len = payload.len() as u64;
-
-    let mut out = Vec::with_capacity(MrkHeader::HEADER_SIZE + payload.len());
-    out.extend_from_slice(&MRK_MAGIC);
-    out.extend_from_slice(&MRK_FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&(kind as u32).to_le_bytes());
-    // 4 bytes reserved alignment padding so `stable_id` starts at byte 16.
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&stable_id.0.to_le_bytes());
-    out.extend_from_slice(&payload_offset.to_le_bytes());
-    //Wait: 4 + 4 + 4 + 4 + 16 + 8 = 40 -> let's store payload_len as u32 + flags u32 or expand header cleanly to 56/64 bytes!
-    // Let's check exact byte layout:
+    // Exact 64-byte cache-line-aligned header layout:
     // [0..4]   magic (4)
     // [4..8]   version (4)
     // [8..12]  kind (4)
@@ -99,9 +87,10 @@ pub fn pack_mrk_container(kind: AssetKind, stable_id: StableId, payload: &[u8]) 
     // [16..32] stable_id (16)
     // [32..40] payload_len (8)
     // [40..48] payload_fnv64 (8)
-    // [48..64] reserved zero padding (16) -> total 64-byte cache-line aligned header!
-    out.clear();
-    let cache_aligned_offset: u32 = 64;
+    // [48..64] reserved zero padding (16)
+    let payload_len = payload.len() as u64;
+    let cache_aligned_offset: u32 = MrkHeader::HEADER_SIZE as u32;
+    let mut out = Vec::with_capacity(MrkHeader::HEADER_SIZE + payload.len());
     out.extend_from_slice(&MRK_MAGIC);
     out.extend_from_slice(&MRK_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&(kind as u32).to_le_bytes());
@@ -110,7 +99,7 @@ pub fn pack_mrk_container(kind: AssetKind, stable_id: StableId, payload: &[u8]) 
     out.extend_from_slice(&payload_len.to_le_bytes());
     out.extend_from_slice(&checksum.to_le_bytes());
     out.extend_from_slice(&[0u8; 16]);
-    debug_assert_eq!(out.len(), 64);
+    debug_assert_eq!(out.len(), MrkHeader::HEADER_SIZE);
     out.extend_from_slice(payload);
     out
 }
@@ -413,6 +402,71 @@ impl CookManifest {
         };
         self.entries.insert(stable_id, entry.clone());
         entry
+    }
+
+    /// Serializes the manifest into a deterministic line-oriented text format (`AST-005`).
+    #[must_use]
+    pub fn to_manifest_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("MRK_COOK_MANIFEST_V1\n");
+        for entry in self.entries.values() {
+            let escaped = entry
+                .source_path
+                .replace('\\', "/")
+                .replace(['\t', '\n', '\r'], " ");
+            let _ = writeln!(
+                out,
+                "{:032x}\t{:016x}\t{:016x}\t{}\t{}",
+                entry.stable_id.0,
+                entry.content_fnv64,
+                entry.settings_fnv64,
+                entry.reload_generation,
+                escaped
+            );
+        }
+        out
+    }
+
+    /// Parses a manifest previously written by [`Self::to_manifest_text`].
+    #[must_use]
+    pub fn from_manifest_text(text: &str) -> Self {
+        let mut manifest = Self::new();
+        let mut lines = text.lines();
+        if lines.next().map(str::trim) != Some("MRK_COOK_MANIFEST_V1") {
+            return manifest;
+        }
+        for line in lines {
+            let mut parts = line.splitn(5, '\t');
+            let (Some(id_hex), Some(c_hex), Some(s_hex), Some(gen_str), Some(path)) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) else {
+                continue;
+            };
+            let (Ok(id_raw), Ok(content_fnv64), Ok(settings_fnv64), Ok(reload_generation)) = (
+                u128::from_str_radix(id_hex, 16),
+                u64::from_str_radix(c_hex, 16),
+                u64::from_str_radix(s_hex, 16),
+                gen_str.parse::<u32>(),
+            ) else {
+                continue;
+            };
+            let stable_id = StableId(id_raw);
+            manifest.entries.insert(
+                stable_id,
+                CookedAssetEntry {
+                    stable_id,
+                    source_path: path.to_string(),
+                    content_fnv64,
+                    settings_fnv64,
+                    reload_generation,
+                },
+            );
+        }
+        manifest
     }
 }
 

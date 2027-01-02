@@ -5,12 +5,11 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use monorok_assets::CookManifest;
 use monorok_cli::{
-    compile_encounter_to_file, cook_directory, generate_schema_bindings, inspect_flight_capsule,
-    minimize_flight_capsule, package_cooked_directory, prove_scene_file, run_budget_benchmarks,
-    run_gpu_benchmarks, run_studio_ctl, run_studio_window, scaffold_project,
-    scan_bevy_project_directory, verify_deterministic_replay,
+    check_schema_bindings, compile_encounter_to_file, cook_directory, generate_schema_bindings,
+    inspect_flight_capsule, load_cook_manifest, minimize_flight_capsule, package_cooked_directory,
+    prove_scene_file, run_budget_benchmarks, run_gpu_benchmarks, run_studio_ctl, run_studio_window,
+    save_cook_manifest, scaffold_project, scan_bevy_project_directory, verify_deterministic_replay,
 };
 
 fn print_usage() {
@@ -25,7 +24,7 @@ fn print_usage() {
     println!("  monorok-cli cook <source-dir> <output-dir>");
     println!("  monorok-cli package <cooked-dir> <output.mrkpak>");
     println!("  monorok-cli verify-replay [ticks]");
-    println!("  monorok-cli verify-schemas [repo-root]");
+    println!("  monorok-cli verify-schemas [repo-root] [--check]");
     println!("  monorok-cli inspect-flight <capsule.mrkflight>");
     println!("  monorok-cli minimize-flight <capsule.mrkflight> [witness.mrkflight] [--bounds M]");
     println!(
@@ -61,9 +60,14 @@ fn cmd_cook(args: &[String]) -> ExitCode {
         eprintln!("error: usage: monorok-cli cook <source-dir> <output-dir>");
         return ExitCode::FAILURE;
     };
-    let mut manifest = CookManifest::new();
-    match cook_directory(Path::new(src), Path::new(dst), &mut manifest) {
+    let out_dir = Path::new(dst);
+    let mut manifest = load_cook_manifest(out_dir);
+    match cook_directory(Path::new(src), out_dir, &mut manifest) {
         Ok(rep) => {
+            if let Err(err) = save_cook_manifest(out_dir, &manifest) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
             println!(
                 "Cook complete: {} .mrk files built, {} up-to-date skipped",
                 rep.cooked_files, rep.skipped_up_to_date
@@ -280,19 +284,48 @@ fn main() -> ExitCode {
         "package" => cmd_package(&args),
         "run" | "verify-replay" => cmd_verify_replay(&args),
         "verify-schemas" => {
-            let root = args.get(1).map_or(Path::new("."), Path::new);
-            match generate_schema_bindings(root) {
-                Ok((luau, docs)) => {
-                    println!(
-                        "Generated {}, api/monorok_bindings.cs, api/monorok.wit, and {}",
-                        luau.display(),
-                        docs.display()
-                    );
-                    ExitCode::SUCCESS
+            let check_only = args.iter().skip(1).any(|a| a == "--check");
+            let root = args
+                .iter()
+                .skip(1)
+                .find(|a| !a.starts_with("--"))
+                .map_or(Path::new("."), Path::new);
+            if check_only {
+                match check_schema_bindings(root) {
+                    Ok(drifted) if drifted.is_empty() => {
+                        println!("Schema bindings and docs are up to date.");
+                        ExitCode::SUCCESS
+                    }
+                    Ok(drifted) => {
+                        eprintln!("error: generated schema bindings are out of date:");
+                        for p in drifted {
+                            eprintln!("  - {}", p.display());
+                        }
+                        eprintln!(
+                            "hint: run `monorok-cli verify-schemas {}` to regenerate",
+                            root.display()
+                        );
+                        ExitCode::FAILURE
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        ExitCode::FAILURE
+                    }
                 }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
+            } else {
+                match generate_schema_bindings(root) {
+                    Ok((luau, docs)) => {
+                        println!(
+                            "Generated {}, api/monorok_bindings.cs, api/monorok.wit, and {}",
+                            luau.display(),
+                            docs.display()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        ExitCode::FAILURE
+                    }
                 }
             }
         }

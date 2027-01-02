@@ -80,10 +80,25 @@ pub fn encode_radiance_hdr(width: u32, height: u32, pixels: &[Vec3]) -> Vec<u8> 
     bytes
 }
 
-/// Decodes an uncompressed Radiance `.hdr` (`RGBE`) image into `(width, height, linear_rgb)` (`AST-001`).
+fn rgbe_to_vec3(r: u8, g: u8, b: u8, e: u8) -> Vec3 {
+    if e == 0 {
+        Vec3::ZERO
+    } else {
+        let scale = 2.0_f32.powi(i32::from(e) - 128 - 8);
+        Vec3::new(
+            (f32::from(r) + 0.5) * scale,
+            (f32::from(g) + 0.5) * scale,
+            (f32::from(b) + 0.5) * scale,
+        )
+    }
+}
+
+/// Decodes a Radiance `.hdr` (`RGBE`) image (uncompressed or standard adaptive RLE scanlines)
+/// into `(width, height, linear_rgb)` (`AST-001`).
 ///
 /// # Errors
-/// Returns [`AssetError`] if the Radiance header or pixel count is invalid.
+/// Returns [`AssetError`] if the Radiance header, RLE stream, or pixel count is invalid.
+#[allow(clippy::too_many_lines)]
 pub fn decode_radiance_hdr(bytes: &[u8]) -> Result<(u32, u32, Vec<Vec3>), AssetError> {
     if !bytes.starts_with(b"#?RADIANCE") && !bytes.starts_with(b"#?RGBE") {
         return Err(AssetError::InvalidMagic {
@@ -95,12 +110,22 @@ pub fn decode_radiance_hdr(bytes: &[u8]) -> Result<(u32, u32, Vec<Vec3>), AssetE
             ],
         });
     }
-    // Locate empty line (`\n\n`) separating header from `-Y <H> +X <W>\n` resolution line.
+    // Locate empty line (`\n\n` or `\r\n\r\n`) separating header from `-Y <H> +X <W>\n` resolution line.
     let mut cursor = 0usize;
     let mut found_sep = false;
     while cursor + 1 < bytes.len() {
         if bytes[cursor] == b'\n' && bytes[cursor + 1] == b'\n' {
             cursor += 2;
+            found_sep = true;
+            break;
+        }
+        if cursor + 3 < bytes.len()
+            && bytes[cursor] == b'\r'
+            && bytes[cursor + 1] == b'\n'
+            && bytes[cursor + 2] == b'\r'
+            && bytes[cursor + 3] == b'\n'
+        {
+            cursor += 4;
             found_sep = true;
             break;
         }
@@ -141,35 +166,101 @@ pub fn decode_radiance_hdr(bytes: &[u8]) -> Result<(u32, u32, Vec<Vec3>), AssetE
         });
     }
     let data_start = cursor + res_end_rel + 1;
-    let oob = |len: u64| AssetError::PayloadOutOfBounds {
-        offset: data_start as u64,
+    let oob = |offset: usize, len: u64| AssetError::PayloadOutOfBounds {
+        offset: offset as u64,
         len,
         file_len: bytes.len(),
     };
-    let pixel_count = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| oob(u64::from(width).saturating_mul(u64::from(height))))?;
-    let needed = pixel_count
-        .checked_mul(4)
-        .ok_or_else(|| oob((pixel_count as u64).saturating_mul(4)))?;
-    let Some(data_end) = data_start.checked_add(needed) else {
-        return Err(oob(needed as u64));
-    };
-    if data_end > bytes.len() {
-        return Err(oob(needed as u64));
-    }
+    let w = width as usize;
+    let h = height as usize;
+    let pixel_count = w.checked_mul(h).ok_or_else(|| {
+        oob(
+            data_start,
+            u64::from(width).saturating_mul(u64::from(height)),
+        )
+    })?;
 
     let mut out = Vec::with_capacity(pixel_count);
-    for rgbe in bytes[data_start..data_end].chunks_exact(4) {
-        if rgbe[3] == 0 {
-            out.push(Vec3::ZERO);
+    let mut scanline = vec![0u8; w * 4];
+    let mut pos = data_start;
+
+    for _y in 0..h {
+        let Some(hdr_end) = pos.checked_add(4) else {
+            return Err(oob(pos, 4));
+        };
+        if hdr_end > bytes.len() {
+            return Err(oob(pos, 4));
+        }
+        let b0 = bytes[pos];
+        let b1 = bytes[pos + 1];
+        let b2 = bytes[pos + 2];
+        let b3 = bytes[pos + 3];
+
+        // Standard Radiance adaptive RLE scanline (`2, 2, hi_width, lo_width`) for widths in 8..=32767.
+        let is_new_rle = (8..=0x7FFF).contains(&w)
+            && b0 == 2
+            && b1 == 2
+            && (b2 & 0x80) == 0
+            && (((usize::from(b2) << 8) | usize::from(b3)) == w);
+
+        if is_new_rle {
+            pos = hdr_end;
+            for ch in 0..4usize {
+                let mut x = 0usize;
+                while x < w {
+                    let Some(&code) = bytes.get(pos) else {
+                        return Err(oob(pos, 1));
+                    };
+                    pos += 1;
+                    if code > 128 {
+                        let count = usize::from(code - 128);
+                        if count == 0 || x + count > w {
+                            return Err(oob(pos, count as u64));
+                        }
+                        let Some(&val) = bytes.get(pos) else {
+                            return Err(oob(pos, 1));
+                        };
+                        pos += 1;
+                        for i in 0..count {
+                            scanline[(x + i) * 4 + ch] = val;
+                        }
+                        x += count;
+                    } else {
+                        let count = usize::from(code);
+                        if count == 0 || x + count > w {
+                            return Err(oob(pos, count as u64));
+                        }
+                        let Some(run_end) = pos.checked_add(count) else {
+                            return Err(oob(pos, count as u64));
+                        };
+                        if run_end > bytes.len() {
+                            return Err(oob(pos, count as u64));
+                        }
+                        for i in 0..count {
+                            scanline[(x + i) * 4 + ch] = bytes[pos + i];
+                        }
+                        pos = run_end;
+                        x += count;
+                    }
+                }
+            }
+            for rgbe in scanline.chunks_exact(4) {
+                out.push(rgbe_to_vec3(rgbe[0], rgbe[1], rgbe[2], rgbe[3]));
+            }
         } else {
-            let scale = 2.0_f32.powi(i32::from(rgbe[3]) - 128 - 8);
-            out.push(Vec3::new(
-                (f32::from(rgbe[0]) + 0.5) * scale,
-                (f32::from(rgbe[1]) + 0.5) * scale,
-                (f32::from(rgbe[2]) + 0.5) * scale,
-            ));
+            let Some(row_bytes) = w.checked_mul(4) else {
+                return Err(oob(pos, (w as u64).saturating_mul(4)));
+            };
+            let Some(row_end) = pos.checked_add(row_bytes) else {
+                return Err(oob(pos, row_bytes as u64));
+            };
+            if row_end > bytes.len() {
+                return Err(oob(pos, row_bytes as u64));
+            }
+            for rgbe in bytes[pos..row_end].chunks_exact(4) {
+                out.push(rgbe_to_vec3(rgbe[0], rgbe[1], rgbe[2], rgbe[3]));
+            }
+            pos = row_end;
         }
     }
     Ok((width, height, out))
@@ -271,13 +362,20 @@ pub fn compress_hdr_to_bc6h_uf16(width: u32, height: u32, pixels: &[Vec3]) -> Ve
             };
 
             // BC6H Mode 3 (`mode bits = 0b00011`, 5 bits): 10-bit RGB0 + 10-bit RGB1 (60 bits) + 63 index bits = 128 bits!
+            // Hardware `UF16` finish-unquantize scales 16-bit unquantized values by `31 / 64`
+            // (`(val * 31) >> 6`), so apply the inverse `64 / 31` pre-scale before 10-bit
+            // quantization (`>> 6`) to preserve original HDR radiance on GPU decode.
+            let quantize_uf16_10bit = |half_bits: u16| -> u64 {
+                let pre_scaled = ((u32::from(half_bits) * 64) / 31).min(0xFFFF);
+                u64::from(pre_scaled >> 6)
+            };
             let mut bw = BitWriter128::new();
             bw.push(0b00011, 5);
             for &c in &ep0 {
-                bw.push(u64::from(c >> 6), 10);
+                bw.push(quantize_uf16_10bit(c), 10);
             }
             for &c in &ep1 {
-                bw.push(u64::from(c >> 6), 10);
+                bw.push(quantize_uf16_10bit(c), 10);
             }
             bw.push(u64::from(indices[0] & 0x07), 3);
             for &idx in indices.iter().skip(1) {
@@ -294,6 +392,17 @@ pub fn compress_hdr_to_bc6h_uf16(width: u32, height: u32, pixels: &[Vec3]) -> Ve
 mod tests {
     use super::*;
 
+    fn bc6h_unquantize_uf16_10bit(q: u16) -> u16 {
+        let u: u32 = if q == 0 {
+            0
+        } else if q >= 0x3FF {
+            0xFFFF
+        } else {
+            (u32::from(q) << 6) + 32
+        };
+        ((u * 31) >> 6) as u16
+    }
+
     #[test]
     fn hdr_rejects_overflowing_and_unparseable_dimensions() {
         assert!(matches!(
@@ -308,5 +417,59 @@ mod tests {
             decode_radiance_hdr(b"#?RADIANCE\n\n-Y 0 +X 0\n"),
             Err(AssetError::PayloadOutOfBounds { .. })
         ));
+    }
+
+    #[test]
+    fn bc6h_uf16_endpoint_quantization_matches_gpu_31_over_64_unquantize() {
+        let src = Vec3::new(1.0, 4.0, 64.0);
+        let pixels = vec![src; 16];
+        let block = compress_hdr_to_bc6h_uf16(4, 4, &pixels);
+        assert_eq!(block.len(), 16);
+        let lo = u64::from_le_bytes(block[0..8].try_into().unwrap());
+        assert_eq!(lo & 0x1F, 0b00011);
+        let r0_q = ((lo >> 5) & 0x3FF) as u16;
+        let g0_q = ((lo >> 15) & 0x3FF) as u16;
+        let b0_q = ((lo >> 25) & 0x3FF) as u16;
+
+        let r_dec = uf16_bits_to_f32(bc6h_unquantize_uf16_10bit(r0_q));
+        let g_dec = uf16_bits_to_f32(bc6h_unquantize_uf16_10bit(g0_q));
+        let b_dec = uf16_bits_to_f32(bc6h_unquantize_uf16_10bit(b0_q));
+        assert!((r_dec - 1.0).abs() < 0.05, "r_dec={r_dec}");
+        assert!((g_dec - 4.0).abs() < 0.2, "g_dec={g_dec}");
+        assert!((b_dec - 64.0).abs() < 3.0, "b_dec={b_dec}");
+    }
+
+    #[test]
+    fn hdr_decodes_standard_adaptive_rle_scanlines() {
+        let width = 16u32;
+        let height = 2u32;
+        let mut hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 16\n".to_vec();
+        // Scanline 0: RLE header (2, 2, 0, 16) + 4 channels with RLE runs (128+16 = 144)
+        // RGBE = (128, 64, 32, 129) -> scale = 2^(129-128-8) = 2^-7 = 1/128
+        hdr.extend_from_slice(&[2, 2, 0, 16]);
+        hdr.extend_from_slice(&[128 + 16, 128]); // R channel: 16 copies of 128
+        hdr.extend_from_slice(&[128 + 16, 64]); // G channel: 16 copies of 64
+        hdr.extend_from_slice(&[128 + 16, 32]); // B channel: 16 copies of 32
+        hdr.extend_from_slice(&[128 + 16, 129]); // E channel: 16 copies of 129
+
+        // Scanline 1: mix of literal (4 bytes) + RLE run (12 bytes) per channel
+        hdr.extend_from_slice(&[2, 2, 0, 16]);
+        for val in [200u8, 100, 50, 130] {
+            hdr.push(4); // 4 literal bytes
+            hdr.extend_from_slice(&[val, val, val, val]);
+            hdr.extend_from_slice(&[128 + 12, val]); // 12 repeated bytes
+        }
+
+        let (dw, dh, pixels) = decode_radiance_hdr(&hdr).unwrap();
+        assert_eq!((dw, dh), (width, height));
+        assert_eq!(pixels.len(), 32);
+        let expected_row0 = rgbe_to_vec3(128, 64, 32, 129);
+        let expected_row1 = rgbe_to_vec3(200, 100, 50, 130);
+        for px in &pixels[0..16] {
+            assert!((*px - expected_row0).length() < 1e-5);
+        }
+        for px in &pixels[16..32] {
+            assert!((*px - expected_row1).length() < 1e-5);
+        }
     }
 }

@@ -356,6 +356,9 @@ struct ToastEntry {
     remaining_sec: f32,
 }
 
+const MAX_EXPR_DEPTH: usize = 64;
+const MAX_WIDGET_STATE_ENTRIES: usize = 1024;
+
 /// Core Blender-style Immediate-Mode GUI context (`UI-002`).
 #[derive(Clone, Debug)]
 pub struct ImmediateUi {
@@ -371,7 +374,8 @@ pub struct ImmediateUi {
     text_edit_buf: String,
     drag_accum_dist_px: f32,
     drag_did_scrub: bool,
-    hover_t: BTreeMap<UiId, f32>,
+    frame_index: u64,
+    hover_t: BTreeMap<UiId, (f32, u64)>,
     scroll_y: BTreeMap<UiId, f32>,
     collapsed_closed: BTreeSet<UiId>,
     panel_hit_rects: Vec<Rect>,
@@ -409,6 +413,7 @@ impl ImmediateUi {
             text_edit_buf: String::new(),
             drag_accum_dist_px: 0.0,
             drag_did_scrub: false,
+            frame_index: 0,
             hover_t: BTreeMap::new(),
             scroll_y: BTreeMap::new(),
             collapsed_closed: BTreeSet::new(),
@@ -423,6 +428,7 @@ impl ImmediateUi {
 
     /// Starts a new immediate-mode UI frame using `input`.
     pub fn begin_frame(&mut self, input: UiInputFrame) {
+        self.frame_index = self.frame_index.wrapping_add(1);
         for layer in &mut self.layers {
             layer.reset_frame();
         }
@@ -523,18 +529,46 @@ impl ImmediateUi {
             .unwrap_or(Rect::new(0.0, 0.0, 4096.0, 4096.0))
     }
 
-    /// Smooth exponential hover interpolation (`tau ~ 65 ms` -> silky 60/120 Hz highlight).
+    /// Frame-rate-independent exponential hover interpolation (`tau ~ 62.5 ms`).
     pub fn smooth_hover(&mut self, id: UiId, is_hot: bool) -> f32 {
         let target = if is_hot { 1.0_f32 } else { 0.0_f32 };
-        let alpha = (self.input.dt_sec * 16.0).clamp(0.0, 1.0);
-        let cur = self.hover_t.get(&id).copied().unwrap_or(0.0);
+        let dt = self.input.dt_sec.max(0.0);
+        let alpha = (1.0 - (-dt * 16.0).exp()).clamp(0.0, 1.0);
+        let cur = self.hover_t.get(&id).map_or(0.0, |&(v, _)| v);
         let next = cur + (target - cur) * alpha;
         if next < 0.005 && !is_hot {
             self.hover_t.remove(&id);
             0.0
         } else {
-            self.hover_t.insert(id, next);
+            self.hover_t.insert(id, (next, self.frame_index));
             next
+        }
+    }
+
+    fn prune_idle_widget_state(&mut self) {
+        let cur_frame = self.frame_index;
+        self.hover_t
+            .retain(|_, &mut (_, last_seen)| cur_frame.wrapping_sub(last_seen) <= 2);
+        while self.hover_t.len() > MAX_WIDGET_STATE_ENTRIES {
+            let Some(&first_key) = self.hover_t.keys().next() else {
+                break;
+            };
+            self.hover_t.remove(&first_key);
+        }
+        if self.scroll_y.len() > MAX_WIDGET_STATE_ENTRIES {
+            self.scroll_y.retain(|_, v| *v > 0.5);
+            while self.scroll_y.len() > MAX_WIDGET_STATE_ENTRIES {
+                let Some(&first_key) = self.scroll_y.keys().next() else {
+                    break;
+                };
+                self.scroll_y.remove(&first_key);
+            }
+        }
+        while self.collapsed_closed.len() > MAX_WIDGET_STATE_ENTRIES {
+            let Some(&first_key) = self.collapsed_closed.iter().next() else {
+                break;
+            };
+            self.collapsed_closed.remove(&first_key);
         }
     }
 
@@ -642,6 +676,7 @@ impl ImmediateUi {
     /// Flushes `Underlay -> Panel -> Overlay -> Toasts & Tooltips` onto `dst_canvas` in painter order.
     pub fn end_frame(&mut self, dst_canvas: &mut Canvas2D) {
         self.clip_stack.truncate(1);
+        self.prune_idle_widget_state();
         self.render_toasts_and_tooltip();
         for layer in &mut self.layers {
             dst_canvas.append_from(layer);
@@ -782,6 +817,7 @@ pub(crate) fn with_alpha(c: Color, alpha_scale: f32) -> Color {
 struct MathParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl MathParser<'_> {
@@ -838,16 +874,34 @@ impl MathParser<'_> {
             return None;
         }
         if self.bytes[self.pos] == b'-' {
+            if self.depth >= MAX_EXPR_DEPTH {
+                return None;
+            }
             self.pos += 1;
-            return Some(-self.parse_factor()?);
+            self.depth += 1;
+            let res = self.parse_factor().map(|v| -v);
+            self.depth -= 1;
+            return res;
         }
         if self.bytes[self.pos] == b'+' {
+            if self.depth >= MAX_EXPR_DEPTH {
+                return None;
+            }
             self.pos += 1;
-            return self.parse_factor();
+            self.depth += 1;
+            let res = self.parse_factor();
+            self.depth -= 1;
+            return res;
         }
         if self.bytes[self.pos] == b'(' {
+            if self.depth >= MAX_EXPR_DEPTH {
+                return None;
+            }
             self.pos += 1;
-            let inner = self.parse_expr()?;
+            self.depth += 1;
+            let inner = self.parse_expr();
+            self.depth -= 1;
+            let inner = inner?;
             self.skip_ws();
             if self.pos >= self.bytes.len() || self.bytes[self.pos] != b')' {
                 return None;
@@ -887,6 +941,7 @@ pub fn eval_math_expr(expr: &str) -> Option<f32> {
     let mut p = MathParser {
         bytes: trimmed.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_expr()?;
     p.skip_ws();
@@ -908,6 +963,55 @@ mod tests {
         assert!((eval_math_expr("-pi / 2").unwrap() + std::f32::consts::FRAC_PI_2).abs() < 1e-4);
         assert!(eval_math_expr("12 / 0").is_none());
         assert!(eval_math_expr("invalid").is_none());
+    }
+
+    #[test]
+    fn math_expr_rejects_deep_nesting_without_stack_overflow() {
+        let deep_parens = format!("{}1{}", "(".repeat(2048), ")".repeat(2048));
+        assert!(eval_math_expr(&deep_parens).is_none());
+
+        let deep_unary = format!("{}1", "-".repeat(2048));
+        assert!(eval_math_expr(&deep_unary).is_none());
+
+        // Depth at exact limit (64) succeeds cleanly.
+        let ok_parens = format!("{}42{}", "(".repeat(64), ")".repeat(64));
+        assert!((eval_math_expr(&ok_parens).unwrap() - 42.0).abs() < 1e-4);
+        let too_deep_parens = format!("{}42{}", "(".repeat(65), ")".repeat(65));
+        assert!(eval_math_expr(&too_deep_parens).is_none());
+    }
+
+    #[test]
+    fn smooth_hover_is_framerate_independent_and_prunes_idle_entries() {
+        let mut ui_60 = ImmediateUi::new();
+        let mut ui_120 = ImmediateUi::new();
+        let id = UiId(42);
+
+        ui_60.begin_frame(UiInputFrame {
+            dt_sec: 1.0 / 60.0,
+            ..UiInputFrame::default()
+        });
+        let h60 = ui_60.smooth_hover(id, true);
+
+        let mut h120 = 0.0;
+        for _ in 0..2 {
+            ui_120.begin_frame(UiInputFrame {
+                dt_sec: 1.0 / 120.0,
+                ..UiInputFrame::default()
+            });
+            h120 = ui_120.smooth_hover(id, true);
+        }
+        assert!(
+            (h60 - h120).abs() < 1e-4,
+            "60Hz ({h60}) and 2x120Hz ({h120}) smooth_hover should match"
+        );
+
+        // Idle hover entries not touched across >2 frames are pruned on end_frame.
+        let mut canvas = Canvas2D::new();
+        for _ in 0..4 {
+            ui_60.begin_frame(UiInputFrame::default());
+            ui_60.end_frame(&mut canvas);
+        }
+        assert!(ui_60.hover_t.is_empty());
     }
 
     #[test]

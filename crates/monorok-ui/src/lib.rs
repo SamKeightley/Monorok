@@ -262,6 +262,10 @@ impl UiTree {
         style: UiStyle,
         focusable: bool,
     ) -> UiNodeId {
+        let parent_idx = parent.0 as usize;
+        if parent_idx >= self.nodes.len() {
+            return UiNodeId(u32::MAX);
+        }
         let id = UiNodeId(self.nodes.len() as u32);
         self.nodes.push(UiNode {
             id,
@@ -272,9 +276,7 @@ impl UiTree {
             children: Vec::new(),
             computed: ComputedRect::default(),
         });
-        if let Some(p) = self.nodes.get_mut(parent.0 as usize) {
-            p.children.push(id);
-        }
+        self.nodes[parent_idx].children.push(id);
         self.mutation_generation = self.mutation_generation.wrapping_add(1);
         id
     }
@@ -329,7 +331,7 @@ impl UiTree {
             if let Some(fw) = fixed_main {
                 fixed_sum += fw * scale;
             } else {
-                grow_sum += cs.flex_grow.max(1.0);
+                grow_sum += cs.flex_grow.max(0.0);
             }
         }
 
@@ -347,12 +349,14 @@ impl UiTree {
         for ci in 0..child_len {
             let cid = self.nodes[idx].children[ci];
             let cs = self.nodes[cid.0 as usize].style;
+            let flex_share = if grow_sum > 0.0 {
+                remaining_flex * (cs.flex_grow.max(0.0) / grow_sum)
+            } else {
+                0.0
+            };
             let child_rect = match style.direction {
                 FlexDirection::Row => {
-                    let w = cs.fixed_width.map_or_else(
-                        || remaining_flex * (cs.flex_grow.max(1.0) / grow_sum.max(1.0)),
-                        |fw| fw * scale,
-                    );
+                    let w = cs.fixed_width.map_or(flex_share, |fw| fw * scale);
                     let h = cs
                         .fixed_height
                         .map_or(inner_h, |fh| (fh * scale).min(inner_h));
@@ -366,10 +370,7 @@ impl UiTree {
                     r
                 }
                 FlexDirection::Column => {
-                    let h = cs.fixed_height.map_or_else(
-                        || remaining_flex * (cs.flex_grow.max(1.0) / grow_sum.max(1.0)),
-                        |fh| fh * scale,
-                    );
+                    let h = cs.fixed_height.map_or(flex_share, |fh| fh * scale);
                     let w = cs
                         .fixed_width
                         .map_or(inner_w, |fw| (fw * scale).min(inner_w));
@@ -392,14 +393,24 @@ impl UiTree {
         self.nodes.get(id.0 as usize).map(|n| n.computed)
     }
 
-    /// Deepest focusable/interactive widget containing `point`.
+    fn hit_test_topmost(&self, node_id: UiNodeId, point: Vec2) -> Option<UiNodeId> {
+        let node = self.nodes.get(node_id.0 as usize)?;
+        // Children are painted above their parent; later siblings above earlier siblings.
+        for &child_id in node.children.iter().rev() {
+            if let Some(hit) = self.hit_test_topmost(child_id, point) {
+                return Some(hit);
+            }
+        }
+        node.computed.contains(point).then_some(node.id)
+    }
+
+    /// Deepest focusable/interactive widget containing `point`, respecting occlusion by
+    /// non-focusable panels painted on top.
     #[must_use]
     pub fn hit_test(&self, point: Vec2) -> Option<UiNodeId> {
-        self.nodes
-            .iter()
-            .rev()
-            .find(|n| n.focusable && n.computed.contains(point))
-            .map(|n| n.id)
+        let top = self.hit_test_topmost(UiNodeId(0), point)?;
+        let node = self.nodes.get(top.0 as usize)?;
+        node.focusable.then_some(top)
     }
 
     /// Advances keyboard/gamepad focus to the next `focusable` element (`A11Y-002`).
@@ -729,5 +740,69 @@ mod tests {
         tmap.set_tile(4, 4, 2, 10);
         assert_eq!(tmap.apply_explosion_damage(4, 4, 1, 15), 1);
         assert_eq!(tmap.tiles[4 * 8 + 4], 9);
+    }
+
+    #[test]
+    fn flex_grow_zero_invalid_parent_no_orphan_and_hit_test_respects_occluding_panels() {
+        let mut ui = UiTree::new(1.0);
+        ui.set_root_style(UiStyle {
+            direction: FlexDirection::Row,
+            ..UiStyle::default()
+        });
+        let no_grow = ui.add_child(
+            UiNodeId(0),
+            AccessRole::Panel,
+            "NoGrow",
+            UiStyle {
+                flex_grow: 0.0,
+                ..UiStyle::default()
+            },
+            false,
+        );
+        let grower = ui.add_child(
+            UiNodeId(0),
+            AccessRole::Panel,
+            "Grower",
+            UiStyle {
+                flex_grow: 1.0,
+                ..UiStyle::default()
+            },
+            true,
+        );
+        // Invalid parent must not leak an orphan node into the tree.
+        let count_before = ui.export_accessibility_tree().len();
+        let bad = ui.add_child(
+            UiNodeId(999),
+            AccessRole::Button,
+            "Orphan",
+            UiStyle::default(),
+            true,
+        );
+        assert_eq!(bad, UiNodeId(u32::MAX));
+        assert!(ui.rect(bad).is_none());
+        assert_eq!(ui.export_accessibility_tree().len(), count_before);
+
+        // Add a non-focusable occluding panel inside `grower` covering its top-left 100x100 region.
+        let _occluder = ui.add_child(
+            grower,
+            AccessRole::Panel,
+            "OccludingOverlay",
+            UiStyle {
+                fixed_width: Some(100.0),
+                fixed_height: Some(100.0),
+                ..UiStyle::default()
+            },
+            false,
+        );
+
+        ui.compute_layout(400.0, 200.0);
+        // `flex_grow: 0.0` must stay 0px wide; `flex_grow: 1.0` takes the full 400px!
+        assert!((ui.rect(no_grow).unwrap().width - 0.0).abs() < 1e-4);
+        assert!((ui.rect(grower).unwrap().width - 400.0).abs() < 1e-4);
+
+        // Clicking inside the non-focusable occluding panel must NOT click through to `grower`.
+        assert_eq!(ui.hit_test(Vec2::new(50.0, 50.0)), None);
+        // Clicking outside the occluder hits `grower`.
+        assert_eq!(ui.hit_test(Vec2::new(250.0, 50.0)), Some(grower));
     }
 }

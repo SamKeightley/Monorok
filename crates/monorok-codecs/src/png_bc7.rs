@@ -394,9 +394,25 @@ pub fn decode_png_to_rgba8(png: &[u8]) -> Result<DecodedRgba8Image, AssetError> 
             height = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
             let bit_depth = body[8];
             color_type = body[9];
+            let compression_method = body[10];
+            let filter_method = body[11];
+            let interlace_method = body[12];
             if bit_depth != 8 || !matches!(color_type, 0 | 2 | 6) {
                 return Err(AssetError::UnsupportedVersion {
                     found: u32::from(bit_depth) * 100 + u32::from(color_type),
+                });
+            }
+            if compression_method != 0 || filter_method != 0 {
+                return Err(AssetError::UnsupportedCodec {
+                    codec: "PNG",
+                    detail: "unsupported PNG compression or filter method in IHDR",
+                });
+            }
+            if interlace_method != 0 {
+                return Err(AssetError::UnsupportedCodec {
+                    codec: "PNG",
+                    detail:
+                        "interlaced PNG (Adam7) is not supported; re-export as non-interlaced PNG",
                 });
             }
         } else if &kind == b"IDAT" {
@@ -867,5 +883,23 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (2, 2));
         // Pixel (1, 1) has a=50, b=20, c=40 -> pred=20, raw=5 -> reconstructed gray=25.
         assert_eq!(&decoded.rgba[12..16], &[25, 25, 25, 255]);
+    }
+
+    #[test]
+    fn png_rejects_interlaced_adam7_cleanly() {
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 1]); // interlace_method = 1 (Adam7)
+
+        let mut png = PNG_SIG.to_vec();
+        write_png_chunk(&mut png, *b"IHDR", &ihdr);
+        write_png_chunk(&mut png, *b"IEND", &[]);
+
+        let err = decode_png_to_rgba8(&png).unwrap_err();
+        assert!(matches!(
+            err,
+            AssetError::UnsupportedCodec { codec: "PNG", .. }
+        ));
     }
 }

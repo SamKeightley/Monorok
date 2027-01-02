@@ -245,11 +245,13 @@ impl ReliabilityTracker {
     }
 
     /// Validates an inbound packet `(remote_seq, ack, ack_bits)` against the 32-packet sliding
-    /// window. Returns `Some(newly_acked)` if `remote_seq` is fresh and in-window, or `None` if
-    /// the packet is a duplicate or out-of-window replay.
+    /// window. Returns `Some(newly_acked)` if `remote_seq` is fresh (either advancing forward in
+    /// wrapping 32-bit sequence space or filling a previously unseen slot within the last 31
+    /// packets), or `None` if the packet is a duplicate or an out-of-window stale replay.
     ///
-    /// Sequence and acknowledgement comparisons use wrapping 32-bit arithmetic so wraparound across
-    /// `u32::MAX -> 0` is handled seamlessly.
+    /// Sequence and acknowledgement comparisons use wrapping 32-bit arithmetic (RFC 1982 half-space)
+    /// so burst packet losses of `>= 32` packets and wraparound across `u32::MAX -> 0` recover
+    /// cleanly without deadlocking the connection.
     pub fn accept_packet(&mut self, remote_seq: u32, ack: u32, ack_bits: u32) -> Option<Vec<u32>> {
         let is_fresh = match self.latest_remote_seq {
             None => {
@@ -263,6 +265,12 @@ impl ReliabilityTracker {
                     false
                 } else if ahead < 32 {
                     self.remote_recv_mask = (self.remote_recv_mask << ahead) | 1;
+                    self.latest_remote_seq = Some(remote_seq);
+                    true
+                } else if ahead < 0x8000_0000 {
+                    // Burst loss of >= 32 consecutive packets: all prior window bits shifted out,
+                    // advance window cleanly to the new latest sequence.
+                    self.remote_recv_mask = 1;
                     self.latest_remote_seq = Some(remote_seq);
                     true
                 } else {

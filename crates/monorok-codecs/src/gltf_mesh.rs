@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use monorok_core::{Vec2, Vec3, Vec4};
+use monorok_core::{Quat, Vec2, Vec3, Vec4};
 
 use crate::{parse_glb_chunks, AssetError};
 
@@ -99,6 +99,22 @@ impl<'a> JsonParser<'a> {
         self.src.get(self.pos).copied()
     }
 
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let b = *self.src.get(self.pos)?;
+            self.pos += 1;
+            let digit = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return None,
+            };
+            val = (val << 4) | digit;
+        }
+        Some(val)
+    }
+
     fn parse_string(&mut self) -> Option<String> {
         self.skip_ws();
         if self.src.get(self.pos).copied()? != b'"' {
@@ -115,13 +131,40 @@ impl<'a> JsonParser<'a> {
             if b == b'\\' {
                 let esc = *self.src.get(self.pos)?;
                 self.pos += 1;
-                let mapped = match esc {
-                    b'n' => b'\n',
-                    b'r' => b'\r',
-                    b't' => b'\t',
-                    _ => esc,
-                };
-                out.push(mapped);
+                match esc {
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'u' => {
+                        let hi = self.parse_hex4()?;
+                        let cp = if (0xD800..=0xDBFF).contains(&hi) {
+                            if self.src.get(self.pos) != Some(&b'\\')
+                                || self.src.get(self.pos + 1) != Some(&b'u')
+                            {
+                                return None;
+                            }
+                            self.pos += 2;
+                            let lo = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&lo) {
+                                return None;
+                            }
+                            0x10000 + (((u32::from(hi) - 0xD800) << 10) | (u32::from(lo) - 0xDC00))
+                        } else if (0xDC00..=0xDFFF).contains(&hi) {
+                            return None;
+                        } else {
+                            u32::from(hi)
+                        };
+                        let ch = char::from_u32(cp)?;
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    _ => return None,
+                }
             } else {
                 out.push(b);
             }
@@ -566,6 +609,49 @@ pub fn encode_glb_mesh(mesh: &ExtractedGlbMesh) -> Vec<u8> {
     glb
 }
 
+/// Decomposes a glTF 2.0 column-major 4x4 TRS `node.matrix` into `(translation, rotation, scale)`.
+#[must_use]
+pub(crate) fn decompose_gltf_node_matrix(m: &[f32; 16]) -> (Vec3, Quat, Vec3) {
+    let translation = Vec3::new(m[12], m[13], m[14]);
+    let mut c0 = Vec3::new(m[0], m[1], m[2]);
+    let c1 = Vec3::new(m[4], m[5], m[6]);
+    let c2 = Vec3::new(m[8], m[9], m[10]);
+
+    let mut sx = c0.length();
+    let sy = c1.length();
+    let sz = c2.length();
+    if c0.dot(c1.cross(c2)) < 0.0 {
+        sx = -sx;
+        c0 = -c0;
+    }
+
+    let r0 = if sx.abs() > 1e-8 { c0 / sx } else { Vec3::X };
+    let r1 = if sy.abs() > 1e-8 { c1 / sy } else { Vec3::Y };
+    let r2 = if sz.abs() > 1e-8 { c2 / sz } else { Vec3::Z };
+
+    let (m00, m10, m20) = (r0.x, r0.y, r0.z);
+    let (m01, m11, m21) = (r1.x, r1.y, r1.z);
+    let (m02, m12, m22) = (r2.x, r2.y, r2.z);
+
+    let trace = m00 + m11 + m22;
+    let rot = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        Quat::new((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        Quat::new(0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        Quat::new((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        Quat::new((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+    }
+    .normalize();
+
+    (translation, rot, Vec3::new(sx, sy, sz))
+}
+
 #[cfg(test)]
 mod json_cap_tests {
     use super::*;
@@ -586,5 +672,36 @@ mod json_cap_tests {
         let deep_src = nested_arrays(65);
         let mut too_deep = JsonParser::new(&deep_src);
         assert!(too_deep.parse_value().is_none());
+    }
+
+    #[test]
+    fn json_parser_handles_unicode_backspace_and_formfeed_escapes() {
+        let src = br#"{"s":"a\bb\fc\u0041\u00E9\uD83D\uDE80"}"#;
+        let val = JsonParser::new(src).parse_value().unwrap();
+        assert_eq!(
+            val.get("s").and_then(JsonVal::as_str),
+            Some("a\x08b\x0CcA\u{00E9}\u{1F680}")
+        );
+    }
+
+    #[test]
+    fn gltf_node_matrix_decomposes_trs_accurately() {
+        let t_in = Vec3::new(3.0, -2.0, 5.5);
+        let r_in = Quat::from_axis_angle(Vec3::Y, 0.75);
+        let s_in = Vec3::new(2.0, 3.0, 0.5);
+        let mat = monorok_core::Mat4::from_scale_rotation_translation(s_in, r_in, t_in);
+        let mut flat = [0.0f32; 16];
+        for c in 0..4 {
+            for r in 0..4 {
+                flat[c * 4 + r] = mat.cols[c][r];
+            }
+        }
+        let (t_out, r_out, s_out) = decompose_gltf_node_matrix(&flat);
+        assert!((t_out - t_in).length() < 1e-4);
+        assert!((s_out - s_in).length() < 1e-4);
+        assert!(
+            (r_out.x * r_in.x + r_out.y * r_in.y + r_out.z * r_in.z + r_out.w * r_in.w).abs()
+                > 0.9999
+        );
     }
 }

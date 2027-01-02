@@ -342,7 +342,7 @@ fn decode_plane_blocks(
 
             match btype {
                 BLOCK_TYPE_INTRA => {
-                    if *cursor + 64 > src.len() {
+                    if cursor.checked_add(64).is_none_or(|end| end > src.len()) {
                         return Err(AssetError::TruncatedHeader {
                             actual_bytes: src.len(),
                         });
@@ -393,7 +393,7 @@ fn decode_plane_blocks(
                     }
                 }
                 BLOCK_TYPE_MOTION_RESIDUAL => {
-                    if *cursor + 65 > src.len() {
+                    if cursor.checked_add(65).is_none_or(|end| end > src.len()) {
                         return Err(AssetError::TruncatedHeader {
                             actual_bytes: src.len(),
                         });
@@ -448,7 +448,8 @@ pub fn encode_mrkvid(
     if w == 0 || h == 0 || frames_rgba8.len() != header.frame_count as usize {
         return Err(AssetError::InvalidMagic { found: [0; 4] });
     }
-    let expected_px_bytes = w * h * 4;
+    let (pixel_count, chroma_count, expected_px_bytes) =
+        validated_plane_sizes(header.width, header.height, 0)?;
     for f in frames_rgba8 {
         if f.len() != expected_px_bytes {
             return Err(AssetError::TruncatedHeader {
@@ -459,17 +460,17 @@ pub fn encode_mrkvid(
 
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
-    let mut y_cur = vec![0u8; w * h];
-    let mut co_cur = vec![128u8; cw * ch];
-    let mut cg_cur = vec![128u8; cw * ch];
-    let mut a_cur = vec![255u8; w * h];
+    let mut y_cur = vec![0u8; pixel_count];
+    let mut co_cur = vec![128u8; chroma_count];
+    let mut cg_cur = vec![128u8; chroma_count];
+    let mut a_cur = vec![255u8; pixel_count];
 
-    let mut y_prev = vec![0u8; w * h];
-    let mut co_prev = vec![128u8; cw * ch];
-    let mut cg_prev = vec![128u8; cw * ch];
-    let mut y_recon = vec![0u8; w * h];
-    let mut co_recon = vec![128u8; cw * ch];
-    let mut cg_recon = vec![128u8; cw * ch];
+    let mut y_prev = vec![0u8; pixel_count];
+    let mut co_prev = vec![128u8; chroma_count];
+    let mut cg_prev = vec![128u8; chroma_count];
+    let mut y_recon = vec![0u8; pixel_count];
+    let mut co_recon = vec![128u8; chroma_count];
+    let mut cg_recon = vec![128u8; chroma_count];
 
     let gop = header.gop_interval.max(1) as usize;
     let q_luma = i32::from(header.quant_step.max(1));
@@ -486,7 +487,11 @@ pub fn encode_mrkvid(
         let is_key = (fi % gop) == 0;
         rgba_to_ycocg420(w, h, rgba, &mut y_cur, &mut co_cur, &mut cg_cur, &mut a_cur);
 
-        let v_start = payload.len() as u32;
+        let v_start = u32::try_from(payload.len()).map_err(|_| AssetError::PayloadOutOfBounds {
+            offset: payload.len() as u64,
+            len: 0,
+            file_len: u32::MAX as usize,
+        })?;
         encode_plane_blocks(
             w,
             h,
@@ -525,7 +530,18 @@ pub fn encode_mrkvid(
             payload.push(0);
             payload.extend_from_slice(&a_cur);
         }
-        let v_len = (payload.len() as u32) - v_start;
+        let v_end = u32::try_from(payload.len()).map_err(|_| AssetError::PayloadOutOfBounds {
+            offset: u64::from(v_start),
+            len: payload.len() as u64,
+            file_len: u32::MAX as usize,
+        })?;
+        let v_len = v_end
+            .checked_sub(v_start)
+            .ok_or(AssetError::PayloadOutOfBounds {
+                offset: u64::from(v_start),
+                len: u64::from(v_end),
+                file_len: payload.len(),
+            })?;
 
         std::mem::swap(&mut y_prev, &mut y_recon);
         std::mem::swap(&mut co_prev, &mut co_recon);
@@ -535,25 +551,69 @@ pub fn encode_mrkvid(
         let aud_s0 = ((fi * (total_audio_samples / channels)) / frames_total) * channels;
         let aud_s1 = ((((fi + 1) * (total_audio_samples / channels)) / frames_total) * channels)
             .min(total_audio_samples);
-        let a_start = payload.len() as u32;
-        let a_cnt = aud_s1.saturating_sub(aud_s0);
+        let a_start = u32::try_from(payload.len()).map_err(|_| AssetError::PayloadOutOfBounds {
+            offset: payload.len() as u64,
+            len: 0,
+            file_len: u32::MAX as usize,
+        })?;
+        let a_cnt_usize = aud_s1.saturating_sub(aud_s0);
+        let a_cnt = u32::try_from(a_cnt_usize).map_err(|_| AssetError::PayloadOutOfBounds {
+            offset: u64::from(a_start),
+            len: a_cnt_usize as u64,
+            file_len: u32::MAX as usize,
+        })?;
         for &s in &interleaved_audio_f32[aud_s0..aud_s1] {
             let pcm = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
             payload.extend_from_slice(&pcm.to_le_bytes());
+        }
+        if payload.len() > u32::MAX as usize {
+            return Err(AssetError::PayloadOutOfBounds {
+                offset: u64::from(a_start),
+                len: u64::from(a_cnt).saturating_mul(2),
+                file_len: u32::MAX as usize,
+            });
         }
 
         index_entries.push(FrameIndexEntry {
             byte_offset: v_start,
             byte_len: v_len,
             audio_byte_offset: a_start,
-            audio_sample_count: a_cnt as u32,
+            audio_sample_count: a_cnt,
             is_keyframe: is_key,
         });
     }
 
     // Header (36B) + Index table (`frame_count * 17`B) + Payload
-    let header_and_index_bytes = 36 + index_entries.len() * 17;
-    let mut out = Vec::with_capacity(header_and_index_bytes + payload.len());
+    let header_and_index_bytes = index_entries
+        .len()
+        .checked_mul(17)
+        .and_then(|n| 36usize.checked_add(n))
+        .ok_or(AssetError::PayloadOutOfBounds {
+            offset: 36,
+            len: (index_entries.len() as u64).saturating_mul(17),
+            file_len: u32::MAX as usize,
+        })?;
+    let total_bytes = header_and_index_bytes.checked_add(payload.len()).ok_or(
+        AssetError::PayloadOutOfBounds {
+            offset: header_and_index_bytes as u64,
+            len: payload.len() as u64,
+            file_len: u32::MAX as usize,
+        },
+    )?;
+    if total_bytes > u32::MAX as usize {
+        return Err(AssetError::PayloadOutOfBounds {
+            offset: header_and_index_bytes as u64,
+            len: payload.len() as u64,
+            file_len: u32::MAX as usize,
+        });
+    }
+    let base_off =
+        u32::try_from(header_and_index_bytes).map_err(|_| AssetError::PayloadOutOfBounds {
+            offset: header_and_index_bytes as u64,
+            len: payload.len() as u64,
+            file_len: u32::MAX as usize,
+        })?;
+    let mut out = Vec::with_capacity(total_bytes);
     out.extend_from_slice(&MRKVID_MAGIC);
     out.extend_from_slice(&MRKVID_VERSION.to_le_bytes());
     out.extend_from_slice(&header.gop_interval.to_le_bytes());
@@ -567,11 +627,26 @@ pub fn encode_mrkvid(
     out.extend_from_slice(&[0u8; 2]); // pad
     out.extend_from_slice(&header.audio_sample_rate_hz.to_le_bytes());
 
-    let base_off = header_and_index_bytes as u32;
     for e in &index_entries {
-        out.extend_from_slice(&(base_off + e.byte_offset).to_le_bytes());
+        let abs_v_off =
+            base_off
+                .checked_add(e.byte_offset)
+                .ok_or(AssetError::PayloadOutOfBounds {
+                    offset: u64::from(base_off),
+                    len: u64::from(e.byte_offset),
+                    file_len: u32::MAX as usize,
+                })?;
+        let abs_a_off =
+            base_off
+                .checked_add(e.audio_byte_offset)
+                .ok_or(AssetError::PayloadOutOfBounds {
+                    offset: u64::from(base_off),
+                    len: u64::from(e.audio_byte_offset),
+                    file_len: u32::MAX as usize,
+                })?;
+        out.extend_from_slice(&abs_v_off.to_le_bytes());
         out.extend_from_slice(&e.byte_len.to_le_bytes());
-        out.extend_from_slice(&(base_off + e.audio_byte_offset).to_le_bytes());
+        out.extend_from_slice(&abs_a_off.to_le_bytes());
         out.extend_from_slice(&e.audio_sample_count.to_le_bytes());
         out.push(u8::from(e.is_keyframe));
     }
@@ -784,6 +859,37 @@ impl<'a> VideoStreamDecoder<'a> {
         Ok(target_idx)
     }
 
+    fn decode_audio_packet(&mut self, entry: FrameIndexEntry) -> Result<(), AssetError> {
+        let a_off = entry.audio_byte_offset as usize;
+        let a_cnt = entry.audio_sample_count as usize;
+        let a_bytes = a_cnt.checked_mul(2).ok_or(AssetError::PayloadOutOfBounds {
+            offset: u64::from(entry.audio_byte_offset),
+            len: u64::from(entry.audio_sample_count).saturating_mul(2),
+            file_len: self.data.len(),
+        })?;
+        let a_end = a_off
+            .checked_add(a_bytes)
+            .ok_or(AssetError::PayloadOutOfBounds {
+                offset: u64::from(entry.audio_byte_offset),
+                len: a_bytes as u64,
+                file_len: self.data.len(),
+            })?;
+        let Some(audio_slice) = self.data.get(a_off..a_end) else {
+            return Err(AssetError::PayloadOutOfBounds {
+                offset: u64::from(entry.audio_byte_offset),
+                len: a_bytes as u64,
+                file_len: self.data.len(),
+            });
+        };
+        self.audio_scratch.clear();
+        self.audio_scratch.reserve(a_cnt);
+        for chunk in audio_slice.chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+            self.audio_scratch.push(f32::from(s) / 32_767.0);
+        }
+        Ok(())
+    }
+
     fn decode_internal_frame(
         &mut self,
         fi: usize,
@@ -791,15 +897,21 @@ impl<'a> VideoStreamDecoder<'a> {
     ) -> Result<(), AssetError> {
         let entry = self.index[fi];
         let v_start = entry.byte_offset as usize;
-        let v_end = v_start + entry.byte_len as usize;
-        if v_end > self.data.len() {
+        let v_end =
+            v_start
+                .checked_add(entry.byte_len as usize)
+                .ok_or(AssetError::PayloadOutOfBounds {
+                    offset: u64::from(entry.byte_offset),
+                    len: u64::from(entry.byte_len),
+                    file_len: self.data.len(),
+                })?;
+        let Some(slice) = self.data.get(v_start..v_end) else {
             return Err(AssetError::PayloadOutOfBounds {
                 offset: u64::from(entry.byte_offset),
                 len: u64::from(entry.byte_len),
                 file_len: self.data.len(),
             });
-        }
-        let slice = &self.data[v_start..v_end];
+        };
         let w = self.header.width as usize;
         let h = self.header.height as usize;
         let cw = w.div_ceil(2);
@@ -845,12 +957,22 @@ impl<'a> VideoStreamDecoder<'a> {
         if alpha_flag != 0 {
             self.a_cur.fill(255);
         } else {
-            if cursor + w * h > slice.len() {
+            let alpha_len = w.checked_mul(h).ok_or(AssetError::PayloadOutOfBounds {
+                offset: cursor as u64,
+                len: (w as u64).saturating_mul(h as u64),
+                file_len: slice.len(),
+            })?;
+            let alpha_end = cursor
+                .checked_add(alpha_len)
+                .ok_or(AssetError::TruncatedHeader {
+                    actual_bytes: slice.len(),
+                })?;
+            let Some(alpha_slice) = slice.get(cursor..alpha_end) else {
                 return Err(AssetError::TruncatedHeader {
                     actual_bytes: slice.len(),
                 });
-            }
-            self.a_cur.copy_from_slice(&slice[cursor..(cursor + w * h)]);
+            };
+            self.a_cur.copy_from_slice(alpha_slice);
         }
 
         if convert_rgba_and_audio {
@@ -863,23 +985,7 @@ impl<'a> VideoStreamDecoder<'a> {
                 &self.a_cur,
                 &mut self.rgba_frame,
             );
-            let a_off = entry.audio_byte_offset as usize;
-            let a_cnt = entry.audio_sample_count as usize;
-            if a_off + a_cnt * 2 > self.data.len() {
-                return Err(AssetError::PayloadOutOfBounds {
-                    offset: u64::from(entry.audio_byte_offset),
-                    len: (a_cnt * 2) as u64,
-                    file_len: self.data.len(),
-                });
-            }
-            self.audio_scratch.clear();
-            self.audio_scratch.reserve(a_cnt);
-            for k in 0..a_cnt {
-                let b0 = self.data[a_off + k * 2];
-                let b1 = self.data[a_off + k * 2 + 1];
-                let s = i16::from_le_bytes([b0, b1]);
-                self.audio_scratch.push(f32::from(s) / 32_767.0);
-            }
+            self.decode_audio_packet(entry)?;
         }
 
         std::mem::swap(&mut self.y_prev, &mut self.y_cur);
