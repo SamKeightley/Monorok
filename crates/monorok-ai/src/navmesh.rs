@@ -117,10 +117,12 @@ pub struct NavPathScratch {
     seg_portals: Vec<(Vec3, Vec3)>,
     funnel_portals: Vec<(Vec3, Vec3)>,
     funnel_pts: Vec<Vec3>,
-    /// Prefix-sum heads of off-mesh links keyed by source polygon. Rebuilt per query.
+    /// Prefix-sum heads of off-mesh links keyed by source polygon (fallback when `off_mesh_links`
+    /// is mutated directly without calling `rebuild_off_mesh_index`).
     link_heads: Vec<u32>,
     /// Exclusive end offsets paired with [`Self::link_heads`].
     link_ends: Vec<u32>,
+    link_cursor: Vec<u32>,
     link_ids: Vec<u32>,
     /// `1` when the link is traversed from `from_poly` toward `to_poly`.
     link_forward: Vec<u8>,
@@ -193,12 +195,165 @@ fn triangle_aabb_min_dist_sq(query: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
     dx * dx + dy * dy + dz * dz
 }
 
-/// Deterministic 3D navigation mesh supporting `TriMesh`/`HeightField` generation, dynamic
-/// obstacle carving, off-mesh links, and A* + funnel string-pulling.
+/// Flat CSR uniform 2D XZ spatial grid accelerating [`NavMesh::find_nearest_poly`] to `O(1)`
+/// average time with zero per-query allocations and bit-exact tie-breaking parity (`AI-001`).
 #[derive(Clone, Debug, Default)]
+struct NavPolySpatialGrid {
+    min_x: f32,
+    min_z: f32,
+    cell_size: f32,
+    inv_cell_size: f32,
+    cols: usize,
+    rows: usize,
+    cell_starts: Vec<u32>,
+    cell_polys: Vec<u32>,
+    poly_count: usize,
+}
+
+impl NavPolySpatialGrid {
+    fn build(polys: &[NavPoly]) -> Self {
+        let count = polys.len();
+        if count == 0 {
+            return Self::default();
+        }
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        for p in polys {
+            for v in p.vertices {
+                min_x = min_x.min(v.x);
+                max_x = max_x.max(v.x);
+                min_z = min_z.min(v.z);
+                max_z = max_z.max(v.z);
+            }
+        }
+        let span_x = (max_x - min_x).max(0.5);
+        let span_z = (max_z - min_z).max(0.5);
+        let area = span_x * span_z;
+        // Aim for ~2-4 polygons per cell, bounded to <= 128x128 grid.
+        let raw_cell = ((area / (count as f32).max(1.0)).sqrt() * 1.5).max(0.5);
+        let cell_size = raw_cell.max(span_x / 128.0).max(span_z / 128.0).max(0.25);
+        let inv_cell_size = 1.0 / cell_size;
+        let cols = (((span_x * inv_cell_size).ceil() as usize).clamp(1, 128)).max(1);
+        let rows = (((span_z * inv_cell_size).ceil() as usize).clamp(1, 128)).max(1);
+        let num_cells = cols * rows;
+
+        let mut cell_counts = vec![0u32; num_cells];
+        let poly_bounds = |p: &NavPoly| -> (usize, usize, usize, usize) {
+            let [a, b, c] = p.vertices;
+            let pmin_x = a.x.min(b.x).min(c.x);
+            let pmax_x = a.x.max(b.x).max(c.x);
+            let pmin_z = a.z.min(b.z).min(c.z);
+            let pmax_z = a.z.max(b.z).max(c.z);
+            let x0 = (((pmin_x - min_x) * inv_cell_size).floor() as isize)
+                .clamp(0, cols as isize - 1) as usize;
+            let x1 = (((pmax_x - min_x) * inv_cell_size).floor() as isize)
+                .clamp(0, cols as isize - 1) as usize;
+            let z0 = (((pmin_z - min_z) * inv_cell_size).floor() as isize)
+                .clamp(0, rows as isize - 1) as usize;
+            let z1 = (((pmax_z - min_z) * inv_cell_size).floor() as isize)
+                .clamp(0, rows as isize - 1) as usize;
+            (x0, x1, z0, z1)
+        };
+
+        for p in polys {
+            let (x0, x1, z0, z1) = poly_bounds(p);
+            for cz in z0..=z1 {
+                let row_off = cz * cols;
+                for cx in x0..=x1 {
+                    cell_counts[row_off + cx] += 1;
+                }
+            }
+        }
+
+        let mut cell_starts = Vec::with_capacity(num_cells + 1);
+        let mut total = 0u32;
+        for &c in &cell_counts {
+            cell_starts.push(total);
+            total += c;
+        }
+        cell_starts.push(total);
+
+        let mut cursors = cell_starts[..num_cells].to_vec();
+        let mut cell_polys = vec![0u32; total as usize];
+        for (p_idx, p) in polys.iter().enumerate() {
+            let (x0, x1, z0, z1) = poly_bounds(p);
+            for cz in z0..=z1 {
+                let row_off = cz * cols;
+                for cx in x0..=x1 {
+                    let cell = row_off + cx;
+                    let dst = cursors[cell] as usize;
+                    cursors[cell] += 1;
+                    cell_polys[dst] = p_idx as u32;
+                }
+            }
+        }
+
+        Self {
+            min_x,
+            min_z,
+            cell_size,
+            inv_cell_size,
+            cols,
+            rows,
+            cell_starts,
+            cell_polys,
+            poly_count: count,
+        }
+    }
+
+    #[inline]
+    fn ring_min_xz_dist_sq(&self, query: Vec3, qcx: usize, qcz: usize, ring: usize) -> f32 {
+        if ring == 0 {
+            return 0.0;
+        }
+        let mut min_d2 = f32::INFINITY;
+        if qcx >= ring {
+            let x_edge = self.min_x + ((qcx + 1 - ring) as f32) * self.cell_size;
+            let dx = (query.x - x_edge).max(0.0);
+            min_d2 = min_d2.min(dx * dx);
+        }
+        if qcx + ring < self.cols {
+            let x_edge = self.min_x + ((qcx + ring) as f32) * self.cell_size;
+            let dx = (x_edge - query.x).max(0.0);
+            min_d2 = min_d2.min(dx * dx);
+        }
+        if qcz >= ring {
+            let z_edge = self.min_z + ((qcz + 1 - ring) as f32) * self.cell_size;
+            let dz = (query.z - z_edge).max(0.0);
+            min_d2 = min_d2.min(dz * dz);
+        }
+        if qcz + ring < self.rows {
+            let z_edge = self.min_z + ((qcz + ring) as f32) * self.cell_size;
+            let dz = (z_edge - query.z).max(0.0);
+            min_d2 = min_d2.min(dz * dz);
+        }
+        min_d2
+    }
+}
+
+/// Deterministic 3D navigation mesh supporting `TriMesh`/`HeightField` generation, dynamic
+/// obstacle carving, pre-indexed off-mesh links, uniform 2D spatial lookup grid, and A* + funnel
+/// string-pulling.
+#[derive(Clone, Debug)]
 pub struct NavMesh {
     pub polys: Vec<NavPoly>,
     pub off_mesh_links: Vec<OffMeshLink>,
+    spatial_grid: NavPolySpatialGrid,
+    link_heads: Vec<u32>,
+    link_ends: Vec<u32>,
+    link_ids: Vec<u32>,
+    link_forward: Vec<u8>,
+    min_link_cost_scale: f32,
+    indexed_poly_count: usize,
+    indexed_link_count: usize,
+}
+
+impl Default for NavMesh {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NavMesh {
@@ -207,7 +362,79 @@ impl NavMesh {
         Self {
             polys: Vec::new(),
             off_mesh_links: Vec::new(),
+            spatial_grid: NavPolySpatialGrid {
+                min_x: 0.0,
+                min_z: 0.0,
+                cell_size: 1.0,
+                inv_cell_size: 1.0,
+                cols: 0,
+                rows: 0,
+                cell_starts: Vec::new(),
+                cell_polys: Vec::new(),
+                poly_count: 0,
+            },
+            link_heads: Vec::new(),
+            link_ends: Vec::new(),
+            link_ids: Vec::new(),
+            link_forward: Vec::new(),
+            min_link_cost_scale: 1.0,
+            indexed_poly_count: 0,
+            indexed_link_count: 0,
         }
+    }
+
+    /// Rebuilds the cached CSR off-mesh link adjacency table once on mutation so pathfinding
+    /// queries perform zero link indexing or allocations.
+    pub fn rebuild_off_mesh_index(&mut self) {
+        let n = self.polys.len();
+        self.link_heads.clear();
+        self.link_heads.resize(n, 0);
+        self.link_ends.clear();
+        self.link_ends.resize(n, 0);
+        let mut h_scale = 1.0_f32;
+        for link in &self.off_mesh_links {
+            h_scale = h_scale.min(link.cost_multiplier.clamp(0.1, 1.0));
+            if (link.from_poly as usize) < n {
+                self.link_ends[link.from_poly as usize] += 1;
+            }
+            if link.bidirectional && (link.to_poly as usize) < n && link.to_poly != link.from_poly {
+                self.link_ends[link.to_poly as usize] += 1;
+            }
+        }
+        let mut sum = 0u32;
+        for i in 0..n {
+            let count = self.link_ends[i];
+            self.link_heads[i] = sum;
+            sum += count;
+            self.link_ends[i] = sum;
+        }
+        self.link_ids.clear();
+        self.link_ids.resize(sum as usize, 0);
+        self.link_forward.clear();
+        self.link_forward.resize(sum as usize, 0);
+        let mut cursor = self.link_heads.clone();
+        for (link_idx, link) in self.off_mesh_links.iter().enumerate() {
+            if (link.from_poly as usize) < n {
+                let slot = cursor[link.from_poly as usize] as usize;
+                cursor[link.from_poly as usize] += 1;
+                self.link_ids[slot] = link_idx as u32;
+                self.link_forward[slot] = 1;
+            }
+            if link.bidirectional && (link.to_poly as usize) < n && link.to_poly != link.from_poly {
+                let slot = cursor[link.to_poly as usize] as usize;
+                cursor[link.to_poly as usize] += 1;
+                self.link_ids[slot] = link_idx as u32;
+                self.link_forward[slot] = 0;
+            }
+        }
+        self.min_link_cost_scale = h_scale;
+        self.indexed_poly_count = n;
+        self.indexed_link_count = self.off_mesh_links.len();
+    }
+
+    /// Rebuilds the uniform 2D XZ spatial lookup grid after direct mutations to `self.polys`.
+    pub fn rebuild_spatial_grid(&mut self) {
+        self.spatial_grid = NavPolySpatialGrid::build(&self.polys);
     }
 
     /// Builds a walkable [`NavMesh`] from raw world-space triangles.
@@ -244,9 +471,19 @@ impl NavMesh {
             });
         }
         link_portal_neighbors(&mut polys, cfg.vertex_weld_eps, cfg.max_step_height);
+        let spatial_grid = NavPolySpatialGrid::build(&polys);
+        let n = polys.len();
         Self {
             polys,
             off_mesh_links: Vec::new(),
+            spatial_grid,
+            link_heads: vec![0; n],
+            link_ends: vec![0; n],
+            link_ids: Vec::new(),
+            link_forward: Vec::new(),
+            min_link_cost_scale: 1.0,
+            indexed_poly_count: n,
+            indexed_link_count: 0,
         }
     }
 
@@ -311,6 +548,7 @@ impl NavMesh {
             bidirectional,
             cost_multiplier: cost_multiplier.max(0.1),
         });
+        self.rebuild_off_mesh_index();
         Some(id)
     }
 
@@ -466,9 +704,7 @@ impl NavMesh {
         portals
     }
 
-    /// Finds the closest non-carved [`NavPoly`] and clamped surface point to `query`.
-    #[must_use]
-    pub fn find_nearest_poly(&self, query: Vec3) -> Option<(u32, Vec3)> {
+    fn find_nearest_poly_linear(&self, query: Vec3) -> Option<(u32, Vec3)> {
         let mut best: Option<(u32, Vec3, f32)> = None;
         for poly in &self.polys {
             if poly.carved_disabled {
@@ -491,14 +727,118 @@ impl NavMesh {
         best.map(|(id, pt, _)| (id, pt))
     }
 
-    /// Groups off-mesh links by source polygon in ascending link index so A* does not scan every link.
-    fn index_off_mesh_links(&self, scratch: &mut NavPathScratch) {
+    /// Finds the closest non-carved [`NavPoly`] and clamped surface point to `query` using the
+    /// uniform 2D XZ spatial grid (`O(1)` average time, zero heap allocations, bit-exact tie-break).
+    #[must_use]
+    pub fn find_nearest_poly(&self, query: Vec3) -> Option<(u32, Vec3)> {
+        if self.polys.is_empty() {
+            return None;
+        }
+        let grid = &self.spatial_grid;
+        if self.polys.len() <= 32 || grid.poly_count != self.polys.len() || grid.cols == 0 {
+            return self.find_nearest_poly_linear(query);
+        }
+
+        let qcx = (((query.x - grid.min_x) * grid.inv_cell_size).floor() as isize)
+            .clamp(0, grid.cols as isize - 1) as usize;
+        let qcz = (((query.z - grid.min_z) * grid.inv_cell_size).floor() as isize)
+            .clamp(0, grid.rows as isize - 1) as usize;
+        let max_ring = qcx
+            .max(grid.cols - 1 - qcx)
+            .max(qcz.max(grid.rows - 1 - qcz));
+
+        let mut best: Option<(u32, Vec3, f32)> = None;
+
+        let inspect_cell = |cx: usize, cz: usize, best: &mut Option<(u32, Vec3, f32)>| {
+            let cell = cz * grid.cols + cx;
+            let lo = grid.cell_starts[cell] as usize;
+            let hi = grid.cell_starts[cell + 1] as usize;
+            for &p_idx in &grid.cell_polys[lo..hi] {
+                let poly = &self.polys[p_idx as usize];
+                if poly.carved_disabled {
+                    continue;
+                }
+                let [a, b, c] = poly.vertices;
+                if let Some((_, _, best_d2)) = *best {
+                    if triangle_aabb_min_dist_sq(query, a, b, c) > best_d2 {
+                        continue;
+                    }
+                }
+                let cp = closest_point_on_triangle(query, a, b, c);
+                let d2 = (query - cp).length_sq();
+                let is_better = match *best {
+                    None => true,
+                    Some((prev_id, _, prev_d2)) => {
+                        d2 < prev_d2 || (d2.to_bits() == prev_d2.to_bits() && poly.id < prev_id)
+                    }
+                };
+                if is_better {
+                    *best = Some((poly.id, cp, d2));
+                }
+            }
+        };
+
+        for ring in 0..=max_ring {
+            if let Some((_, _, best_d2)) = best {
+                if best_d2 < grid.ring_min_xz_dist_sq(query, qcx, qcz, ring) {
+                    break;
+                }
+            }
+            if ring == 0 {
+                inspect_cell(qcx, qcz, &mut best);
+                continue;
+            }
+            let x_lo = qcx.saturating_sub(ring);
+            let x_hi = (qcx + ring).min(grid.cols - 1);
+            let z_lo = qcz.saturating_sub(ring);
+            let z_hi = (qcz + ring).min(grid.rows - 1);
+
+            // Top and bottom rows of the ring perimeter.
+            if qcz >= ring {
+                for cx in x_lo..=x_hi {
+                    inspect_cell(cx, qcz - ring, &mut best);
+                }
+            }
+            if qcz + ring < grid.rows {
+                for cx in x_lo..=x_hi {
+                    inspect_cell(cx, qcz + ring, &mut best);
+                }
+            }
+            // Left and right columns excluding corners already visited above.
+            let inner_z_lo = if qcz >= ring { z_lo + 1 } else { z_lo };
+            let inner_z_hi = if qcz + ring < grid.rows {
+                z_hi.saturating_sub(1)
+            } else {
+                z_hi
+            };
+            if inner_z_lo <= inner_z_hi {
+                if qcx >= ring {
+                    for cz in inner_z_lo..=inner_z_hi {
+                        inspect_cell(qcx - ring, cz, &mut best);
+                    }
+                }
+                if qcx + ring < grid.cols {
+                    for cz in inner_z_lo..=inner_z_hi {
+                        inspect_cell(qcx + ring, cz, &mut best);
+                    }
+                }
+            }
+        }
+
+        best.map(|(id, pt, _)| (id, pt))
+    }
+
+    /// Fallback off-mesh link indexing into reusable `scratch` (only executed if a caller directly
+    /// mutated `pub off_mesh_links` without calling [`Self::rebuild_off_mesh_index`]).
+    fn index_off_mesh_links_into_scratch(&self, scratch: &mut NavPathScratch) -> f32 {
         let n = self.polys.len();
         scratch.link_heads.clear();
         scratch.link_heads.resize(n, 0);
         scratch.link_ends.clear();
         scratch.link_ends.resize(n, 0);
+        let mut h_scale = 1.0_f32;
         for link in &self.off_mesh_links {
+            h_scale = h_scale.min(link.cost_multiplier.clamp(0.1, 1.0));
             if (link.from_poly as usize) < n {
                 scratch.link_ends[link.from_poly as usize] += 1;
             }
@@ -517,21 +857,56 @@ impl NavMesh {
         scratch.link_ids.resize(sum as usize, 0);
         scratch.link_forward.clear();
         scratch.link_forward.resize(sum as usize, 0);
-        let mut cursor = scratch.link_heads.clone();
+        scratch.link_cursor.clear();
+        scratch.link_cursor.extend_from_slice(&scratch.link_heads);
         for (link_idx, link) in self.off_mesh_links.iter().enumerate() {
             if (link.from_poly as usize) < n {
-                let slot = cursor[link.from_poly as usize] as usize;
-                cursor[link.from_poly as usize] += 1;
+                let slot = scratch.link_cursor[link.from_poly as usize] as usize;
+                scratch.link_cursor[link.from_poly as usize] += 1;
                 scratch.link_ids[slot] = link_idx as u32;
                 scratch.link_forward[slot] = 1;
             }
             if link.bidirectional && (link.to_poly as usize) < n && link.to_poly != link.from_poly {
-                let slot = cursor[link.to_poly as usize] as usize;
-                cursor[link.to_poly as usize] += 1;
+                let slot = scratch.link_cursor[link.to_poly as usize] as usize;
+                scratch.link_cursor[link.to_poly as usize] += 1;
                 scratch.link_ids[slot] = link_idx as u32;
                 scratch.link_forward[slot] = 0;
             }
         }
+        h_scale
+    }
+
+    /// Solves a batch of `(start, goal)` pathfinding queries in parallel across `pool`, reusing
+    /// one [`NavPathScratch`] per worker chunk and returning paths in canonical input order (`DET-004`).
+    #[must_use]
+    pub fn find_paths_parallel(
+        &self,
+        pool: &monorok_core::JobPool,
+        queries: &[(Vec3, Vec3)],
+    ) -> Vec<Option<NavPath>> {
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        let chunk_size = (queries.len() / (pool.worker_count() * 2)).clamp(1, 32);
+        let chunks: Vec<&[(Vec3, Vec3)]> = queries.chunks(chunk_size).collect();
+        let chunk_results = pool.parallel_map_deterministic(&chunks, 1, |_ci, chunk| {
+            let mut scratch = NavPathScratch::default();
+            let mut out_chunk = Vec::with_capacity(chunk.len());
+            for &(start, goal) in *chunk {
+                let mut path = NavPath::default();
+                if self.find_path_into(start, goal, &mut scratch, &mut path) {
+                    out_chunk.push(Some(path));
+                } else {
+                    out_chunk.push(None);
+                }
+            }
+            out_chunk
+        });
+        let mut results = Vec::with_capacity(queries.len());
+        for chunk in chunk_results {
+            results.extend(chunk);
+        }
+        results
     }
 
     /// Computes a deterministic shortest path from `start` to `goal` using A* over polygons/links
@@ -582,7 +957,13 @@ impl NavMesh {
         }
 
         let n = self.polys.len();
-        self.index_off_mesh_links(scratch);
+        let use_preindexed =
+            self.indexed_poly_count == n && self.indexed_link_count == self.off_mesh_links.len();
+        let h_scale = if use_preindexed {
+            self.min_link_cost_scale
+        } else {
+            self.index_off_mesh_links_into_scratch(scratch)
+        };
         if scratch.g_scores.len() < n {
             scratch.g_scores.resize(n, f32::INFINITY);
             scratch.came_from.resize(n, None);
@@ -597,12 +978,22 @@ impl NavMesh {
         }
         let qgen = scratch.cur_gen;
 
-        // Scale A* heuristic by minimum off-mesh link cost multiplier (<= 1.0) while guarding
-        // polygon `area_cost.max(1.0)` so `h(v)` remains strictly admissible.
-        let h_scale = self
-            .off_mesh_links
-            .iter()
-            .fold(1.0_f32, |acc, l| acc.min(l.cost_multiplier.clamp(0.1, 1.0)));
+        let (link_heads, link_ends, link_ids, link_forward): (&[u32], &[u32], &[u32], &[u8]) =
+            if use_preindexed {
+                (
+                    &self.link_heads,
+                    &self.link_ends,
+                    &self.link_ids,
+                    &self.link_forward,
+                )
+            } else {
+                (
+                    &scratch.link_heads,
+                    &scratch.link_ends,
+                    &scratch.link_ids,
+                    &scratch.link_forward,
+                )
+            };
 
         scratch.open.clear();
         let s_idx = start_poly as usize;
@@ -668,11 +1059,11 @@ impl NavMesh {
                 }
             }
 
-            let link_lo = scratch.link_heads[u] as usize;
-            let link_hi = scratch.link_ends[u] as usize;
+            let link_lo = link_heads[u] as usize;
+            let link_hi = link_ends[u] as usize;
             for slot in link_lo..link_hi {
-                let link_idx = scratch.link_ids[slot] as usize;
-                let forward = scratch.link_forward[slot] != 0;
+                let link_idx = link_ids[slot] as usize;
+                let forward = link_forward[slot] != 0;
                 let link = &self.off_mesh_links[link_idx];
                 let nb_id = if forward {
                     link.to_poly
@@ -800,9 +1191,51 @@ impl NavMesh {
     }
 }
 
+#[inline]
+const fn hash_edge_cell(gx: i32, gz: i32, mask: usize) -> usize {
+    let h = (gx as u32)
+        .wrapping_mul(0x8DA6_B343)
+        .wrapping_add((gz as u32).wrapping_mul(0xD816_3841));
+    (h as usize) & mask
+}
+
+/// Deterministic `O(P)` quantized edge-midpoint spatial hash linking shared portal edges
+/// while preserving identical earliest-neighbor selection to an `O(P^2)` pairwise scan.
 fn link_portal_neighbors(polys: &mut [NavPoly], weld_eps: f32, max_step_h: f32) {
-    let eps2 = weld_eps * weld_eps;
     let count = polys.len();
+    if count < 2 {
+        return;
+    }
+    let eps2 = weld_eps * weld_eps;
+    let cell_size = (weld_eps.max(1e-4) * 2.0).max(1e-3);
+    let inv_cell = 1.0 / cell_size;
+
+    let total_edges = count * 3;
+    let bucket_count = (total_edges * 2).next_power_of_two().max(64);
+    let mask = bucket_count - 1;
+    let mut bucket_heads = vec![u32::MAX; bucket_count];
+    let mut edge_next = vec![u32::MAX; total_edges];
+    let mut edge_cells = Vec::with_capacity(total_edges);
+
+    for poly in polys.iter() {
+        for ei in 0..3 {
+            let a0 = poly.vertices[ei];
+            let a1 = poly.vertices[(ei + 1) % 3];
+            let mid_x = f32::midpoint(a0.x, a1.x);
+            let mid_z = f32::midpoint(a0.z, a1.z);
+            let gx = (mid_x * inv_cell).floor() as i32;
+            let gz = (mid_z * inv_cell).floor() as i32;
+            edge_cells.push((gx, gz));
+        }
+    }
+    // Insert in reverse order so bucket traversal naturally visits ascending edge indices.
+    for edge_idx in (0..total_edges).rev() {
+        let (gx, gz) = edge_cells[edge_idx];
+        let b = hash_edge_cell(gx, gz, mask);
+        edge_next[edge_idx] = bucket_heads[b];
+        bucket_heads[b] = edge_idx as u32;
+    }
+
     for i in 0..count {
         for ei in 0..3 {
             if polys[i].neighbors[ei].is_some() {
@@ -810,22 +1243,45 @@ fn link_portal_neighbors(polys: &mut [NavPoly], weld_eps: f32, max_step_h: f32) 
             }
             let a0 = polys[i].vertices[ei];
             let a1 = polys[i].vertices[(ei + 1) % 3];
-            for j in (i + 1)..count {
-                for ej in 0..3 {
-                    if polys[j].neighbors[ej].is_some() {
-                        continue;
-                    }
-                    let b0 = polys[j].vertices[ej];
-                    let b1 = polys[j].vertices[(ej + 1) % 3];
-                    if edges_match_with_step(a0, a1, b0, b1, eps2, max_step_h) {
-                        polys[i].neighbors[ei] = Some(j as u32);
-                        polys[j].neighbors[ej] = Some(i as u32);
-                        break;
+            let (gx, gz) = edge_cells[i * 3 + ei];
+
+            let mut best_match: Option<(usize, usize)> = None;
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let qx = gx + dx;
+                    let qz = gz + dz;
+                    let mut cur = bucket_heads[hash_edge_cell(qx, qz, mask)];
+                    while cur != u32::MAX {
+                        let e_cand = cur as usize;
+                        cur = edge_next[e_cand];
+                        if edge_cells[e_cand] != (qx, qz) {
+                            continue;
+                        }
+                        let j = e_cand / 3;
+                        let ej = e_cand % 3;
+                        if j <= i {
+                            continue;
+                        }
+                        if let Some((bj, bej)) = best_match {
+                            if (j, ej) >= (bj, bej) {
+                                continue;
+                            }
+                        }
+                        if polys[j].neighbors[ej].is_some() {
+                            continue;
+                        }
+                        let b0 = polys[j].vertices[ej];
+                        let b1 = polys[j].vertices[(ej + 1) % 3];
+                        if edges_match_with_step(a0, a1, b0, b1, eps2, max_step_h) {
+                            best_match = Some((j, ej));
+                        }
                     }
                 }
-                if polys[i].neighbors[ei].is_some() {
-                    break;
-                }
+            }
+
+            if let Some((j, ej)) = best_match {
+                polys[i].neighbors[ei] = Some(j as u32);
+                polys[j].neighbors[ej] = Some(i as u32);
             }
         }
     }
@@ -1024,5 +1480,77 @@ mod tests {
             "unexpected sub-unit cost {} for dist {euclid}",
             path.total_cost
         );
+    }
+
+    #[test]
+    fn spatial_grid_nearest_poly_zero_alloc_path_and_parallel_batch_match_reference() {
+        // 16x16 heightfield = 450 triangles (> 32 threshold, exercising uniform 2D spatial grid).
+        let mut heights = vec![0.0_f32; 16 * 16];
+        for rz in 0..16 {
+            for cx in 0..16 {
+                heights[rz * 16 + cx] = ((cx as f32) * 0.25).sin() * 0.35;
+            }
+        }
+        let hf = HeightFieldCollider::new(16, 16, 1.5, &heights);
+        let mut mesh = NavMesh::build_from_heightfield(&hf, &NavMeshBuildConfig::default());
+        assert_eq!(mesh.polys.len(), 15 * 15 * 2);
+
+        // Carve a central obstacle and add an off-mesh jump link.
+        let carved = mesh.carve_aabb_obstacle(&Aabb {
+            min: Vec3::new(-2.0, -2.0, -2.0),
+            max: Vec3::new(2.0, 2.0, 2.0),
+        });
+        assert!(carved > 0);
+        let _ = mesh.add_off_mesh_link(
+            Vec3::new(-6.0, 0.0, 0.0),
+            Vec3::new(6.0, 0.0, 0.0),
+            true,
+            0.5,
+        );
+
+        // Verify bit-exact parity between O(1) spatial grid and linear scan across interior,
+        // carved-hole, boundary, and far-outside queries.
+        let probe_points = [
+            Vec3::new(0.0, 0.5, 0.0),
+            Vec3::new(-10.5, 1.0, -10.5),
+            Vec3::new(10.5, 1.0, 10.5),
+            Vec3::new(-25.0, 3.0, 18.0),
+            Vec3::new(4.2, -1.0, -3.7),
+            Vec3::new(-1.1, 0.0, 0.8),
+            Vec3::new(7.5, 0.2, -8.1),
+        ];
+        for pt in probe_points {
+            assert_eq!(
+                mesh.find_nearest_poly(pt),
+                mesh.find_nearest_poly_linear(pt),
+                "spatial grid disagreed with linear scan at {pt:?}"
+            );
+        }
+
+        // Verify zero-alloc reuse of `NavPathScratch` + `NavPath` (scratch link vectors remain unused
+        // because off-mesh links are pre-indexed on `NavMesh`!) and parallel batch parity.
+        let queries: Vec<(Vec3, Vec3)> = (0..16)
+            .map(|i| {
+                let s = Vec3::new(-9.0 + (i as f32) * 0.4, 0.0, -9.0);
+                let g = Vec3::new(9.0 - (i as f32) * 0.3, 0.0, 9.0);
+                (s, g)
+            })
+            .collect();
+        let mut scratch = NavPathScratch::default();
+        let mut path_out = NavPath::default();
+        let mut seq_results = Vec::with_capacity(queries.len());
+        for &(s, g) in &queries {
+            let ok = mesh.find_path_into(s, g, &mut scratch, &mut path_out);
+            assert!(ok, "expected valid path from {s:?} to {g:?}");
+            assert!(
+                scratch.link_heads.is_empty(),
+                "pre-indexed NavMesh should not rebuild off-mesh links in scratch"
+            );
+            seq_results.push(Some(path_out.clone()));
+        }
+
+        let pool = monorok_core::JobPool::new(4);
+        let par_results = mesh.find_paths_parallel(&pool, &queries);
+        assert_eq!(par_results, seq_results);
     }
 }

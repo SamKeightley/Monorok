@@ -10,11 +10,11 @@
 //! - Multi-bus submixer (`Master`, `Music`, `Sfx`, `Voice`, `Ambient`) with sidechain ducking,
 //!   dynamic `TunnelSlapbackDelay`, `HadamardFdnReverb`, and `LookaheadTruePeakLimiter`.
 
-use monorok_core::Vec3;
+use monorok_core::{F32x8, Vec3};
 
 use crate::{
     db_to_linear, flush_denormal_or_nan, spatialize_emitter_3d_full, AcousticMaterial, AudioBus,
-    BinauralPanner, BiquadLowpass, HadamardFdnReverb, OnePoleSmoother, PinnaHrtfFilter,
+    BinauralPanner, BiquadLowpassBank8, HadamardFdnReverb, OnePoleSmoother, PinnaHrtfFilter,
     DEFAULT_SAMPLE_RATE, MAX_HARDWARE_VOICES,
 };
 
@@ -23,6 +23,7 @@ pub const SPEED_OF_SOUND_MPS: f32 = 343.0;
 const LIMITER_LOOKAHEAD_FRAMES: usize = 64;
 const MAX_BLOCK_FRAMES: usize = 512;
 const VOICE_DECLICK_FADE_SEC: f32 = 0.003;
+const VOICE_LOWPASS_BANKS: usize = MAX_HARDWARE_VOICES / 8;
 
 /// 4-point Hermite / Catmull-Rom cubic interpolation of `pcm` at fractional frame `cursor`.
 ///
@@ -726,7 +727,6 @@ struct SpatialVoiceSlot {
     gain_smoother: OnePoleSmoother,
     panner: BinauralPanner,
     pinna: PinnaHrtfFilter,
-    lowpass: BiquadLowpass,
     effective_pitch: f32,
 }
 
@@ -748,7 +748,6 @@ impl SpatialVoiceSlot {
             gain_smoother: OnePoleSmoother::new(0.0, sample_rate, 6.0),
             panner: BinauralPanner::with_sample_rate(sample_rate, 0.0),
             pinna: PinnaHrtfFilter::new(sample_rate),
-            lowpass: BiquadLowpass::new(sample_rate, 18_000.0),
             effective_pitch: 1.0,
         }
     }
@@ -762,14 +761,16 @@ impl SpatialVoiceSlot {
 }
 
 /// Real-time zero-allocation 3D spatial audio graph with per-voice Woodworth ITD + stereo spread,
-/// 3D Pinna elevation/front-back HRTF, Butterworth occlusion/diffraction, speed-of-sound delay,
-/// 3D Doppler pitch, 4-point Hermite resampling, dynamic geometry-probed tunnel slapback,
-/// sidechain bus ducking, and FDN reverb.
+/// 3D Pinna elevation/front-back HRTF, 8-wide SIMD `BiquadLowpassBank8` occlusion/diffraction,
+/// speed-of-sound delay, 3D Doppler pitch, 4-point Hermite resampling, dynamic geometry-probed
+/// tunnel slapback, sidechain bus ducking, and FDN reverb.
 #[derive(Clone, Debug)]
 pub struct SpatialAudioGraph {
     sample_rate: f32,
     listener: AudioListener3d,
     voices: Vec<SpatialVoiceSlot>,
+    lowpass_banks: [BiquadLowpassBank8; VOICE_LOWPASS_BANKS],
+    dirty_spatial_mask: u32,
     declick_tails: [DeclickTail; MAX_HARDWARE_VOICES],
     bus_gains: [f32; 5],
     pub music_ducker: SidechainCompressor,
@@ -780,6 +781,8 @@ pub struct SpatialAudioGraph {
     bus_scratch_r: [[f32; MAX_BLOCK_FRAMES]; 5],
     bus_reverb_l: [[f32; MAX_BLOCK_FRAMES]; 5],
     bus_reverb_r: [[f32; MAX_BLOCK_FRAMES]; 5],
+    bank_in_l: Box<[[f32; MAX_BLOCK_FRAMES]; 8]>,
+    bank_in_r: Box<[[f32; MAX_BLOCK_FRAMES]; 8]>,
     stolen_voices: u64,
     next_spawn_seq: u64,
 }
@@ -801,10 +804,13 @@ impl SpatialAudioGraph {
         let voices = (0..MAX_HARDWARE_VOICES)
             .map(|_| SpatialVoiceSlot::new_inactive(sr))
             .collect();
+        let default_bank = BiquadLowpassBank8::new(sr, [18_000.0; 8]);
         Self {
             sample_rate: sr,
             listener: AudioListener3d::default(),
             voices,
+            lowpass_banks: [default_bank; VOICE_LOWPASS_BANKS],
+            dirty_spatial_mask: 0,
             declick_tails: [DeclickTail::default(); MAX_HARDWARE_VOICES],
             bus_gains: [1.0; 5],
             music_ducker: SidechainCompressor::new(sr, -20.0, 6.0, 4.0, 120.0),
@@ -815,6 +821,8 @@ impl SpatialAudioGraph {
             bus_scratch_r: [[0.0; MAX_BLOCK_FRAMES]; 5],
             bus_reverb_l: [[0.0; MAX_BLOCK_FRAMES]; 5],
             bus_reverb_r: [[0.0; MAX_BLOCK_FRAMES]; 5],
+            bank_in_l: Box::new([[0.0; MAX_BLOCK_FRAMES]; 8]),
+            bank_in_r: Box::new([[0.0; MAX_BLOCK_FRAMES]; 8]),
             stolen_voices: 0,
             next_spawn_seq: 1,
         }
@@ -858,6 +866,68 @@ impl SpatialAudioGraph {
         for idx in 0..self.voices.len() {
             if self.voices[idx].active && !self.voices[idx].stopping {
                 self.refresh_voice_spatial_params(idx);
+            }
+        }
+    }
+
+    /// Updates the listener pose and marks all active voices dirty so a subsequent
+    /// [`Self::flush_dirty_spatial_params`] (or [`Self::render_stereo_block`]) coalesces
+    /// `refresh_voice_spatial_params` to strictly 1× per voice per frame.
+    pub fn set_listener_deferred(&mut self, listener: AudioListener3d) {
+        self.listener = listener;
+        for (idx, v) in self.voices.iter().enumerate() {
+            if v.active && !v.stopping {
+                self.dirty_spatial_mask |= 1u32 << idx;
+            }
+        }
+    }
+
+    /// Updates an active emitter's gain, falloff, kinematics, and portal diffraction parameters
+    /// in a single deferred step (coalesced on [`Self::flush_dirty_spatial_params`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_emitter_voice_deferred(
+        &mut self,
+        slot: usize,
+        gain_db: f32,
+        falloff_scale: f32,
+        apparent_position: Vec3,
+        velocity: Vec3,
+        obstruction: f32,
+        cutoff_hz: f32,
+        dry_transmission_gain: f32,
+        reverb_send: f32,
+        stereo_spread: f32,
+    ) {
+        if let Some(v) = self.voices.get_mut(slot) {
+            if v.active && !v.stopping {
+                v.desc.gain_db = gain_db;
+                v.desc.falloff_scale = falloff_scale.max(0.01);
+                v.desc.position = apparent_position;
+                v.desc.velocity = velocity;
+                v.desc.obstruction = obstruction.clamp(0.0, 1.0);
+                v.desc.reverb_send = reverb_send.clamp(0.0, 1.0);
+                v.desc.stereo_spread = stereo_spread.clamp(0.0, 1.0);
+                v.cutoff_override_hz = Some(cutoff_hz.clamp(120.0, 20_000.0));
+                v.transmission_gain = dry_transmission_gain.clamp(0.04, 1.0);
+                self.dirty_spatial_mask |= 1u32 << slot;
+            }
+        }
+    }
+
+    /// Flushes all pending deferred spatial parameter updates in a single pass (`<= 1×/voice/frame`).
+    pub fn flush_dirty_spatial_params(&mut self) {
+        let mut mask = self.dirty_spatial_mask;
+        if mask == 0 {
+            return;
+        }
+        self.dirty_spatial_mask = 0;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(v) = self.voices.get(slot) {
+                if v.active && !v.stopping {
+                    self.refresh_voice_spatial_params(slot);
+                }
             }
         }
     }
@@ -1010,45 +1080,62 @@ impl SpatialAudioGraph {
     fn refresh_voice_spatial_params(&mut self, slot: usize) {
         let sr = self.sample_rate;
         let listener = self.listener;
-        let v = &mut self.voices[slot];
-        let base_lin = db_to_linear(v.desc.gain_db);
-        if v.desc.spatialized {
-            let (az_deg, elev_deg, front_dot, dist_att) =
-                spatialize_emitter_3d_full(&listener, v.desc.position, v.desc.falloff_scale);
-            let doppler = compute_doppler_pitch_ratio(
-                listener.position,
-                listener.velocity,
-                v.desc.position,
-                v.desc.velocity,
-                v.desc.doppler_scale,
-            );
-            let obs = v.desc.obstruction.clamp(0.0, 1.0);
-            let cutoff = v
-                .cutoff_override_hz
-                .unwrap_or_else(|| 18_000.0 * (450.0_f32 / 18_000.0).powf(obs));
-            let obs_gain = if v.cutoff_override_hz.is_some() {
-                v.transmission_gain
+        self.dirty_spatial_mask &= !(1u32 << slot);
+        let cutoff_to_set;
+        {
+            let v = &mut self.voices[slot];
+            let base_lin = db_to_linear(v.desc.gain_db);
+            if v.desc.spatialized {
+                let (az_deg, elev_deg, front_dot, dist_att) =
+                    spatialize_emitter_3d_full(&listener, v.desc.position, v.desc.falloff_scale);
+                let doppler = compute_doppler_pitch_ratio(
+                    listener.position,
+                    listener.velocity,
+                    v.desc.position,
+                    v.desc.velocity,
+                    v.desc.doppler_scale,
+                );
+                let obs = v.desc.obstruction.clamp(0.0, 1.0);
+                let cutoff = v
+                    .cutoff_override_hz
+                    .unwrap_or_else(|| 18_000.0 * (450.0_f32 / 18_000.0).powf(obs));
+                let obs_gain = if v.cutoff_override_hz.is_some() {
+                    v.transmission_gain
+                } else {
+                    1.0 - obs * 0.55
+                };
+                v.panner
+                    .set_azimuth_and_spread(az_deg, v.desc.stereo_spread);
+                v.pinna.set_direction_cues(sr, elev_deg, front_dot);
+                cutoff_to_set = cutoff;
+                v.gain_smoother.set_target(base_lin * dist_att * obs_gain);
+                v.effective_pitch = (v.desc.base_pitch * doppler).clamp(0.125, 4.0);
             } else {
-                1.0 - obs * 0.55
-            };
-            v.panner
-                .set_azimuth_and_spread(az_deg, v.desc.stereo_spread);
-            v.pinna.set_direction_cues(sr, elev_deg, front_dot);
-            v.lowpass.set_cutoff(sr, cutoff);
-            v.gain_smoother.set_target(base_lin * dist_att * obs_gain);
-            v.effective_pitch = (v.desc.base_pitch * doppler).clamp(0.125, 4.0);
-        } else {
-            v.panner.set_azimuth(0.0);
-            v.pinna.set_direction_cues(sr, 0.0, 1.0);
-            v.lowpass.set_cutoff(sr, 18_000.0);
-            v.gain_smoother.set_target(base_lin);
-            v.effective_pitch = v.desc.base_pitch.clamp(0.125, 4.0);
+                v.panner.set_azimuth(0.0);
+                v.pinna.set_direction_cues(sr, 0.0, 1.0);
+                cutoff_to_set = 18_000.0;
+                v.gain_smoother.set_target(base_lin);
+                v.effective_pitch = v.desc.base_pitch.clamp(0.125, 4.0);
+            }
         }
+        self.lowpass_banks[slot / 8].set_lane_cutoff(slot % 8, sr, cutoff_to_set);
     }
 
     /// Spawns a 3D or 2D voice, reusing stopping slots first or stealing the lowest-priority
     /// (tie-broken by lowest audibility, then oldest) voice with a smooth ~3 ms de-click tail.
     pub fn spawn_voice(&mut self, desc: SpatialVoiceDesc) -> Option<usize> {
+        self.spawn_voice_with_propagation(desc, None, 1.0, false)
+    }
+
+    /// Spawns a 3D or 2D voice with optional pre-solved portal diffraction cutoff/transmission gain,
+    /// avoiding a redundant second `refresh_voice_spatial_params` call on spawn.
+    pub fn spawn_voice_with_propagation(
+        &mut self,
+        desc: SpatialVoiceDesc,
+        cutoff_override_hz: Option<f32>,
+        dry_transmission_gain: f32,
+        defer_spatial_refresh: bool,
+    ) -> Option<usize> {
         let (slot_idx, declick_handoff) =
             if let Some(free) = self.voices.iter().position(|v| !v.active) {
                 (free, None)
@@ -1098,17 +1185,25 @@ impl SpatialAudioGraph {
         slot.active = true;
         slot.spawn_seq = seq;
         slot.desc = desc;
+        slot.cutoff_override_hz = cutoff_override_hz.map(|c| c.clamp(120.0, 20_000.0));
+        slot.transmission_gain = dry_transmission_gain.clamp(0.04, 1.0);
         if !desc.looping && desc.spawn_delay_ms > 0.0 {
             let delay_frames = f64::from(desc.spawn_delay_ms.clamp(0.0, 2_500.0) * 0.001 * sr);
             slot.cursor_frames = -delay_frames;
         }
         self.voices[slot_idx] = slot;
-        self.refresh_voice_spatial_params(slot_idx);
+        self.lowpass_banks[slot_idx / 8].reset_lane(slot_idx % 8);
+        if defer_spatial_refresh {
+            self.dirty_spatial_mask |= 1u32 << slot_idx;
+        } else {
+            self.refresh_voice_spatial_params(slot_idx);
+        }
         Some(slot_idx)
     }
 
     /// Renders an interleaved `[L, R, ...]` block of arbitrary length with **zero heap allocations**.
     pub fn render_stereo_block<C: AsRef<[f32]>>(&mut self, clips: &[C], stereo_out: &mut [f32]) {
+        self.flush_dirty_spatial_params();
         stereo_out.fill(0.0);
         let total_frames = stereo_out.len() / 2;
         let mut frame_offset = 0usize;
@@ -1144,6 +1239,7 @@ impl SpatialAudioGraph {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_chunk<C: AsRef<[f32]>>(&mut self, clips: &[C], out: &mut [f32], frames: usize) {
         for b in 0..5 {
             self.bus_scratch_l[b][..frames].fill(0.0);
@@ -1155,66 +1251,134 @@ impl SpatialAudioGraph {
         // Mix ~3 ms de-click fade-out tails from stolen or rapidly reused voices.
         self.mix_declick_tails(frames);
 
-        for voice in &mut self.voices {
-            if !voice.active {
-                continue;
-            }
-            let Some(pcm_ref) = clips.get(voice.desc.clip_id as usize) else {
-                voice.active = false;
-                voice.stopping = false;
-                continue;
-            };
-            let pcm = pcm_ref.as_ref();
-            if pcm.is_empty() {
-                voice.active = false;
-                voice.stopping = false;
-                continue;
-            }
+        // Process voices in 8-wide SIMD lowpass banks (`4 × BiquadLowpassBank8 = 32` voices).
+        for bank_idx in 0..VOICE_LOWPASS_BANKS {
+            let base_slot = bank_idx * 8;
+            let mut lane_frames = [0usize; 8];
+            let mut lane_bus = [0usize; 8];
+            let mut lane_rev = [0.0f32; 8];
+            let mut max_bank_frames = 0usize;
 
-            let step = f64::from(voice.effective_pitch);
-            let bus_idx = voice.desc.bus as usize;
-            let rev_send = voice.desc.reverb_send.clamp(0.0, 1.0);
-
-            for f in 0..frames {
-                let Some(mono) = sample_hermite_4pt(pcm, voice.cursor_frames, voice.desc.looping)
-                else {
+            for lane in 0..8 {
+                let voice = &mut self.voices[base_slot + lane];
+                if !voice.active {
+                    continue;
+                }
+                let Some(pcm_ref) = clips.get(voice.desc.clip_id as usize) else {
                     voice.active = false;
                     voice.stopping = false;
-                    break;
+                    continue;
                 };
-                let fade_env = if voice.stopping {
-                    if voice.fade_out_remaining == 0 {
+                let pcm = pcm_ref.as_ref();
+                if pcm.is_empty() {
+                    voice.active = false;
+                    voice.stopping = false;
+                    continue;
+                }
+
+                let step = f64::from(voice.effective_pitch);
+                lane_bus[lane] = voice.desc.bus as usize;
+                lane_rev[lane] = voice.desc.reverb_send.clamp(0.0, 1.0);
+                let in_l = &mut self.bank_in_l[lane];
+                let in_r = &mut self.bank_in_r[lane];
+
+                let mut rendered = 0usize;
+                for f in 0..frames {
+                    let Some(mono) =
+                        sample_hermite_4pt(pcm, voice.cursor_frames, voice.desc.looping)
+                    else {
+                        voice.active = false;
+                        voice.stopping = false;
+                        break;
+                    };
+                    let fade_env = if voice.stopping {
+                        if voice.fade_out_remaining == 0 {
+                            voice.active = false;
+                            voice.stopping = false;
+                            break;
+                        }
+                        voice.fade_out_remaining -= 1;
+                        (voice.fade_out_remaining as f32) / (voice.fade_out_total.max(1) as f32)
+                    } else {
+                        1.0
+                    };
+                    let g = voice.gain_smoother.next_value() * fade_env;
+                    let (pan_l, pan_r) = voice.panner.pan_mono(mono * g);
+                    let (hrtf_l, hrtf_r) = if voice.desc.spatialized {
+                        voice.pinna.process_stereo(pan_l, pan_r)
+                    } else {
+                        (pan_l, pan_r)
+                    };
+                    in_l[f] = hrtf_l;
+                    in_r[f] = hrtf_r;
+                    voice.cursor_frames += step;
+                    rendered = f + 1;
+                    if voice.stopping && voice.fade_out_remaining == 0 {
                         voice.active = false;
                         voice.stopping = false;
                         break;
                     }
-                    voice.fade_out_remaining -= 1;
-                    (voice.fade_out_remaining as f32) / (voice.fade_out_total.max(1) as f32)
-                } else {
-                    1.0
-                };
-                let g = voice.gain_smoother.next_value() * fade_env;
-                let (pan_l, pan_r) = voice.panner.pan_mono(mono * g);
-                let (hrtf_l, hrtf_r) = if voice.desc.spatialized {
-                    voice.pinna.process_stereo(pan_l, pan_r)
-                } else {
-                    (pan_l, pan_r)
-                };
-                let (flt_l, flt_r) = voice.lowpass.process_stereo(hrtf_l, hrtf_r);
-                self.bus_scratch_l[bus_idx][f] += flt_l;
-                self.bus_scratch_r[bus_idx][f] += flt_r;
-                self.bus_reverb_l[bus_idx][f] += flt_l * rev_send;
-                self.bus_reverb_r[bus_idx][f] += flt_r * rev_send;
-                voice.last_l = flt_l;
-                voice.last_r = flt_r;
-                voice.has_rendered = true;
-                voice.cursor_frames += step;
-                if voice.stopping && voice.fade_out_remaining == 0 {
-                    voice.active = false;
-                    voice.stopping = false;
-                    break;
+                }
+                lane_frames[lane] = rendered;
+                if rendered > max_bank_frames {
+                    max_bank_frames = rendered;
                 }
             }
+
+            if max_bank_frames == 0 {
+                continue;
+            }
+
+            // Zero inactive/tail lanes up to `max_bank_frames` so SIMD lanes stay clean.
+            for lane in 0..8 {
+                let done = lane_frames[lane];
+                if done < max_bank_frames {
+                    self.bank_in_l[lane][done..max_bank_frames].fill(0.0);
+                    self.bank_in_r[lane][done..max_bank_frames].fill(0.0);
+                }
+            }
+
+            let bank = &mut self.lowpass_banks[bank_idx];
+            for f in 0..max_bank_frames {
+                let in_l = F32x8::from_array([
+                    self.bank_in_l[0][f],
+                    self.bank_in_l[1][f],
+                    self.bank_in_l[2][f],
+                    self.bank_in_l[3][f],
+                    self.bank_in_l[4][f],
+                    self.bank_in_l[5][f],
+                    self.bank_in_l[6][f],
+                    self.bank_in_l[7][f],
+                ]);
+                let in_r = F32x8::from_array([
+                    self.bank_in_r[0][f],
+                    self.bank_in_r[1][f],
+                    self.bank_in_r[2][f],
+                    self.bank_in_r[3][f],
+                    self.bank_in_r[4][f],
+                    self.bank_in_r[5][f],
+                    self.bank_in_r[6][f],
+                    self.bank_in_r[7][f],
+                ]);
+                let (flt_l, flt_r) = bank.process_stereo_x8(in_l, in_r);
+                for lane in 0..8 {
+                    if f < lane_frames[lane] {
+                        let l_val = flush_denormal_or_nan(flt_l.0[lane]);
+                        let r_val = flush_denormal_or_nan(flt_r.0[lane]);
+                        let bus_idx = lane_bus[lane];
+                        let rev_send = lane_rev[lane];
+                        self.bus_scratch_l[bus_idx][f] += l_val;
+                        self.bus_scratch_r[bus_idx][f] += r_val;
+                        self.bus_reverb_l[bus_idx][f] += l_val * rev_send;
+                        self.bus_reverb_r[bus_idx][f] += r_val * rev_send;
+                        let voice = &mut self.voices[base_slot + lane];
+                        voice.last_l = l_val;
+                        voice.last_r = r_val;
+                        voice.has_rendered = true;
+                    }
+                }
+            }
+            bank.flush_denormals();
         }
 
         self.mix_buses_and_master(out, frames);

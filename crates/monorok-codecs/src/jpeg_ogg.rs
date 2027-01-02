@@ -122,32 +122,73 @@ impl HuffTable {
     }
 }
 
+// Precomputed orthogonal 8×8 Type-II DCT basis `T[u][x] = 0.5 * c_u * cos((2*x + 1) * u * pi / 16)`
+// (`c_0 = 1/sqrt(2)`, `c_{1..7} = 1`), eliminating 1,024× `f32::cos()` calls per 8×8 block!
+const C0: f32 = 0.353_553_38; // 0.5 * cos(0) / sqrt(2)
+const C1: f32 = 0.490_392_63; // 0.5 * cos(1 * pi / 16)
+const C2: f32 = 0.461_939_75; // 0.5 * cos(2 * pi / 16)
+const C3: f32 = 0.415_734_8; // 0.5 * cos(3 * pi / 16)
+const C4: f32 = 0.353_553_38; // 0.5 * cos(4 * pi / 16)
+const C5: f32 = 0.277_785_12; // 0.5 * cos(5 * pi / 16)
+const C6: f32 = 0.191_341_71; // 0.5 * cos(6 * pi / 16)
+const C7: f32 = 0.097_545_16; // 0.5 * cos(7 * pi / 16)
+
+const DCT_BASIS: [[f32; 8]; 8] = [
+    [C0, C0, C0, C0, C0, C0, C0, C0],
+    [C1, C3, C5, C7, -C7, -C5, -C3, -C1],
+    [C2, C6, -C6, -C2, -C2, -C6, C6, C2],
+    [C3, -C7, -C1, -C5, C5, C1, C7, -C3],
+    [C4, -C4, -C4, C4, C4, -C4, -C4, C4],
+    [C5, -C1, C7, C3, -C3, -C7, C1, -C5],
+    [C6, -C2, C2, -C6, -C6, C2, -C2, C6],
+    [C7, -C5, C3, -C1, C1, -C3, C5, -C7],
+];
+
+/// Transpose of [`DCT_BASIS`] (`T^T = T^-1`) for contiguous row-major 1D IDCT dot products.
+const IDCT_BASIS: [[f32; 8]; 8] = {
+    let mut t = [[0.0f32; 8]; 8];
+    let mut r = 0usize;
+    while r < 8 {
+        let mut c = 0usize;
+        while c < 8 {
+            t[r][c] = DCT_BASIS[c][r];
+            c += 1;
+        }
+        r += 1;
+    }
+    t
+};
+
+#[inline]
 fn dct_1d(s: &[f32; 8]) -> [f32; 8] {
     let mut out = [0.0f32; 8];
-    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-    for (u, slot) in out.iter_mut().enumerate() {
-        let cu = if u == 0 { inv_sqrt2 } else { 1.0 };
-        let mut sum = 0.0f32;
-        for (x, &sx) in s.iter().enumerate() {
-            let angle = ((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0;
-            sum += sx * angle.cos();
-        }
-        *slot = 0.5 * cu * sum;
+    for u in 0..8 {
+        let row = &DCT_BASIS[u];
+        out[u] = row[0] * s[0]
+            + row[1] * s[1]
+            + row[2] * s[2]
+            + row[3] * s[3]
+            + row[4] * s[4]
+            + row[5] * s[5]
+            + row[6] * s[6]
+            + row[7] * s[7];
     }
     out
 }
 
+#[inline]
 fn idct_1d(f: &[f32; 8]) -> [f32; 8] {
     let mut out = [0.0f32; 8];
-    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-    for (x, slot) in out.iter_mut().enumerate() {
-        let mut sum = 0.0f32;
-        for (u, &fu) in f.iter().enumerate() {
-            let cu = if u == 0 { inv_sqrt2 } else { 1.0 };
-            let angle = ((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0;
-            sum += cu * fu * angle.cos();
-        }
-        *slot = 0.5 * sum;
+    for x in 0..8 {
+        let row = &IDCT_BASIS[x];
+        out[x] = row[0] * f[0]
+            + row[1] * f[1]
+            + row[2] * f[2]
+            + row[3] * f[3]
+            + row[4] * f[4]
+            + row[5] * f[5]
+            + row[6] * f[6]
+            + row[7] * f[7];
     }
     out
 }
@@ -155,21 +196,41 @@ fn idct_1d(f: &[f32; 8]) -> [f32; 8] {
 fn fdct_8x8(block: &[f32; 64]) -> [f32; 64] {
     let mut tmp = [0.0f32; 64];
     for r in 0..8 {
-        let mut row = [0.0f32; 8];
-        row.copy_from_slice(&block[r * 8..r * 8 + 8]);
+        let base = r * 8;
+        let row = [
+            block[base],
+            block[base + 1],
+            block[base + 2],
+            block[base + 3],
+            block[base + 4],
+            block[base + 5],
+            block[base + 6],
+            block[base + 7],
+        ];
         let d = dct_1d(&row);
-        tmp[r * 8..r * 8 + 8].copy_from_slice(&d);
+        tmp[base..base + 8].copy_from_slice(&d);
     }
     let mut out = [0.0f32; 64];
     for c in 0..8 {
-        let mut col = [0.0f32; 8];
-        for r in 0..8 {
-            col[r] = tmp[r * 8 + c];
-        }
+        let col = [
+            tmp[c],
+            tmp[8 + c],
+            tmp[16 + c],
+            tmp[24 + c],
+            tmp[32 + c],
+            tmp[40 + c],
+            tmp[48 + c],
+            tmp[56 + c],
+        ];
         let d = dct_1d(&col);
-        for r in 0..8 {
-            out[r * 8 + c] = d[r];
-        }
+        out[c] = d[0];
+        out[8 + c] = d[1];
+        out[16 + c] = d[2];
+        out[24 + c] = d[3];
+        out[32 + c] = d[4];
+        out[40 + c] = d[5];
+        out[48 + c] = d[6];
+        out[56 + c] = d[7];
     }
     out
 }
@@ -177,21 +238,41 @@ fn fdct_8x8(block: &[f32; 64]) -> [f32; 64] {
 fn idct_8x8(coeffs: &[f32; 64]) -> [f32; 64] {
     let mut tmp = [0.0f32; 64];
     for r in 0..8 {
-        let mut row = [0.0f32; 8];
-        row.copy_from_slice(&coeffs[r * 8..r * 8 + 8]);
+        let base = r * 8;
+        let row = [
+            coeffs[base],
+            coeffs[base + 1],
+            coeffs[base + 2],
+            coeffs[base + 3],
+            coeffs[base + 4],
+            coeffs[base + 5],
+            coeffs[base + 6],
+            coeffs[base + 7],
+        ];
         let d = idct_1d(&row);
-        tmp[r * 8..r * 8 + 8].copy_from_slice(&d);
+        tmp[base..base + 8].copy_from_slice(&d);
     }
     let mut out = [0.0f32; 64];
     for c in 0..8 {
-        let mut col = [0.0f32; 8];
-        for r in 0..8 {
-            col[r] = tmp[r * 8 + c];
-        }
+        let col = [
+            tmp[c],
+            tmp[8 + c],
+            tmp[16 + c],
+            tmp[24 + c],
+            tmp[32 + c],
+            tmp[40 + c],
+            tmp[48 + c],
+            tmp[56 + c],
+        ];
         let d = idct_1d(&col);
-        for r in 0..8 {
-            out[r * 8 + c] = d[r];
-        }
+        out[c] = d[0];
+        out[8 + c] = d[1];
+        out[16 + c] = d[2];
+        out[24 + c] = d[3];
+        out[32 + c] = d[4];
+        out[40 + c] = d[5];
+        out[48 + c] = d[6];
+        out[56 + c] = d[7];
     }
     out
 }
@@ -852,19 +933,34 @@ const IMA_STEP_TABLE: [i32; 89] = [
     10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
 ];
 
-/// Computes the exact RFC 3533 `OggS` direct non-reflected CRC-32 (`0x04C11DB7`).
-#[must_use]
-pub fn ogg_crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0u32;
-    for &b in bytes {
-        crc ^= u32::from(b) << 24;
-        for _ in 0..8 {
+/// Precomputed 256-entry RFC 3533 `OggS` direct non-reflected CRC-32 (`0x04C11DB7`) lookup table.
+const OGG_CRC32_LUT: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
             if (crc & 0x8000_0000) != 0 {
                 crc = (crc << 1) ^ 0x04C1_1DB7;
             } else {
                 crc <<= 1;
             }
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Computes the exact RFC 3533 `OggS` direct non-reflected CRC-32 (`0x04C11DB7`) via 256-entry LUT.
+#[must_use]
+pub fn ogg_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &b in bytes {
+        let idx = ((crc >> 24) as u8 ^ b) as usize;
+        crc = (crc << 8) ^ OGG_CRC32_LUT[idx];
     }
     crc
 }
@@ -1234,5 +1330,85 @@ mod jpeg_cap_tests {
             }
         ));
         assert!(err.to_string().contains("OpusHead"));
+    }
+
+    #[test]
+    fn lut_jpeg_dct_idct_round_trip_and_ogg_crc32_lut_are_accurate() {
+        // 1. Verify all 64 DCT basis entries against analytic cos((2x+1)*u*pi/16).
+        for u in 0..8 {
+            let cu = if u == 0 {
+                std::f64::consts::FRAC_1_SQRT_2
+            } else {
+                1.0
+            };
+            for x in 0..8 {
+                let expected =
+                    (0.5 * cu * (((2 * x + 1) * u) as f64 * std::f64::consts::PI / 16.0).cos())
+                        as f32;
+                assert!(
+                    (DCT_BASIS[u][x] - expected).abs() < 1e-6,
+                    "DCT_BASIS[{u}][{x}]={} expected={expected}",
+                    DCT_BASIS[u][x]
+                );
+                assert_eq!(IDCT_BASIS[x][u], DCT_BASIS[u][x]);
+            }
+        }
+
+        // 2. Verify 8x8 FDCT -> IDCT round-trip accuracy < 1e-4 across a varied signal block.
+        let mut block = [0.0f32; 64];
+        for (i, slot) in block.iter_mut().enumerate() {
+            let r = (i / 8) as f32;
+            let c = (i % 8) as f32;
+            *slot = ((r * 19.0 + c * 31.0).sin() * 120.0) + (r - c) * 4.5;
+        }
+        let freq = fdct_8x8(&block);
+        let recon = idct_8x8(&freq);
+        let max_err = block
+            .iter()
+            .zip(&recon)
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(max_err < 1e-4, "DCT/IDCT round-trip max_err={max_err}");
+
+        // 3. Verify full JPEG encode/decode round-trip at high quality.
+        let (w, h) = (32u32, 24u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off] = (x * 8) as u8;
+                rgba[off + 1] = (y * 10) as u8;
+                rgba[off + 2] = ((x + y) * 4) as u8;
+            }
+        }
+        let encoded = encode_rgba8_to_jpeg(w, h, &rgba, 95).expect("jpeg encode");
+        let decoded = decode_jpeg_to_rgba8(&encoded).expect("jpeg decode");
+        assert_eq!((decoded.width, decoded.height), (w, h));
+        let mut mean_abs_err = 0.0f64;
+        for i in (0..rgba.len()).step_by(4) {
+            for c in 0..3 {
+                mean_abs_err +=
+                    f64::from((i32::from(rgba[i + c]) - i32::from(decoded.rgba[i + c])).abs());
+            }
+        }
+        mean_abs_err /= f64::from(w * h * 3);
+        assert!(
+            mean_abs_err < 3.5,
+            "JPEG round-trip mean_abs_err={mean_abs_err}"
+        );
+
+        // 4. Verify Ogg CRC32 LUT matches bit-by-bit RFC 3533 calculation.
+        let payload = b"OggS-Monorok-Wave3D-CRC32-Parity-Check-0123456789";
+        let mut ref_crc = 0u32;
+        for &b in payload {
+            ref_crc ^= u32::from(b) << 24;
+            for _ in 0..8 {
+                if (ref_crc & 0x8000_0000) != 0 {
+                    ref_crc = (ref_crc << 1) ^ 0x04C1_1DB7;
+                } else {
+                    ref_crc <<= 1;
+                }
+            }
+        }
+        assert_eq!(ogg_crc32(payload), ref_crc);
     }
 }

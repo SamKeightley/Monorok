@@ -23,7 +23,7 @@ pub use lithic_seismic::{LithicWaveNetwork, SeismicArrival, SolidWaveNode};
 pub use phononic_metamaterial::{PhononicBandgapMetamaterial, PhononicTransmission};
 pub use propagation::{
     extract_portals_from_wall_aabbs, AcousticMaterial, AcousticPortal, AcousticPortalGraph,
-    AcousticPropagationResult, MAX_ACOUSTIC_PORTALS,
+    AcousticPropagationResult, AcousticPropagationScratch, MAX_ACOUSTIC_PORTALS,
 };
 pub use spatial_graph::{
     compute_doppler_pitch_ratio, compute_multi_ray_obstruction, evaluate_listener_room_acoustics,
@@ -245,20 +245,44 @@ impl BiquadLowpassBank4 {
     }
 
     pub fn set_cutoffs(&mut self, sample_rate: f32, cutoffs_hz: [f32; 4]) {
-        let sr = sample_rate.max(8_000.0);
-        for lane in 0..4 {
-            let fc = cutoffs_hz[lane].clamp(80.0, sr * 0.45);
-            let omega = 2.0 * PI * fc / sr;
-            let cos_w = omega.cos();
-            let alpha = omega.sin() / std::f32::consts::SQRT_2;
-            let a0_inv = 1.0 / (1.0 + alpha);
-            let b0 = ((1.0 - cos_w) * 0.5) * a0_inv;
-            self.b0.0[lane] = b0;
-            self.b1.0[lane] = (1.0 - cos_w) * a0_inv;
-            self.b2.0[lane] = b0;
-            self.a1.0[lane] = (-2.0 * cos_w) * a0_inv;
-            self.a2.0[lane] = (1.0 - alpha) * a0_inv;
+        for (lane, &fc) in cutoffs_hz.iter().enumerate() {
+            self.set_lane_cutoff(lane, sample_rate, fc);
         }
+    }
+
+    /// Updates filter coefficients for a single SIMD lane (`0..4`) without disturbing other lanes.
+    pub fn set_lane_cutoff(&mut self, lane: usize, sample_rate: f32, cutoff_hz: f32) {
+        if lane >= 4 {
+            return;
+        }
+        let sr = sanitize_sample_rate(sample_rate);
+        let fc_in = if cutoff_hz.is_finite() {
+            cutoff_hz
+        } else {
+            1_000.0
+        };
+        let fc = fc_in.clamp(80.0, sr * 0.45);
+        let omega = 2.0 * PI * fc / sr;
+        let cos_w = omega.cos();
+        let alpha = omega.sin() / std::f32::consts::SQRT_2;
+        let a0_inv = 1.0 / (1.0 + alpha);
+        let b0 = ((1.0 - cos_w) * 0.5) * a0_inv;
+        self.b0.0[lane] = b0;
+        self.b1.0[lane] = (1.0 - cos_w) * a0_inv;
+        self.b2.0[lane] = b0;
+        self.a1.0[lane] = (-2.0 * cos_w) * a0_inv;
+        self.a2.0[lane] = (1.0 - alpha) * a0_inv;
+    }
+
+    /// Clears delay-line state for a single SIMD lane (`0..4`) when spawning/resetting a voice.
+    pub fn reset_lane(&mut self, lane: usize) {
+        if lane >= 4 {
+            return;
+        }
+        self.z1_l.0[lane] = 0.0;
+        self.z2_l.0[lane] = 0.0;
+        self.z1_r.0[lane] = 0.0;
+        self.z2_r.0[lane] = 0.0;
     }
 
     /// Filters 4 left-ear and 4 right-ear samples simultaneously and returns `(out_left_x4, out_right_x4)`.
@@ -308,19 +332,54 @@ impl BiquadLowpassBank8 {
     }
 
     pub fn set_cutoffs(&mut self, sample_rate: f32, cutoffs_hz: [f32; 8]) {
-        let sr = sample_rate.max(8_000.0);
         for (lane, &fc_in) in cutoffs_hz.iter().enumerate() {
-            let fc = fc_in.clamp(80.0, sr * 0.45);
-            let omega = 2.0 * PI * fc / sr;
-            let cos_w = omega.cos();
-            let alpha = omega.sin() / std::f32::consts::SQRT_2;
-            let a0_inv = 1.0 / (1.0 + alpha);
-            let b0 = ((1.0 - cos_w) * 0.5) * a0_inv;
-            self.b0.0[lane] = b0;
-            self.b1.0[lane] = (1.0 - cos_w) * a0_inv;
-            self.b2.0[lane] = b0;
-            self.a1.0[lane] = (-2.0 * cos_w) * a0_inv;
-            self.a2.0[lane] = (1.0 - alpha) * a0_inv;
+            self.set_lane_cutoff(lane, sample_rate, fc_in);
+        }
+    }
+
+    /// Updates filter coefficients for a single SIMD lane (`0..8`) without disturbing other lanes.
+    pub fn set_lane_cutoff(&mut self, lane: usize, sample_rate: f32, cutoff_hz: f32) {
+        if lane >= 8 {
+            return;
+        }
+        let sr = sanitize_sample_rate(sample_rate);
+        let fc_in = if cutoff_hz.is_finite() {
+            cutoff_hz
+        } else {
+            1_000.0
+        };
+        let fc = fc_in.clamp(80.0, sr * 0.45);
+        let omega = 2.0 * PI * fc / sr;
+        let cos_w = omega.cos();
+        let alpha = omega.sin() / std::f32::consts::SQRT_2;
+        let a0_inv = 1.0 / (1.0 + alpha);
+        let b0 = ((1.0 - cos_w) * 0.5) * a0_inv;
+        self.b0.0[lane] = b0;
+        self.b1.0[lane] = (1.0 - cos_w) * a0_inv;
+        self.b2.0[lane] = b0;
+        self.a1.0[lane] = (-2.0 * cos_w) * a0_inv;
+        self.a2.0[lane] = (1.0 - alpha) * a0_inv;
+    }
+
+    /// Clears delay-line state for a single SIMD lane (`0..8`) when spawning/resetting a voice.
+    pub fn reset_lane(&mut self, lane: usize) {
+        if lane >= 8 {
+            return;
+        }
+        self.z1_l.0[lane] = 0.0;
+        self.z2_l.0[lane] = 0.0;
+        self.z1_r.0[lane] = 0.0;
+        self.z2_r.0[lane] = 0.0;
+    }
+
+    /// Flushes denormals and non-finite values from all 8 SIMD delay-line states (called once per block).
+    #[inline]
+    pub fn flush_denormals(&mut self) {
+        for lane in 0..8 {
+            self.z1_l.0[lane] = flush_denormal_or_nan(self.z1_l.0[lane]);
+            self.z2_l.0[lane] = flush_denormal_or_nan(self.z2_l.0[lane]);
+            self.z1_r.0[lane] = flush_denormal_or_nan(self.z1_r.0[lane]);
+            self.z2_r.0[lane] = flush_denormal_or_nan(self.z2_r.0[lane]);
         }
     }
 

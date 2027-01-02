@@ -21,14 +21,29 @@ pub struct DecodedRgba8Image {
 // CRC-32 & Adler-32 Checksums + RFC 1950/1951 Zlib/DEFLATE Bitstream Decoder
 // ============================================================================
 
+/// Precomputed 256-entry IEEE 802.3 reflected CRC-32 (`0xEDB88320`) lookup table for PNG chunks.
+const PNG_CRC32_LUT: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 fn crc32_png(chunk_type: [u8; 4], data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let idx = ((crc as u8) ^ b) as usize;
+        crc = (crc >> 8) ^ PNG_CRC32_LUT[idx];
     }
     !crc
 }
@@ -653,7 +668,88 @@ pub fn generate_rgba8_mip_chain(
     Ok(mips)
 }
 
-/// Compresses an RGBA8 image into 16-byte GPU `BC7` Mode 6 (`VK_FORMAT_BC7_UNORM_BLOCK`) blocks (`AST-003`).
+const BC7_PARALLEL_BLOCK_THRESHOLD: usize = 256;
+
+#[inline]
+fn compress_bc7_mode6_block(width: u32, height: u32, rgba: &[u8], bx: u32, by: u32) -> [u8; 16] {
+    let mut min_c = [255u8; 4];
+    let mut max_c = [0u8; 4];
+    let mut texels = [[0u8; 4]; 16];
+
+    for ly in 0..4u32 {
+        for lx in 0..4u32 {
+            let px = (bx * 4 + lx).min(width.saturating_sub(1)) as usize;
+            let py = (by * 4 + ly).min(height.saturating_sub(1)) as usize;
+            let off = (py * (width as usize) + px) * 4;
+            let t = [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
+            for c in 0..4 {
+                min_c[c] = min_c[c].min(t[c]);
+                max_c[c] = max_c[c].max(t[c]);
+            }
+            texels[(ly * 4 + lx) as usize] = t;
+        }
+    }
+
+    let mut e0 = min_c;
+    let mut e1 = max_c;
+    let mut indices = [0u8; 16];
+    let span_sq: i32 = (0..4)
+        .map(|c| {
+            let d = i32::from(e1[c]) - i32::from(e0[c]);
+            d * d
+        })
+        .sum();
+
+    for (ti, px) in texels.iter().enumerate() {
+        if span_sq == 0 {
+            indices[ti] = 0;
+        } else {
+            let dot: i32 = (0..4)
+                .map(|c| {
+                    (i32::from(px[c]) - i32::from(e0[c])) * (i32::from(e1[c]) - i32::from(e0[c]))
+                })
+                .sum();
+            let idx = ((dot * 15 + span_sq / 2) / span_sq).clamp(0, 15) as u8;
+            indices[ti] = idx;
+        }
+    }
+
+    // BC7 Mode 6 anchor texel 0 suppresses its MSB (`idx0 < 8`). Swap endpoints if `idx0 >= 8`.
+    if indices[0] >= 8 {
+        std::mem::swap(&mut e0, &mut e1);
+        for idx in &mut indices {
+            *idx = 15 - *idx;
+        }
+    }
+
+    let p0 = u128::from(e0[0] & 1);
+    let p1 = u128::from(e1[0] & 1);
+
+    let mut bits: u128 = 1u128 << 6; // Mode 6: six 0s followed by 1 at bit 6
+    let mut shift = 7u32;
+    for c in 0..4 {
+        bits |= u128::from(e0[c] >> 1) << shift;
+        shift += 7;
+        bits |= u128::from(e1[c] >> 1) << shift;
+        shift += 7;
+    }
+    bits |= p0 << shift;
+    bits |= p1 << (shift + 1);
+    shift += 2; // shift == 65
+
+    bits |= u128::from(indices[0] & 0x7) << shift;
+    shift += 3; // shift == 68
+    for &idx in &indices[1..] {
+        bits |= u128::from(idx & 0xF) << shift;
+        shift += 4;
+    }
+    debug_assert_eq!(shift, 128);
+    bits.to_le_bytes()
+}
+
+/// Compresses an RGBA8 image into 16-byte GPU `BC7` Mode 6 (`VK_FORMAT_BC7_UNORM_BLOCK`) blocks
+/// (`AST-003`), automatically parallelizing across [`monorok_core::JobPool`] for textures with
+/// `>= 256` blocks deterministically.
 ///
 /// # Errors
 /// Returns [`AssetError::PayloadOutOfBounds`] if `rgba.len() < width * height * 4`.
@@ -661,6 +757,39 @@ pub fn compress_rgba8_to_bc7_mode6(
     width: u32,
     height: u32,
     rgba: &[u8],
+) -> Result<Vec<u8>, AssetError> {
+    let blocks_x = width.div_ceil(4) as usize;
+    let blocks_y = height.div_ceil(4) as usize;
+    if blocks_x.saturating_mul(blocks_y) >= BC7_PARALLEL_BLOCK_THRESHOLD {
+        let pool = monorok_core::JobPool::default();
+        return compress_rgba8_to_bc7_mode6_parallel(width, height, rgba, &pool);
+    }
+    let needed = (width as usize) * (height as usize) * 4;
+    if rgba.len() < needed {
+        return Err(AssetError::PayloadOutOfBounds {
+            offset: 0,
+            len: needed as u64,
+            file_len: rgba.len(),
+        });
+    }
+    let mut out = Vec::with_capacity(blocks_x * blocks_y * 16);
+    for by in 0..(blocks_y as u32) {
+        for bx in 0..(blocks_x as u32) {
+            out.extend_from_slice(&compress_bc7_mode6_block(width, height, rgba, bx, by));
+        }
+    }
+    Ok(out)
+}
+
+/// Deterministic parallel `BC7` Mode 6 block compressor dispatching block rows across `pool` (`AST-003`, `DET-004`).
+///
+/// # Errors
+/// Returns [`AssetError::PayloadOutOfBounds`] if `rgba.len() < width * height * 4`.
+pub fn compress_rgba8_to_bc7_mode6_parallel(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    pool: &monorok_core::JobPool,
 ) -> Result<Vec<u8>, AssetError> {
     let needed = (width as usize) * (height as usize) * 4;
     if rgba.len() < needed {
@@ -672,85 +801,29 @@ pub fn compress_rgba8_to_bc7_mode6(
     }
     let blocks_x = width.div_ceil(4);
     let blocks_y = height.div_ceil(4);
-    let mut out = Vec::with_capacity((blocks_x * blocks_y * 16) as usize);
-
-    for by in 0..blocks_y {
-        for bx in 0..blocks_x {
-            let mut min_c = [255u8; 4];
-            let mut max_c = [0u8; 4];
-            let mut texels = [[0u8; 4]; 16];
-
-            for ly in 0..4u32 {
-                for lx in 0..4u32 {
-                    let px = (bx * 4 + lx).min(width.saturating_sub(1)) as usize;
-                    let py = (by * 4 + ly).min(height.saturating_sub(1)) as usize;
-                    let off = (py * (width as usize) + px) * 4;
-                    let t = [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
-                    for c in 0..4 {
-                        min_c[c] = min_c[c].min(t[c]);
-                        max_c[c] = max_c[c].max(t[c]);
-                    }
-                    texels[(ly * 4 + lx) as usize] = t;
-                }
+    let total_blocks = (blocks_x as usize) * (blocks_y as usize);
+    if total_blocks < BC7_PARALLEL_BLOCK_THRESHOLD || pool.worker_count() <= 1 || blocks_y < 4 {
+        let mut out = Vec::with_capacity(total_blocks * 16);
+        for by in 0..blocks_y {
+            for bx in 0..blocks_x {
+                out.extend_from_slice(&compress_bc7_mode6_block(width, height, rgba, bx, by));
             }
-
-            let mut e0 = min_c;
-            let mut e1 = max_c;
-            let mut indices = [0u8; 16];
-            let span_sq: i32 = (0..4)
-                .map(|c| {
-                    let d = i32::from(e1[c]) - i32::from(e0[c]);
-                    d * d
-                })
-                .sum();
-
-            for (ti, px) in texels.iter().enumerate() {
-                if span_sq == 0 {
-                    indices[ti] = 0;
-                } else {
-                    let dot: i32 = (0..4)
-                        .map(|c| {
-                            (i32::from(px[c]) - i32::from(e0[c]))
-                                * (i32::from(e1[c]) - i32::from(e0[c]))
-                        })
-                        .sum();
-                    let idx = ((dot * 15 + span_sq / 2) / span_sq).clamp(0, 15) as u8;
-                    indices[ti] = idx;
-                }
-            }
-
-            // BC7 Mode 6 anchor texel 0 suppresses its MSB (`idx0 < 8`). Swap endpoints if `idx0 >= 8`.
-            if indices[0] >= 8 {
-                std::mem::swap(&mut e0, &mut e1);
-                for idx in &mut indices {
-                    *idx = 15 - *idx;
-                }
-            }
-
-            let p0 = u128::from(e0[0] & 1);
-            let p1 = u128::from(e1[0] & 1);
-
-            let mut bits: u128 = 1u128 << 6; // Mode 6: six 0s followed by 1 at bit 6
-            let mut shift = 7u32;
-            for c in 0..4 {
-                bits |= u128::from(e0[c] >> 1) << shift;
-                shift += 7;
-                bits |= u128::from(e1[c] >> 1) << shift;
-                shift += 7;
-            }
-            bits |= p0 << shift;
-            bits |= p1 << (shift + 1);
-            shift += 2; // shift == 65
-
-            bits |= u128::from(indices[0] & 0x7) << shift;
-            shift += 3; // shift == 68
-            for &idx in &indices[1..] {
-                bits |= u128::from(idx & 0xF) << shift;
-                shift += 4;
-            }
-            debug_assert_eq!(shift, 128);
-            out.extend_from_slice(&bits.to_le_bytes());
         }
+        return Ok(out);
+    }
+
+    let rows: Vec<u32> = (0..blocks_y).collect();
+    let chunk_rows = ((blocks_y as usize) / (pool.worker_count() * 2)).clamp(1, 16);
+    let row_chunks = pool.parallel_map_deterministic(&rows, chunk_rows, |_, &by| {
+        let mut row_bytes = Vec::with_capacity((blocks_x as usize) * 16);
+        for bx in 0..blocks_x {
+            row_bytes.extend_from_slice(&compress_bc7_mode6_block(width, height, rgba, bx, by));
+        }
+        row_bytes
+    });
+    let mut out = Vec::with_capacity(total_blocks * 16);
+    for row in row_chunks {
+        out.extend_from_slice(&row);
     }
     Ok(out)
 }
@@ -901,5 +974,40 @@ mod tests {
             err,
             AssetError::UnsupportedCodec { codec: "PNG", .. }
         ));
+    }
+
+    #[test]
+    fn png_crc32_lut_and_parallel_bc7_compression_are_bit_exact() {
+        let data = b"Monorok-PNG-CRC32-LUT-Bit-Exact-Verification-Payload";
+        let mut ref_crc = 0xFFFF_FFFFu32;
+        for &b in b"IDAT".iter().chain(data.iter()) {
+            ref_crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (ref_crc & 1).wrapping_neg();
+                ref_crc = (ref_crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        assert_eq!(crc32_png(*b"IDAT", data), !ref_crc);
+
+        // 128×64 texture = 32×16 = 512 blocks (>= 256 threshold, exercises JobPool parallel path).
+        let (w, h) = (128u32, 64u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off] = ((x * 2) & 0xFF) as u8;
+                rgba[off + 1] = ((y * 4) & 0xFF) as u8;
+                rgba[off + 2] = (((x ^ y) * 3) & 0xFF) as u8;
+                rgba[off + 3] = 255 - ((x + y) & 0x7F) as u8;
+            }
+        }
+        let seq = compress_rgba8_to_bc7_mode6_parallel(w, h, &rgba, &monorok_core::JobPool::new(1))
+            .expect("seq bc7");
+        let par = compress_rgba8_to_bc7_mode6_parallel(w, h, &rgba, &monorok_core::JobPool::new(4))
+            .expect("par bc7");
+        let auto = compress_rgba8_to_bc7_mode6(w, h, &rgba).expect("auto bc7");
+        assert_eq!(seq.len(), 512 * 16);
+        assert_eq!(par, seq);
+        assert_eq!(auto, seq);
     }
 }

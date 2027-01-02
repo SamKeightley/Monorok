@@ -51,8 +51,8 @@ pub use adversarial_architect::CompiledEncounterResult;
 pub use adversarial_architect::{AdversarialSceneCompiler, EncounterDesignContract};
 #[cfg(feature = "audio")]
 pub use audio_bridge::{
-    AudioClipBinding, AudioClipId, AudioHostQueue, LiveAudioBridge, LoopStreamCmd, OneShotAudioCmd,
-    BUILTIN_AUDIO_CLIP_COUNT,
+    AudioClipBinding, AudioClipId, AudioCmdRing, AudioHostQueue, AudioMixerCommand,
+    AudioScenePlanner, LiveAudioBridge, LoopStreamCmd, OneShotAudioCmd, BUILTIN_AUDIO_CLIP_COUNT,
 };
 pub use contract_synthesizer::{
     ContractSynthesisReport, PlayableVaultContract, PlaystyleArchetype,
@@ -550,19 +550,23 @@ fn convert_glb_skin_and_animations_with_remap(
         let mut clip = monorok_anim::AnimationClip::new(anim.name.clone(), anim.duration_sec);
         let mut by_bone: std::collections::BTreeMap<monorok_anim::BoneId, monorok_anim::BoneTrack> =
             std::collections::BTreeMap::new();
+        let mut by_bone_scale: std::collections::BTreeMap<
+            monorok_anim::BoneId,
+            Vec<monorok_anim::Keyframe<Vec3>>,
+        > = std::collections::BTreeMap::new();
         for ch in &anim.channels {
             let Some(&bone) = node_to_bone.get(&ch.target_node) else {
                 continue;
             };
-            let track = by_bone
-                .entry(bone)
-                .or_insert_with(|| monorok_anim::BoneTrack {
-                    bone,
-                    translations: Vec::new(),
-                    rotations: Vec::new(),
-                });
             match ch.path {
                 crate::assets::GlbAnimPath::Translation => {
+                    let track = by_bone
+                        .entry(bone)
+                        .or_insert_with(|| monorok_anim::BoneTrack {
+                            bone,
+                            translations: Vec::new(),
+                            rotations: Vec::new(),
+                        });
                     for (&t, &v) in ch.timestamps.iter().zip(&ch.translations) {
                         track.translations.push(monorok_anim::Keyframe {
                             time_sec: t,
@@ -571,6 +575,13 @@ fn convert_glb_skin_and_animations_with_remap(
                     }
                 }
                 crate::assets::GlbAnimPath::Rotation => {
+                    let track = by_bone
+                        .entry(bone)
+                        .or_insert_with(|| monorok_anim::BoneTrack {
+                            bone,
+                            translations: Vec::new(),
+                            rotations: Vec::new(),
+                        });
                     for (&t, &q) in ch.timestamps.iter().zip(&ch.rotations) {
                         track.rotations.push(monorok_anim::Keyframe {
                             time_sec: t,
@@ -579,12 +590,20 @@ fn convert_glb_skin_and_animations_with_remap(
                     }
                 }
                 crate::assets::GlbAnimPath::Scale => {
-                    // `monorok_anim::BoneTrack` currently tracks translation and rotation keyframes;
-                    // static node scale is preserved on `Joint::rest_local.scale`.
+                    let scale_keys = by_bone_scale.entry(bone).or_default();
+                    for (&t, &s) in ch.timestamps.iter().zip(&ch.scales) {
+                        scale_keys.push(monorok_anim::Keyframe {
+                            time_sec: t,
+                            value: s,
+                        });
+                    }
                 }
             }
         }
         clip.tracks.extend(by_bone.into_values());
+        for (bone, scales) in by_bone_scale {
+            clip.add_scale_track(bone, scales);
+        }
         clips.push(clip);
     }
     Some((skel, clips, orig_ord_to_bone))
@@ -1664,20 +1683,21 @@ impl Engine {
     }
 
     /// One fixed tick. When `full_physics` is set, `PhysicsWorld` was already stepped and the
-    /// kinematic integrator is skipped, but hierarchy propagation and render cull still run.
+    /// kinematic integrator is skipped, while persistent hierarchy propagation and render cull
+    /// systems run with zero per-tick scratch reallocations.
     fn run_fixed_simulation_tick(
         world: &mut World,
         pool: monorok_core::JobPool,
         schedule: &mut ParallelWaveSchedule,
+        hierarchy: &mut HierarchyPropagateSystem,
+        cull: &mut RenderCullAndSortSystem,
         dt: f32,
         full_physics: bool,
     ) {
         if full_physics {
             let mut prev = CapturePreviousTransformSystem;
             prev.run(world, dt);
-            let mut hierarchy = HierarchyPropagateSystem::new();
             hierarchy.run(world, dt);
-            let mut cull = RenderCullAndSortSystem::default();
             cull.run(world, dt);
             world.tick += 1;
         } else {
@@ -1701,6 +1721,8 @@ impl Engine {
             .add_system(PhysicsIntegrationSystem)
             .add_system(HierarchyPropagateSystem::new())
             .add_system(RenderCullAndSortSystem::default());
+        let mut full_physics_hierarchy = HierarchyPropagateSystem::new();
+        let mut full_physics_cull = RenderCullAndSortSystem::default();
 
         #[cfg(feature = "render")]
         let mut extract_packet = monorok_render::RenderExtractPacket::default();
@@ -1723,6 +1745,8 @@ impl Engine {
                     &mut ctx.world,
                     ctx.job_pool,
                     &mut core_schedule,
+                    &mut full_physics_hierarchy,
+                    &mut full_physics_cull,
                     fixed_dt,
                     full_physics,
                 );
@@ -1832,6 +1856,8 @@ impl Engine {
             game,
             clock,
             core_schedule,
+            hierarchy_system: HierarchyPropagateSystem::new(),
+            cull_system: RenderCullAndSortSystem::default(),
             #[cfg(feature = "render")]
             extract_packet: monorok_render::RenderExtractPacket::default(),
         };
@@ -1914,10 +1940,18 @@ impl Engine {
             monorok_platform::SpscSampleRing::with_power_of_two_capacity(65_536),
         );
         #[cfg(feature = "audio")]
-        let live_audio = {
+        let audio_cmd_ring = std::sync::Arc::new(audio_bridge::AudioCmdRing::<
+            audio_bridge::AudioMixerCommand,
+        >::with_power_of_two_capacity(2_048));
+        #[cfg(feature = "audio")]
+        let mut audio_planner = audio_bridge::AudioScenePlanner::default();
+        #[cfg(feature = "audio")]
+        let mut headless_audio_bridge = if visible {
+            None
+        } else {
             let mut bridge = audio_bridge::LiveAudioBridge::default();
-            bridge.maintain_ring_cushion = visible;
-            std::sync::Arc::new(std::sync::Mutex::new(bridge))
+            bridge.maintain_ring_cushion = false;
+            Some(bridge)
         };
         let mut raw_input = RawInputState::new();
 
@@ -2010,18 +2044,18 @@ impl Engine {
         let _audio_feeder = if visible {
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop_worker = std::sync::Arc::clone(&stop);
-            let bridge_worker = std::sync::Arc::clone(&live_audio);
+            let cmd_worker = std::sync::Arc::clone(&audio_cmd_ring);
             let ring_worker = std::sync::Arc::clone(&audio_ring);
             let join = std::thread::Builder::new()
                 .name("monorok-audio-mixer".to_owned())
                 .spawn(move || {
                     const TARGET_CUSHION_FRAMES: usize = 4_800; // 100 ms @ 48 kHz
+                    let mut bridge = audio_bridge::LiveAudioBridge::default();
+                    bridge.maintain_ring_cushion = true;
                     while !stop_worker.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = bridge.drain_command_ring(&cmd_worker);
                         if ring_worker.available() / 2 < TARGET_CUSHION_FRAMES {
-                            if let Ok(mut guard) = bridge_worker.lock() {
-                                let _ =
-                                    guard.mix_cushion_to_ring(&ring_worker, TARGET_CUSHION_FRAMES);
-                            }
+                            let _ = bridge.mix_cushion_to_ring(&ring_worker, TARGET_CUSHION_FRAMES);
                         }
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
@@ -2162,12 +2196,14 @@ impl Engine {
             session.sync_window(&mut window, alt_enter);
 
             #[cfg(feature = "audio")]
-            if let Ok(mut guard) = if visible {
-                live_audio.try_lock().map_err(|_| ())
-            } else {
-                live_audio.lock().map_err(|_| ())
-            } {
-                session.step_audio(&mut guard, frame_dt, visible, &audio_ring);
+            {
+                session.step_audio(
+                    &mut audio_planner,
+                    &audio_cmd_ring,
+                    frame_dt,
+                    headless_audio_bridge.as_mut(),
+                    &audio_ring,
+                );
             }
             #[cfg(not(feature = "audio"))]
             let _ = (&audio_ring, elapsed_sec);
@@ -2370,9 +2406,10 @@ trait WindowedHostSession {
     #[cfg(feature = "audio")]
     fn step_audio(
         &mut self,
-        live_audio: &mut audio_bridge::LiveAudioBridge,
+        planner: &mut audio_bridge::AudioScenePlanner,
+        cmd_ring: &audio_bridge::AudioCmdRing<audio_bridge::AudioMixerCommand>,
         frame_dt: f32,
-        background_fed: bool,
+        headless_bridge: Option<&mut audio_bridge::LiveAudioBridge>,
         audio_ring: &monorok_platform::SpscSampleRing,
     );
     fn take_screenshot_request(&mut self) -> Option<std::path::PathBuf>;
@@ -2415,6 +2452,8 @@ struct GameHostSession<'a> {
     game: &'a mut dyn DynGame,
     clock: FixedClock,
     core_schedule: ParallelWaveSchedule,
+    hierarchy_system: HierarchyPropagateSystem,
+    cull_system: RenderCullAndSortSystem,
     #[cfg(feature = "render")]
     extract_packet: monorok_render::RenderExtractPacket,
 }
@@ -2501,6 +2540,8 @@ impl WindowedHostSession for GameHostSession<'_> {
                     &mut self.ctx.world,
                     self.ctx.job_pool,
                     &mut self.core_schedule,
+                    &mut self.hierarchy_system,
+                    &mut self.cull_system,
                     fixed_dt,
                     full_physics,
                 );
@@ -2537,27 +2578,25 @@ impl WindowedHostSession for GameHostSession<'_> {
     #[cfg(feature = "audio")]
     fn step_audio(
         &mut self,
-        live_audio: &mut audio_bridge::LiveAudioBridge,
+        planner: &mut audio_bridge::AudioScenePlanner,
+        cmd_ring: &audio_bridge::AudioCmdRing<audio_bridge::AudioMixerCommand>,
         frame_dt: f32,
-        background_fed: bool,
+        headless_bridge: Option<&mut audio_bridge::LiveAudioBridge>,
         audio_ring: &monorok_platform::SpscSampleRing,
     ) {
-        self.ctx.audio.flush_into(live_audio);
-        if background_fed {
-            live_audio.sync_world_state(
-                &mut self.ctx.world,
-                self.ctx.environment.camera_eye,
-                self.ctx.environment.camera_target,
-                frame_dt.min(0.05),
-            );
-        } else {
-            let _ = live_audio.step_and_push_to_ring(
-                &mut self.ctx.world,
-                self.ctx.environment.camera_eye,
-                self.ctx.environment.camera_target,
-                frame_dt,
-                audio_ring,
-            );
+        self.ctx
+            .audio
+            .flush_into_planner_and_ring(planner, cmd_ring);
+        planner.plan_world_frame(
+            &mut self.ctx.world,
+            self.ctx.environment.camera_eye,
+            self.ctx.environment.camera_target,
+            frame_dt.min(0.05),
+            cmd_ring,
+        );
+        if let Some(bridge) = headless_bridge {
+            let _ = bridge.drain_command_ring(cmd_ring);
+            let _ = bridge.mix_frame_to_ring(frame_dt, audio_ring);
         }
     }
 
@@ -2804,9 +2843,10 @@ impl WindowedHostSession for AppHostSession<'_> {
     #[cfg(feature = "audio")]
     fn step_audio(
         &mut self,
-        live_audio: &mut audio_bridge::LiveAudioBridge,
+        planner: &mut audio_bridge::AudioScenePlanner,
+        cmd_ring: &audio_bridge::AudioCmdRing<audio_bridge::AudioMixerCommand>,
         frame_dt: f32,
-        background_fed: bool,
+        headless_bridge: Option<&mut audio_bridge::LiveAudioBridge>,
         audio_ring: &monorok_platform::SpscSampleRing,
     ) {
         if let Some(queue) = self
@@ -2814,23 +2854,18 @@ impl WindowedHostSession for AppHostSession<'_> {
             .world
             .resource_mut::<audio_bridge::AudioHostQueue>()
         {
-            queue.flush_into(live_audio);
+            queue.flush_into_planner_and_ring(planner, cmd_ring);
         }
-        if background_fed {
-            live_audio.sync_world_state(
-                &mut self.app.world,
-                self.app.environment.camera_eye,
-                self.app.environment.camera_target,
-                frame_dt.min(0.05),
-            );
-        } else {
-            let _ = live_audio.step_and_push_to_ring(
-                &mut self.app.world,
-                self.app.environment.camera_eye,
-                self.app.environment.camera_target,
-                frame_dt,
-                audio_ring,
-            );
+        planner.plan_world_frame(
+            &mut self.app.world,
+            self.app.environment.camera_eye,
+            self.app.environment.camera_target,
+            frame_dt.min(0.05),
+            cmd_ring,
+        );
+        if let Some(bridge) = headless_bridge {
+            let _ = bridge.drain_command_ring(cmd_ring);
+            let _ = bridge.mix_frame_to_ring(frame_dt, audio_ring);
         }
     }
 

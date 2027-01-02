@@ -177,11 +177,19 @@ pub struct BoneTrack {
     pub rotations: Vec<Keyframe<Quat>>,
 }
 
+/// Optional per-bone non-uniform scale keyframe track stored on [`AnimationClip`] (`ANIM-001`).
+#[derive(Clone, Debug, Default)]
+pub struct BoneScaleTrack {
+    pub bone: BoneId,
+    pub scales: Vec<Keyframe<Vec3>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct AnimationClip {
     pub name: String,
     pub duration_sec: f32,
     pub tracks: Vec<BoneTrack>,
+    pub scale_tracks: Vec<BoneScaleTrack>,
 }
 
 impl AnimationClip {
@@ -191,11 +199,19 @@ impl AnimationClip {
             name: name.into(),
             duration_sec: duration_sec.max(1e-4),
             tracks: Vec::new(),
+            scale_tracks: Vec::new(),
+        }
+    }
+
+    /// Appends a per-bone scale keyframe track (`GlbAnimPath::Scale`).
+    pub fn add_scale_track(&mut self, bone: BoneId, scales: Vec<Keyframe<Vec3>>) {
+        if !scales.is_empty() {
+            self.scale_tracks.push(BoneScaleTrack { bone, scales });
         }
     }
 
     fn sample_vec3(keys: &[Keyframe<Vec3>], t: f32, fallback: Vec3) -> Vec3 {
-        if keys.is_empty() {
+        if keys.is_empty() || !t.is_finite() {
             return fallback;
         }
         if t <= keys[0].time_sec {
@@ -205,19 +221,23 @@ impl AnimationClip {
         if t >= keys[last].time_sec {
             return keys[last].value;
         }
-        for pair in keys.windows(2) {
-            if t >= pair[0].time_sec && t <= pair[1].time_sec {
-                let span = (pair[1].time_sec - pair[0].time_sec).max(1e-6);
-                return pair[0]
-                    .value
-                    .lerp(pair[1].value, (t - pair[0].time_sec) / span);
-            }
+        let hi = keys.partition_point(|k| k.time_sec <= t);
+        if hi == 0 {
+            return keys[0].value;
         }
-        fallback
+        if hi >= keys.len() {
+            return keys[last].value;
+        }
+        let lo = hi - 1;
+        let span = (keys[hi].time_sec - keys[lo].time_sec).max(1e-6);
+        keys[lo].value.lerp(
+            keys[hi].value,
+            ((t - keys[lo].time_sec) / span).clamp(0.0, 1.0),
+        )
     }
 
     fn sample_quat(keys: &[Keyframe<Quat>], t: f32, fallback: Quat) -> Quat {
-        if keys.is_empty() {
+        if keys.is_empty() || !t.is_finite() {
             return fallback;
         }
         if t <= keys[0].time_sec {
@@ -227,15 +247,19 @@ impl AnimationClip {
         if t >= keys[last].time_sec {
             return keys[last].value;
         }
-        for pair in keys.windows(2) {
-            if t >= pair[0].time_sec && t <= pair[1].time_sec {
-                let span = (pair[1].time_sec - pair[0].time_sec).max(1e-6);
-                return pair[0]
-                    .value
-                    .slerp(pair[1].value, (t - pair[0].time_sec) / span);
-            }
+        let hi = keys.partition_point(|k| k.time_sec <= t);
+        if hi == 0 {
+            return keys[0].value;
         }
-        fallback
+        if hi >= keys.len() {
+            return keys[last].value;
+        }
+        let lo = hi - 1;
+        let span = (keys[hi].time_sec - keys[lo].time_sec).max(1e-6);
+        keys[lo].value.slerp(
+            keys[hi].value,
+            ((t - keys[lo].time_sec) / span).clamp(0.0, 1.0),
+        )
     }
 
     /// Samples the clip at `time_sec` into `out_local_pose` initialized from `skeleton.rest_pose()`.
@@ -259,6 +283,12 @@ impl AnimationClip {
             if let Some(slot) = out_local.get_mut(idx) {
                 slot.position = Self::sample_vec3(&track.translations, t, slot.position);
                 slot.rotation = Self::sample_quat(&track.rotations, t, slot.rotation);
+            }
+        }
+        for track in &self.scale_tracks {
+            let idx = track.bone.0 as usize;
+            if let Some(slot) = out_local.get_mut(idx) {
+                slot.scale = Self::sample_vec3(&track.scales, t, slot.scale);
             }
         }
     }
@@ -335,6 +365,25 @@ pub fn blend_local_poses(
     }
 }
 
+/// Reusable zero-steady-state-allocation scratch buffers for [`BlendSpace1D`] and [`BlendSpace2D`].
+#[derive(Clone, Debug, Default)]
+pub struct BlendSpaceScratch {
+    pose_a: Vec<Transform>,
+    pose_b: Vec<Transform>,
+    weights: Vec<f32>,
+}
+
+impl BlendSpaceScratch {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pose_a: Vec::new(),
+            pose_b: Vec::new(),
+            weights: Vec::new(),
+        }
+    }
+}
+
 /// 1D parametric locomotion blend space (`speed` / `strafe` -> weighted [`AnimationClip`] pair, `ANIM-002`).
 #[derive(Clone, Debug, Default)]
 pub struct BlendSpace1D {
@@ -363,11 +412,25 @@ impl BlendSpace1D {
         time_sec: f32,
         out_pose: &mut Vec<Transform>,
     ) {
+        let mut scratch = BlendSpaceScratch::new();
+        self.sample_with_scratch(skeleton, parameter, time_sec, &mut scratch, out_pose);
+    }
+
+    /// Zero-steady-state-allocation 1D blend space evaluation using caller-owned `scratch` (`ANIM-002`).
+    pub fn sample_with_scratch(
+        &self,
+        skeleton: &Skeleton,
+        parameter: f32,
+        time_sec: f32,
+        scratch: &mut BlendSpaceScratch,
+        out_pose: &mut Vec<Transform>,
+    ) {
         if self.entries.is_empty() {
-            *out_pose = skeleton.rest_pose();
+            out_pose.clear();
+            out_pose.extend(skeleton.joints().iter().map(|j| j.rest_local));
             return;
         }
-        if parameter <= self.entries[0].0 || self.entries.len() == 1 {
+        if !parameter.is_finite() || parameter <= self.entries[0].0 || self.entries.len() == 1 {
             self.entries[0].1.sample(skeleton, time_sec, true, out_pose);
             return;
         }
@@ -378,18 +441,27 @@ impl BlendSpace1D {
                 .sample(skeleton, time_sec, true, out_pose);
             return;
         }
-        for pair in self.entries.windows(2) {
-            if parameter >= pair[0].0 && parameter <= pair[1].0 {
-                let span = (pair[1].0 - pair[0].0).max(1e-6);
-                let w = ((parameter - pair[0].0) / span).clamp(0.0, 1.0);
-                let mut pose_a = Vec::new();
-                let mut pose_b = Vec::new();
-                pair[0].1.sample(skeleton, time_sec, true, &mut pose_a);
-                pair[1].1.sample(skeleton, time_sec, true, &mut pose_b);
-                blend_local_poses(&pose_a, &pose_b, w, out_pose);
-                return;
-            }
+        let hi = self.entries.partition_point(|e| e.0 <= parameter);
+        if hi == 0 {
+            self.entries[0].1.sample(skeleton, time_sec, true, out_pose);
+            return;
         }
+        if hi >= self.entries.len() {
+            self.entries[last]
+                .1
+                .sample(skeleton, time_sec, true, out_pose);
+            return;
+        }
+        let lo = hi - 1;
+        let span = (self.entries[hi].0 - self.entries[lo].0).max(1e-6);
+        let w = ((parameter - self.entries[lo].0) / span).clamp(0.0, 1.0);
+        self.entries[lo]
+            .1
+            .sample(skeleton, time_sec, true, &mut scratch.pose_a);
+        self.entries[hi]
+            .1
+            .sample(skeleton, time_sec, true, &mut scratch.pose_b);
+        blend_local_poses(&scratch.pose_a, &scratch.pose_b, w, out_pose);
     }
 }
 
@@ -472,12 +544,27 @@ impl BlendSpace2D {
         time_sec: f32,
         out_pose: &mut Vec<Transform>,
     ) {
+        let mut scratch = BlendSpaceScratch::new();
+        self.sample_with_scratch(skeleton, param_x, param_y, time_sec, &mut scratch, out_pose);
+    }
+
+    /// Zero-steady-state-allocation 2D inverse-distance-weighted blend space evaluation (`ANIM-002`).
+    pub fn sample_with_scratch(
+        &self,
+        skeleton: &Skeleton,
+        param_x: f32,
+        param_y: f32,
+        time_sec: f32,
+        scratch: &mut BlendSpaceScratch,
+        out_pose: &mut Vec<Transform>,
+    ) {
         if self.samples.is_empty() {
-            *out_pose = skeleton.rest_pose();
+            out_pose.clear();
+            out_pose.extend(skeleton.joints().iter().map(|j| j.rest_local));
             return;
         }
-        let mut weights = Vec::with_capacity(self.samples.len());
-        let mut w_sum = 0.0_f32;
+        scratch.weights.clear();
+        scratch.weights.reserve(self.samples.len());
         for (idx, &(pt, _)) in self.samples.iter().enumerate() {
             let dx = param_x - pt[0];
             let dy = param_y - pt[1];
@@ -488,27 +575,23 @@ impl BlendSpace2D {
                     .sample(skeleton, time_sec, true, out_pose);
                 return;
             }
-            let w = 1.0 / d2;
-            weights.push(w);
-            w_sum += w;
+            scratch.weights.push(1.0 / d2);
         }
 
         self.samples[0].1.sample(skeleton, time_sec, true, out_pose);
-        let mut accum_w = weights[0];
-        let mut scratch = Vec::new();
+        let mut accum_w = scratch.weights[0];
         for (idx, (_, clip)) in self.samples.iter().enumerate().skip(1) {
-            let w = weights[idx];
+            let w = scratch.weights[idx];
             if w <= 0.0 {
                 continue;
             }
-            clip.sample(skeleton, time_sec, true, &mut scratch);
+            clip.sample(skeleton, time_sec, true, &mut scratch.pose_a);
             let t = w / (accum_w + w).max(1e-6);
-            for (dst, src) in out_pose.iter_mut().zip(scratch.iter()) {
+            for (dst, src) in out_pose.iter_mut().zip(scratch.pose_a.iter()) {
                 *dst = dst.interpolate(src, t);
             }
             accum_w += w;
         }
-        let _ = w_sum;
     }
 }
 
@@ -743,11 +826,14 @@ pub struct FootIkRig {
     pub max_ankle_tilt_rad: f32,
     pub damping_lambda: f32,
     current_pelvis_offset_y: f32,
+    world_pose_scratch: Vec<Transform>,
+    leg_hits_scratch: Vec<Option<(f32, Vec3)>>,
 }
 
 impl FootIkRig {
     #[must_use]
     pub fn new(pelvis_bone: BoneId, legs: Vec<FootIkLeg>) -> Self {
+        let leg_cap = legs.len();
         Self {
             pelvis_bone,
             legs,
@@ -756,6 +842,8 @@ impl FootIkRig {
             max_ankle_tilt_rad: 0.65,
             damping_lambda: 16.0,
             current_pelvis_offset_y: 0.0,
+            world_pose_scratch: Vec::new(),
+            leg_hits_scratch: Vec::with_capacity(leg_cap),
         }
     }
 
@@ -766,7 +854,7 @@ impl FootIkRig {
 
     /// Raycasts beneath each foot via `cast_ground_ray(origin, dir, max_dist) -> Option<(dist, normal)>`,
     /// smoothly lowers `pelvis_bone` to reach the lowest stance foot, solves analytical 2-bone knee IK,
-    /// and aligns ankles to terrain slope normals (`ANIM-004`).
+    /// and aligns ankles to terrain slope normals (`ANIM-004`) with zero steady-state allocations.
     ///
     /// # Errors
     /// Returns [`AnimError::PoseLengthMismatch`] if `local_pose.len() != skeleton.len()`.
@@ -804,10 +892,13 @@ impl FootIkRig {
             }
         };
 
-        let mut world_pose = Vec::with_capacity(n_joints);
+        let mut world_pose = std::mem::take(&mut self.world_pose_scratch);
+        let mut leg_hits = std::mem::take(&mut self.leg_hits_scratch);
+        world_pose.reserve(n_joints.saturating_sub(world_pose.len()));
         eval_world(local_pose, &mut world_pose);
 
-        let mut leg_hits: Vec<Option<(f32, Vec3)>> = Vec::with_capacity(self.legs.len());
+        leg_hits.clear();
+        leg_hits.reserve(self.legs.len().saturating_sub(leg_hits.len()));
         let mut target_pelvis_drop = 0.0_f32;
         let max_ray = self.ray_up_margin_m + self.max_drop_m + 0.5;
 
@@ -928,6 +1019,8 @@ impl FootIkRig {
             eval_world(local_pose, &mut world_pose);
             solved_legs += 1;
         }
+        self.world_pose_scratch = world_pose;
+        self.leg_hits_scratch = leg_hits;
         Ok(solved_legs)
     }
 }
@@ -1120,6 +1213,55 @@ impl DualSkinnedMeshBuffer {
             };
         }
     }
+}
+
+// ============================================================================
+// Parallel Rig Batch Evaluation (`ANIM-002`, `JOB-001`, `DET-004`)
+// ============================================================================
+
+/// One skeletal rig evaluation job passed to [`evaluate_rigs_parallel`].
+#[derive(Clone, Copy, Debug)]
+pub struct RigEvalRequest<'a> {
+    pub skeleton: &'a Skeleton,
+    pub clip: &'a AnimationClip,
+    pub time_sec: f32,
+    pub looping: bool,
+}
+
+/// Output of [`evaluate_rigs_parallel`] for a single skeletal rig.
+#[derive(Clone, Debug, Default)]
+pub struct RigEvalOutput {
+    pub local_pose: Vec<Transform>,
+    pub model_pose: Vec<Transform>,
+    pub skin_matrices: Vec<Mat4>,
+}
+
+/// Evaluates skeletal pose sampling and forward-kinematics skinning palettes across a batch of
+/// rigs in parallel using `pool`, returning outputs in exact canonical input order (`DET-004`).
+#[must_use]
+pub fn evaluate_rigs_parallel(
+    pool: &monorok_core::JobPool,
+    requests: &[RigEvalRequest<'_>],
+) -> Vec<RigEvalOutput> {
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = (requests.len() / (pool.worker_count() * 2)).clamp(1, 16);
+    pool.parallel_map_deterministic(requests, chunk_size, |_idx, req| {
+        let mut out = RigEvalOutput {
+            local_pose: Vec::with_capacity(req.skeleton.len()),
+            model_pose: Vec::with_capacity(req.skeleton.len()),
+            skin_matrices: Vec::with_capacity(req.skeleton.len()),
+        };
+        req.clip
+            .sample(req.skeleton, req.time_sec, req.looping, &mut out.local_pose);
+        let _ = req.skeleton.evaluate_skinning_palette(
+            &out.local_pose,
+            &mut out.model_pose,
+            &mut out.skin_matrices,
+        );
+        out
+    })
 }
 
 #[cfg(test)]
@@ -1489,5 +1631,75 @@ mod tests {
             "expected cofactor normal {expected_n:?}, got {:?}",
             buf.current_normals[1]
         );
+    }
+
+    #[test]
+    fn binary_search_keyframes_scale_tracks_and_parallel_rig_eval_match_sequential() {
+        let mut skel = Skeleton::new();
+        let root = skel
+            .add_joint("Root", None, Transform::IDENTITY, Mat4::IDENTITY)
+            .unwrap();
+        let child = skel
+            .add_joint(
+                "Child",
+                Some(root),
+                Transform::from_xyz(0.0, 1.0, 0.0),
+                Mat4::IDENTITY,
+            )
+            .unwrap();
+
+        let mut clip = AnimationClip::new("DenseKeys", 10.0);
+        let translations: Vec<Keyframe<Vec3>> = (0..=100)
+            .map(|i| Keyframe {
+                time_sec: (i as f32) * 0.1,
+                value: Vec3::new((i as f32) * 0.25, 1.0, 0.0),
+            })
+            .collect();
+        let scales: Vec<Keyframe<Vec3>> = vec![
+            Keyframe {
+                time_sec: 0.0,
+                value: Vec3::ONE,
+            },
+            Keyframe {
+                time_sec: 10.0,
+                value: Vec3::new(3.0, 2.0, 1.0),
+            },
+        ];
+        clip.tracks.push(BoneTrack {
+            bone: child,
+            translations,
+            rotations: Vec::new(),
+        });
+        clip.add_scale_track(child, scales);
+
+        let mut pose = Vec::new();
+        clip.sample(&skel, 5.25, false, &mut pose);
+        assert!((pose[child.0 as usize].position.x - 52.5 * 0.25).abs() < 1e-4);
+        assert!((pose[child.0 as usize].scale.x - 2.05).abs() < 1e-4);
+        assert!((pose[child.0 as usize].scale.y - 1.525).abs() < 1e-4);
+
+        let requests: Vec<RigEvalRequest<'_>> = (0..24)
+            .map(|i| RigEvalRequest {
+                skeleton: &skel,
+                clip: &clip,
+                time_sec: (i as f32) * 0.4,
+                looping: true,
+            })
+            .collect();
+        let pool = monorok_core::JobPool::new(4);
+        let par = evaluate_rigs_parallel(&pool, &requests);
+        assert_eq!(par.len(), requests.len());
+        for (req, out) in requests.iter().zip(&par) {
+            let mut seq_lp = Vec::new();
+            let mut seq_mp = Vec::new();
+            let mut seq_mats = Vec::new();
+            req.clip
+                .sample(req.skeleton, req.time_sec, req.looping, &mut seq_lp);
+            req.skeleton
+                .evaluate_skinning_palette(&seq_lp, &mut seq_mp, &mut seq_mats)
+                .unwrap();
+            assert_eq!(out.local_pose, seq_lp);
+            assert_eq!(out.skin_matrices, seq_mats);
+        }
     }
 }

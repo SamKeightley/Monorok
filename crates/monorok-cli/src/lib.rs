@@ -233,7 +233,7 @@ fn cook_single_asset(
     key_path: &str,
     raw_bytes: &[u8],
     stable_id: StableId,
-    compiler: &mut SlangCompiler,
+    compiler: Option<&mut SlangCompiler>,
 ) -> Result<Option<Vec<u8>>, CliError> {
     let map_err = |detail: String| CliError::CookFailed {
         path: path.display().to_string(),
@@ -290,7 +290,10 @@ fn cook_single_asset(
                 .map_err(|e| map_err(e.to_string()))?;
             Ok(Some(mrk_blob))
         }
-        "slang" if file_name != "common.slang" && compiler.is_available() => {
+        "slang" if file_name != "common.slang" => {
+            let Some(compiler) = compiler.filter(|c| c.is_available()) else {
+                return Ok(None);
+            };
             let entry = if key_path.contains("cull") {
                 "csCullMeshlets"
             } else if key_path.contains("hiz") {
@@ -344,9 +347,19 @@ fn cook_single_asset(
     }
 }
 
+struct PendingCookJob {
+    path: PathBuf,
+    ext: String,
+    key_path: String,
+    dst: PathBuf,
+    raw_bytes: Vec<u8>,
+    stable_id: StableId,
+}
+
 /// Recursively and incrementally cooks `.wav`, `.ogg`, `.mrks`, `.glb`, `.png`, `.jpg`/`.jpeg`,
 /// and `.slang` assets in `src_dir` into disambiguated `{stem}_{kind}.mrk` binary containers
-/// inside `out_dir` (`TOOL-001`, `AST-002`, `AST-005`).
+/// inside `out_dir` in parallel across [`monorok_core::JobPool`], preserving deterministic sorted
+/// [`CookManifest`] order (`TOOL-001`, `AST-002`, `AST-005`, `DET-004`).
 ///
 /// # Errors
 /// Returns [`CliError`] on IO or source-asset format errors.
@@ -358,8 +371,9 @@ pub fn cook_directory(
     let mut files = Vec::new();
     collect_files_recursive(src_dir, &mut files)?;
 
-    let mut compiler = SlangCompiler::discover();
     let mut summary = CookSummary::default();
+    let mut pending: Vec<PendingCookJob> = Vec::new();
+    let mut has_slang = false;
 
     for path in files {
         let Some(ext_raw) = path.extension().and_then(|s| s.to_str()) else {
@@ -389,20 +403,52 @@ pub fn cook_directory(
             continue;
         }
 
+        if ext == "slang" {
+            has_slang = true;
+        }
         let stable_id = StableId::from_path(&key_path);
-        let maybe_mrk = cook_single_asset(
-            &path,
-            src_dir,
-            &ext,
-            &key_path,
-            &raw_bytes,
+        pending.push(PendingCookJob {
+            path,
+            ext,
+            key_path,
+            dst,
+            raw_bytes,
             stable_id,
-            &mut compiler,
-        )?;
+        });
+    }
 
-        if let Some(mrk_blob) = maybe_mrk {
-            write_checked(&dst, &mrk_blob)?;
-            manifest.record_cooked(key_path, &raw_bytes, 1);
+    if pending.is_empty() {
+        return Ok(summary);
+    }
+
+    let base_compiler = if has_slang {
+        Some(SlangCompiler::discover())
+    } else {
+        None
+    };
+
+    let pool = monorok_core::JobPool::default();
+    let cooked_results = pool.parallel_map_deterministic(&pending, 1, |_idx, job| {
+        let mut local_compiler = if job.ext == "slang" {
+            base_compiler.clone()
+        } else {
+            None
+        };
+        cook_single_asset(
+            &job.path,
+            src_dir,
+            &job.ext,
+            &job.key_path,
+            &job.raw_bytes,
+            job.stable_id,
+            local_compiler.as_mut(),
+        )
+    });
+
+    for (job, res) in pending.into_iter().zip(cooked_results) {
+        if let Some(mrk_blob) = res? {
+            write_checked(&job.dst, &mrk_blob)?;
+            manifest.record_cooked(job.key_path, &job.raw_bytes, 1);
             summary.cooked_files += 1;
         }
     }

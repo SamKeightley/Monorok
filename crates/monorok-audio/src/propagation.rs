@@ -246,7 +246,7 @@ pub fn extract_portals_from_wall_aabbs(
 }
 
 /// Output of [`AcousticPortalGraph::solve_propagation`] for a single 3D emitter -> listener pair.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AcousticPropagationResult {
     /// Energy-weighted apparent 3D world position from which the sound arrives at the listener.
     pub apparent_position: Vec3,
@@ -278,7 +278,7 @@ pub struct AcousticPropagationResult {
     pub waypoints: Vec<Vec3>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct CandidatePath {
     arrival_dir: Vec3,
     virtual_pos: Vec3,
@@ -287,17 +287,57 @@ struct CandidatePath {
     diffracted_fc: f32,
     diffracted_gain: f32,
     hops: usize,
-    waypoints: Vec<Vec3>,
+    waypoint_slot: usize,
+}
+
+/// Reusable zero-steady-state-allocation scratch buffers for [`AcousticPortalGraph::solve_propagation_into`].
+#[derive(Clone, Debug, Default)]
+pub struct AcousticPropagationScratch {
+    mouths: Vec<(usize, f32)>,
+    top_paths: Vec<CandidatePath>,
+    chain_portals: Vec<usize>,
+    pts: Vec<Vec3>,
+    top_path_waypoints: [Vec<Vec3>; 3],
+    /// Reusable waypoint scratch buffer mirrored into output results.
+    pub waypoints: Vec<Vec3>,
+}
+
+impl AcousticPropagationScratch {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            mouths: Vec::with_capacity(MAX_ACOUSTIC_PORTALS),
+            top_paths: Vec::with_capacity(3),
+            chain_portals: Vec::with_capacity(8),
+            pts: Vec::with_capacity(10),
+            top_path_waypoints: [
+                Vec::with_capacity(10),
+                Vec::with_capacity(10),
+                Vec::with_capacity(10),
+            ],
+            waypoints: Vec::with_capacity(10),
+        }
+    }
 }
 
 /// Portal visibility graph solving real-time Top-K multi-path corridor diffraction, virtual-source
 /// panning, stereo spread, and closed-door rerouting (`AUD-009`, `AUD-010`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct AcousticPortalGraph {
     portals: Vec<AcousticPortal>,
     /// Symmetric edge distance matrix (`f32::INFINITY` if blocked by wall).
     adj_dist: Vec<f32>,
     adj_dirty: bool,
+    /// Per-frame cached portal-to-listener line-of-sight bitmap (`0..portals.len()`).
+    cached_listener_pos: Option<Vec3>,
+    cached_listener_vis: [bool; MAX_ACOUSTIC_PORTALS],
+    cached_listener_vis_len: usize,
+}
+
+impl Default for AcousticPortalGraph {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AcousticPortalGraph {
@@ -307,6 +347,9 @@ impl AcousticPortalGraph {
             portals: Vec::new(),
             adj_dist: Vec::new(),
             adj_dirty: false,
+            cached_listener_pos: None,
+            cached_listener_vis: [false; MAX_ACOUSTIC_PORTALS],
+            cached_listener_vis_len: 0,
         }
     }
 
@@ -318,6 +361,9 @@ impl AcousticPortalGraph {
             portals,
             adj_dist: vec![f32::INFINITY; n * n],
             adj_dirty: true,
+            cached_listener_pos: None,
+            cached_listener_vis: [false; MAX_ACOUSTIC_PORTALS],
+            cached_listener_vis_len: 0,
         }
     }
 
@@ -325,11 +371,37 @@ impl AcousticPortalGraph {
         self.portals.clear();
         self.adj_dist.clear();
         self.adj_dirty = false;
+        self.invalidate_listener_visibility();
     }
 
     #[must_use]
     pub fn portals(&self) -> &[AcousticPortal] {
         &self.portals
+    }
+
+    /// Invalidates the cached per-frame listener-to-portal visibility bitmap.
+    pub fn invalidate_listener_visibility(&mut self) {
+        self.cached_listener_pos = None;
+        self.cached_listener_vis_len = 0;
+    }
+
+    /// Precomputes `listener_vis[0..portals.len()]` once per frame for `listener_pos` so subsequent
+    /// emitter propagation queries in the same frame reuse the cached visibility bitmap without
+    /// repeating up to 64 raycasts per emitter.
+    pub fn prepare_listener_visibility<F>(&mut self, listener_pos: Vec3, ray_blocked: F)
+    where
+        F: Fn(Vec3, Vec3) -> bool,
+    {
+        let n = self.portals.len();
+        for i in 0..n {
+            if self.portals[i].open {
+                self.cached_listener_vis[i] = !ray_blocked(self.portals[i].position, listener_pos);
+            } else {
+                self.cached_listener_vis[i] = false;
+            }
+        }
+        self.cached_listener_pos = Some(listener_pos);
+        self.cached_listener_vis_len = n;
     }
 
     /// Opens or closes a portal by `id` (e.g. when a blast door opens/shuts) without rebuilding wall visibility.
@@ -341,12 +413,16 @@ impl AcousticPortalGraph {
                 found = true;
             }
         }
+        if found {
+            self.invalidate_listener_visibility();
+        }
         found
     }
 
     /// Marks the portal visibility matrix dirty so the next [`Self::solve_propagation`] rebuilds wall LOS.
     pub fn mark_visibility_dirty(&mut self) {
         self.adj_dirty = true;
+        self.invalidate_listener_visibility();
     }
 
     /// Recomputes portal-to-portal line-of-sight edges using `ray_blocked(a, b)`.
@@ -370,6 +446,7 @@ impl AcousticPortalGraph {
             }
         }
         self.adj_dirty = false;
+        self.invalidate_listener_visibility();
     }
 
     /// Solves direct + Top-K multi-hop portal-diffracted propagation assuming stone walls.
@@ -392,9 +469,32 @@ impl AcousticPortalGraph {
         )
     }
 
+    /// Zero-steady-state-allocation propagation solver assuming stone walls (`AUD-009`, `AUD-010`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_propagation_into<F>(
+        &mut self,
+        listener_pos: Vec3,
+        listener_right: Vec3,
+        emitter_pos: Vec3,
+        scratch: &mut AcousticPropagationScratch,
+        out: &mut AcousticPropagationResult,
+        ray_blocked: F,
+    ) where
+        F: Fn(Vec3, Vec3) -> bool,
+    {
+        self.solve_propagation_with_material_into(
+            listener_pos,
+            listener_right,
+            emitter_pos,
+            AcousticMaterial::Stone,
+            scratch,
+            out,
+            ray_blocked,
+        );
+    }
+
     /// Solves direct + Top-K (`K = 3`) multi-path portal-diffracted propagation with material-aware
     /// wall transmission (`AUD-009`, `AUD-010`).
-    #[allow(clippy::too_many_lines)]
     pub fn solve_propagation_with_material<F>(
         &mut self,
         listener_pos: Vec3,
@@ -404,6 +504,35 @@ impl AcousticPortalGraph {
         ray_blocked: F,
     ) -> AcousticPropagationResult
     where
+        F: Fn(Vec3, Vec3) -> bool,
+    {
+        let mut scratch = AcousticPropagationScratch::default();
+        let mut out = AcousticPropagationResult::default();
+        self.solve_propagation_with_material_into(
+            listener_pos,
+            listener_right,
+            emitter_pos,
+            barrier_material,
+            &mut scratch,
+            &mut out,
+            ray_blocked,
+        );
+        out
+    }
+
+    /// Zero-steady-state-allocation propagation solver reusing caller-provided `scratch` and
+    /// `out` buffers plus the cached per-frame `listener_vis[0..64]` bitmap (`AUD-009`, `AUD-010`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn solve_propagation_with_material_into<F>(
+        &mut self,
+        listener_pos: Vec3,
+        listener_right: Vec3,
+        emitter_pos: Vec3,
+        barrier_material: AcousticMaterial,
+        scratch: &mut AcousticPropagationScratch,
+        out: &mut AcousticPropagationResult,
+        ray_blocked: F,
+    ) where
         F: Fn(Vec3, Vec3) -> bool,
     {
         if self.adj_dirty {
@@ -417,22 +546,23 @@ impl AcousticPortalGraph {
 
         // Fast path: unobstructed line-of-sight!
         if direct_obs <= 0.15 {
-            return AcousticPropagationResult {
-                apparent_position: emitter_pos,
-                secondary_apparent_position: None,
-                path_distance_m: direct_dist,
-                arrival_delay_ms: (direct_dist / SPEED_OF_SOUND_MPS) * 1_000.0,
-                stereo_spread: 0.0,
-                direct_obstruction: direct_obs,
-                total_diffraction_rad: 0.0,
-                lowpass_cutoff_hz: direct_fc,
-                dry_transmission_gain: 1.0 - direct_obs * 0.25,
-                reverb_send: 0.30,
-                portal_hops: 0,
-                multi_path_count: 1,
-                sealed: false,
-                waypoints: vec![emitter_pos, listener_pos],
-            };
+            out.apparent_position = emitter_pos;
+            out.secondary_apparent_position = None;
+            out.path_distance_m = direct_dist;
+            out.arrival_delay_ms = (direct_dist / SPEED_OF_SOUND_MPS) * 1_000.0;
+            out.stereo_spread = 0.0;
+            out.direct_obstruction = direct_obs;
+            out.total_diffraction_rad = 0.0;
+            out.lowpass_cutoff_hz = direct_fc;
+            out.dry_transmission_gain = 1.0 - direct_obs * 0.25;
+            out.reverb_send = 0.30;
+            out.portal_hops = 0;
+            out.multi_path_count = 1;
+            out.sealed = false;
+            out.waypoints.clear();
+            out.waypoints.push(emitter_pos);
+            out.waypoints.push(listener_pos);
+            return;
         }
 
         let n = self.portals.len();
@@ -441,11 +571,16 @@ impl AcousticPortalGraph {
             let mut dist = [f32::INFINITY; MAX_ACOUSTIC_PORTALS + 1];
             let mut prev = [usize::MAX; MAX_ACOUSTIC_PORTALS + 1];
             let mut visited = [false; MAX_ACOUSTIC_PORTALS + 1];
-            let mut listener_vis = [false; MAX_ACOUSTIC_PORTALS];
+
+            let need_listener_vis =
+                self.cached_listener_pos != Some(listener_pos) || self.cached_listener_vis_len != n;
 
             dist[src_node] = 0.0;
             for i in 0..n {
                 if !self.portals[i].open {
+                    if need_listener_vis {
+                        self.cached_listener_vis[i] = false;
+                    }
                     continue;
                 }
                 let p_pos = self.portals[i].position;
@@ -453,8 +588,15 @@ impl AcousticPortalGraph {
                     dist[i] = (p_pos - emitter_pos).length().max(0.05);
                     prev[i] = src_node;
                 }
-                listener_vis[i] = !ray_blocked(p_pos, listener_pos);
+                if need_listener_vis {
+                    self.cached_listener_vis[i] = !ray_blocked(p_pos, listener_pos);
+                }
             }
+            if need_listener_vis {
+                self.cached_listener_pos = Some(listener_pos);
+                self.cached_listener_vis_len = n;
+            }
+            let listener_vis = &self.cached_listener_vis[..n];
 
             // Full Dijkstra over `0..=src_node` so every listener-visible portal mouth knows its shortest upstream route!
             for _ in 0..=n {
@@ -485,51 +627,53 @@ impl AcousticPortalGraph {
             }
 
             // Collect all reachable listener-visible mouths `(mouth_idx, raw_total_dist)`.
-            let mut mouths: Vec<(usize, f32)> = Vec::new();
+            scratch.mouths.clear();
             for p_idx in 0..n {
                 if listener_vis[p_idx] && dist[p_idx].is_finite() && prev[p_idx] <= src_node {
                     let d_to_l = (listener_pos - self.portals[p_idx].position)
                         .length()
                         .max(0.05);
-                    mouths.push((p_idx, dist[p_idx] + d_to_l));
+                    scratch.mouths.push((p_idx, dist[p_idx] + d_to_l));
                 }
             }
-            mouths.sort_by(|a, b| a.1.total_cmp(&b.1));
+            scratch.mouths.sort_by(|a, b| a.1.total_cmp(&b.1));
 
             // Reconstruct & inner-wedge-pull up to `K = 3` angularly distinct corridor arrival paths!
-            let mut top_paths: Vec<CandidatePath> = Vec::with_capacity(3);
-            for (mouth_idx, _) in mouths {
-                let mut chain_portals = Vec::with_capacity(8);
+            scratch.top_paths.clear();
+            for m_i in 0..scratch.mouths.len() {
+                let mouth_idx = scratch.mouths[m_i].0;
+                scratch.chain_portals.clear();
                 let mut cur = mouth_idx;
                 while cur < n {
-                    chain_portals.push(cur);
+                    scratch.chain_portals.push(cur);
                     cur = prev[cur];
                 }
-                chain_portals.reverse();
+                scratch.chain_portals.reverse();
 
-                let mut pts = Vec::with_capacity(chain_portals.len() + 2);
-                pts.push(emitter_pos);
-                for &pi in &chain_portals {
-                    pts.push(self.portals[pi].position);
+                scratch.pts.clear();
+                scratch.pts.push(emitter_pos);
+                for &pi in &scratch.chain_portals {
+                    scratch.pts.push(self.portals[pi].position);
                 }
-                pts.push(listener_pos);
+                scratch.pts.push(listener_pos);
 
-                for idx in 1..(pts.len() - 1) {
-                    let prev_pt = pts[idx - 1];
-                    let next_pt = pts[idx + 1];
+                for idx in 1..(scratch.pts.len() - 1) {
+                    let prev_pt = scratch.pts[idx - 1];
+                    let next_pt = scratch.pts[idx + 1];
                     let chord_mid = (prev_pt + next_pt) * 0.5;
-                    let pull = chord_mid - pts[idx];
+                    let pull = chord_mid - scratch.pts[idx];
                     let pull_len = pull.length();
-                    let max_shift = self.portals[chain_portals[idx - 1]].half_width * 0.42;
+                    let max_shift = self.portals[scratch.chain_portals[idx - 1]].half_width * 0.42;
                     if pull_len > 1e-3 && max_shift > 0.01 {
-                        let candidate = pts[idx] + (pull / pull_len) * pull_len.min(max_shift);
+                        let candidate =
+                            scratch.pts[idx] + (pull / pull_len) * pull_len.min(max_shift);
                         if !ray_blocked(prev_pt, candidate) && !ray_blocked(candidate, next_pt) {
-                            pts[idx] = candidate;
+                            scratch.pts[idx] = candidate;
                         }
                     }
                 }
 
-                let last_portal_pt = pts[pts.len() - 2];
+                let last_portal_pt = scratch.pts[scratch.pts.len() - 2];
                 let to_portal = (last_portal_pt - listener_pos).normalize_or_zero();
                 let arrival_dir = if to_portal == Vec3::ZERO {
                     direct_vec / direct_dist
@@ -538,7 +682,8 @@ impl AcousticPortalGraph {
                 };
 
                 // Skip collinear portals along an already-selected corridor (`< 28 deg` apart).
-                if top_paths
+                if scratch
+                    .top_paths
                     .iter()
                     .any(|existing| existing.arrival_dir.dot(arrival_dir) > 0.88)
                 {
@@ -547,11 +692,13 @@ impl AcousticPortalGraph {
 
                 let mut path_len = 0.0_f32;
                 let mut bend_sum = 0.0_f32;
-                for seg_i in 0..(pts.len() - 1) {
-                    path_len += (pts[seg_i + 1] - pts[seg_i]).length();
+                for seg_i in 0..(scratch.pts.len() - 1) {
+                    path_len += (scratch.pts[seg_i + 1] - scratch.pts[seg_i]).length();
                     if seg_i > 0 {
-                        let d_in = (pts[seg_i] - pts[seg_i - 1]).normalize_or_zero();
-                        let d_out = (pts[seg_i + 1] - pts[seg_i]).normalize_or_zero();
+                        let d_in =
+                            (scratch.pts[seg_i] - scratch.pts[seg_i - 1]).normalize_or_zero();
+                        let d_out =
+                            (scratch.pts[seg_i + 1] - scratch.pts[seg_i]).normalize_or_zero();
                         let cos_turn = d_in.dot(d_out).clamp(-1.0, 1.0);
                         bend_sum += cos_turn.acos();
                     }
@@ -563,24 +710,30 @@ impl AcousticPortalGraph {
                 let diffracted_gain = (1.0 / (1.0 + norm_bend * 0.55)).clamp(0.24, 1.0);
                 let virtual_pos = listener_pos + arrival_dir * path_len;
 
-                top_paths.push(CandidatePath {
+                let wp_slot = scratch.top_paths.len();
+                scratch.top_path_waypoints[wp_slot].clear();
+                scratch.top_path_waypoints[wp_slot].extend_from_slice(&scratch.pts);
+
+                scratch.top_paths.push(CandidatePath {
                     arrival_dir,
                     virtual_pos,
                     path_len,
                     bend_sum,
                     diffracted_fc,
                     diffracted_gain,
-                    hops: chain_portals.len(),
-                    waypoints: pts,
+                    hops: scratch.chain_portals.len(),
+                    waypoint_slot: wp_slot,
                 });
-                if top_paths.len() >= 3 {
+                if scratch.top_paths.len() >= 3 {
                     break;
                 }
             }
 
-            if !top_paths.is_empty() {
-                top_paths.sort_by(|a, b| a.path_len.total_cmp(&b.path_len));
-                let primary_len = top_paths[0].path_len;
+            if !scratch.top_paths.is_empty() {
+                scratch
+                    .top_paths
+                    .sort_by(|a, b| a.path_len.total_cmp(&b.path_len));
+                let primary_len = scratch.top_paths[0].path_len;
 
                 // Gerzon energy-weighted multi-corridor resultant vector: eliminates centerline L/R flips
                 // AND derives physical binaural `stereo_spread` when multiple corridors arrive together!
@@ -589,7 +742,7 @@ impl AcousticPortalGraph {
                 let mut weighted_fc = 0.0_f32;
                 let mut incoherent_power = 0.0_f32;
 
-                for cp in &top_paths {
+                for cp in &scratch.top_paths {
                     let delta_d = (cp.path_len - primary_len).max(0.0);
                     // Paths within ~6m (`~17ms` Haas fusion window) fuse into apparent image & spread!
                     let dist_weight = (-delta_d * 0.45).exp();
@@ -605,7 +758,7 @@ impl AcousticPortalGraph {
                 let resultant = if weight_sum > 1e-6 {
                     energy_vec / weight_sum
                 } else {
-                    top_paths[0].arrival_dir
+                    scratch.top_paths[0].arrival_dir
                 };
                 let resultant_mag = resultant.length().clamp(0.0, 1.0);
                 let fused_dir = if resultant_mag > 1e-3 {
@@ -614,7 +767,7 @@ impl AcousticPortalGraph {
                     (emitter_pos - listener_pos).normalize_or_zero()
                 };
 
-                let spread_raw = if top_paths.len() > 1 {
+                let spread_raw = if scratch.top_paths.len() > 1 {
                     ((1.0 - resultant_mag) * 1.35).clamp(0.0, 0.88)
                 } else {
                     0.0
@@ -623,13 +776,13 @@ impl AcousticPortalGraph {
 
                 let portal_virtual_pos = listener_pos + fused_dir * primary_len;
                 let apparent_pos = emitter_pos + (portal_virtual_pos - emitter_pos) * portal_blend;
-                let secondary_pos = top_paths.get(1).map(|s| s.virtual_pos);
+                let secondary_pos = scratch.top_paths.get(1).map(|s| s.virtual_pos);
                 let eff_dist = direct_dist + (primary_len - direct_dist) * portal_blend;
 
                 let blended_diff_fc = if weight_sum > 1e-6 {
                     weighted_fc / weight_sum
                 } else {
-                    top_paths[0].diffracted_fc
+                    scratch.top_paths[0].diffracted_fc
                 };
                 let cutoff_hz = direct_fc * (1.0 - portal_blend) + blended_diff_fc * portal_blend;
 
@@ -637,28 +790,34 @@ impl AcousticPortalGraph {
                 let dry_gain = (1.0 - direct_obs * 0.35) * (1.0 - portal_blend)
                     + combined_diff_gain * portal_blend;
 
-                let norm_bend = (top_paths[0].bend_sum / (PI * 0.5)).clamp(0.0, 3.0);
-                let multi_bonus = (top_paths.len().saturating_sub(1) as f32) * 0.08;
+                let primary = scratch.top_paths[0];
+                let norm_bend = (primary.bend_sum / (PI * 0.5)).clamp(0.0, 3.0);
+                let multi_bonus = (scratch.top_paths.len().saturating_sub(1) as f32) * 0.08;
                 let reverb_send =
-                    (0.32 + 0.18 * (top_paths[0].hops as f32) + norm_bend * 0.14 + multi_bonus)
+                    (0.32 + 0.18 * (primary.hops as f32) + norm_bend * 0.14 + multi_bonus)
                         .clamp(0.32, 0.92);
 
-                return AcousticPropagationResult {
-                    apparent_position: apparent_pos,
-                    secondary_apparent_position: secondary_pos,
-                    path_distance_m: eff_dist,
-                    arrival_delay_ms: (eff_dist / SPEED_OF_SOUND_MPS) * 1_000.0,
-                    stereo_spread,
-                    direct_obstruction: direct_obs,
-                    total_diffraction_rad: top_paths[0].bend_sum * portal_blend,
-                    lowpass_cutoff_hz: cutoff_hz,
-                    dry_transmission_gain: dry_gain,
-                    reverb_send,
-                    portal_hops: top_paths[0].hops.min(15) as u8,
-                    multi_path_count: top_paths.len() as u8,
-                    sealed: false,
-                    waypoints: top_paths.swap_remove(0).waypoints,
-                };
+                scratch.waypoints.clear();
+                scratch
+                    .waypoints
+                    .extend_from_slice(&scratch.top_path_waypoints[primary.waypoint_slot]);
+
+                out.apparent_position = apparent_pos;
+                out.secondary_apparent_position = secondary_pos;
+                out.path_distance_m = eff_dist;
+                out.arrival_delay_ms = (eff_dist / SPEED_OF_SOUND_MPS) * 1_000.0;
+                out.stereo_spread = stereo_spread;
+                out.direct_obstruction = direct_obs;
+                out.total_diffraction_rad = primary.bend_sum * portal_blend;
+                out.lowpass_cutoff_hz = cutoff_hz;
+                out.dry_transmission_gain = dry_gain;
+                out.reverb_send = reverb_send;
+                out.portal_hops = primary.hops.min(15) as u8;
+                out.multi_path_count = scratch.top_paths.len() as u8;
+                out.sealed = false;
+                out.waypoints.clear();
+                out.waypoints.extend_from_slice(&scratch.waypoints);
+                return;
             }
         }
 
@@ -666,22 +825,22 @@ impl AcousticPortalGraph {
         let sealed_fc = 18_000.0 * (mat_fc / 18_000.0).powf(direct_obs);
         let floor_g = barrier_material.transmission_floor_gain();
         let eff_dist = direct_dist * (1.0 + direct_obs * 0.8);
-        AcousticPropagationResult {
-            apparent_position: emitter_pos,
-            secondary_apparent_position: None,
-            path_distance_m: eff_dist,
-            arrival_delay_ms: (eff_dist / SPEED_OF_SOUND_MPS) * 1_000.0,
-            stereo_spread: 0.0,
-            direct_obstruction: direct_obs,
-            total_diffraction_rad: PI,
-            lowpass_cutoff_hz: sealed_fc,
-            dry_transmission_gain: (1.0 - direct_obs * (1.0 - floor_g)).clamp(floor_g, 1.0),
-            reverb_send: 0.45,
-            portal_hops: 0,
-            multi_path_count: 0,
-            sealed: direct_obs >= 0.85,
-            waypoints: vec![emitter_pos, listener_pos],
-        }
+        out.apparent_position = emitter_pos;
+        out.secondary_apparent_position = None;
+        out.path_distance_m = eff_dist;
+        out.arrival_delay_ms = (eff_dist / SPEED_OF_SOUND_MPS) * 1_000.0;
+        out.stereo_spread = 0.0;
+        out.direct_obstruction = direct_obs;
+        out.total_diffraction_rad = PI;
+        out.lowpass_cutoff_hz = sealed_fc;
+        out.dry_transmission_gain = (1.0 - direct_obs * (1.0 - floor_g)).clamp(floor_g, 1.0);
+        out.reverb_send = 0.45;
+        out.portal_hops = 0;
+        out.multi_path_count = 0;
+        out.sealed = direct_obs >= 0.85;
+        out.waypoints.clear();
+        out.waypoints.push(emitter_pos);
+        out.waypoints.push(listener_pos);
     }
 }
 
@@ -805,5 +964,62 @@ mod tests {
         );
         assert!(glass.lowpass_cutoff_hz > stone.lowpass_cutoff_hz * 3.0);
         assert!(glass.dry_transmission_gain > stone.dry_transmission_gain);
+    }
+
+    #[test]
+    fn listener_visibility_cache_and_scratch_reuse_match_fresh_solve() {
+        use std::cell::Cell;
+
+        let portals: Vec<AcousticPortal> = (0..16)
+            .map(|i| {
+                AcousticPortal::new(i + 1, Vec3::new(-6.0 + f32::from(i) * 0.8, 1.5, 0.0), 0.9)
+            })
+            .collect();
+        let mut graph_cached = AcousticPortalGraph::from_portals(portals.clone());
+        let mut graph_fresh = AcousticPortalGraph::from_portals(portals);
+        let listener = Vec3::new(0.0, 1.5, 5.0);
+        let wall_check = |a: Vec3, b: Vec3| segment_hits_wall_z0_except_gap(a, b, -7.0, -4.0);
+
+        graph_cached.rebuild_visibility(&wall_check);
+        graph_fresh.rebuild_visibility(&wall_check);
+
+        let cached_rays = Cell::new(0usize);
+        let fresh_rays = Cell::new(0usize);
+        let mut scratch = AcousticPropagationScratch::new();
+        let mut out = AcousticPropagationResult::default();
+
+        graph_cached.prepare_listener_visibility(listener, |a, b| {
+            cached_rays.set(cached_rays.get() + 1);
+            wall_check(a, b)
+        });
+
+        for e in 0..8 {
+            let emitter = Vec3::new(-2.0 + (e as f32) * 0.6, 1.5, -6.0);
+            graph_cached.solve_propagation_into(
+                listener,
+                Vec3::X,
+                emitter,
+                &mut scratch,
+                &mut out,
+                |a, b| {
+                    cached_rays.set(cached_rays.get() + 1);
+                    wall_check(a, b)
+                },
+            );
+            graph_fresh.invalidate_listener_visibility();
+            let expected = graph_fresh.solve_propagation(listener, Vec3::X, emitter, |a, b| {
+                fresh_rays.set(fresh_rays.get() + 1);
+                wall_check(a, b)
+            });
+            assert_eq!(out, expected);
+        }
+
+        // Cached listener visibility saves 16 * 7 = 112 raycasts across 8 emitters.
+        assert!(
+            cached_rays.get() + 100 <= fresh_rays.get(),
+            "expected listener cache savings: cached={} fresh={}",
+            cached_rays.get(),
+            fresh_rays.get()
+        );
     }
 }

@@ -77,6 +77,7 @@ pub struct MotionMatchingDatabase {
     mean: [f32; 16],
     inv_std: [f32; 16],
     weights: [f32; 16],
+    dirty: bool,
 }
 
 impl Default for MotionMatchingDatabase {
@@ -104,12 +105,18 @@ impl MotionMatchingDatabase {
             mean: [0.0; 16],
             inv_std: [1.0; 16],
             weights,
+            dirty: false,
         }
     }
 
     #[must_use]
     pub fn entry_count(&self) -> usize {
         self.entries.len()
+    }
+
+    #[must_use]
+    pub const fn is_finalized(&self) -> bool {
+        !self.dirty
     }
 
     #[must_use]
@@ -131,7 +138,11 @@ impl MotionMatchingDatabase {
     }
 
     /// Samples `clip` at `sample_rate_hz`, automatically extracting root trajectory & foot features
-    /// in character-root space and appending frames into the database.
+    /// in character-root space, appending frames, and finalizing Z-score normalization.
+    ///
+    /// When adding multiple clips at once, prefer [`Self::add_clips_auto_extract_batch`] or
+    /// [`Self::add_clip_auto_extract_unfinalized`] + a single [`Self::finalize`] to avoid
+    /// `O(M^2)` repeated re-normalization.
     #[allow(clippy::too_many_arguments)]
     pub fn add_clip_auto_extract(
         &mut self,
@@ -143,16 +154,114 @@ impl MotionMatchingDatabase {
         sample_rate_hz: f32,
         looping: bool,
     ) -> u32 {
+        let clip_idx = self.add_clip_auto_extract_unfinalized(
+            skeleton,
+            clip,
+            root_bone,
+            left_foot,
+            right_foot,
+            sample_rate_hz,
+            looping,
+        );
+        self.finalize();
+        clip_idx
+    }
+
+    /// Samples `clip` and appends motion frames without re-normalizing the database; call
+    /// [`Self::finalize`] once after all clips have been added.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_clip_auto_extract_unfinalized(
+        &mut self,
+        skeleton: &Skeleton,
+        clip: AnimationClip,
+        root_bone: BoneId,
+        left_foot: BoneId,
+        right_foot: BoneId,
+        sample_rate_hz: f32,
+        looping: bool,
+    ) -> u32 {
+        let mut lp_cur = Vec::with_capacity(skeleton.len());
+        let mut mp_cur = Vec::with_capacity(skeleton.len());
+        let mut lp_fut = Vec::with_capacity(skeleton.len());
+        let mut mp_fut = Vec::with_capacity(skeleton.len());
+        self.extract_clip_with_scratch(
+            skeleton,
+            clip,
+            root_bone,
+            left_foot,
+            right_foot,
+            sample_rate_hz,
+            looping,
+            &mut lp_cur,
+            &mut mp_cur,
+            &mut lp_fut,
+            &mut mp_fut,
+        )
+    }
+
+    /// Batch-extracts multiple `(clip, looping)` pairs reusing shared scratch buffers across all
+    /// clips and running [`Self::finalize`] exactly once at the end.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_clips_auto_extract_batch<I>(
+        &mut self,
+        skeleton: &Skeleton,
+        clips: I,
+        root_bone: BoneId,
+        left_foot: BoneId,
+        right_foot: BoneId,
+        sample_rate_hz: f32,
+    ) -> Vec<u32>
+    where
+        I: IntoIterator<Item = (AnimationClip, bool)>,
+    {
+        let mut lp_cur = Vec::with_capacity(skeleton.len());
+        let mut mp_cur = Vec::with_capacity(skeleton.len());
+        let mut lp_fut = Vec::with_capacity(skeleton.len());
+        let mut mp_fut = Vec::with_capacity(skeleton.len());
+        let mut ids = Vec::new();
+        for (clip, looping) in clips {
+            let id = self.extract_clip_with_scratch(
+                skeleton,
+                clip,
+                root_bone,
+                left_foot,
+                right_foot,
+                sample_rate_hz,
+                looping,
+                &mut lp_cur,
+                &mut mp_cur,
+                &mut lp_fut,
+                &mut mp_fut,
+            );
+            ids.push(id);
+        }
+        if !ids.is_empty() {
+            self.finalize();
+        }
+        ids
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_clip_with_scratch(
+        &mut self,
+        skeleton: &Skeleton,
+        clip: AnimationClip,
+        root_bone: BoneId,
+        left_foot: BoneId,
+        right_foot: BoneId,
+        sample_rate_hz: f32,
+        looping: bool,
+        lp_cur: &mut Vec<Transform>,
+        mp_cur: &mut Vec<Transform>,
+        lp_fut: &mut Vec<Transform>,
+        mp_fut: &mut Vec<Transform>,
+    ) -> u32 {
         let clip_idx = self.clips.len() as u32;
         let hz = sample_rate_hz.clamp(10.0, 120.0);
         let dt = 1.0 / hz;
         let dur = clip.duration_sec.max(dt);
         let sample_count = ((dur * hz).round() as usize).max(1);
-
-        let mut lp_cur = Vec::new();
-        let mut mp_cur = Vec::new();
-        let mut lp_fut = Vec::new();
-        let mut mp_fut = Vec::new();
+        self.entries.reserve(sample_count);
 
         let wrap_t = |t: f32| -> f32 {
             if looping && dur > 1e-4 {
@@ -176,7 +285,7 @@ impl MotionMatchingDatabase {
 
         for step in 0..sample_count {
             let t0 = (step as f32 * dt).min(dur);
-            eval_model(t0, &mut lp_cur, &mut mp_cur);
+            eval_model(t0, lp_cur, mp_cur);
             let r_idx = (root_bone.0 as usize).min(mp_cur.len().saturating_sub(1));
             let root_tr = mp_cur.get(r_idx).copied().unwrap_or(Transform::IDENTITY);
             let inv_root_rot = root_tr.rotation.conjugate();
@@ -184,7 +293,7 @@ impl MotionMatchingDatabase {
             let mut traj_pos = [Vec2::ZERO; 3];
             let mut traj_dir = [Vec2::new(0.0, 1.0); 3];
             for (k, horizon) in [0.20_f32, 0.40, 0.60].into_iter().enumerate() {
-                eval_model(t0 + horizon, &mut lp_fut, &mut mp_fut);
+                eval_model(t0 + horizon, lp_fut, mp_fut);
                 let fut_root = mp_fut.get(r_idx).copied().unwrap_or(Transform::IDENTITY);
                 let rel_p = inv_root_rot * (fut_root.position - root_tr.position);
                 let rel_fwd = inv_root_rot * (fut_root.rotation * Vec3::Z);
@@ -198,7 +307,7 @@ impl MotionMatchingDatabase {
                 };
             }
 
-            eval_model(t0 + dt, &mut lp_fut, &mut mp_fut);
+            eval_model(t0 + dt, lp_fut, mp_fut);
             let foot_feat = |foot_bone: BoneId| -> Vec2 {
                 let fi = (foot_bone.0 as usize).min(mp_cur.len().saturating_sub(1));
                 let p0 = mp_cur.get(fi).map_or(Vec3::ZERO, |t| t.position);
@@ -222,17 +331,19 @@ impl MotionMatchingDatabase {
         }
 
         self.clips.push(clip);
-        self.finalize();
+        self.dirty = true;
         clip_idx
     }
 
-    /// Appends a pre-authored `(clip_index, sample_time_sec, feature)` entry (Remember to call [`Self::finalize`]).
-    pub fn push_manual_entry(
+    /// Appends pre-authored `(sample_time_sec, feature)` entries without re-normalizing; call
+    /// [`Self::finalize`] after all batch entries are pushed.
+    pub fn push_manual_entry_unfinalized(
         &mut self,
         clip: AnimationClip,
         entries: &[(f32, MotionFeature16)],
     ) -> u32 {
         let clip_idx = self.clips.len() as u32;
+        self.entries.reserve(entries.len());
         for &(t, raw_feature) in entries {
             self.entries.push(MotionFrameEntry {
                 clip_index: clip_idx,
@@ -241,6 +352,17 @@ impl MotionMatchingDatabase {
             });
         }
         self.clips.push(clip);
+        self.dirty = true;
+        clip_idx
+    }
+
+    /// Appends pre-authored `(sample_time_sec, feature)` entries and immediately re-normalizes.
+    pub fn push_manual_entry(
+        &mut self,
+        clip: AnimationClip,
+        entries: &[(f32, MotionFeature16)],
+    ) -> u32 {
+        let clip_idx = self.push_manual_entry_unfinalized(clip, entries);
         self.finalize();
         clip_idx
     }
@@ -296,6 +418,7 @@ impl MotionMatchingDatabase {
             self.norm_lo.push(lo);
             self.norm_hi.push(hi);
         }
+        self.dirty = false;
     }
 
     /// Finds the indexed frame in `clip_index` whose `sample_time_sec` is closest to `playhead_sec`
@@ -345,16 +468,33 @@ impl MotionMatchingDatabase {
         let mut best_idx = 0usize;
         let mut best_cost = f32::INFINITY;
 
-        for idx in 0..self.entries.len() {
-            let d_lo = F32x8::from_array(self.norm_lo[idx]) - q_lo;
-            let d_hi = F32x8::from_array(self.norm_hi[idx]) - q_hi;
-            let mut cost = (d_lo * d_lo + d_hi * d_hi).horizontal_sum();
-            if current_entry == Some(idx) {
-                cost -= switch_hysteresis_bias.max(0.0);
+        if self.norm_lo.len() == self.entries.len() {
+            for idx in 0..self.entries.len() {
+                let d_lo = F32x8::from_array(self.norm_lo[idx]) - q_lo;
+                let d_hi = F32x8::from_array(self.norm_hi[idx]) - q_hi;
+                let mut cost = (d_lo * d_lo + d_hi * d_hi).horizontal_sum();
+                if current_entry == Some(idx) {
+                    cost -= switch_hysteresis_bias.max(0.0);
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_idx = idx;
+                }
             }
-            if cost < best_cost {
-                best_cost = cost;
-                best_idx = idx;
+        } else {
+            for (idx, e) in self.entries.iter().enumerate() {
+                let mut cost = 0.0_f32;
+                for d in 0..16 {
+                    let diff = (e.raw_feature.lanes[d] - query.lanes[d]) * self.weights[d].sqrt();
+                    cost += diff * diff;
+                }
+                if current_entry == Some(idx) {
+                    cost -= switch_hysteresis_bias.max(0.0);
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_idx = idx;
+                }
             }
         }
         Some((best_idx, best_cost.max(0.0)))
@@ -538,13 +678,36 @@ impl LedgeMantleIkRig {
     ///
     /// # Errors
     /// Returns [`AnimError::PoseLengthMismatch`] if `local_pose.len() != skeleton.len()`.
-    #[allow(clippy::too_many_lines)]
     pub fn solve_ledge_mantle(
         &self,
         skeleton: &Skeleton,
         root_world: &Transform,
         local_pose: &mut [Transform],
         target: &LedgeGrabTarget,
+    ) -> Result<usize, AnimError> {
+        let mut world_pose_scratch = Vec::with_capacity(skeleton.len());
+        self.solve_ledge_mantle_with_scratch(
+            skeleton,
+            root_world,
+            local_pose,
+            target,
+            &mut world_pose_scratch,
+        )
+    }
+
+    /// Zero-steady-state-allocation variant of [`Self::solve_ledge_mantle`] reusing
+    /// caller-owned `world_pose_scratch` across frames (`ANIM-006`).
+    ///
+    /// # Errors
+    /// Returns [`AnimError::PoseLengthMismatch`] if `local_pose.len() != skeleton.len()`.
+    #[allow(clippy::too_many_lines)]
+    pub fn solve_ledge_mantle_with_scratch(
+        &self,
+        skeleton: &Skeleton,
+        root_world: &Transform,
+        local_pose: &mut [Transform],
+        target: &LedgeGrabTarget,
+        world_pose: &mut Vec<Transform>,
     ) -> Result<usize, AnimError> {
         let n = skeleton.len();
         if local_pose.len() != n {
@@ -558,7 +721,7 @@ impl LedgeMantleIkRig {
             return Ok(0);
         }
 
-        let mut world_pose = Vec::with_capacity(n);
+        world_pose.reserve(n.saturating_sub(world_pose.len()));
         let eval_world = |lp: &[Transform], out: &mut Vec<Transform>| {
             out.clear();
             for (idx, joint) in skeleton.joints().iter().enumerate() {
@@ -569,7 +732,7 @@ impl LedgeMantleIkRig {
                 out.push(m);
             }
         };
-        eval_world(local_pose, &mut world_pose);
+        eval_world(local_pose, world_pose);
 
         let phase = target.mantle_phase_01.clamp(0.0, 1.0);
         let ledge_mid = (target.left_hand_world + target.right_hand_world) * 0.5;
@@ -594,7 +757,7 @@ impl LedgeMantleIkRig {
                 .parent
                 .map_or(*root_world, |pid| world_pose[pid.0 as usize]);
             local_pose[p_idx] = local_from_parent_and_model(Some(&parent_w), &p_world);
-            eval_world(local_pose, &mut world_pose);
+            eval_world(local_pose, world_pose);
         }
 
         // Release hands smoothly during final 25% of standing mantle (`phase > 0.75`).
@@ -634,7 +797,7 @@ impl LedgeMantleIkRig {
                 .parent
                 .map_or(*root_world, |pid| world_pose[pid.0 as usize]);
             local_pose[s_idx] = local_from_parent_and_model(Some(&s_parent), &new_s);
-            eval_world(local_pose, &mut world_pose);
+            eval_world(local_pose, world_pose);
 
             let cur_e = world_pose[e_idx].position;
             let cur_h = world_pose[h_idx].position;
@@ -645,7 +808,7 @@ impl LedgeMantleIkRig {
                 .parent
                 .map_or(*root_world, |pid| world_pose[pid.0 as usize]);
             local_pose[e_idx] = local_from_parent_and_model(Some(&e_parent), &new_e);
-            eval_world(local_pose, &mut world_pose);
+            eval_world(local_pose, world_pose);
 
             // Align hand forward into wall (`-wall_n`) for flush ledge grip.
             let grip_rot = quat_from_arc(Vec3::Z, -wall_n);
@@ -657,7 +820,7 @@ impl LedgeMantleIkRig {
                 .parent
                 .map_or(*root_world, |pid| world_pose[pid.0 as usize]);
             local_pose[h_idx] = local_from_parent_and_model(Some(&h_parent), &new_h);
-            eval_world(local_pose, &mut world_pose);
+            eval_world(local_pose, world_pose);
             solved_arms += 1;
         }
 
@@ -909,6 +1072,61 @@ mod tests {
             (advanced_time - (initial_time + 10.0 / 30.0).rem_euclid(1.0)).abs() < 0.05,
             "current_entry time ({advanced_time}) did not track playhead ({})",
             matcher.playhead_sec
+        );
+    }
+
+    #[test]
+    fn batch_clip_extraction_matches_incremental_and_finalizes_once() {
+        let (skel, pelvis, _l_sh, _l_el, l_hd, _r_sh, _r_el, r_hd) = build_climb_test_skeleton();
+        let make_clip = |name: &str, dz: f32| {
+            let mut c = AnimationClip::new(name, 1.0);
+            c.tracks.push(BoneTrack {
+                bone: pelvis,
+                translations: vec![
+                    Keyframe {
+                        time_sec: 0.0,
+                        value: Vec3::new(0.0, 1.0, 0.0),
+                    },
+                    Keyframe {
+                        time_sec: 1.0,
+                        value: Vec3::new(0.0, 1.0, dz),
+                    },
+                ],
+                rotations: Vec::new(),
+            });
+            c
+        };
+
+        let mut db_seq = MotionMatchingDatabase::new();
+        db_seq.add_clip_auto_extract(&skel, make_clip("A", 0.0), pelvis, l_hd, r_hd, 20.0, false);
+        db_seq.add_clip_auto_extract(&skel, make_clip("B", 3.0), pelvis, l_hd, r_hd, 20.0, false);
+
+        let mut db_batch = MotionMatchingDatabase::new();
+        let ids = db_batch.add_clips_auto_extract_batch(
+            &skel,
+            vec![(make_clip("A", 0.0), false), (make_clip("B", 3.0), false)],
+            pelvis,
+            l_hd,
+            r_hd,
+            20.0,
+        );
+        assert_eq!(ids, vec![0, 1]);
+        assert!(db_batch.is_finalized());
+        assert_eq!(db_seq.entry_count(), db_batch.entry_count());
+
+        let q = MotionFeature16::from_trajectory_and_feet(
+            [
+                Vec2::new(0.0, 0.6),
+                Vec2::new(0.0, 1.2),
+                Vec2::new(0.0, 1.8),
+            ],
+            [Vec2::new(0.0, 1.0); 3],
+            Vec2::new(0.0, 3.0),
+            Vec2::new(0.0, 3.0),
+        );
+        assert_eq!(
+            db_seq.find_best_frame(&q, None, 0.0),
+            db_batch.find_best_frame(&q, None, 0.0)
         );
     }
 }

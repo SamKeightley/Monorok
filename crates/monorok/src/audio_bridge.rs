@@ -7,13 +7,16 @@
 //! manages crossfaded looping `Music`/`Ambient` streams, and pushes lock-free stereo blocks into
 //! [`monorok_platform::SpscSampleRing`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use monorok_audio::{
     evaluate_listener_room_acoustics, evaluate_reverb_zones, synthesize_builtin_sfx_bank,
     synthesize_footstep_pcm, synthesize_modal_impact_pcm, AcousticMaterial, AcousticPortalGraph,
-    AudioBus, AudioListener3d, DynamicRoomAcoustics, ListenerRoomProbe, LookaheadTruePeakLimiter,
-    OnePoleSmoother, ReverbZone3D, SidechainCompressor, SpatialAudioGraph, SpatialVoiceDesc,
+    AcousticPropagationResult, AcousticPropagationScratch, AudioBus, AudioListener3d,
+    DynamicRoomAcoustics, ListenerRoomProbe, LookaheadTruePeakLimiter, OnePoleSmoother,
+    ReverbZone3D, SidechainCompressor, SpatialAudioGraph, SpatialVoiceDesc,
 };
 use monorok_core::Vec3;
 use monorok_ecs::{Entity, World};
@@ -339,6 +342,679 @@ impl AudioHostQueue {
             live_audio.queue_one_shot(cmd);
         }
     }
+
+    /// Drains all queued clips, bus gains, reverb zones, portals, loops, and one-shot commands
+    /// into the main-thread [`AudioScenePlanner`] and lock-free [`AudioCmdRing`] without ever
+    /// contending with the audio mixer thread (`AUD-005`).
+    pub fn flush_into_planner_and_ring(
+        &mut self,
+        planner: &mut AudioScenePlanner,
+        cmd_ring: &AudioCmdRing<AudioMixerCommand>,
+    ) {
+        for (is_stereo, pcm) in self.pending_clips.drain(..) {
+            let _ = cmd_ring.try_push(AudioMixerCommand::RegisterClip { is_stereo, pcm });
+        }
+        for (id, is_stereo, pcm) in self.pending_replacements.drain(..) {
+            let _ = cmd_ring.try_push(AudioMixerCommand::ReplaceClip { id, is_stereo, pcm });
+        }
+        for (bus, gain_db) in self.pending_bus_gains.drain(..) {
+            let _ = cmd_ring.try_push(AudioMixerCommand::SetBusGainDb { bus, gain_db });
+        }
+        if self.pending_clear_reverb_zones {
+            planner.reverb_zones.clear();
+            self.pending_clear_reverb_zones = false;
+        }
+        for zone in self.pending_reverb_zones.drain(..) {
+            planner.reverb_zones.push(zone);
+        }
+        if let Some(portals) = self.pending_portals.take() {
+            planner.portal_graph = AcousticPortalGraph::from_portals(portals);
+        }
+        for (pid, open) in self.pending_portal_toggles.drain(..) {
+            let _ = planner.portal_graph.set_portal_open(pid, open);
+        }
+        for lcmd in self.pending_loop_cmds.drain(..) {
+            let _ = cmd_ring.try_push(AudioMixerCommand::LoopCmd(lcmd));
+        }
+        for cmd in self.pending_one_shots.drain(..) {
+            planner.pending_one_shots.push(cmd);
+        }
+    }
+}
+
+#[repr(align(64))]
+#[derive(Debug)]
+struct CacheLineAtomicUsize(AtomicUsize);
+
+/// Compact acoustic parameter / voice command sent from the main thread to the dedicated audio
+/// mixer thread across [`AudioCmdRing`] (`AUD-005`). All physics and portal raycasts are already
+/// resolved off the mixer thread before commands are enqueued.
+#[derive(Clone, Debug)]
+pub enum AudioMixerCommand {
+    RegisterClip {
+        is_stereo: bool,
+        pcm: Vec<f32>,
+    },
+    ReplaceClip {
+        id: AudioClipId,
+        is_stereo: bool,
+        pcm: Vec<f32>,
+    },
+    SetBusGainDb {
+        bus: AudioBus,
+        gain_db: f32,
+    },
+    LoopCmd(LoopStreamCmd),
+    SetListener(AudioListener3d),
+    SetRoomAcoustics {
+        tap_left_sec: f32,
+        tap_right_sec: f32,
+        slapback_mix: f32,
+        slapback_feedback: f32,
+        reverb_wet: f32,
+        reverb_feedback: f32,
+    },
+    SyncEmitter {
+        entity: Entity,
+        clip_id: u16,
+        bus: AudioBus,
+        gain_db: f32,
+        falloff_scale: f32,
+        apparent_pos: Vec3,
+        velocity: Vec3,
+        obstruction: f32,
+        cutoff_hz: f32,
+        dry_gain: f32,
+        reverb_send: f32,
+        stereo_spread: f32,
+    },
+    StopEmitter {
+        entity: Entity,
+    },
+    SpawnOneShot {
+        desc: SpatialVoiceDesc,
+        cutoff_override_hz: Option<f32>,
+        transmission_gain: f32,
+    },
+    /// Marks the end of a main-thread frame batch so the mixer flushes coalesced spatial params once.
+    CommitFrame,
+}
+
+/// Bounded power-of-2 wait-free SPSC command ring (`#![forbid(unsafe_code)]`) with cache-line
+/// separated `#[repr(align(64))]` atomic `head` and `tail` cursors (`AUD-005`).
+///
+/// Because producer and consumer own strictly disjoint slot ranges (`[tail .. head + cap)` vs
+/// `[head .. tail)`), per-slot interior mutability never contends.
+#[derive(Debug)]
+pub struct AudioCmdRing<T = AudioMixerCommand> {
+    head: CacheLineAtomicUsize,
+    tail: CacheLineAtomicUsize,
+    capacity: usize,
+    mask: usize,
+    slots: Box<[Mutex<Option<T>>]>,
+}
+
+impl<T> AudioCmdRing<T> {
+    /// Creates a bounded SPSC ring whose capacity is rounded up to a power of two (`>= 16`).
+    #[must_use]
+    pub fn with_power_of_two_capacity(min_capacity: usize) -> Self {
+        let capacity = min_capacity.max(16).next_power_of_two();
+        let slots: Vec<Mutex<Option<T>>> = (0..capacity).map(|_| Mutex::new(None)).collect();
+        Self {
+            head: CacheLineAtomicUsize(AtomicUsize::new(0)),
+            tail: CacheLineAtomicUsize(AtomicUsize::new(0)),
+            capacity,
+            mask: capacity - 1,
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        let tail = self.tail.0.load(Ordering::Acquire);
+        let head = self.head.0.load(Ordering::Acquire);
+        tail.wrapping_sub(head)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Enqueues `value` without blocking.
+    ///
+    /// # Errors
+    /// Returns `Err(value)` if the bounded ring is full.
+    pub fn try_push(&self, value: T) -> Result<(), T> {
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= self.capacity {
+            return Err(value);
+        }
+        let idx = tail & self.mask;
+        match self.slots[idx].lock() {
+            Ok(mut guard) => *guard = Some(value),
+            Err(poisoned) => *poisoned.into_inner() = Some(value),
+        }
+        self.tail.0.store(tail.wrapping_add(1), Ordering::Release);
+        Ok(())
+    }
+
+    /// Dequeues the oldest command without blocking, returning `None` if empty.
+    pub fn try_pop(&self) -> Option<T> {
+        let head = self.head.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let idx = head & self.mask;
+        let item = match self.slots[idx].lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        self.head.0.store(head.wrapping_add(1), Ordering::Release);
+        item
+    }
+}
+
+/// Main-thread acoustic scene planner executing 6-ray room geometry probes, `ReverbZone3D`
+/// evaluation, coupled physics collision modal impacts, and Top-K `AcousticPortalGraph`
+/// diffraction completely off the audio mixer thread, publishing compact [`AudioMixerCommand`]s
+/// into [`AudioCmdRing`] (`AUD-005`, `AUD-009`, `AUD-010`).
+#[derive(Debug)]
+pub struct AudioScenePlanner {
+    pub reverb_zones: Vec<ReverbZone3D>,
+    pub portal_graph: AcousticPortalGraph,
+    pub outdoor_reverb: (f32, f32),
+    pub auto_physics_impact_audio: bool,
+    pub last_room_probe: ListenerRoomProbe,
+    pub last_room_acoustics: DynamicRoomAcoustics,
+    prev_listener_pos: Option<Vec3>,
+    last_physics_event_frame: Option<u64>,
+    pending_one_shots: Vec<OneShotAudioCmd>,
+    tracked_emitters: BTreeSet<Entity>,
+    emitter_acoustics_cache: BTreeMap<Entity, (Vec3, f32, f32, f32, f32, f32)>,
+    portal_probe_cursor: usize,
+    room_probe_tick: u32,
+    last_room_probe_pos: Option<Vec3>,
+    stale_entities_scratch: Vec<Entity>,
+    propagation_scratch: AcousticPropagationScratch,
+    propagation_out: AcousticPropagationResult,
+}
+
+impl Default for AudioScenePlanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioScenePlanner {
+    #[must_use]
+    pub fn new() -> Self {
+        let default_probe = ListenerRoomProbe::default();
+        let default_room = evaluate_listener_room_acoustics(&default_probe);
+        Self {
+            reverb_zones: Vec::new(),
+            portal_graph: AcousticPortalGraph::new(),
+            outdoor_reverb: (0.18, 0.65),
+            auto_physics_impact_audio: true,
+            last_room_probe: default_probe,
+            last_room_acoustics: default_room,
+            prev_listener_pos: None,
+            last_physics_event_frame: None,
+            pending_one_shots: Vec::new(),
+            tracked_emitters: BTreeSet::new(),
+            emitter_acoustics_cache: BTreeMap::new(),
+            portal_probe_cursor: 0,
+            room_probe_tick: 0,
+            last_room_probe_pos: None,
+            stale_entities_scratch: Vec::new(),
+            propagation_scratch: AcousticPropagationScratch::new(),
+            propagation_out: AcousticPropagationResult::default(),
+        }
+    }
+
+    #[cfg(feature = "physics")]
+    fn probe_room_and_coupled_impacts(
+        &mut self,
+        physics: &monorok_physics::PhysicsWorld,
+        camera_eye: Vec3,
+        right: Vec3,
+        fwd: Vec3,
+        up: Vec3,
+    ) {
+        let dirs = [right, -right, up, -up, fwd, -fwd];
+        let mut probe = ListenerRoomProbe::default();
+        for (i, &dir) in dirs.iter().enumerate() {
+            if let Some(hit) = physics.cast_ray(camera_eye, dir, 28.0) {
+                probe.wall_distances_m[i] = hit.distance;
+                if let Some(b) = physics.body(hit.body) {
+                    probe.wall_materials[i] = acoustic_from_surface(b.classify_surface());
+                }
+            }
+        }
+        self.last_room_probe = probe;
+        self.last_room_acoustics = evaluate_listener_room_acoustics(&probe);
+
+        if self.auto_physics_impact_audio && self.last_physics_event_frame != Some(physics.frame) {
+            self.last_physics_event_frame = Some(physics.frame);
+            for ev in physics.collision_events() {
+                if let monorok_physics::CollisionEvent::Started(ha, hb) = *ev {
+                    let (Some(ba), Some(bb)) = (physics.body(ha), physics.body(hb)) else {
+                        continue;
+                    };
+                    let rel_speed = (ba.velocity - bb.velocity).length();
+                    if rel_speed < 0.70 {
+                        continue;
+                    }
+                    let dyn_body = if ba.inv_mass >= bb.inv_mass { ba } else { bb };
+                    let mut combined = *dyn_body;
+                    combined.restitution = ba.restitution.max(bb.restitution);
+                    combined.friction = ba.friction.min(bb.friction);
+                    let mat = acoustic_from_surface(combined.classify_surface());
+                    let contact_pos = if ba.inv_mass > 0.0 && bb.inv_mass == 0.0 {
+                        ba.position
+                    } else if bb.inv_mass > 0.0 && ba.inv_mass == 0.0 {
+                        bb.position
+                    } else {
+                        (ba.position + bb.position) * 0.5
+                    };
+                    let speed_norm = ((rel_speed - 0.70) / 8.5).clamp(0.0, 1.0);
+                    let gain_db = -17.0 + speed_norm * 15.5;
+                    let radius = dyn_body.shape.bounding_radius().clamp(0.15, 1.5);
+                    let pitch = (0.62 / radius.sqrt()).clamp(0.72, 1.45);
+                    self.pending_one_shots.push(OneShotAudioCmd {
+                        clip: AudioClipId::for_modal_material(mat),
+                        bus: AudioBus::Sfx,
+                        gain_db,
+                        pitch,
+                        spatial_3d: Some((contact_pos, dyn_body.velocity * 0.25)),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Evaluates listener kinematics, room acoustics, portal diffraction, ECS emitters, one-shots,
+    /// and script SFX on the main/worker thread and pushes compact updates into `cmd_ring`.
+    #[allow(clippy::too_many_lines)]
+    pub fn plan_world_frame(
+        &mut self,
+        world: &mut World,
+        camera_eye: Vec3,
+        camera_target: Vec3,
+        dt_sec: f32,
+        cmd_ring: &AudioCmdRing<AudioMixerCommand>,
+    ) {
+        let fwd = {
+            let f = (camera_target - camera_eye).normalize_or_zero();
+            if f == Vec3::ZERO {
+                Vec3::NEG_Z
+            } else {
+                f
+            }
+        };
+        let right = {
+            let r = fwd.cross(Vec3::Y).normalize_or_zero();
+            if r == Vec3::ZERO {
+                Vec3::X
+            } else {
+                r
+            }
+        };
+        let up = right.cross(fwd).normalize_or_zero();
+        let listener_vel = self.prev_listener_pos.map_or(Vec3::ZERO, |prev| {
+            let delta = camera_eye - prev;
+            if delta.length_sq() > 4.0 {
+                Vec3::ZERO
+            } else {
+                let raw_v = delta / dt_sec.max(1e-3);
+                let spd = raw_v.length();
+                if spd > 12.0 {
+                    raw_v * (12.0 / spd)
+                } else {
+                    raw_v
+                }
+            }
+        });
+        self.prev_listener_pos = Some(camera_eye);
+
+        let _ = cmd_ring.try_push(AudioMixerCommand::SetListener(AudioListener3d {
+            position: camera_eye,
+            right,
+            forward: fwd,
+            up,
+            velocity: listener_vel,
+        }));
+
+        // Refresh listener->portal visibility cache once per frame (never per emitter!).
+        self.portal_graph.invalidate_listener_visibility();
+
+        #[cfg(feature = "physics")]
+        let has_physics_probe =
+            if let Some(physics) = world.resource::<monorok_physics::PhysicsWorld>() {
+                let moved_far = self
+                    .last_room_probe_pos
+                    .is_none_or(|prev_p| (camera_eye - prev_p).length_sq() > 0.0625);
+                if moved_far || self.room_probe_tick.trailing_zeros() >= 2 {
+                    self.probe_room_and_coupled_impacts(physics, camera_eye, right, fwd, up);
+                    self.last_room_probe_pos = Some(camera_eye);
+                } else if self.auto_physics_impact_audio
+                    && self.last_physics_event_frame != Some(physics.frame)
+                {
+                    self.probe_room_and_coupled_impacts(physics, camera_eye, right, fwd, up);
+                }
+                self.room_probe_tick = self.room_probe_tick.wrapping_add(1);
+                true
+            } else {
+                false
+            };
+        #[cfg(not(feature = "physics"))]
+        let has_physics_probe = false;
+
+        let (reverb_wet, reverb_feedback, slapback_mix, slapback_feedback) =
+            if self.reverb_zones.is_empty() {
+                if has_physics_probe && self.last_room_acoustics.enclosure_factor > 0.20 {
+                    (
+                        self.last_room_acoustics.reverb_wet,
+                        self.last_room_acoustics.reverb_feedback,
+                        self.last_room_acoustics.slapback_mix,
+                        self.last_room_acoustics.slapback_feedback,
+                    )
+                } else {
+                    (
+                        self.outdoor_reverb.0,
+                        self.outdoor_reverb.1,
+                        if has_physics_probe {
+                            self.last_room_acoustics.slapback_mix
+                        } else {
+                            0.12
+                        },
+                        self.last_room_acoustics.slapback_feedback,
+                    )
+                }
+            } else {
+                let base_wet = if has_physics_probe {
+                    self.last_room_acoustics.reverb_wet
+                } else {
+                    self.outdoor_reverb.0
+                };
+                let base_fb = if has_physics_probe {
+                    self.last_room_acoustics.reverb_feedback
+                } else {
+                    self.outdoor_reverb.1
+                };
+                let (wet, fb) =
+                    evaluate_reverb_zones(&self.reverb_zones, camera_eye, base_wet, base_fb);
+                let slap_m = if has_physics_probe {
+                    self.last_room_acoustics
+                        .slapback_mix
+                        .max((wet * 0.45).clamp(0.08, 0.48))
+                } else {
+                    (wet * 0.56).clamp(0.08, 0.52)
+                };
+                (wet, fb, slap_m, self.last_room_acoustics.slapback_feedback)
+            };
+
+        let _ = cmd_ring.try_push(AudioMixerCommand::SetRoomAcoustics {
+            tap_left_sec: self.last_room_acoustics.tap_left_sec,
+            tap_right_sec: self.last_room_acoustics.tap_right_sec,
+            slapback_mix,
+            slapback_feedback,
+            reverb_wet,
+            reverb_feedback,
+        });
+
+        // Retire voices whose ECS `AudioEmitter` entity was despawned without allocating.
+        self.stale_entities_scratch.clear();
+        for &ent in &self.tracked_emitters {
+            if world.audio_emitters.get(ent).is_none() {
+                self.stale_entities_scratch.push(ent);
+            }
+        }
+        for ent in self.stale_entities_scratch.drain(..) {
+            self.tracked_emitters.remove(&ent);
+            self.emitter_acoustics_cache.remove(&ent);
+            let _ = cmd_ring.try_push(AudioMixerCommand::StopEmitter { entity: ent });
+        }
+
+        let emitter_total = world.audio_emitters.len();
+        let probe_budget = emitter_total.clamp(1, 8);
+        let probe_start = if emitter_total > 0 {
+            self.portal_probe_cursor % emitter_total
+        } else {
+            0
+        };
+        self.portal_probe_cursor = self.portal_probe_cursor.wrapping_add(probe_budget);
+
+        for (em_idx, (entity, emitter)) in world.audio_emitters.iter().enumerate() {
+            let pos = world
+                .transforms
+                .get(entity)
+                .map_or(Vec3::ZERO, |tr| tr.position);
+            let vel = world
+                .velocities
+                .get(entity)
+                .map_or(Vec3::ZERO, |v| v.linear);
+
+            #[cfg(feature = "physics")]
+            let (apparent_pos, obstruction, cutoff_hz, dry_gain, rev_send, spread) =
+                if let Some(physics) = world.resource::<monorok_physics::PhysicsWorld>() {
+                    let dist_sq = (pos - camera_eye).length_sq();
+                    let in_probe_window = if emitter_total <= probe_budget {
+                        true
+                    } else {
+                        let rel = (em_idx + emitter_total - probe_start) % emitter_total;
+                        rel < probe_budget
+                    };
+                    let cached_entry = self.emitter_acoustics_cache.get(&entity).copied();
+                    if dist_sq > 4_096.0 {
+                        let obs = if emitter.occluded { 0.85 } else { 0.15 };
+                        (pos, obs, 9_000.0, 0.85, 0.35, 0.0)
+                    } else if !in_probe_window && cached_entry.is_some() {
+                        let (c_pos, c_obs, c_fc, c_dry, c_rev, c_sp) =
+                            cached_entry.unwrap_or((pos, 0.0, 18_000.0, 1.0, 0.25, 0.0));
+                        let eff_pos = if c_obs < 0.05 { pos } else { c_pos };
+                        (eff_pos, c_obs, c_fc, c_dry, c_rev, c_sp)
+                    } else {
+                        self.portal_graph.solve_propagation_into(
+                            camera_eye,
+                            right,
+                            pos,
+                            &mut self.propagation_scratch,
+                            &mut self.propagation_out,
+                            |o, d| {
+                                let delta = d - o;
+                                let dist = delta.length();
+                                dist > 0.06
+                                    && physics.cast_ray(o, delta / dist, dist - 0.03).is_some()
+                            },
+                        );
+                        let prop = &self.propagation_out;
+                        let obs = if emitter.occluded {
+                            prop.direct_obstruction.max(0.85)
+                        } else {
+                            prop.direct_obstruction
+                        };
+                        let fc = if emitter.occluded {
+                            prop.lowpass_cutoff_hz.min(600.0)
+                        } else {
+                            prop.lowpass_cutoff_hz
+                        };
+                        let solved = (
+                            prop.apparent_position,
+                            obs,
+                            fc,
+                            prop.dry_transmission_gain,
+                            prop.reverb_send,
+                            prop.stereo_spread,
+                        );
+                        self.emitter_acoustics_cache.insert(entity, solved);
+                        solved
+                    }
+                } else {
+                    let obs = if emitter.occluded { 0.85 } else { 0.0 };
+                    let fc = 18_000.0 * (450.0_f32 / 18_000.0).powf(obs);
+                    (pos, obs, fc, 1.0 - obs * 0.55, 0.30, 0.0)
+                };
+            #[cfg(not(feature = "physics"))]
+            let (apparent_pos, obstruction, cutoff_hz, dry_gain, rev_send, spread) = {
+                let obs = if emitter.occluded { 0.85 } else { 0.0 };
+                let fc = 18_000.0 * (450.0_f32 / 18_000.0).powf(obs);
+                (pos, obs, fc, 1.0 - obs * 0.55, 0.30, 0.0)
+            };
+
+            self.tracked_emitters.insert(entity);
+            let bus = bus_from_id(emitter.bus_id);
+            let default_clip = match bus {
+                AudioBus::Music | AudioBus::Ambient => 2,
+                AudioBus::Voice => 1,
+                AudioBus::Master | AudioBus::Sfx => 0,
+            };
+            let clip_id = world
+                .get_custom::<AudioClipBinding>(entity)
+                .map_or(default_clip, |b| b.0 .0);
+            let _ = cmd_ring.try_push(AudioMixerCommand::SyncEmitter {
+                entity,
+                clip_id,
+                bus,
+                gain_db: emitter.gain_db,
+                falloff_scale: emitter.attenuation.max(0.02),
+                apparent_pos,
+                velocity: vel,
+                obstruction,
+                cutoff_hz,
+                dry_gain,
+                reverb_send: rev_send,
+                stereo_spread: spread,
+            });
+        }
+
+        // Drain gameplay & physics modal one-shot 2D / 3D commands.
+        for cmd in self.pending_one_shots.drain(..) {
+            match cmd.spatial_3d {
+                Some((p, v)) => {
+                    #[cfg(feature = "physics")]
+                    let (app_pos, obs, fc, dg, rsend, spread, delay_ms) =
+                        if let Some(physics) = world.resource::<monorok_physics::PhysicsWorld>() {
+                            self.portal_graph.solve_propagation_into(
+                                camera_eye,
+                                right,
+                                p,
+                                &mut self.propagation_scratch,
+                                &mut self.propagation_out,
+                                |o, d| {
+                                    let delta = d - o;
+                                    let dist = delta.length();
+                                    dist > 0.06
+                                        && physics.cast_ray(o, delta / dist, dist - 0.03).is_some()
+                                },
+                            );
+                            let prop = &self.propagation_out;
+                            (
+                                prop.apparent_position,
+                                prop.direct_obstruction,
+                                prop.lowpass_cutoff_hz,
+                                prop.dry_transmission_gain,
+                                prop.reverb_send,
+                                prop.stereo_spread,
+                                prop.arrival_delay_ms,
+                            )
+                        } else {
+                            let d = (p - camera_eye).length();
+                            (
+                                p,
+                                0.0,
+                                18_000.0,
+                                1.0,
+                                0.38,
+                                0.0,
+                                (d / monorok_audio::SPEED_OF_SOUND_MPS) * 1_000.0,
+                            )
+                        };
+                    #[cfg(not(feature = "physics"))]
+                    let (app_pos, obs, fc, dg, rsend, spread, delay_ms) = {
+                        let d = (p - camera_eye).length();
+                        (
+                            p,
+                            0.0,
+                            18_000.0,
+                            1.0,
+                            0.38,
+                            0.0,
+                            (d / monorok_audio::SPEED_OF_SOUND_MPS) * 1_000.0,
+                        )
+                    };
+                    let _ = cmd_ring.try_push(AudioMixerCommand::SpawnOneShot {
+                        desc: SpatialVoiceDesc {
+                            clip_id: cmd.clip.0,
+                            bus: cmd.bus,
+                            gain_db: cmd.gain_db,
+                            base_pitch: cmd.pitch.clamp(0.25, 4.0),
+                            position: app_pos,
+                            velocity: v,
+                            obstruction: obs,
+                            reverb_send: rsend,
+                            stereo_spread: spread,
+                            spawn_delay_ms: delay_ms,
+                            spatialized: true,
+                            looping: false,
+                            priority: 22,
+                            ..SpatialVoiceDesc::default()
+                        },
+                        cutoff_override_hz: Some(fc),
+                        transmission_gain: dg,
+                    });
+                }
+                None => {
+                    let _ = cmd_ring.try_push(AudioMixerCommand::SpawnOneShot {
+                        desc: SpatialVoiceDesc {
+                            clip_id: cmd.clip.0,
+                            bus: cmd.bus,
+                            gain_db: cmd.gain_db,
+                            base_pitch: cmd.pitch.clamp(0.25, 4.0),
+                            spatialized: false,
+                            looping: false,
+                            priority: 22,
+                            ..SpatialVoiceDesc::default()
+                        },
+                        cutoff_override_hz: None,
+                        transmission_gain: 1.0,
+                    });
+                }
+            }
+        }
+
+        // Drain one-shot `ScriptSfxEvent`s emitted by Luau / C# scripts.
+        #[cfg(feature = "scripting")]
+        if let Some(sfx_events) = world.events.channel_mut::<monorok_script::ScriptSfxEvent>() {
+            for &ev in sfx_events.iter() {
+                let bus = bus_from_id(ev.bus_id);
+                let clip_id = u16::from(bus == AudioBus::Voice);
+                let _ = cmd_ring.try_push(AudioMixerCommand::SpawnOneShot {
+                    desc: SpatialVoiceDesc {
+                        clip_id,
+                        bus,
+                        gain_db: ev.gain_db,
+                        spatialized: false,
+                        looping: false,
+                        priority: 24,
+                        ..SpatialVoiceDesc::default()
+                    },
+                    cutoff_override_hz: None,
+                    transmission_gain: 1.0,
+                });
+            }
+            sfx_events.clear();
+        }
+
+        let _ = cmd_ring.try_push(AudioMixerCommand::CommitFrame);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -434,6 +1110,8 @@ pub struct LiveAudioBridge {
     room_probe_tick: u32,
     last_room_probe_pos: Option<Vec3>,
     stale_entities_scratch: Vec<Entity>,
+    propagation_scratch: AcousticPropagationScratch,
+    propagation_out: AcousticPropagationResult,
     stereo_scratch: Vec<f32>,
     sample_rate: f32,
     samples_pushed_total: u64,
@@ -510,6 +1188,8 @@ impl LiveAudioBridge {
             room_probe_tick: 0,
             last_room_probe_pos: None,
             stale_entities_scratch: Vec::new(),
+            propagation_scratch: AcousticPropagationScratch::new(),
+            propagation_out: AcousticPropagationResult::default(),
             stereo_scratch: vec![0.0; 9600 * 2],
             sample_rate: sr,
             samples_pushed_total: 0,
@@ -584,6 +1264,153 @@ impl LiveAudioBridge {
     #[must_use]
     pub const fn total_samples_pushed(&self) -> u64 {
         self.samples_pushed_total
+    }
+
+    /// Applies one compact [`AudioMixerCommand`] from the lock-free [`AudioCmdRing`] without
+    /// performing any physics or portal raycasts on the mixer thread (`AUD-005`).
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_command(&mut self, cmd: AudioMixerCommand) {
+        match cmd {
+            AudioMixerCommand::RegisterClip { is_stereo, pcm } => {
+                if is_stereo {
+                    let _ = self.register_stereo_clip(pcm);
+                } else {
+                    let _ = self.register_mono_clip(pcm);
+                }
+            }
+            AudioMixerCommand::ReplaceClip { id, is_stereo, pcm } => {
+                if is_stereo {
+                    let _ = self.replace_stereo_clip(id, pcm);
+                } else {
+                    let _ = self.replace_mono_clip(id, pcm);
+                }
+            }
+            AudioMixerCommand::SetBusGainDb { bus, gain_db } => {
+                self.graph.set_bus_gain_db(bus, gain_db);
+                self.bus_gain_linear[bus_index(bus)] = db_to_linear(gain_db);
+            }
+            AudioMixerCommand::LoopCmd(lcmd) => {
+                self.queue_loop_cmd(lcmd);
+            }
+            AudioMixerCommand::SetListener(listener) => {
+                self.graph.set_listener_deferred(listener);
+            }
+            AudioMixerCommand::SetRoomAcoustics {
+                tap_left_sec,
+                tap_right_sec,
+                slapback_mix,
+                slapback_feedback,
+                reverb_wet,
+                reverb_feedback,
+            } => {
+                self.graph.slapback.set_dynamic_taps(
+                    self.sample_rate,
+                    tap_left_sec,
+                    tap_right_sec,
+                    slapback_mix,
+                    slapback_feedback,
+                );
+                self.graph
+                    .reverb
+                    .set_room_params(reverb_wet, reverb_feedback);
+            }
+            AudioMixerCommand::SyncEmitter {
+                entity,
+                clip_id,
+                bus,
+                gain_db,
+                falloff_scale,
+                apparent_pos,
+                velocity,
+                obstruction,
+                cutoff_hz,
+                dry_gain,
+                reverb_send,
+                stereo_spread,
+            } => {
+                let active_slot = self
+                    .emitter_slots
+                    .get(&entity)
+                    .copied()
+                    .filter(|&slot| self.graph.is_voice_active(slot));
+                if let Some(slot) = active_slot {
+                    self.graph.update_emitter_voice_deferred(
+                        slot,
+                        gain_db,
+                        falloff_scale,
+                        apparent_pos,
+                        velocity,
+                        obstruction,
+                        cutoff_hz,
+                        dry_gain,
+                        reverb_send,
+                        stereo_spread,
+                    );
+                } else {
+                    self.emitter_slots.remove(&entity);
+                    if let Some(slot) = self.graph.spawn_voice_with_propagation(
+                        SpatialVoiceDesc {
+                            clip_id,
+                            bus,
+                            gain_db,
+                            base_pitch: 1.0,
+                            position: apparent_pos,
+                            velocity,
+                            falloff_scale,
+                            doppler_scale: 1.0,
+                            obstruction,
+                            reverb_send,
+                            stereo_spread,
+                            spawn_delay_ms: 0.0,
+                            spatialized: true,
+                            looping: true,
+                            priority: 16,
+                        },
+                        Some(cutoff_hz),
+                        dry_gain,
+                        true,
+                    ) {
+                        self.emitter_slots.insert(entity, slot);
+                    }
+                }
+            }
+            AudioMixerCommand::StopEmitter { entity } => {
+                if let Some(slot) = self.emitter_slots.remove(&entity) {
+                    self.graph.stop_voice(slot);
+                }
+            }
+            AudioMixerCommand::SpawnOneShot {
+                desc,
+                cutoff_override_hz,
+                transmission_gain,
+            } => {
+                let _ = self.graph.spawn_voice_with_propagation(
+                    desc,
+                    cutoff_override_hz,
+                    transmission_gain,
+                    true,
+                );
+            }
+            AudioMixerCommand::CommitFrame => {
+                self.process_loop_fades(0.0);
+                self.graph.flush_dirty_spatial_params();
+            }
+        }
+    }
+
+    /// Drains all pending commands from the lock-free [`AudioCmdRing`] into the mixer graph
+    /// and flushes coalesced spatial voice parameters (`<= 1×/voice/drain`).
+    pub fn drain_command_ring(&mut self, ring: &AudioCmdRing<AudioMixerCommand>) -> usize {
+        let mut count = 0usize;
+        while let Some(cmd) = ring.try_pop() {
+            self.apply_command(cmd);
+            count += 1;
+        }
+        if count > 0 {
+            self.process_loop_fades(0.0);
+            self.graph.flush_dirty_spatial_params();
+        }
+        count
     }
 
     #[allow(clippy::too_many_lines)]
@@ -911,13 +1738,15 @@ impl LiveAudioBridge {
         });
         self.prev_listener_pos = Some(camera_eye);
 
-        self.graph.set_listener(AudioListener3d {
+        self.graph.set_listener_deferred(AudioListener3d {
             position: camera_eye,
             right,
             forward: fwd,
             up,
             velocity: listener_vel,
         });
+        // Refresh listener->portal visibility cache once per frame instead of per emitter.
+        self.portal_graph.invalidate_listener_visibility();
 
         #[cfg(feature = "physics")]
         let has_physics_probe =
@@ -1038,14 +1867,20 @@ impl LiveAudioBridge {
                         let eff_pos = if c_obs < 0.05 { pos } else { c_pos };
                         (eff_pos, c_obs, c_fc, c_dry, c_rev, c_sp)
                     } else {
-                        let prop =
-                            self.portal_graph
-                                .solve_propagation(camera_eye, right, pos, |o, d| {
-                                    let delta = d - o;
-                                    let dist = delta.length();
-                                    dist > 0.06
-                                        && physics.cast_ray(o, delta / dist, dist - 0.03).is_some()
-                                });
+                        self.portal_graph.solve_propagation_into(
+                            camera_eye,
+                            right,
+                            pos,
+                            &mut self.propagation_scratch,
+                            &mut self.propagation_out,
+                            |o, d| {
+                                let delta = d - o;
+                                let dist = delta.length();
+                                dist > 0.06
+                                    && physics.cast_ray(o, delta / dist, dist - 0.03).is_some()
+                            },
+                        );
+                        let prop = &self.propagation_out;
                         let obs = if emitter.occluded {
                             prop.direct_obstruction.max(0.85)
                         } else {
@@ -1085,13 +1920,10 @@ impl LiveAudioBridge {
                 .copied()
                 .filter(|&slot| self.graph.is_voice_active(slot));
             if let Some(slot) = active_slot {
-                self.graph.set_voice_gain_and_falloff(
+                self.graph.update_emitter_voice_deferred(
                     slot,
                     emitter.gain_db,
                     emitter.attenuation.max(0.02),
-                );
-                self.graph.update_voice_propagation_ex(
-                    slot,
                     apparent_pos,
                     vel,
                     obstruction,
@@ -1111,33 +1943,28 @@ impl LiveAudioBridge {
                 let clip_id = world
                     .get_custom::<AudioClipBinding>(entity)
                     .map_or(default_clip, |b| b.0 .0);
-                if let Some(slot) = self.graph.spawn_voice(SpatialVoiceDesc {
-                    clip_id,
-                    bus,
-                    gain_db: emitter.gain_db,
-                    base_pitch: 1.0,
-                    position: apparent_pos,
-                    velocity: vel,
-                    falloff_scale: emitter.attenuation.max(0.02),
-                    doppler_scale: 1.0,
-                    obstruction,
-                    reverb_send: rev_send,
-                    stereo_spread: spread,
-                    spawn_delay_ms: 0.0,
-                    spatialized: true,
-                    looping: true,
-                    priority: 16,
-                }) {
-                    self.graph.update_voice_propagation_ex(
-                        slot,
-                        apparent_pos,
-                        vel,
+                if let Some(slot) = self.graph.spawn_voice_with_propagation(
+                    SpatialVoiceDesc {
+                        clip_id,
+                        bus,
+                        gain_db: emitter.gain_db,
+                        base_pitch: 1.0,
+                        position: apparent_pos,
+                        velocity: vel,
+                        falloff_scale: emitter.attenuation.max(0.02),
+                        doppler_scale: 1.0,
                         obstruction,
-                        cutoff_hz,
-                        dry_gain,
-                        rev_send,
-                        spread,
-                    );
+                        reverb_send: rev_send,
+                        stereo_spread: spread,
+                        spawn_delay_ms: 0.0,
+                        spatialized: true,
+                        looping: true,
+                        priority: 16,
+                    },
+                    Some(cutoff_hz),
+                    dry_gain,
+                    true,
+                ) {
                     self.emitter_slots.insert(entity, slot);
                 }
             }
@@ -1148,38 +1975,43 @@ impl LiveAudioBridge {
             match cmd.spatial_3d {
                 Some((p, v)) => {
                     #[cfg(feature = "physics")]
-                    let (app_pos, obs, fc, dg, rsend, spread, delay_ms) = if let Some(physics) =
-                        world.resource::<monorok_physics::PhysicsWorld>()
-                    {
-                        let prop =
-                            self.portal_graph
-                                .solve_propagation(camera_eye, right, p, |o, d| {
+                    let (app_pos, obs, fc, dg, rsend, spread, delay_ms) =
+                        if let Some(physics) = world.resource::<monorok_physics::PhysicsWorld>() {
+                            self.portal_graph.solve_propagation_into(
+                                camera_eye,
+                                right,
+                                p,
+                                &mut self.propagation_scratch,
+                                &mut self.propagation_out,
+                                |o, d| {
                                     let delta = d - o;
                                     let dist = delta.length();
                                     dist > 0.06
                                         && physics.cast_ray(o, delta / dist, dist - 0.03).is_some()
-                                });
-                        (
-                            prop.apparent_position,
-                            prop.direct_obstruction,
-                            prop.lowpass_cutoff_hz,
-                            prop.dry_transmission_gain,
-                            prop.reverb_send,
-                            prop.stereo_spread,
-                            prop.arrival_delay_ms,
-                        )
-                    } else {
-                        let d = (p - camera_eye).length();
-                        (
-                            p,
-                            0.0,
-                            18_000.0,
-                            1.0,
-                            0.38,
-                            0.0,
-                            (d / monorok_audio::SPEED_OF_SOUND_MPS) * 1_000.0,
-                        )
-                    };
+                                },
+                            );
+                            let prop = &self.propagation_out;
+                            (
+                                prop.apparent_position,
+                                prop.direct_obstruction,
+                                prop.lowpass_cutoff_hz,
+                                prop.dry_transmission_gain,
+                                prop.reverb_send,
+                                prop.stereo_spread,
+                                prop.arrival_delay_ms,
+                            )
+                        } else {
+                            let d = (p - camera_eye).length();
+                            (
+                                p,
+                                0.0,
+                                18_000.0,
+                                1.0,
+                                0.38,
+                                0.0,
+                                (d / monorok_audio::SPEED_OF_SOUND_MPS) * 1_000.0,
+                            )
+                        };
                     #[cfg(not(feature = "physics"))]
                     let (app_pos, obs, fc, dg, rsend, spread, delay_ms) = {
                         let d = (p - camera_eye).length();
@@ -1194,38 +2026,44 @@ impl LiveAudioBridge {
                         )
                     };
 
-                    if let Some(slot) = self.graph.spawn_voice(SpatialVoiceDesc {
-                        clip_id: cmd.clip.0,
-                        bus: cmd.bus,
-                        gain_db: cmd.gain_db,
-                        base_pitch: cmd.pitch.clamp(0.25, 4.0),
-                        position: app_pos,
-                        velocity: v,
-                        obstruction: obs,
-                        reverb_send: rsend,
-                        stereo_spread: spread,
-                        spawn_delay_ms: delay_ms,
-                        spatialized: true,
-                        looping: false,
-                        priority: 22,
-                        ..SpatialVoiceDesc::default()
-                    }) {
-                        self.graph.update_voice_propagation_ex(
-                            slot, app_pos, v, obs, fc, dg, rsend, spread,
-                        );
-                    }
+                    let _ = self.graph.spawn_voice_with_propagation(
+                        SpatialVoiceDesc {
+                            clip_id: cmd.clip.0,
+                            bus: cmd.bus,
+                            gain_db: cmd.gain_db,
+                            base_pitch: cmd.pitch.clamp(0.25, 4.0),
+                            position: app_pos,
+                            velocity: v,
+                            obstruction: obs,
+                            reverb_send: rsend,
+                            stereo_spread: spread,
+                            spawn_delay_ms: delay_ms,
+                            spatialized: true,
+                            looping: false,
+                            priority: 22,
+                            ..SpatialVoiceDesc::default()
+                        },
+                        Some(fc),
+                        dg,
+                        true,
+                    );
                 }
                 None => {
-                    let _ = self.graph.spawn_voice(SpatialVoiceDesc {
-                        clip_id: cmd.clip.0,
-                        bus: cmd.bus,
-                        gain_db: cmd.gain_db,
-                        base_pitch: cmd.pitch.clamp(0.25, 4.0),
-                        spatialized: false,
-                        looping: false,
-                        priority: 22,
-                        ..SpatialVoiceDesc::default()
-                    });
+                    let _ = self.graph.spawn_voice_with_propagation(
+                        SpatialVoiceDesc {
+                            clip_id: cmd.clip.0,
+                            bus: cmd.bus,
+                            gain_db: cmd.gain_db,
+                            base_pitch: cmd.pitch.clamp(0.25, 4.0),
+                            spatialized: false,
+                            looping: false,
+                            priority: 22,
+                            ..SpatialVoiceDesc::default()
+                        },
+                        None,
+                        1.0,
+                        true,
+                    );
                 }
             }
         }
@@ -1236,18 +2074,26 @@ impl LiveAudioBridge {
             for &ev in sfx_events.iter() {
                 let bus = bus_from_id(ev.bus_id);
                 let clip_id = u16::from(bus == AudioBus::Voice);
-                let _ = self.graph.spawn_voice(SpatialVoiceDesc {
-                    clip_id,
-                    bus,
-                    gain_db: ev.gain_db,
-                    spatialized: false,
-                    looping: false,
-                    priority: 24,
-                    ..SpatialVoiceDesc::default()
-                });
+                let _ = self.graph.spawn_voice_with_propagation(
+                    SpatialVoiceDesc {
+                        clip_id,
+                        bus,
+                        gain_db: ev.gain_db,
+                        spatialized: false,
+                        looping: false,
+                        priority: 24,
+                        ..SpatialVoiceDesc::default()
+                    },
+                    None,
+                    1.0,
+                    true,
+                );
             }
             sfx_events.clear();
         }
+
+        // Coalesce all spatial parameter refreshes to strictly 1× per active voice per frame!
+        self.graph.flush_dirty_spatial_params();
     }
 
     /// Background feeder entry point: tops up `ring` to `target_cushion_frames` in steady `512`-frame
@@ -1281,21 +2127,12 @@ impl LiveAudioBridge {
         total_pushed
     }
 
-    /// Synchronizes ECS 3D emitters, crossfaded `Music`/`Ambient` loops, 6-ray geometry reverb,
-    /// `ReverbZone3D`s, coupled `PhysicsWorld` modal impacts, one-shot SFX, and `ScriptSfxEvent`s,
-    /// mixes one frame's stereo block, and pushes into `ring` (`AUD-005`, `AUD-010`).
-    pub fn step_and_push_to_ring(
-        &mut self,
-        world: &mut World,
-        camera_eye: Vec3,
-        camera_target: Vec3,
-        dt_sec: f32,
-        ring: &SpscSampleRing,
-    ) -> usize {
-        self.sync_world_state(world, camera_eye, camera_target, dt_sec);
+    /// Mixes one frame's stereo block (after commands have already been drained via
+    /// [`Self::drain_command_ring`]) and pushes it into `ring` (`AUD-005`).
+    pub fn mix_frame_to_ring(&mut self, dt_sec: f32, ring: &SpscSampleRing) -> usize {
         self.process_loop_fades(dt_sec);
 
-        // 4. Mix stereo render block over all registered clips without allocating `Vec<&[f32]>`.
+        // Mix stereo render block over all registered clips without allocating `Vec<&[f32]>`.
         let max_frames = self.stereo_scratch.len() / 2;
         let (frames, post_underrun_reseed) = if self.maintain_ring_cushion {
             const TARGET_CUSHION_FRAMES: usize = 3_840; // 80 ms @ 48 kHz
@@ -1340,6 +2177,21 @@ impl LiveAudioBridge {
         let pushed = ring.push_samples(&self.stereo_scratch[..sample_len]);
         self.samples_pushed_total += pushed as u64;
         pushed
+    }
+
+    /// Synchronizes ECS 3D emitters, crossfaded `Music`/`Ambient` loops, 6-ray geometry reverb,
+    /// `ReverbZone3D`s, coupled `PhysicsWorld` modal impacts, one-shot SFX, and `ScriptSfxEvent`s,
+    /// mixes one frame's stereo block, and pushes into `ring` (`AUD-005`, `AUD-010`).
+    pub fn step_and_push_to_ring(
+        &mut self,
+        world: &mut World,
+        camera_eye: Vec3,
+        camera_target: Vec3,
+        dt_sec: f32,
+        ring: &SpscSampleRing,
+    ) -> usize {
+        self.sync_world_state(world, camera_eye, camera_target, dt_sec);
+        self.mix_frame_to_ring(dt_sec, ring)
     }
 }
 
@@ -1510,5 +2362,111 @@ mod tests {
             max_abs > 0.5 && max_abs <= 0.97,
             "expected stereo loop to be true-peak limited <= 0.97, got {max_abs}"
         );
+    }
+
+    #[test]
+    fn lock_free_audio_cmd_ring_transfers_all_commands_fifo_under_concurrent_producer_and_mixer() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        const TOTAL: u64 = 10_000;
+
+        // 1. High-throughput FIFO stress test on bounded power-of-2 ring across 2 threads.
+        let ring_u64 = Arc::new(AudioCmdRing::<u64>::with_power_of_two_capacity(64));
+        assert_eq!(ring_u64.capacity(), 64);
+        let prod_ring = Arc::clone(&ring_u64);
+        let cons_ring = Arc::clone(&ring_u64);
+
+        let producer = std::thread::spawn(move || {
+            for seq in 0..TOTAL {
+                while prod_ring.try_push(seq).is_err() {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let consumer = std::thread::spawn(move || {
+            let mut expected = 0u64;
+            while expected < TOTAL {
+                if let Some(v) = cons_ring.try_pop() {
+                    assert_eq!(v, expected, "FIFO order violated in AudioCmdRing");
+                    expected += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        producer.join().expect("producer joined");
+        consumer.join().expect("consumer joined");
+        assert!(ring_u64.is_empty());
+
+        // 2. Concurrent AudioScenePlanner (main thread) -> AudioCmdRing -> LiveAudioBridge (mixer thread).
+        let cmd_ring =
+            Arc::new(AudioCmdRing::<AudioMixerCommand>::with_power_of_two_capacity(1024));
+        let sample_ring = Arc::new(SpscSampleRing::with_power_of_two_capacity(32_768));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mixer_cmds = Arc::clone(&cmd_ring);
+        let mixer_samples = Arc::clone(&sample_ring);
+        let mixer_done = Arc::clone(&done);
+        let mixer = std::thread::spawn(move || {
+            let mut bridge = LiveAudioBridge::default();
+            let mut drained_total = 0usize;
+            while !mixer_done.load(Ordering::Acquire) || !mixer_cmds.is_empty() {
+                drained_total += bridge.drain_command_ring(&mixer_cmds);
+                let _ = bridge.mix_cushion_to_ring(&mixer_samples, 1_024);
+                std::thread::yield_now();
+            }
+            drained_total += bridge.drain_command_ring(&mixer_cmds);
+            (
+                drained_total,
+                bridge.total_samples_pushed(),
+                bridge.graph.active_voice_count(),
+            )
+        });
+
+        let mut world = World::new();
+        let emitter = world.spawn();
+        world
+            .transforms
+            .insert(emitter, Transform::from_xyz(3.0, 1.5, -2.0));
+        world.audio_emitters.insert(
+            emitter,
+            AudioEmitter {
+                bus_id: 2,
+                gain_db: -3.0,
+                occluded: false,
+                attenuation: 0.05,
+            },
+        );
+        let mut queue = AudioHostQueue::new();
+        let mut planner = AudioScenePlanner::new();
+        for frame in 0..30 {
+            queue.play_sfx_3d(
+                AudioClipId::CHIME_PING,
+                Vec3::new((frame as f32) * 0.2, 1.5, -4.0),
+                Vec3::ZERO,
+                -4.0,
+            );
+            queue.flush_into_planner_and_ring(&mut planner, &cmd_ring);
+            planner.plan_world_frame(
+                &mut world,
+                Vec3::new(0.0, 1.5, 4.0 - (frame as f32) * 0.05),
+                Vec3::ZERO,
+                1.0 / 60.0,
+                &cmd_ring,
+            );
+            // Drain audio samples like WASAPI so the mixer keeps mixing.
+            let mut drain = [0.0f32; 512];
+            let _ = sample_ring.pop_samples_or_silence(&mut drain);
+        }
+        done.store(true, Ordering::Release);
+
+        let (drained, samples_pushed, active_voices) = mixer.join().expect("mixer joined");
+        assert!(
+            drained >= 30 * 4,
+            "expected >= 120 audio commands drained without drops, got {drained}"
+        );
+        assert!(samples_pushed >= 1_024, "expected mixer output samples");
+        assert!(active_voices >= 1, "expected live emitter voice active");
     }
 }
